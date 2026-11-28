@@ -1115,4 +1115,237 @@ mod tests {
         assert_eq!(turn2_last_parts.len(), 1);
         assert_eq!(turn2_last_parts[0]["text"], "Now add error handling.");
     }
+
+    const EXPECTED_SINGLE_CHANNEL_TURN_RULE: &str = "Any response without a tool call immediately ends your turn and returns control to the user, because there is no separate message channel for sending a standalone intermediate message and continuing afterward. Even if a tool instruction asks for a standalone status, progress, or completion message before another tool or final reply, never end a turn with only that marker or transitional text: include your next tool call or your complete final answer in the same response, or omit the standalone marker if needed.";
+
+    struct SideloadModeGuard;
+    impl SideloadModeGuard {
+        fn set(mode: crate::proxy::config::PromptSideloadMode) -> Self {
+            crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::update_prompt_rewrite_config(
+                &crate::proxy::config::PromptRewriteConfig {
+                    sideload_mode: mode,
+                    ..Default::default()
+                },
+            );
+            Self
+        }
+    }
+    impl Drop for SideloadModeGuard {
+        fn drop(&mut self) {
+            crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::update_prompt_rewrite_config(
+                &crate::proxy::config::PromptRewriteConfig::default(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_single_channel_turn_rule_sideloaded_with_tools_and_turn2_kv_stable() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Auto);
+
+        let mut req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Inspect repo" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [
+                    { "text": "You are Hermes Agent. Follow rules: always call terminal tools carefully." }
+                ]
+            },
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "exec_cmd",
+                            "description": "Run shell",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": { "cmd": { "type": "STRING" } },
+                                "required": ["cmd"]
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut req,
+            "gemini-3.8-flash",
+            None,
+        );
+
+        let first_part = req["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        let mandate_line = first_part
+            .lines()
+            .find(|l| l.starts_with("[SYSTEM MANDATE:"))
+            .expect("SYSTEM MANDATE header line");
+        assert!(mandate_line.ends_with(']'));
+        assert!(mandate_line.contains(EXPECTED_SINGLE_CHANNEL_TURN_RULE));
+        assert_eq!(
+            first_part
+                .matches(EXPECTED_SINGLE_CHANNEL_TURN_RULE)
+                .count(),
+            1
+        );
+
+        // Turn 2 with tools still present must preserve contents[0] byte-for-byte without re-injecting
+        let saved_turn1_first = req["contents"][0].clone();
+        let mut turn2 = json!({
+            "contents": [
+                saved_turn1_first.clone(),
+                { "role": "model", "parts": [{ "text": "Checking." }] },
+                { "role": "user", "parts": [{ "text": "Continue" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [
+                    { "text": "You are Hermes Agent. Follow rules: always call terminal tools carefully." }
+                ]
+            },
+            "tools": req["tools"].clone()
+        });
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut turn2,
+            "gemini-3.8-flash",
+            None,
+        );
+        assert_eq!(turn2["contents"][0], saved_turn1_first);
+        assert_eq!(turn2["contents"][2]["parts"][0]["text"], "Continue");
+    }
+
+    #[test]
+    fn test_single_channel_turn_rule_skipped_when_tools_absent_or_empty() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Auto);
+
+        for tools in [
+            None,
+            Some(json!([])),
+            Some(json!([{ "functionDeclarations": [] }])),
+        ] {
+            let mut req = json!({
+                "contents": [
+                    { "role": "user", "parts": [{ "text": "Hello" }] }
+                ],
+                "systemInstruction": {
+                    "role": "user",
+                    "parts": [
+                        { "text": "You are Hermes Agent. Follow rules: answer clearly." }
+                    ]
+                }
+            });
+            if let Some(t) = tools {
+                req["tools"] = t;
+            }
+
+            InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+                &mut req,
+                "gemini-3.8-flash",
+                None,
+            );
+
+            let first_part = req["contents"][0]["parts"][0]["text"].as_str().unwrap();
+            assert!(!first_part.contains(EXPECTED_SINGLE_CHANNEL_TURN_RULE));
+            assert!(!req["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(EXPECTED_SINGLE_CHANNEL_TURN_RULE));
+        }
+    }
+
+    #[test]
+    fn test_single_channel_turn_rule_non_sideloaded_custom_si_idempotent_and_pure_official_untouched(
+    ) {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Off);
+
+        let mut custom_req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Check files" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [
+                    { "text": "Be concise and accurate." }
+                ]
+            },
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "read_file",
+                            "description": "Read a file",
+                            "parameters": { "type": "OBJECT", "properties": {} }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut custom_req,
+            "gemini-3.8-flash",
+            None,
+        );
+        let si_after_1 = custom_req["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(si_after_1.starts_with("Be concise and accurate."));
+        assert_eq!(
+            si_after_1
+                .matches(EXPECTED_SINGLE_CHANNEL_TURN_RULE)
+                .count(),
+            1
+        );
+
+        // Idempotent when called again on Turn 2
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut custom_req,
+            "gemini-3.8-flash",
+            None,
+        );
+        let si_after_2 = custom_req["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(si_after_2, si_after_1);
+
+        // Pure OFFICIAL_ANTIGRAVITY_IDENTITY must remain untouched even with tools
+        let mut official_req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Check files" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [
+                    { "text": crate::proxy::mappers::prompt_sanitizer::OFFICIAL_ANTIGRAVITY_IDENTITY }
+                ]
+            },
+            "tools": custom_req["tools"].clone()
+        });
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut official_req,
+            "gemini-3.8-flash",
+            None,
+        );
+        assert_eq!(
+            official_req["systemInstruction"]["parts"][0]["text"],
+            crate::proxy::mappers::prompt_sanitizer::OFFICIAL_ANTIGRAVITY_IDENTITY
+        );
+        assert_eq!(
+            official_req["contents"][0]["parts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }
