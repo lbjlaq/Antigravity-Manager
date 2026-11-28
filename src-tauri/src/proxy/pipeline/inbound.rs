@@ -2740,6 +2740,49 @@ impl InboundThinkingPipeline {
 
     const SINGLE_CHANNEL_TURN_RULE: &'static str = "Any response without a tool call immediately ends your turn and returns control to the user, because there is no separate message channel for sending a standalone intermediate message and continuing afterward. Even if a tool instruction asks for a standalone status, progress, or completion message before another tool or final reply, never end a turn with only that marker or transitional text: include your next tool call or your complete final answer in the same response, or omit the standalone marker if needed.";
 
+    /// Gemini v1internal exposes a single output channel where any text-only stop
+    /// ends the turn; rewrite CUA standalone-commentary completion clauses in-place
+    /// so tool schemas remain consistent with `SINGLE_CHANNEL_TURN_RULE` and KV-stable.
+    fn rewrite_single_channel_tool_description(desc: &str) -> Option<String> {
+        if !desc.contains("::browser-complete")
+            || desc.contains("There is no standalone assistant commentary channel")
+            || desc.contains("[Channel Override]: Never emit a standalone")
+        {
+            return None;
+        }
+
+        let mut out = desc.to_string();
+        let mut matched_known = false;
+
+        let replacements = [
+            (
+                "Completion is a standalone assistant commentary message containing only `::browser-complete{title=\"<headline>\"}`. Never put it in a tool call or final reply.",
+                "There is no standalone assistant commentary channel: NEVER send a response containing only `::browser-complete{...}` (any response without a tool call immediately ends your turn). Either omit `::browser-complete{...}`, or place it as a short prefix followed in the SAME response by your next tool call or your complete final reply.",
+            ),
+            (
+                "commentary `::browser-complete{title=\"Stopped browser work\"}`, then the final acknowledgement.",
+                "include your complete final acknowledgement directly in the same response (never send `::browser-complete{title=\"Stopped browser work\"}` alone).",
+            ),
+            (
+                "Finish required tab marking, emit completion, then take that action in the same response.",
+                "Finish required tab marking, then take that non-CUA tool call or deliver your full final reply directly in the same response (never send a standalone completion message alone).",
+            ),
+        ];
+
+        for (from, to) in replacements {
+            if out.contains(from) {
+                out = out.replace(from, to);
+                matched_known = true;
+            }
+        }
+
+        if !matched_known {
+            out.push_str("\n\n[Channel Override]: Never emit a standalone `::browser-complete{...}` message by itself—any response without a tool call immediately ends your turn; always include your next tool call or full final reply in the same response.");
+        }
+
+        Some(out)
+    }
+
     /// 核心创新节点：智能前缀侧载器（Sideloading Engine）
     /// 当第三方 Agent 携带复杂系统提示词、多智能体协议或非官方指令时：
     /// 1. 若配置为 Auto 且识别到包含大段自定义框架指令（或 Always），将复杂指令转换为首轮权威上下文侧载；
@@ -3072,6 +3115,19 @@ impl InboundThinkingPipeline {
                                         crate::proxy::mappers::openai::request::enforce_uppercase_types(
                                             params,
                                         );
+                                    }
+
+                                    if let Some(desc) =
+                                        decl_obj.get("description").and_then(Value::as_str)
+                                    {
+                                        if let Some(rewritten) =
+                                            Self::rewrite_single_channel_tool_description(desc)
+                                        {
+                                            decl_obj.insert(
+                                                "description".to_string(),
+                                                Value::String(rewritten),
+                                            );
+                                        }
                                     }
 
                                     expanded_tools.push(json!({

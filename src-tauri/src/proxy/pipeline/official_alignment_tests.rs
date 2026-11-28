@@ -1348,4 +1348,106 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn test_cua_browser_complete_tool_description_rewritten_and_idempotent() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Auto);
+
+        let cua_desc = "Control native apps or browsers.\n\nCompletion is a standalone assistant commentary message containing only `::browser-complete{title=\"<headline>\"}`. Never put it in a tool call or final reply. Use 3–6 words starting with a past-tense verb to describe the observed outcome. Omit identifiers.\n\nAfter a user cancels pending browser work: commentary `::browser-complete{title=\"Stopped browser work\"}`, then the final acknowledgement. No browser call is needed.\n\n| A non-CUA tool, final reply, or chat question | Finish required tab marking, emit completion, then take that action in the same response. |";
+
+        let mut req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Open Photopea" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [{ "text": "Follow instructions." }]
+            },
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "mcp__lcu__js",
+                            "description": cua_desc,
+                            "parameters": { "type": "OBJECT", "properties": {} }
+                        },
+                        {
+                            "name": "read_file",
+                            "description": "Read a local file.",
+                            "parameters": { "type": "OBJECT", "properties": {} }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut req,
+            "gemini-4-hydrogen-high",
+            None,
+        );
+
+        let rewritten = req["tools"][0]["functionDeclarations"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!rewritten.contains("Never put it in a tool call or final reply."));
+        assert!(rewritten.contains("There is no standalone assistant commentary channel"));
+        assert!(rewritten
+            .contains("never send `::browser-complete{title=\"Stopped browser work\"}` alone"));
+        assert!(rewritten.contains("never send a standalone completion message alone"));
+        assert!(rewritten.contains("Use 3–6 words starting with a past-tense verb"));
+        assert_eq!(
+            req["tools"][1]["functionDeclarations"][0]["description"],
+            "Read a local file."
+        );
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut req,
+            "gemini-4-hydrogen-high",
+            None,
+        );
+        assert_eq!(
+            req["tools"][0]["functionDeclarations"][0]["description"]
+                .as_str()
+                .unwrap(),
+            rewritten
+        );
+    }
+
+    #[test]
+    fn test_cua_browser_complete_unknown_phrasing_gets_channel_override_fallback() {
+        let mut req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Open app" }] }
+            ],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "cua_repl",
+                            "description": "Emit ::browser-complete{title=\"Done\"} before continuing.",
+                            "parameters": { "type": "OBJECT", "properties": {} }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut req,
+            "gemini-3.8-flash",
+            None,
+        );
+
+        let desc = req["tools"][0]["functionDeclarations"][0]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            desc.contains("[Channel Override]: Never emit a standalone `::browser-complete{...}`")
+        );
+    }
 }
