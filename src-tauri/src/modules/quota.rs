@@ -1752,6 +1752,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                 for (_email, items) in account_tasks {
                     let handle = tokio::spawn(async move {
                         let mut local_success = 0;
+                        let mut warmed_account_id: Option<String> = None;
                         let item_count = items.len();
                         for (idx, (id, email, series_key, model, token, pid, pct)) in
                             items.into_iter().enumerate()
@@ -1768,6 +1769,9 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                             .await;
                             if ok {
                                 local_success += 1;
+                                if warmed_account_id.is_none() {
+                                    warmed_account_id = Some(id);
+                                }
                                 crate::modules::scheduler::record_warmup_history(
                                     &format!("{}:{}:100", email, series_key),
                                     now_ts,
@@ -1781,14 +1785,20 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                                 tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
                             }
                         }
-                        local_success
+                        (local_success, warmed_account_id)
                     });
                     account_handles.push(handle);
                 }
 
+                let mut warmed_account_ids = Vec::new();
                 for handle in account_handles {
-                    if let Ok(count) = handle.await {
+                    if let Ok((count, acc_id_opt)) = handle.await {
                         success += count;
+                        if let Some(acc_id) = acc_id_opt {
+                            if !warmed_account_ids.contains(&acc_id) {
+                                warmed_account_ids.push(acc_id);
+                            }
+                        }
                     }
                 }
 
@@ -1797,7 +1807,12 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                     success, total
                 ));
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                let _ = crate::modules::account::refresh_all_quotas_logic().await;
+                if !warmed_account_ids.is_empty() {
+                    let _ = crate::modules::account::refresh_accounts_quotas_by_ids(
+                        &warmed_account_ids,
+                    )
+                    .await;
+                }
                 crate::modules::log_bridge::emit_accounts_refreshed();
             });
             crate::modules::logger::log_info(&format!(

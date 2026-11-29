@@ -686,7 +686,17 @@ impl TokenManager {
             candidates.len()
         );
 
-        for (account_id, email) in candidates {
+        for (idx, (account_id, email)) in candidates.into_iter().enumerate() {
+            if idx > 0 {
+                let stagger_ms = {
+                    use rand::Rng;
+                    rand::thread_rng().gen_range(250u64..=750)
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
+                if self.is_silent_mode() {
+                    return;
+                }
+            }
             let timeout = std::time::Duration::from_secs(10);
             match self
                 .refresh_account_token_with_timeout(
