@@ -1356,7 +1356,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Auto);
 
-        let cua_desc = "Control native apps or browsers.\n\nCompletion is a standalone assistant commentary message containing only `::browser-complete{title=\"<headline>\"}`. Never put it in a tool call or final reply. Use 3–6 words starting with a past-tense verb to describe the observed outcome. Omit identifiers.\n\nAfter a user cancels pending browser work: commentary `::browser-complete{title=\"Stopped browser work\"}`, then the final acknowledgement. No browser call is needed.\n\n| A non-CUA tool, final reply, or chat question | Finish required tab marking, emit completion, then take that action in the same response. |";
+        let cua_desc = "Control native apps or browsers.\n\nEach `cua_repl.js` call opens or continues a browser activity. Keep consecutive calls together. The activity stays open across messages until you emit completion commentary.\n\n**Manual takeover takes priority over the table below.** For a required manual browser step, call the documented takeover API before asking the user to act, unless takeover is already pending. Explain the required step in your final reply. Tab marking alone does not transfer control. While waiting for the user to finish and return control, emit no completion and make no CUA calls, even when answering side questions. The takeover API returning does not end this wait. When the user returns or unblocks you, resume browser work and apply the table. If they cancel, replace, or no longer need the browser work, close the activity before answering, even without another CUA call.\n\nCompletion is a standalone assistant commentary message containing only `::browser-complete{title=\"<headline>\"}`. Never put it in a tool call or final reply. Use 3–6 words starting with a past-tense verb to describe the observed outcome. Omit identifiers.\n\nAfter a user cancels pending browser work: commentary `::browser-complete{title=\"Stopped browser work\"}`, then the final acknowledgement. No browser call is needed.\n\nFor an open browser activity:\n\n| Next action                                   | Required output order                                                                     |\n| --------------------------------------------- | ----------------------------------------------------------------------------------------- |\n| Another CUA call                              | Continue without completion.                                                              |\n| A non-CUA tool, final reply, or chat question | Finish required tab marking, emit completion, then take that action in the same response. |\n\nWith no open activity, emit no completion. Later CUA use requires a fresh completion at the next table boundary.\n\nIf you need a one-time sign-in code, information, or confirmation from the user, follow the table and ask in chat. One-time code entry alone does not require takeover.";
 
         let mut req = json!({
             "contents": [
@@ -1394,12 +1394,15 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(!rewritten.contains("Never put it in a tool call or final reply."));
-        assert!(rewritten.contains("There is no standalone assistant commentary channel"));
+        assert!(!rewritten.contains("::browser-complete"));
+        assert!(!rewritten.contains("emit completion commentary"));
+        assert!(!rewritten.contains("close the activity before answering"));
+        assert!(!rewritten.contains("Use 3–6 words starting with a past-tense verb"));
         assert!(rewritten
-            .contains("never send `::browser-complete{title=\"Stopped browser work\"}` alone"));
-        assert!(rewritten.contains("never send a standalone completion message alone"));
-        assert!(rewritten.contains("Use 3–6 words starting with a past-tense verb"));
+            .contains("Keep consecutive `cua_repl.js` calls together within the same task."));
+        assert!(rewritten.contains("**Manual takeover takes priority.**"));
+        assert!(rewritten.contains("One-time code entry alone does not require takeover."));
+        assert!(rewritten.contains("Never emit any standalone status or progress marker message"));
         assert_eq!(
             req["tools"][1]["functionDeclarations"][0]["description"],
             "Read a local file."
@@ -1429,7 +1432,7 @@ mod tests {
                     "functionDeclarations": [
                         {
                             "name": "cua_repl",
-                            "description": "Emit ::browser-complete{title=\"Done\"} before continuing.",
+                            "description": "Control browser.\nEmit ::browser-complete{title=\"Done\"} before continuing.",
                             "parameters": { "type": "OBJECT", "properties": {} }
                         }
                     ]
@@ -1446,8 +1449,8 @@ mod tests {
         let desc = req["tools"][0]["functionDeclarations"][0]["description"]
             .as_str()
             .unwrap();
-        assert!(
-            desc.contains("[Channel Override]: Never emit a standalone `::browser-complete{...}`")
-        );
+        assert!(!desc.contains("::browser-complete"));
+        assert!(desc.contains("Control browser."));
+        assert!(desc.contains("Never emit any standalone status or progress marker message"));
     }
 }

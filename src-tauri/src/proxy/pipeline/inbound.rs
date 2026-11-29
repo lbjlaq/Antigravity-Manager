@@ -2741,44 +2741,72 @@ impl InboundThinkingPipeline {
     const SINGLE_CHANNEL_TURN_RULE: &'static str = "Any response without a tool call immediately ends your turn and returns control to the user, because there is no separate message channel for sending a standalone intermediate message and continuing afterward. Even if a tool instruction asks for a standalone status, progress, or completion message before another tool or final reply, never end a turn with only that marker or transitional text: include your next tool call or your complete final answer in the same response, or omit the standalone marker if needed.";
 
     /// Gemini v1internal exposes a single output channel where any text-only stop
-    /// ends the turn; rewrite CUA standalone-commentary completion clauses in-place
-    /// so tool schemas remain consistent with `SINGLE_CHANNEL_TURN_RULE` and KV-stable.
+    /// ends the turn and clients cannot parse `::browser-complete` outside a pure
+    /// `commentary` channel. Strip `::browser-complete` / completion-commentary
+    /// clauses completely while preserving CUA API & manual-takeover rules.
     fn rewrite_single_channel_tool_description(desc: &str) -> Option<String> {
-        if !desc.contains("::browser-complete")
-            || desc.contains("There is no standalone assistant commentary channel")
-            || desc.contains("[Channel Override]: Never emit a standalone")
-        {
+        if !desc.contains("::browser-complete") {
             return None;
         }
 
         let mut out = desc.to_string();
-        let mut matched_known = false;
 
         let replacements = [
             (
-                "Completion is a standalone assistant commentary message containing only `::browser-complete{title=\"<headline>\"}`. Never put it in a tool call or final reply.",
-                "There is no standalone assistant commentary channel: NEVER send a response containing only `::browser-complete{...}` (any response without a tool call immediately ends your turn). Either omit `::browser-complete{...}`, or place it as a short prefix followed in the SAME response by your next tool call or your complete final reply.",
+                "Each `cua_repl.js` call opens or continues a browser activity. Keep consecutive calls together. The activity stays open across messages until you emit completion commentary.",
+                "Keep consecutive `cua_repl.js` calls together within the same task.",
             ),
             (
-                "commentary `::browser-complete{title=\"Stopped browser work\"}`, then the final acknowledgement.",
-                "include your complete final acknowledgement directly in the same response (never send `::browser-complete{title=\"Stopped browser work\"}` alone).",
+                "**Manual takeover takes priority over the table below.** For a required manual browser step, call the documented takeover API before asking the user to act, unless takeover is already pending. Explain the required step in your final reply. Tab marking alone does not transfer control. While waiting for the user to finish and return control, emit no completion and make no CUA calls, even when answering side questions. The takeover API returning does not end this wait. When the user returns or unblocks you, resume browser work and apply the table. If they cancel, replace, or no longer need the browser work, close the activity before answering, even without another CUA call.",
+                "**Manual takeover takes priority.** For a required manual browser step, call the documented takeover API before asking the user to act, unless takeover is already pending, and explain the required step in your final reply. Tab marking alone does not transfer control. While waiting for the user to finish and return control, make no CUA calls, even when answering side questions. The takeover API returning does not end this wait. When the user returns or unblocks you, resume browser work. If the user cancels, replaces, or no longer needs the browser work, answer them directly in your final reply without making any extra CUA or marker-only messages.",
             ),
             (
-                "Finish required tab marking, emit completion, then take that action in the same response.",
-                "Finish required tab marking, then take that non-CUA tool call or deliver your full final reply directly in the same response (never send a standalone completion message alone).",
+                "Completion is a standalone assistant commentary message containing only `::browser-complete{title=\"<headline>\"}`. Never put it in a tool call or final reply. Use 3–6 words starting with a past-tense verb to describe the observed outcome. Omit identifiers.",
+                "",
+            ),
+            (
+                "After a user cancels pending browser work: commentary `::browser-complete{title=\"Stopped browser work\"}`, then the final acknowledgement. No browser call is needed.",
+                "",
+            ),
+            (
+                "For an open browser activity:\n\n| Next action                                   | Required output order                                                                     |\n| --------------------------------------------- | ----------------------------------------------------------------------------------------- |\n| Another CUA call                              | Continue without completion.                                                              |\n| A non-CUA tool, final reply, or chat question | Finish required tab marking, emit completion, then take that action in the same response. |",
+                "",
+            ),
+            (
+                "With no open activity, emit no completion. Later CUA use requires a fresh completion at the next table boundary.",
+                "",
+            ),
+            (
+                "If you need a one-time sign-in code, information, or confirmation from the user, follow the table and ask in chat. One-time code entry alone does not require takeover.",
+                "If you need a one-time sign-in code, information, or confirmation from the user, ask in chat directly. One-time code entry alone does not require takeover.",
             ),
         ];
 
         for (from, to) in replacements {
             if out.contains(from) {
                 out = out.replace(from, to);
-                matched_known = true;
             }
         }
 
-        if !matched_known {
-            out.push_str("\n\n[Channel Override]: Never emit a standalone `::browser-complete{...}` message by itself—any response without a tool call immediately ends your turn; always include your next tool call or full final reply in the same response.");
+        // Remove any remaining lines referencing `::browser-complete` (e.g. variant phrasings)
+        // so the model receives zero syntax examples to imitate.
+        if out.contains("::browser-complete") {
+            out = out
+                .lines()
+                .filter(|line| !line.contains("::browser-complete"))
+                .collect::<Vec<_>>()
+                .join("\n");
         }
+
+        // Collapse runs of 3+ newlines created by stripped paragraphs.
+        while out.contains("\n\n\n") {
+            out = out.replace("\n\n\n", "\n\n");
+        }
+        let mut out = out.trim().to_string();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Never emit any standalone status or progress marker message before another tool call or final reply—any response without a tool call immediately ends your turn. Proceed directly to your next tool call or deliver your complete final reply.");
 
         Some(out)
     }
