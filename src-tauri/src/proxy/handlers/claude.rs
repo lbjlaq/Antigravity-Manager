@@ -594,19 +594,25 @@ fn make_compact_json_response(text: &str, model: &str, input_tokens: u32) -> Val
 struct ThinkingHint {
     budget_tokens: Option<u32>,
     level: Option<String>,
+    explicit_disable: bool,
+    explicit_enable: bool,
 }
 
-/// Extract thinking hints from raw request JSON (OpenCode variants compatibility)
-/// Checks multiple possible paths for budget and level configuration
+/// Extract thinking hints from raw request JSON (OpenCode / hybrid clients compatibility)
+/// Checks multiple possible paths for budget, level, and enable/disable configuration
 fn extract_thinking_hint(body: &Value) -> ThinkingHint {
     let mut hint = ThinkingHint {
         budget_tokens: None,
         level: None,
+        explicit_disable: false,
+        explicit_enable: false,
     };
 
-    // Try to extract budget_tokens from various paths
-    // Priority: thinking.budget_tokens > thinking.budgetTokens > thinking.max_tokens > thinking.budget > thinkingConfig.thinkingBudget > reasoning.max_tokens
-    if let Some(budget) = body
+    let google_tc = body
+        .get("google")
+        .and_then(|g| g.get("thinking_config").or_else(|| g.get("thinkingConfig")));
+
+    let raw_budget = body
         .get("thinking")
         .and_then(|t| {
             t.get("budget_tokens")
@@ -615,35 +621,65 @@ fn extract_thinking_hint(body: &Value) -> ThinkingHint {
                 .or_else(|| t.get("maxTokens"))
                 .or_else(|| t.get("budget"))
         })
-        .and_then(|b| b.as_u64())
-    {
-        hint.budget_tokens = Some(budget as u32);
-    } else if let Some(budget) = body
-        .get("thinkingConfig")
-        .and_then(|t| {
-            t.get("thinkingBudget")
-                .or_else(|| t.get("thinking_budget"))
-                .or_else(|| t.get("budget_tokens"))
-                .or_else(|| t.get("budgetTokens"))
+        .and_then(|b| b.as_i64())
+        .or_else(|| {
+            body.get("thinkingConfig")
+                .and_then(|t| {
+                    t.get("thinkingBudget")
+                        .or_else(|| t.get("thinking_budget"))
+                        .or_else(|| t.get("budget_tokens"))
+                        .or_else(|| t.get("budgetTokens"))
+                })
+                .and_then(|b| b.as_i64())
         })
-        .and_then(|b| b.as_u64())
-    {
-        hint.budget_tokens = Some(budget as u32);
-    } else if let Some(budget) = body
-        .get("reasoning")
-        .and_then(|r| {
-            r.get("max_tokens")
-                .or_else(|| r.get("maxTokens"))
-                .or_else(|| r.get("budget_tokens"))
-                .or_else(|| r.get("budgetTokens"))
+        .or_else(|| {
+            body.get("reasoning")
+                .and_then(|r| {
+                    r.get("max_tokens")
+                        .or_else(|| r.get("maxTokens"))
+                        .or_else(|| r.get("budget_tokens"))
+                        .or_else(|| r.get("budgetTokens"))
+                })
+                .and_then(|b| b.as_i64())
         })
-        .and_then(|b| b.as_u64())
+        .or_else(|| {
+            google_tc
+                .and_then(|tc| {
+                    tc.get("thinkingBudget")
+                        .or_else(|| tc.get("thinking_budget"))
+                        .or_else(|| tc.get("budget_tokens"))
+                        .or_else(|| tc.get("budgetTokens"))
+                })
+                .and_then(|b| b.as_i64())
+        });
+
+    if let Some(budget) = raw_budget {
+        if budget < 0 {
+            hint.explicit_enable = true;
+        } else if budget == 0 {
+            hint.explicit_disable = true;
+            hint.budget_tokens = Some(0);
+        } else if let Ok(b_u32) = u32::try_from(budget) {
+            hint.budget_tokens = Some(b_u32);
+        }
+    }
+
+    if let Some(include_thoughts) = google_tc
+        .and_then(|tc| {
+            tc.get("includeThoughts")
+                .or_else(|| tc.get("include_thoughts"))
+        })
+        .and_then(|v| v.as_bool())
     {
-        hint.budget_tokens = Some(budget as u32);
+        if include_thoughts {
+            hint.explicit_enable = true;
+        } else {
+            hint.explicit_disable = true;
+        }
     }
 
     // Try to extract level from mid-conversation `role: "system"` control messages first
-    // (`mid-conversation-output-config-2026-07-01`), then top-level fields.
+    // (`mid-conversation-output-config-2026-07-01`), then top-level / nested fields.
     let mid_convo_level = body
         .get("messages")
         .and_then(|m| m.as_array())
@@ -662,15 +698,24 @@ fn extract_thinking_hint(body: &Value) -> ThinkingHint {
             })
         });
 
-    // Try to extract level from mid-conversation system output_config.effort / thinkingLevel / reasoning_effort / output_config.effort / thinking.effort / effort
     if let Some(level) = mid_convo_level.or_else(|| {
         body.get("thinkingLevel")
             .or_else(|| body.get("thinking_level"))
             .or_else(|| body.get("reasoning_effort"))
             .or_else(|| body.get("reasoningEffort"))
+            .or_else(|| body.get("reasoning").and_then(|r| r.get("effort")))
             .or_else(|| body.get("output_config").and_then(|o| o.get("effort")))
             .or_else(|| body.get("thinking").and_then(|t| t.get("effort")))
             .or_else(|| body.get("effort"))
+            .or_else(|| {
+                google_tc.and_then(|tc| {
+                    tc.get("thinkingLevel")
+                        .or_else(|| tc.get("thinking_level"))
+                        .or_else(|| tc.get("reasoning_effort"))
+                        .or_else(|| tc.get("reasoningEffort"))
+                        .or_else(|| tc.get("effort"))
+                })
+            })
             .and_then(crate::proxy::pipeline::extract_thinking_level_str)
     }) {
         hint.level = Some(level.to_lowercase());
@@ -683,7 +728,47 @@ fn extract_thinking_hint(body: &Value) -> ThinkingHint {
 ///
 /// 遵循 Anthropic `mid-conversation-output-config-2026-07-01` 规范：
 /// `messages` 中最后一条带非空 `output_config.effort` 的 `role == "system"` 控制消息
-/// 优先覆盖顶层 `output_config.effort`（例如 Pi / Claude 5.x 客户端将顶层固定为 `"low"`）。
+/// 优先覆盖顶层 `output_config.effort`（例如 Pi / Claude 5.x 客户端将顶层固定为 `"low"`），
+/// 并同时兼容省略 `thinking.type`、负预算、顶层/嵌套 `reasoning.effort` 与 `google.thinking_config`。
+fn resolve_claude_inbound_thinking_inputs_with_hint(
+    request: &ClaudeRequest,
+    original_body: &Value,
+) -> (
+    crate::proxy::pipeline::inbound::ClientThinkingSwitch,
+    Option<String>,
+    ThinkingHint,
+) {
+    let thinking_hint = extract_thinking_hint(original_body);
+    let raw_effort = request
+        .effective_effort()
+        .map(str::to_string)
+        .or_else(|| thinking_hint.level.clone());
+    let raw_thinking_type = request
+        .thinking
+        .as_ref()
+        .map(|t| t.type_.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or(if thinking_hint.explicit_disable {
+            Some("disabled")
+        } else if thinking_hint.explicit_enable {
+            Some("enabled")
+        } else {
+            None
+        });
+    let raw_budget_for_switch = request
+        .thinking
+        .as_ref()
+        .and_then(|t| t.budget_tokens.map(|b| b as u64))
+        .or_else(|| thinking_hint.budget_tokens.map(|b| b as u64));
+    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
+        raw_thinking_type,
+        raw_budget_for_switch,
+        raw_effort.as_deref(),
+    );
+    (client_switch, raw_effort, thinking_hint)
+}
+
+#[cfg(test)]
 fn resolve_claude_inbound_thinking_inputs(
     request: &ClaudeRequest,
     original_body: &Value,
@@ -691,17 +776,8 @@ fn resolve_claude_inbound_thinking_inputs(
     crate::proxy::pipeline::inbound::ClientThinkingSwitch,
     Option<String>,
 ) {
-    let thinking_hint = extract_thinking_hint(original_body);
-    let effective_request_effort = request.effective_effort().map(str::to_string);
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        request.thinking.as_ref().map(|t| t.type_.as_str()),
-        request
-            .thinking
-            .as_ref()
-            .and_then(|t| t.budget_tokens.map(|b| b as u64)),
-        effective_request_effort.as_deref(),
-    );
-    let raw_effort = effective_request_effort.or_else(|| thinking_hint.level.clone());
+    let (client_switch, raw_effort, _) =
+        resolve_claude_inbound_thinking_inputs_with_hint(request, original_body);
     (client_switch, raw_effort)
 }
 
@@ -929,6 +1005,36 @@ mod variant_tests {
         let (_, raw_effort) = resolve_claude_inbound_thinking_inputs(&request, &body);
         assert_eq!(raw_effort.as_deref(), Some("xhigh"));
     }
+
+    #[test]
+    fn extract_thinking_hint_supports_google_nested_and_negative_budget() {
+        let req: ClaudeRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"budget_tokens": -1}
+        }))
+        .expect("negative budget and missing type should deserialize");
+        assert_eq!(req.thinking.as_ref().and_then(|t| t.budget_tokens), None);
+
+        let hint_neg = extract_thinking_hint(&json!({
+            "thinking": {"budget_tokens": -1},
+            "reasoning": {"effort": "high"}
+        }));
+        assert!(hint_neg.explicit_enable);
+        assert!(!hint_neg.explicit_disable);
+        assert_eq!(hint_neg.level.as_deref(), Some("high"));
+
+        let hint_google = extract_thinking_hint(&json!({
+            "google": {
+                "thinking_config": {
+                    "include_thoughts": false,
+                    "thinking_level": "LOW"
+                }
+            }
+        }));
+        assert!(hint_google.explicit_disable);
+        assert_eq!(hint_google.level.as_deref(), Some("low"));
+    }
 }
 
 #[cfg(test)]
@@ -1104,8 +1210,8 @@ pub async fn handle_messages(
         || model_lower.ends_with("-low")
         || model_lower.ends_with("-extra-low");
 
-    let (client_switch, raw_effort) =
-        resolve_claude_inbound_thinking_inputs(&request, &original_body);
+    let (client_switch, raw_effort, thinking_hint) =
+        resolve_claude_inbound_thinking_inputs_with_hint(&request, &original_body);
     let client_disabled = client_switch.is_disabled();
     // 保留客户端原始信号（含显式关闭），避免下文标准化 thinking.type_="enabled" 时丢失开关意图
     let raw_effort_signal = raw_effort.clone().or_else(|| {
@@ -1126,8 +1232,27 @@ pub async fn handle_messages(
             display: None,
         });
     } else {
-        // 非 3.x / 非显式档位模型：保持客户端原样；预算与通道全部交给流水线
-        // （官方目录命中时以官方值，未命中时仅用用户 Custom 配置，不再内置预算表）
+        // 非 3.x / 非显式档位模型：保留客户端显式关闭或顶层混用字段信号（reasoning_effort / thinkingLevel / google.thinking_config），
+        // 确保下游 `build_generation_config` -> `configure_inbound_thinking` 能看到一致的开关与强度。
+        if request.output_config.is_none() && raw_effort_signal.is_some() {
+            request.output_config = Some(crate::proxy::mappers::claude::models::OutputConfig {
+                effort: raw_effort_signal.clone(),
+            });
+        }
+        if request.thinking.is_none()
+            && (thinking_hint.explicit_disable || thinking_hint.explicit_enable)
+        {
+            request.thinking = Some(crate::proxy::mappers::claude::models::ThinkingConfig {
+                type_: if thinking_hint.explicit_disable {
+                    "disabled".to_string()
+                } else {
+                    "enabled".to_string()
+                },
+                budget_tokens: thinking_hint.budget_tokens.filter(|&b| b > 0),
+                effort: raw_effort_signal.clone(),
+                display: None,
+            });
+        }
     }
 
     // [USER RULE] 对显式指定档位或 Gemini >= 3 的思考模型，进站阶段彻底忽略客户端思考预算，绝不参与档位推断

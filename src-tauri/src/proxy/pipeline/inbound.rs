@@ -219,6 +219,149 @@ pub fn extract_client_thinking_switch(
     ClientThinkingSwitch::Default
 }
 
+/// 从 Gemini 原生请求（支持 `generationConfig.thinkingConfig` 与 `generation_config.thinking_config`）
+/// 统一提取思考相关字段，供路由层与请求包装层共用。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GeminiThinkingFields {
+    pub has_thinking_config: bool,
+    pub level: Option<String>,
+    pub budget: Option<i64>,
+    pub include_thoughts: Option<bool>,
+}
+
+impl GeminiThinkingFields {
+    pub fn client_switch(&self) -> ClientThinkingSwitch {
+        let client_thinking_type = match (self.include_thoughts, self.budget) {
+            (Some(false), _) => Some("disabled"),
+            (_, Some(b)) if b < 0 => Some("enabled"),
+            (Some(true), _) => Some("enabled"),
+            _ => None,
+        };
+        let budget_u64 = self
+            .budget
+            .and_then(|b| if b < 0 { None } else { Some(b as u64) });
+        extract_client_thinking_switch(client_thinking_type, budget_u64, self.level.as_deref())
+    }
+}
+
+pub fn extract_gemini_thinking_fields(body_or_inner: &Value) -> GeminiThinkingFields {
+    let inner = body_or_inner.get("request").unwrap_or(body_or_inner);
+    let gen_config = inner
+        .get("generationConfig")
+        .or_else(|| inner.get("generation_config"));
+    let thinking_cfg = gen_config.and_then(|gc| {
+        gc.get("thinkingConfig")
+            .or_else(|| gc.get("thinking_config"))
+    });
+
+    let Some(tc) = thinking_cfg else {
+        return GeminiThinkingFields::default();
+    };
+
+    let level = tc
+        .get("thinkingLevel")
+        .or_else(|| tc.get("thinking_level"))
+        .or_else(|| tc.get("reasoning_effort"))
+        .or_else(|| tc.get("reasoningEffort"))
+        .or_else(|| tc.get("effort"))
+        .and_then(extract_thinking_level_str);
+    let budget = tc
+        .get("thinkingBudget")
+        .or_else(|| tc.get("thinking_budget"))
+        .or_else(|| tc.get("budget_tokens"))
+        .or_else(|| tc.get("budgetTokens"))
+        .or_else(|| tc.get("max_tokens"))
+        .or_else(|| tc.get("maxTokens"))
+        .and_then(|v| v.as_i64());
+    let include_thoughts = tc
+        .get("includeThoughts")
+        .or_else(|| tc.get("include_thoughts"))
+        .and_then(|v| v.as_bool());
+
+    GeminiThinkingFields {
+        has_thinking_config: true,
+        level,
+        budget,
+        include_thoughts,
+    }
+}
+
+pub fn extract_gemini_thinking_intent(
+    body_or_inner: &Value,
+) -> (GeminiThinkingFields, ResolvedThinkingIntent) {
+    let fields = extract_gemini_thinking_fields(body_or_inner);
+    let switch = fields.client_switch();
+    let intent = resolve_thinking_intent(switch, fields.level.as_deref());
+    (fields, intent)
+}
+
+/// 将 Gemini 请求中常见的 `snake_case` 外层/思考配置键（`generation_config` / `thinking_config` /
+/// `thinking_level` / `thinking_budget` / `include_thoughts`）原地归并到标准 `camelCase` 键，
+/// 避免上下游同时出现重复键或因外层键名为 `snake_case` 而漏读。
+pub fn normalize_gemini_snake_case_thinking_config(inner_request: &mut Value) {
+    let Some(root_obj) = inner_request.as_object_mut() else {
+        return;
+    };
+
+    if let Some(snake_gc) = root_obj.remove("generation_config") {
+        match root_obj.get_mut("generationConfig") {
+            Some(Value::Object(camel_gc)) => {
+                if let Value::Object(snake_map) = snake_gc {
+                    for (k, v) in snake_map {
+                        camel_gc.entry(k).or_insert(v);
+                    }
+                }
+            }
+            None => {
+                root_obj.insert("generationConfig".to_string(), snake_gc);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(gc_obj) = root_obj
+        .get_mut("generationConfig")
+        .and_then(|v| v.as_object_mut())
+    else {
+        return;
+    };
+
+    if let Some(snake_tc) = gc_obj.remove("thinking_config") {
+        match gc_obj.get_mut("thinkingConfig") {
+            Some(Value::Object(camel_tc)) => {
+                if let Value::Object(snake_map) = snake_tc {
+                    for (k, v) in snake_map {
+                        camel_tc.entry(k).or_insert(v);
+                    }
+                }
+            }
+            None => {
+                gc_obj.insert("thinkingConfig".to_string(), snake_tc);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(tc_obj) = gc_obj
+        .get_mut("thinkingConfig")
+        .and_then(|v| v.as_object_mut())
+    else {
+        return;
+    };
+
+    for (snake_key, camel_key) in [
+        ("thinking_level", "thinkingLevel"),
+        ("thinking_budget", "thinkingBudget"),
+        ("include_thoughts", "includeThoughts"),
+        ("reasoning_effort", "thinkingLevel"),
+        ("reasoningEffort", "thinkingLevel"),
+    ] {
+        if let Some(val) = tc_obj.remove(snake_key) {
+            tc_obj.entry(camel_key).or_insert(val);
+        }
+    }
+}
+
 /// 统一进站思考管线（InboundThinkingPipeline）
 /// 接收任何协议转译成的 Google contents 统一报文，单向流转执行：
 /// 1. 签名校验只看目标模型与签名本身，四个协议同一规则
@@ -8099,5 +8242,55 @@ mod tests {
         assert_eq!(bypassed.routing_effort.as_deref(), Some("low"));
         let bypassed_off = resolve_thinking_intent(ClientThinkingSwitch::Disabled, None);
         assert_eq!(bypassed_off.switch, ClientThinkingSwitch::Disabled);
+    }
+
+    #[test]
+    fn test_gemini_snake_case_thinking_extraction_and_normalization() {
+        let _config_lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::proxy::config::update_thinking_budget_config(
+            crate::proxy::config::ThinkingBudgetConfig::default(),
+        );
+
+        let snake_body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generation_config": {
+                "thinking_config": {
+                    "thinking_level": "LOW",
+                    "include_thoughts": true
+                }
+            }
+        });
+        let (fields, intent) = extract_gemini_thinking_intent(&snake_body);
+        assert!(fields.has_thinking_config);
+        assert_eq!(fields.level.as_deref(), Some("LOW"));
+        assert_eq!(fields.include_thoughts, Some(true));
+        assert_eq!(intent.switch, ClientThinkingSwitch::Enabled);
+        assert_eq!(intent.routing_effort.as_deref(), Some("low"));
+
+        let snake_off = json!({
+            "request": {
+                "generation_config": {
+                    "thinking_config": {
+                        "thinking_budget": 0,
+                        "include_thoughts": false
+                    }
+                }
+            }
+        });
+        let (off_fields, off_intent) = extract_gemini_thinking_intent(&snake_off);
+        assert_eq!(off_fields.budget, Some(0));
+        assert_eq!(off_intent.switch, ClientThinkingSwitch::Disabled);
+        assert_eq!(off_intent.routing_effort.as_deref(), Some("none"));
+
+        let mut normalized = snake_body.clone();
+        normalize_gemini_snake_case_thinking_config(&mut normalized);
+        assert!(normalized.get("generation_config").is_none());
+        let tc = &normalized["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc["thinkingLevel"], "LOW");
+        assert_eq!(tc["includeThoughts"], true);
+        assert!(tc.get("thinking_level").is_none());
+        assert!(tc.get("include_thoughts").is_none());
     }
 }

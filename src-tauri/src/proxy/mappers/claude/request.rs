@@ -853,6 +853,12 @@ fn model_supports_thinking(mapped_model: &str) -> bool {
     if crate::proxy::model_specs::is_gemini_under_v3(mapped_model) {
         return false;
     }
+    if crate::models::OfficialModelCatalog::get(mapped_model).is_some_and(|info| {
+        info.supports_thinking != Some(false)
+            && (info.thinking_level.is_some() || info.thinking_budget.is_some())
+    }) {
+        return true;
+    }
     mapped_model.contains("-thinking") || mapped_model.starts_with("claude-")
 }
 
