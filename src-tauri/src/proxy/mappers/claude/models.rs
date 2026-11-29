@@ -44,17 +44,29 @@ pub struct ClaudeRequest {
     pub tool_choice: Option<serde_json::Value>,
 }
 
+fn de_claude_budget_tokens<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<i64> = Option::deserialize(deserializer)?;
+    Ok(match val {
+        Some(b) if b >= 0 => u32::try_from(b).ok(),
+        _ => None,
+    })
+}
+
 /// Thinking 配置
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ThinkingConfig {
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
     pub type_: String, // "enabled" or "adaptive"
     #[serde(
         default,
         rename = "budget_tokens",
         alias = "budgetTokens",
         alias = "max_tokens",
-        alias = "maxTokens"
+        alias = "maxTokens",
+        deserialize_with = "de_claude_budget_tokens"
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_tokens: Option<u32>,

@@ -2208,11 +2208,14 @@ mod variant_tests {
             .expect("Claude Opus 4.6 thinking must resolve");
         let request_thinking = ThinkingConfig {
             thinking_type: Some("enabled".to_string()),
-            budget_tokens: Some(spec.effective_thinking_budget(client_budget)),
+            budget_tokens: Some(spec.effective_thinking_budget(client_budget) as i64),
             effort: None,
         };
 
-        assert_eq!(request_thinking.budget_tokens, client_budget);
+        assert_eq!(
+            request_thinking.budget_tokens,
+            client_budget.map(|v| v as i64)
+        );
     }
 
     #[test]
@@ -2222,7 +2225,7 @@ mod variant_tests {
             .expect("Claude Opus 4.6 thinking must resolve");
         let request_thinking = ThinkingConfig {
             thinking_type: Some("enabled".to_string()),
-            budget_tokens: Some(spec.effective_thinking_budget(client_budget)),
+            budget_tokens: Some(spec.effective_thinking_budget(client_budget) as i64),
             effort: None,
         };
 
@@ -2476,43 +2479,13 @@ pub async fn handle_chat_completions(
         || model_lower.ends_with("-low")
         || model_lower.ends_with("-extra-low");
 
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        openai_req
-            .thinking
-            .as_ref()
-            .and_then(|t| t.thinking_type.as_deref()),
-        openai_req
-            .thinking
-            .as_ref()
-            .and_then(|t| t.budget_tokens.map(|b| b as u64))
-            .or_else(|| {
-                openai_req
-                    .reasoning
-                    .as_ref()
-                    .and_then(|r| r.max_tokens.map(|b| b as u64))
-            }),
-        openai_req
-            .reasoning_effort
-            .as_deref()
-            .or_else(|| {
-                openai_req
-                    .reasoning
-                    .as_ref()
-                    .and_then(|r| r.effort.as_deref())
-            })
-            .or_else(|| {
-                openai_req
-                    .thinking
-                    .as_ref()
-                    .and_then(|t| t.effort.as_deref())
-            }),
-    );
+    let thinking_inputs = openai_req.extract_thinking_inputs();
+    let client_switch = thinking_inputs.client_switch();
 
-    let raw_client_budget = openai_req
-        .thinking
-        .as_ref()
-        .and_then(|t| t.budget_tokens)
-        .or_else(|| openai_req.reasoning.as_ref().and_then(|r| r.max_tokens));
+    let raw_client_budget = thinking_inputs
+        .raw_budget
+        .filter(|&b| b > 0)
+        .and_then(|b| u32::try_from(b).ok());
 
     // 客户端直控模式已下线：高世代/显式档位模型一律清理客户端预算，由流水线按官方结构体决定
     let client_budget = if is_v3_or_above || is_explicit_tier_model {
@@ -2532,12 +2505,7 @@ pub async fn handle_chat_completions(
         client_budget
     };
 
-    let raw_effort: Option<String> = openai_req
-        .reasoning_effort
-        .as_ref()
-        .map(|s| s.to_string())
-        .or_else(|| openai_req.reasoning.as_ref().and_then(|r| r.effort.clone()))
-        .or_else(|| openai_req.thinking.as_ref().and_then(|t| t.effort.clone()));
+    let raw_effort: Option<String> = thinking_inputs.effort.clone();
     let raw_effort_signal = raw_effort.clone().or_else(|| {
         if client_switch.is_disabled() {
             Some("none".to_string())
@@ -2579,7 +2547,7 @@ pub async fn handle_chat_completions(
         } else {
             openai_req.thinking = Some(crate::proxy::mappers::openai::models::ThinkingConfig {
                 thinking_type: Some("enabled".to_string()),
-                budget_tokens: spec.budget_tokens_option(None),
+                budget_tokens: spec.budget_tokens_option(None).map(|b| b as i64),
                 // 保留客户端原始 effort/关闭信号，确保下游 configure_inbound_thinking 只做单次映射
                 effort: raw_effort_signal.clone(),
             });
@@ -4695,39 +4663,9 @@ pub async fn handle_completions(
     // SignatureCache. OpenAI mapping ignores client/cached reasoning text and fills
     // placeholders via ThinkingStore hydrate + finalize instead.
 
-    let effort_hint = openai_req
-        .reasoning_effort
-        .as_deref()
-        .or_else(|| {
-            openai_req
-                .reasoning
-                .as_ref()
-                .and_then(|r| r.effort.as_deref())
-        })
-        .or_else(|| {
-            openai_req
-                .thinking
-                .as_ref()
-                .and_then(|t| t.effort.as_deref())
-        });
-
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        openai_req
-            .thinking
-            .as_ref()
-            .and_then(|t| t.thinking_type.as_deref()),
-        openai_req
-            .thinking
-            .as_ref()
-            .and_then(|t| t.budget_tokens.map(|b| b as u64))
-            .or_else(|| {
-                openai_req
-                    .reasoning
-                    .as_ref()
-                    .and_then(|r| r.max_tokens.map(|b| b as u64))
-            }),
-        effort_hint,
-    );
+    let thinking_inputs = openai_req.extract_thinking_inputs();
+    let effort_hint = thinking_inputs.effort.as_deref();
+    let client_switch = thinking_inputs.client_switch();
     let thinking_intent =
         crate::proxy::pipeline::resolve_thinking_intent(client_switch, effort_hint);
     let route_effort = thinking_intent.routing_effort.as_deref();

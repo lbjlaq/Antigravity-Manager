@@ -186,32 +186,8 @@ pub async fn handle_generate(
     let mut heal_flags = crate::proxy::pipeline::AutoHealFlags::default();
     let mut degraded_wrapped_body: Option<Value> = None;
 
-    let thinking_cfg = body
-        .get("request")
-        .unwrap_or(&body)
-        .get("generationConfig")
-        .and_then(|gc| gc.get("thinkingConfig"));
-    let client_effort = thinking_cfg
-        .and_then(|tc| tc.get("thinkingLevel").or_else(|| tc.get("effort")))
-        .and_then(crate::proxy::pipeline::extract_thinking_level_str);
-    // Gemini 的“关闭思考”表达在 thinkingConfig 内部（includeThoughts=false / budget=0）
-    let explicit_disable = thinking_cfg.map_or(false, |tc| {
-        tc.get("includeThoughts").and_then(|v| v.as_bool()) == Some(false)
-            || tc.get("thinkingBudget").and_then(|v| v.as_i64()) == Some(0)
-    });
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        if explicit_disable {
-            Some("disabled")
-        } else {
-            None
-        },
-        thinking_cfg
-            .and_then(|tc| tc.get("thinkingBudget"))
-            .and_then(|v| v.as_u64()),
-        client_effort.as_deref(),
-    );
-    let thinking_intent =
-        crate::proxy::pipeline::resolve_thinking_intent(client_switch, client_effort.as_deref());
+    let (_gemini_thinking_fields, thinking_intent) =
+        crate::proxy::pipeline::extract_gemini_thinking_intent(&body);
     let route_effort = thinking_intent.routing_effort.as_deref();
 
     let initial_mapped_model = crate::proxy::common::model_mapping::finalize_gated_model_route(
@@ -1561,31 +1537,8 @@ pub async fn execute_count_tokens(
     crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(&mut body);
 
     // 1. 模型路由解析
-    let thinking_cfg = body
-        .get("request")
-        .unwrap_or(&body)
-        .get("generationConfig")
-        .and_then(|gc| gc.get("thinkingConfig"));
-    let client_effort = thinking_cfg
-        .and_then(|tc| tc.get("thinkingLevel").or_else(|| tc.get("effort")))
-        .and_then(crate::proxy::pipeline::extract_thinking_level_str);
-    let explicit_disable = thinking_cfg.map_or(false, |tc| {
-        tc.get("includeThoughts").and_then(|v| v.as_bool()) == Some(false)
-            || tc.get("thinkingBudget").and_then(|v| v.as_i64()) == Some(0)
-    });
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        if explicit_disable {
-            Some("disabled")
-        } else {
-            None
-        },
-        thinking_cfg
-            .and_then(|tc| tc.get("thinkingBudget"))
-            .and_then(|v| v.as_u64()),
-        client_effort.as_deref(),
-    );
-    let thinking_intent =
-        crate::proxy::pipeline::resolve_thinking_intent(client_switch, client_effort.as_deref());
+    let (_gemini_thinking_fields, thinking_intent) =
+        crate::proxy::pipeline::extract_gemini_thinking_intent(&body);
 
     let mapped_model = crate::proxy::common::model_mapping::finalize_gated_model_route(
         &gated.model,

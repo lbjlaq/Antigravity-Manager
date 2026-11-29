@@ -301,61 +301,56 @@ pub fn transform_openai_request_with_session(
             || mapped_model_lower.contains("-flash-")
             || mapped_model_lower.contains("-flash-agent"))
         && !mapped_model_lower.contains("claude");
-    // Client thinking flags/budgets are ignored for enablement and fill.
-    // Server authority: model-id heuristics + ThinkingStore hydrate/finalize only.
-    let _user_enabled_thinking = request
-        .thinking
+    let thinking_inputs = request.extract_thinking_inputs();
+    let _user_enabled_thinking = thinking_inputs.thinking_type.as_deref().is_some_and(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "enabled" | "adaptive"
+        )
+    });
+    let _user_thinking_budget = thinking_inputs.raw_budget;
+
+    let official_info = crate::models::OfficialModelCatalog::get(mapped_model);
+    let official_supports_thinking = official_info.as_ref().is_some_and(|info| {
+        info.supports_thinking != Some(false)
+            && (info.thinking_level.is_some() || info.thinking_budget.is_some())
+    });
+    let official_explicitly_no_thinking = official_info
         .as_ref()
-        .map(|t| t.thinking_type.as_deref() == Some("enabled"))
-        .unwrap_or(false);
-    let _user_thinking_budget = request
-        .thinking
-        .as_ref()
-        .and_then(|t| t.budget_tokens)
-        .or_else(|| request.reasoning.as_ref().and_then(|r| r.max_tokens));
+        .is_some_and(|info| info.supports_thinking == Some(false));
 
     let is_claude_model = mapped_model_lower.contains("claude");
     let is_claude_thinking = mapped_model_lower.ends_with("-thinking")
-        || (is_claude_model && mapped_model_lower.contains("thinking"));
+        || (is_claude_model
+            && (mapped_model_lower.contains("thinking")
+                || (!mapped_model_lower.contains("haiku")
+                    && (official_supports_thinking
+                        || mapped_model_lower.contains("opus-4-5")
+                        || mapped_model_lower.contains("opus-4-6")
+                        || mapped_model_lower.contains("sonnet-4-6")
+                        || mapped_model_lower.contains("4-5")
+                        || mapped_model_lower.contains("4-6")
+                        || mapped_model_lower.contains("5-")))));
     let force_server_thinking = !is_under_v3
         && crate::proxy::thinking_store::any_model_forces_server_thinking(&[
             request.model.as_str(),
             mapped_model,
         ]);
-    let is_thinking_model = is_gemini_3_thinking
-        || is_claude_thinking
-        || is_gemini_flash_thinking
-        || force_server_thinking;
 
     // [NEW] 决定是否开启 Thinking 功能（纯服务端权威 vs 客户端直接控制）:
-    // 网关控制模式下：仅按映射后的模型 ID / 强制思考启发式开启，忽略客户端 thinking.type / budget / effort。
-    // 客户端直接控制模式下：若客户端显式关闭思考（type: disabled 或 budget: 0 或 effort: none），尊重客户端设置。
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        request
-            .thinking
-            .as_ref()
-            .and_then(|t| t.thinking_type.as_deref()),
-        request
-            .thinking
-            .as_ref()
-            .and_then(|t| t.budget_tokens.map(|b| b as u64))
-            .or_else(|| {
-                request
-                    .reasoning
-                    .as_ref()
-                    .and_then(|r| r.max_tokens.map(|b| b as u64))
-            }),
-        request
-            .reasoning_effort
-            .as_deref()
-            .or_else(|| request.reasoning.as_ref().and_then(|r| r.effort.as_deref()))
-            .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.as_deref())),
-    );
+    // 网关控制模式下：仅按映射后的模型 ID / 官方目录能力 / 显式思考意图开启，再交由流水线统一规范化。
+    let client_switch = thinking_inputs.client_switch();
 
     let tb_config = crate::proxy::config::get_thinking_budget_config();
+    let is_thinking_model = (is_gemini_3_thinking
+        || is_claude_thinking
+        || is_gemini_flash_thinking
+        || official_supports_thinking
+        || force_server_thinking)
+        && !official_explicitly_no_thinking;
     // 客户端直控模式已下线：思考开关只通过路由层（降档）表达，
     // 传输通道与预算一律由流水线按官方模型结构体决定。
-    let actual_include_thinking = !is_under_v3 && (is_thinking_model || force_server_thinking);
+    let actual_include_thinking = !is_under_v3 && is_thinking_model;
 
     if _user_enabled_thinking || _user_thinking_budget.is_some() {
         tracing::debug!(
@@ -981,22 +976,8 @@ pub fn transform_openai_request_with_session(
             });
         } else {
             // [CONFIGURABLE] 思考预算与思考配置：全协议统一由 InboundThinkingPipeline 流水线节点权威解析与治理
-            let client_effort = request
-                .reasoning_effort
-                .as_deref()
-                .or_else(|| request.reasoning.as_ref().and_then(|r| r.effort.as_deref()))
-                .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.as_deref()));
-
-            let client_budget = request
-                .thinking
-                .as_ref()
-                .and_then(|t| t.budget_tokens.map(|b| b as u64))
-                .or_else(|| {
-                    request
-                        .reasoning
-                        .as_ref()
-                        .and_then(|r| r.max_tokens.map(|b| b as u64))
-                });
+            let client_effort = thinking_inputs.effort.as_deref();
+            let client_budget = thinking_inputs.pipeline_budget;
 
             // `configure_inbound_thinking` 是唯一写入方：内部已完成
             // 「maxOutputTokens > thinkingBudget」协商与官方硬顶收紧，适配器不再二次改写。
@@ -1081,11 +1062,7 @@ pub fn transform_openai_request_with_session(
         }
 
         // [Fix #3710] 结构化后台短任务（如 thread_title）显式指定 effort: "low" 时约束思考预算，消除 30s 客户端硬超时
-        let client_effort = request
-            .reasoning_effort
-            .as_deref()
-            .or_else(|| request.reasoning.as_ref().and_then(|r| r.effort.as_deref()))
-            .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.as_deref()));
+        let client_effort = thinking_inputs.effort.as_deref();
         if client_effort.is_some_and(|e| e.eq_ignore_ascii_case("low")) {
             gen_config["thinkingConfig"] = json!({
                 "includeThoughts": true,
@@ -3715,5 +3692,87 @@ mod tests {
 
         assert_eq!(decls[2]["name"], "ping");
         assert_eq!(decls[2]["parameters"]["properties"], json!({}));
+    }
+
+    #[test]
+    fn test_openai_client_compat_negative_budget_extra_body_google_and_gpt_oss() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::proxy::config::update_thinking_budget_config(
+                    crate::proxy::config::ThinkingBudgetConfig::default(),
+                );
+            }
+        }
+        let _guard = ResetGuard;
+        crate::proxy::config::update_thinking_budget_config(
+            crate::proxy::config::ThinkingBudgetConfig::default(),
+        );
+
+        // 1. budget_tokens: -1 与 reasoning.max_tokens: -1 必须能无损反序列化且保持开启
+        let neg_req: OpenAIRequest = serde_json::from_value(json!({
+            "model": "gemini-3.8-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": -1},
+            "reasoning": {"max_tokens": -1}
+        }))
+        .expect("negative thinking budget should deserialize");
+        let neg_inputs = neg_req.extract_thinking_inputs();
+        assert_eq!(
+            neg_inputs.client_switch(),
+            crate::proxy::pipeline::ClientThinkingSwitch::Enabled
+        );
+        let (neg_out, _, _, _) =
+            transform_openai_request(&neg_req, "test-p", "gemini-3.8-flash", None);
+        assert_eq!(
+            neg_out["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+
+        // 2. OpenAI SDK extra_body={"google": {"thinking_config": ...}} 嵌套结构识别
+        let google_extra_req: OpenAIRequest = serde_json::from_value(json!({
+            "model": "gemini-3.8-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "google": {
+                "thinking_config": {
+                    "thinking_level": "LOW",
+                    "include_thoughts": true
+                }
+            }
+        }))
+        .expect("google extra_body should deserialize");
+        let (google_out, _, _, _) =
+            transform_openai_request(&google_extra_req, "test-p", "gemini-3.8-flash", None);
+        assert_eq!(
+            google_out["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+
+        // 3. gpt-oss-120b-medium 等非 gemini/claude/thinking 关键词模型也应走 configure_inbound_thinking 并响应 off 映射
+        let mut off_cfg = crate::proxy::config::ThinkingBudgetConfig::default();
+        off_cfg
+            .mode_mapping
+            .rules
+            .insert("default".to_string(), "off".to_string());
+        crate::proxy::config::update_thinking_budget_config(off_cfg);
+
+        let gpt_oss_req: OpenAIRequest = serde_json::from_value(json!({
+            "model": "gpt-oss-120b-medium",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("gpt-oss request");
+        let (gpt_oss_out, _, _, _) =
+            transform_openai_request(&gpt_oss_req, "test-p", "gpt-oss-120b-medium", None);
+        assert_eq!(
+            gpt_oss_out["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            false
+        );
+        assert_eq!(
+            gpt_oss_out["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
     }
 }

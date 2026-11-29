@@ -59,6 +59,10 @@ pub fn wrap_request_v2(
         &mut inner_request,
     );
 
+    // 统一把 snake_case 外层键（generation_config.thinking_config.*）归并到 camelCase，
+    // 确保 Gemini 原生 / Python REST / Vertex 客户端写法全部进入同一管线。
+    crate::proxy::pipeline::normalize_gemini_snake_case_thinking_config(&mut inner_request);
+
     // [FIX #1522] Inject dummy IDs for Claude models in Gemini protocol
     let is_target_claude = final_model_name.to_lowercase().contains("claude");
 
@@ -102,22 +106,38 @@ pub fn wrap_request_v2(
             || lower_model.contains("thinking")
             || (crate::proxy::model_specs::is_gemini_v3_or_above(final_model_name) && !is_preview));
 
-    let has_explicit_thinking = inner_request
-        .get("generationConfig")
-        .and_then(|gc| gc.get("thinkingConfig"))
-        .map(|tc| {
-            let include_disabled = tc
-                .get("includeThoughts")
-                .or_else(|| tc.get("include_thoughts"))
-                .and_then(|v| v.as_bool())
-                == Some(false);
-            let budget = tc
-                .get("thinkingBudget")
-                .or_else(|| tc.get("thinking_budget"))
-                .and_then(|b| b.as_i64());
-            !include_disabled && budget.is_some_and(|b| b != 0)
-        })
-        .unwrap_or(false);
+    let has_explicit_thinking = !is_under_v3
+        && inner_request
+            .get("generationConfig")
+            .and_then(|gc| gc.get("thinkingConfig"))
+            .map(|tc| {
+                let include_thoughts = tc
+                    .get("includeThoughts")
+                    .or_else(|| tc.get("include_thoughts"))
+                    .and_then(|v| v.as_bool());
+                let budget = tc
+                    .get("thinkingBudget")
+                    .or_else(|| tc.get("thinking_budget"))
+                    .and_then(|b| b.as_i64());
+                let active_level = tc
+                    .get("thinkingLevel")
+                    .or_else(|| tc.get("thinking_level"))
+                    .and_then(crate::proxy::pipeline::extract_thinking_level_str)
+                    .is_some_and(|l| {
+                        let lower = l.trim().to_ascii_lowercase();
+                        !lower.is_empty()
+                            && !matches!(
+                                lower.as_str(),
+                                "none" | "off" | "disabled" | "false" | "0"
+                            )
+                    });
+                let include_disabled = include_thoughts == Some(false) || budget == Some(0);
+                !include_disabled
+                    && (include_thoughts == Some(true)
+                        || budget.is_some_and(|b| b != 0)
+                        || active_level)
+            })
+            .unwrap_or(false);
     let is_thinking_active = should_inject || has_explicit_thinking;
 
     // [Inbound Pre-filter] 在转换前预清洗客户端自带签名（与 Claude AST 预过滤对齐）：
@@ -337,12 +357,34 @@ pub fn wrap_request_v2(
     // [CONFIGURABLE] 现在改为遵循全局 Thinking Budget 配置
     // [FIX #1557] Also apply to Pro/Thinking models to ensure budget processing
     // [FIX #1557] Auto-inject thinkingConfig if missing for these models
+    let gemini_thinking_fields =
+        crate::proxy::pipeline::extract_gemini_thinking_fields(&inner_request);
+    let pre_client_switch = gemini_thinking_fields.client_switch();
+    let pre_thinking_intent = crate::proxy::pipeline::resolve_thinking_intent(
+        pre_client_switch,
+        gemini_thinking_fields.level.as_deref(),
+    );
+    let has_explicit_mode_mapping_override =
+        pre_thinking_intent.switch.is_disabled() || pre_thinking_intent.target_effort.is_some();
+    let official_info = crate::models::OfficialModelCatalog::get(final_model_name);
+    let official_explicitly_no_thinking = official_info
+        .as_ref()
+        .is_some_and(|info| info.supports_thinking == Some(false));
+    let official_supports_thinking = !is_under_v3
+        && official_info.as_ref().is_some_and(|info| {
+            info.supports_thinking != Some(false)
+                && (info.thinking_level.is_some() || info.thinking_budget.is_some())
+        });
+
     if force_server_thinking
         || lower_model.contains("flash")
         || lower_model.contains("pro")
         || lower_model.contains("thinking")
         || lower_model.contains("agent")
         || lower_model.contains("gemini")
+        || official_supports_thinking
+        || gemini_thinking_fields.has_thinking_config
+        || (!is_under_v3 && !official_explicitly_no_thinking && has_explicit_mode_mapping_override)
     {
         // Re-acquire gen_config to satisfy borrow checker and scope requirements for later logic
         let gen_config = inner_request
@@ -418,7 +460,12 @@ pub fn wrap_request_v2(
             client_level.as_deref(),
         );
 
-        let budget_opt = if should_inject || has_thinking_config {
+        let budget_opt = if should_inject
+            || has_thinking_config
+            || (!is_under_v3
+                && !official_explicitly_no_thinking
+                && has_explicit_mode_mapping_override)
+        {
             let mut gc_val = serde_json::Value::Object(std::mem::take(gen_config));
             let client_budget_for_pipeline = client_budget.filter(|b| *b > 0).map(|b| b as u64);
             let resolved =
@@ -1679,5 +1726,123 @@ mod tests {
             assert_eq!(tc["includeThoughts"], false);
             assert_eq!(tc["thinkingBudget"], 0);
         }
+    }
+
+    #[test]
+    fn test_gemini_snake_case_and_preview_default_mapping_override() {
+        let _test_lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _config_lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::proxy::config::update_thinking_budget_config(
+                    crate::proxy::config::ThinkingBudgetConfig::default(),
+                );
+            }
+        }
+        let _guard = ResetGuard;
+
+        // 1. snake_case 外层 generation_config.thinking_config 应被规范化并映射到上游 thinkingLevel
+        let snake_req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generation_config": {
+                "thinking_config": {
+                    "thinking_level": "HIGH",
+                    "include_thoughts": true
+                }
+            }
+        });
+        let mut cfg = crate::proxy::config::ThinkingBudgetConfig::default();
+        cfg.mode_mapping
+            .rules
+            .insert("high".to_string(), "low".to_string());
+        cfg.mode_mapping
+            .rules
+            .insert("default".to_string(), "medium".to_string());
+        crate::proxy::config::update_thinking_budget_config(cfg);
+
+        let wrapped = wrap_request(&snake_req, "test-p", "gemini-3.8-flash", None, None, None);
+        let inner = &wrapped["request"];
+        assert!(inner.get("generation_config").is_none());
+        assert_eq!(
+            inner["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+
+        // 2. 当用户显式将 default 映射为非 auto 时，gemini-3-pro-preview 未传 thinkingConfig 也应触发管线注入
+        let preview_req = json!({
+            "model": "gemini-3-pro-preview",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {}
+        });
+        let wrapped_preview = wrap_request(
+            &preview_req,
+            "test-p",
+            "gemini-3-pro-preview",
+            None,
+            None,
+            None,
+        );
+        let preview_tc = &wrapped_preview["request"]["generationConfig"]["thinkingConfig"];
+        assert_eq!(preview_tc["includeThoughts"], true);
+
+        // 2b. gemini-3-pro-preview 仅传 thinkingLevel: "LOW" 且带历史 thought:true 时，不应将思考历史降级污染成普通文本
+        let preview_thought_history = json!({
+            "model": "gemini-3-pro-preview",
+            "contents": [
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{"text": "reasoning", "thought": true}, {"text": "answer"}]},
+                {"role": "user", "parts": [{"text": "next"}]}
+            ],
+            "generationConfig": {
+                "thinkingConfig": {
+                    "thinkingLevel": "LOW"
+                }
+            }
+        });
+        let wrapped_history = wrap_request(
+            &preview_thought_history,
+            "test-p",
+            "gemini-3-pro-preview",
+            None,
+            None,
+            None,
+        );
+        let history_parts = wrapped_history["request"]["contents"][1]["parts"]
+            .as_array()
+            .expect("model history parts");
+        assert_eq!(history_parts.len(), 1);
+        assert_eq!(history_parts[0]["text"], "answer");
+        assert_eq!(
+            wrapped_history["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+
+        // 3. 非 flash/pro/gemini 关键词但属于官方目录的思考模型（gpt-oss-120b-medium）也应触发并响应 off 规则
+        let mut off_cfg = crate::proxy::config::ThinkingBudgetConfig::default();
+        off_cfg
+            .mode_mapping
+            .rules
+            .insert("default".to_string(), "off".to_string());
+        crate::proxy::config::update_thinking_budget_config(off_cfg);
+
+        let gpt_oss_req = json!({
+            "model": "gpt-oss-120b-medium",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {}
+        });
+        let wrapped_gpt_oss = wrap_request(
+            &gpt_oss_req,
+            "test-p",
+            "gpt-oss-120b-medium",
+            None,
+            None,
+            None,
+        );
+        let gpt_oss_tc = &wrapped_gpt_oss["request"]["generationConfig"]["thinkingConfig"];
+        assert_eq!(gpt_oss_tc["includeThoughts"], false);
+        assert_eq!(gpt_oss_tc["thinkingBudget"], 0);
     }
 }
