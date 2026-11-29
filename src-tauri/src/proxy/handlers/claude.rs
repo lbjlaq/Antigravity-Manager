@@ -642,21 +642,67 @@ fn extract_thinking_hint(body: &Value) -> ThinkingHint {
         hint.budget_tokens = Some(budget as u32);
     }
 
-    // Try to extract level from thinkingLevel / reasoning_effort / output_config.effort / thinking.effort / effort
-    if let Some(level) = body
-        .get("thinkingLevel")
-        .or_else(|| body.get("thinking_level"))
-        .or_else(|| body.get("reasoning_effort"))
-        .or_else(|| body.get("reasoningEffort"))
-        .or_else(|| body.get("output_config").and_then(|o| o.get("effort")))
-        .or_else(|| body.get("thinking").and_then(|t| t.get("effort")))
-        .or_else(|| body.get("effort"))
-        .and_then(crate::proxy::pipeline::extract_thinking_level_str)
-    {
+    // Try to extract level from mid-conversation `role: "system"` control messages first
+    // (`mid-conversation-output-config-2026-07-01`), then top-level fields.
+    let mid_convo_level = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .and_then(|messages| {
+            messages.iter().rev().find_map(|msg| {
+                let is_system = msg
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .is_some_and(|r| r.eq_ignore_ascii_case("system"));
+                if !is_system {
+                    return None;
+                }
+                msg.get("output_config")
+                    .and_then(|o| o.get("effort"))
+                    .and_then(crate::proxy::pipeline::extract_thinking_level_str)
+            })
+        });
+
+    // Try to extract level from mid-conversation system output_config.effort / thinkingLevel / reasoning_effort / output_config.effort / thinking.effort / effort
+    if let Some(level) = mid_convo_level.or_else(|| {
+        body.get("thinkingLevel")
+            .or_else(|| body.get("thinking_level"))
+            .or_else(|| body.get("reasoning_effort"))
+            .or_else(|| body.get("reasoningEffort"))
+            .or_else(|| body.get("output_config").and_then(|o| o.get("effort")))
+            .or_else(|| body.get("thinking").and_then(|t| t.get("effort")))
+            .or_else(|| body.get("effort"))
+            .and_then(crate::proxy::pipeline::extract_thinking_level_str)
+    }) {
         hint.level = Some(level.to_lowercase());
     }
 
     hint
+}
+
+/// 解析 Claude 入站请求的客户端思考开关与原始思考强度提示。
+///
+/// 遵循 Anthropic `mid-conversation-output-config-2026-07-01` 规范：
+/// `messages` 中最后一条带非空 `output_config.effort` 的 `role == "system"` 控制消息
+/// 优先覆盖顶层 `output_config.effort`（例如 Pi / Claude 5.x 客户端将顶层固定为 `"low"`）。
+fn resolve_claude_inbound_thinking_inputs(
+    request: &ClaudeRequest,
+    original_body: &Value,
+) -> (
+    crate::proxy::pipeline::inbound::ClientThinkingSwitch,
+    Option<String>,
+) {
+    let thinking_hint = extract_thinking_hint(original_body);
+    let effective_request_effort = request.effective_effort().map(str::to_string);
+    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
+        request.thinking.as_ref().map(|t| t.type_.as_str()),
+        request
+            .thinking
+            .as_ref()
+            .and_then(|t| t.budget_tokens.map(|b| b as u64)),
+        effective_request_effort.as_deref(),
+    );
+    let raw_effort = effective_request_effort.or_else(|| thinking_hint.level.clone());
+    (client_switch, raw_effort)
 }
 
 // ===== Jitter Configuration (REMOVED) =====
@@ -795,6 +841,93 @@ mod variant_tests {
                 .and_then(|c| c.effort.as_deref()),
             Some("unsupported")
         );
+    }
+
+    #[test]
+    fn mid_conversation_system_output_config_overrides_top_level_low_effort_for_opus_5_5() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": "low"},
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "system", "content": [], "output_config": {"effort": "medium"}},
+                {"role": "assistant", "content": [{"type": "text", "text": "reply 1"}]},
+                {"role": "user", "content": "turn 2"},
+                {"role": "system", "content": [], "output_config": {"effort": "high"}}
+            ]
+        });
+        let mut request: ClaudeRequest =
+            serde_json::from_value(body.clone()).expect("mid-convo request must deserialize");
+
+        let hint = extract_thinking_hint(&body);
+        assert_eq!(hint.level.as_deref(), Some("high"));
+
+        let (client_switch, raw_effort) = resolve_claude_inbound_thinking_inputs(&request, &body);
+        assert_eq!(
+            client_switch,
+            crate::proxy::pipeline::inbound::ClientThinkingSwitch::Enabled
+        );
+        assert_eq!(raw_effort.as_deref(), Some("high"));
+
+        let intent = crate::proxy::pipeline::resolve_thinking_intent_with_config(
+            client_switch,
+            raw_effort.as_deref(),
+            &crate::proxy::config::ThinkingBudgetConfig::default(),
+        );
+        assert_eq!(intent.routing_effort.as_deref(), Some("high"));
+
+        request.model = crate::proxy::common::model_mapping::finalize_gated_model_route(
+            &request.model,
+            false,
+            intent.routing_effort.as_deref(),
+        );
+        assert_eq!(request.model, "claude-opus-5-5-high");
+
+        let spec =
+            apply_routed_spec(&mut request, None).expect("claude-opus-5-5-high spec must resolve");
+        assert_eq!(spec.id, "claude-opus-5-5-high");
+    }
+
+    #[test]
+    fn mid_conversation_effort_ignores_non_system_messages_and_falls_back_to_top_level() {
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "medium"},
+            "messages": [
+                {"role": "user", "content": "hi", "output_config": {"effort": "high"}},
+                {"role": "system", "content": []}
+            ]
+        });
+        let request: ClaudeRequest =
+            serde_json::from_value(body.clone()).expect("request must deserialize");
+
+        let hint = extract_thinking_hint(&body);
+        assert_eq!(hint.level.as_deref(), Some("medium"));
+
+        let (_, raw_effort) = resolve_claude_inbound_thinking_inputs(&request, &body);
+        assert_eq!(raw_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn mid_conversation_system_message_without_content_deserializes_cleanly() {
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "output_config": {"effort": "xhigh"}}
+            ]
+        });
+        let request: ClaudeRequest = serde_json::from_value(body.clone())
+            .expect("system control message without content must deserialize");
+        let (_, raw_effort) = resolve_claude_inbound_thinking_inputs(&request, &body);
+        assert_eq!(raw_effort.as_deref(), Some("xhigh"));
     }
 }
 
@@ -971,27 +1104,9 @@ pub async fn handle_messages(
         || model_lower.ends_with("-low")
         || model_lower.ends_with("-extra-low");
 
-    let thinking_hint = extract_thinking_hint(&original_body);
-
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        request.thinking.as_ref().map(|t| t.type_.as_str()),
-        request
-            .thinking
-            .as_ref()
-            .and_then(|t| t.budget_tokens.map(|b| b as u64)),
-        request
-            .output_config
-            .as_ref()
-            .and_then(|c| c.effort.as_deref())
-            .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.as_deref())),
-    );
+    let (client_switch, raw_effort) =
+        resolve_claude_inbound_thinking_inputs(&request, &original_body);
     let client_disabled = client_switch.is_disabled();
-    let raw_effort = request
-        .output_config
-        .as_ref()
-        .and_then(|config| config.effort.clone())
-        .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.clone()))
-        .or_else(|| thinking_hint.level.clone());
     // 保留客户端原始信号（含显式关闭），避免下文标准化 thinking.type_="enabled" 时丢失开关意图
     let raw_effort_signal = raw_effort.clone().or_else(|| {
         if client_disabled {
@@ -3857,6 +3972,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Warmup".to_string()),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3880,6 +3996,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Warmup function in PyTorch 怎么写？".to_string()),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3907,6 +4024,7 @@ mod warmup_tests {
                     content: serde_json::json!("Warmup failed: connection refused"),
                     is_error: Some(true),
                 }]),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3935,6 +4053,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("./compact".to_string()),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3960,6 +4079,7 @@ mod warmup_tests {
                 content: MessageContent::String(
                     "<system-reminder>some reminder</system-reminder>\n\n./compact".to_string(),
                 ),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3985,6 +4105,7 @@ mod warmup_tests {
                 content: MessageContent::Array(vec![ContentBlock::Text {
                     text: "./compact please summarize".to_string(),
                 }]),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -4008,6 +4129,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("How to use compact method in Ruby?".to_string()),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -4411,6 +4533,7 @@ mod warmup_tests {
                         text: "This session is being continued from a previous conversation that ran out of context.".to_string(),
                     },
                 ]),
+                output_config: None,
             }],
             ..Default::default()
         };
@@ -4426,6 +4549,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello, how are you?".to_string()),
+                output_config: None,
             }],
             ..Default::default()
         };
@@ -4541,6 +4665,7 @@ mod warmup_tests {
                     "User turn {}",
                     i
                 )),
+                output_config: None,
             });
             messages.push(Message {
                 role: "assistant".to_string(),
@@ -4554,6 +4679,7 @@ mod warmup_tests {
                         text: format!("Assistant answer {}", i),
                     },
                 ]),
+                output_config: None,
             });
         }
 
@@ -4588,6 +4714,7 @@ mod warmup_tests {
                     "User turn {}",
                     i
                 )),
+                output_config: None,
             });
             large_messages.push(Message {
                 role: "assistant".to_string(),
@@ -4601,6 +4728,7 @@ mod warmup_tests {
                         text: format!("Assistant answer {}", i),
                     },
                 ]),
+                output_config: None,
             });
         }
         let large_req = ClaudeRequest {
@@ -4792,10 +4920,12 @@ mod warmup_tests {
                     content: MessageContent::String(
                         "This session is being continued from a previous conversation that ran out of context".to_string(),
                     ),
+                    output_config: None,
                 },
                 Message {
                     role: "assistant".to_string(),
                     content: MessageContent::String("Understood.".to_string()),
+                    output_config: None,
                 },
             ],
             ..Default::default()
@@ -4888,18 +5018,22 @@ mod warmup_tests {
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("<system-reminder>Token limit warning</system-reminder>".to_string()),
+                    output_config: None,
                 },
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("<environment_details>cwd: /project</environment_details>".to_string()),
+                    output_config: None,
                 },
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("Let's continue working on the task.".to_string()),
+                    output_config: None,
                 },
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("Here is the summary of what we did from previous conversation:\n<summary>\n1. Initialized repo\n2. Fixed issue #3639\n</summary>".to_string()),
+                    output_config: None,
                 },
             ],
             ..Default::default()
@@ -4929,6 +5063,7 @@ mod warmup_tests {
                 messages: vec![Message {
                     role: "user".to_string(),
                     content: MessageContent::String(cmd.to_string()),
+                    output_config: None,
                 }],
                 ..Default::default()
             };
@@ -5025,6 +5160,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Physics question discussion".to_string()),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5081,6 +5217,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Long context reasoning".to_string()),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5119,6 +5256,7 @@ mod warmup_tests {
                     content: serde_json::json!("file content"),
                     is_error: None,
                 }]),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5151,6 +5289,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Implement feature".to_string()),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5200,6 +5339,7 @@ mod warmup_tests {
                     content: serde_json::json!("large output"),
                     is_error: None,
                 }]),
+                output_config: None,
             }],
             tools: cowork_tools.clone(),
             ..Default::default()
@@ -5225,6 +5365,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Analyze codebase".to_string()),
+                output_config: None,
             }],
             tools: cowork_tools.clone(),
             ..Default::default()
@@ -5240,6 +5381,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Tool loop iteration".to_string()),
+                output_config: None,
             }],
             tools: cowork_tools.clone(),
             ..Default::default()
@@ -5270,6 +5412,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Agent question".to_string()),
+                output_config: None,
             }],
             tools: None,
             ..Default::default()
@@ -5285,6 +5428,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Extremely large session continuation".to_string()),
+                output_config: None,
             }],
             tools: cowork_tools.clone(),
             ..Default::default()
@@ -5350,6 +5494,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Code task".to_string()),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5378,6 +5523,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Ordinary physics discussion".to_string()),
+                output_config: None,
             }],
             tools: None,
             ..Default::default()
@@ -5417,6 +5563,7 @@ mod warmup_tests {
                         text: "<system-reminder>Today is Thursday.</system-reminder>".to_string(),
                     },
                 ]),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,

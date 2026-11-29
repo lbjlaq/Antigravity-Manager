@@ -183,6 +183,7 @@ mod tests {
         req.messages = vec![Message {
             role: "user".into(),
             content: MessageContent::String("Hello World".into()),
+            output_config: None,
         }];
 
         let tokens = ContextManager::estimate_token_usage(&req);

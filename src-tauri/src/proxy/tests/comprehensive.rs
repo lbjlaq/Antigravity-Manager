@@ -17,6 +17,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello, please think.".to_string()),
+                output_config: None,
             }],
             system: None,
             tools: None, // 无工具调用
