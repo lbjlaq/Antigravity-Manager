@@ -915,6 +915,13 @@ pub fn run() {
                         if is_lightweight {
                             let _ = modules::lightweight::enter_lightweight_mode(window.app_handle());
                         } else {
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+                                let _ = window.app_handle().save_window_state(
+                                    StateFlags::all().difference(StateFlags::VISIBLE),
+                                );
+                            }
                             let _ = window.hide();
                             #[cfg(target_os = "macos")]
                             {
