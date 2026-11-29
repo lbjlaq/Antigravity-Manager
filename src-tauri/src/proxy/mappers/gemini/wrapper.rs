@@ -106,22 +106,38 @@ pub fn wrap_request_v2(
             || lower_model.contains("thinking")
             || (crate::proxy::model_specs::is_gemini_v3_or_above(final_model_name) && !is_preview));
 
-    let has_explicit_thinking = inner_request
-        .get("generationConfig")
-        .and_then(|gc| gc.get("thinkingConfig"))
-        .map(|tc| {
-            let include_disabled = tc
-                .get("includeThoughts")
-                .or_else(|| tc.get("include_thoughts"))
-                .and_then(|v| v.as_bool())
-                == Some(false);
-            let budget = tc
-                .get("thinkingBudget")
-                .or_else(|| tc.get("thinking_budget"))
-                .and_then(|b| b.as_i64());
-            !include_disabled && budget.is_some_and(|b| b != 0)
-        })
-        .unwrap_or(false);
+    let has_explicit_thinking = !is_under_v3
+        && inner_request
+            .get("generationConfig")
+            .and_then(|gc| gc.get("thinkingConfig"))
+            .map(|tc| {
+                let include_thoughts = tc
+                    .get("includeThoughts")
+                    .or_else(|| tc.get("include_thoughts"))
+                    .and_then(|v| v.as_bool());
+                let budget = tc
+                    .get("thinkingBudget")
+                    .or_else(|| tc.get("thinking_budget"))
+                    .and_then(|b| b.as_i64());
+                let active_level = tc
+                    .get("thinkingLevel")
+                    .or_else(|| tc.get("thinking_level"))
+                    .and_then(crate::proxy::pipeline::extract_thinking_level_str)
+                    .is_some_and(|l| {
+                        let lower = l.trim().to_ascii_lowercase();
+                        !lower.is_empty()
+                            && !matches!(
+                                lower.as_str(),
+                                "none" | "off" | "disabled" | "false" | "0"
+                            )
+                    });
+                let include_disabled = include_thoughts == Some(false) || budget == Some(0);
+                !include_disabled
+                    && (include_thoughts == Some(true)
+                        || budget.is_some_and(|b| b != 0)
+                        || active_level)
+            })
+            .unwrap_or(false);
     let is_thinking_active = should_inject || has_explicit_thinking;
 
     // [Inbound Pre-filter] 在转换前预清洗客户端自带签名（与 Claude AST 预过滤对齐）：
@@ -350,8 +366,12 @@ pub fn wrap_request_v2(
     );
     let has_explicit_mode_mapping_override =
         pre_thinking_intent.switch.is_disabled() || pre_thinking_intent.target_effort.is_some();
+    let official_info = crate::models::OfficialModelCatalog::get(final_model_name);
+    let official_explicitly_no_thinking = official_info
+        .as_ref()
+        .is_some_and(|info| info.supports_thinking == Some(false));
     let official_supports_thinking = !is_under_v3
-        && crate::models::OfficialModelCatalog::get(final_model_name).is_some_and(|info| {
+        && official_info.as_ref().is_some_and(|info| {
             info.supports_thinking != Some(false)
                 && (info.thinking_level.is_some() || info.thinking_budget.is_some())
         });
@@ -364,7 +384,7 @@ pub fn wrap_request_v2(
         || lower_model.contains("gemini")
         || official_supports_thinking
         || gemini_thinking_fields.has_thinking_config
-        || (!is_under_v3 && has_explicit_mode_mapping_override)
+        || (!is_under_v3 && !official_explicitly_no_thinking && has_explicit_mode_mapping_override)
     {
         // Re-acquire gen_config to satisfy borrow checker and scope requirements for later logic
         let gen_config = inner_request
@@ -442,7 +462,9 @@ pub fn wrap_request_v2(
 
         let budget_opt = if should_inject
             || has_thinking_config
-            || (!is_under_v3 && has_explicit_mode_mapping_override)
+            || (!is_under_v3
+                && !official_explicitly_no_thinking
+                && has_explicit_mode_mapping_override)
         {
             let mut gc_val = serde_json::Value::Object(std::mem::take(gen_config));
             let client_budget_for_pipeline = client_budget.filter(|b| *b > 0).map(|b| b as u64);
@@ -1765,6 +1787,38 @@ mod tests {
         );
         let preview_tc = &wrapped_preview["request"]["generationConfig"]["thinkingConfig"];
         assert_eq!(preview_tc["includeThoughts"], true);
+
+        // 2b. gemini-3-pro-preview 仅传 thinkingLevel: "LOW" 且带历史 thought:true 时，不应将思考历史降级污染成普通文本
+        let preview_thought_history = json!({
+            "model": "gemini-3-pro-preview",
+            "contents": [
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{"text": "reasoning", "thought": true}, {"text": "answer"}]},
+                {"role": "user", "parts": [{"text": "next"}]}
+            ],
+            "generationConfig": {
+                "thinkingConfig": {
+                    "thinkingLevel": "LOW"
+                }
+            }
+        });
+        let wrapped_history = wrap_request(
+            &preview_thought_history,
+            "test-p",
+            "gemini-3-pro-preview",
+            None,
+            None,
+            None,
+        );
+        let history_parts = wrapped_history["request"]["contents"][1]["parts"]
+            .as_array()
+            .expect("model history parts");
+        assert_eq!(history_parts.len(), 1);
+        assert_eq!(history_parts[0]["text"], "answer");
+        assert_eq!(
+            wrapped_history["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
 
         // 3. 非 flash/pro/gemini 关键词但属于官方目录的思考模型（gpt-oss-120b-medium）也应触发并响应 off 规则
         let mut off_cfg = crate::proxy::config::ThinkingBudgetConfig::default();

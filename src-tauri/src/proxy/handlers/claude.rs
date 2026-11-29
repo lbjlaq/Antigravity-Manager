@@ -781,6 +781,54 @@ fn resolve_claude_inbound_thinking_inputs(
     (client_switch, raw_effort)
 }
 
+fn normalize_non_v3_claude_thinking(
+    request: &mut crate::proxy::mappers::claude::models::ClaudeRequest,
+    thinking_hint: &ThinkingHint,
+    raw_effort_signal: &Option<String>,
+) {
+    if request.output_config.is_none() && raw_effort_signal.is_some() {
+        request.output_config = Some(crate::proxy::mappers::claude::models::OutputConfig {
+            effort: raw_effort_signal.clone(),
+        });
+    }
+    let has_positive_budget = request
+        .thinking
+        .as_ref()
+        .and_then(|t| t.budget_tokens)
+        .is_some_and(|b| b > 0);
+    if thinking_hint.explicit_disable || thinking_hint.explicit_enable || has_positive_budget {
+        match request.thinking.as_mut() {
+            Some(t) => {
+                if t.type_.trim().is_empty() {
+                    t.type_ = if thinking_hint.explicit_disable {
+                        "disabled".to_string()
+                    } else {
+                        "enabled".to_string()
+                    };
+                }
+                if t.budget_tokens.is_none() {
+                    t.budget_tokens = thinking_hint.budget_tokens.filter(|&b| b > 0);
+                }
+                if t.effort.is_none() {
+                    t.effort = raw_effort_signal.clone();
+                }
+            }
+            None => {
+                request.thinking = Some(crate::proxy::mappers::claude::models::ThinkingConfig {
+                    type_: if thinking_hint.explicit_disable {
+                        "disabled".to_string()
+                    } else {
+                        "enabled".to_string()
+                    },
+                    budget_tokens: thinking_hint.budget_tokens.filter(|&b| b > 0),
+                    effort: raw_effort_signal.clone(),
+                    display: None,
+                });
+            }
+        }
+    }
+}
+
 // ===== Jitter Configuration (REMOVED) =====
 // Jitter was causing connection instability, reverted to fixed delays
 // const JITTER_FACTOR: f64 = 0.2;
@@ -1034,6 +1082,42 @@ mod variant_tests {
         }));
         assert!(hint_google.explicit_disable);
         assert_eq!(hint_google.level.as_deref(), Some("low"));
+
+        let mut normalized_req = req;
+        normalize_non_v3_claude_thinking(&mut normalized_req, &hint_neg, &Some("high".to_string()));
+        assert_eq!(
+            normalized_req.thinking.as_ref().map(|t| t.type_.as_str()),
+            Some("enabled")
+        );
+        assert_eq!(
+            normalized_req
+                .output_config
+                .as_ref()
+                .and_then(|o| o.effort.as_deref()),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn mid_conversation_system_output_config_combines_with_omitted_thinking_type_and_negative_budget(
+    ) {
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"budget_tokens": -1},
+            "output_config": {"effort": "low"},
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "system", "content": [], "output_config": {"effort": "high"}}
+            ]
+        });
+        let request: ClaudeRequest =
+            serde_json::from_value(body.clone()).expect("combined request must deserialize");
+        let (client_switch, raw_effort) = resolve_claude_inbound_thinking_inputs(&request, &body);
+        assert_eq!(
+            client_switch,
+            crate::proxy::pipeline::inbound::ClientThinkingSwitch::Enabled
+        );
+        assert_eq!(raw_effort.as_deref(), Some("high"));
     }
 }
 
@@ -1234,25 +1318,7 @@ pub async fn handle_messages(
     } else {
         // 非 3.x / 非显式档位模型：保留客户端显式关闭或顶层混用字段信号（reasoning_effort / thinkingLevel / google.thinking_config），
         // 确保下游 `build_generation_config` -> `configure_inbound_thinking` 能看到一致的开关与强度。
-        if request.output_config.is_none() && raw_effort_signal.is_some() {
-            request.output_config = Some(crate::proxy::mappers::claude::models::OutputConfig {
-                effort: raw_effort_signal.clone(),
-            });
-        }
-        if request.thinking.is_none()
-            && (thinking_hint.explicit_disable || thinking_hint.explicit_enable)
-        {
-            request.thinking = Some(crate::proxy::mappers::claude::models::ThinkingConfig {
-                type_: if thinking_hint.explicit_disable {
-                    "disabled".to_string()
-                } else {
-                    "enabled".to_string()
-                },
-                budget_tokens: thinking_hint.budget_tokens.filter(|&b| b > 0),
-                effort: raw_effort_signal.clone(),
-                display: None,
-            });
-        }
+        normalize_non_v3_claude_thinking(&mut request, &thinking_hint, &raw_effort_signal);
     }
 
     // [USER RULE] 对显式指定档位或 Gemini >= 3 的思考模型，进站阶段彻底忽略客户端思考预算，绝不参与档位推断
@@ -1264,6 +1330,7 @@ pub async fn handle_messages(
             .and_then(|t| t.get("budget_tokens"))
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
+            .or_else(|| thinking_hint.budget_tokens.filter(|&b| b > 0))
     };
 
     // 通过「思考模式映射」单次求值得到路由用档位意图；请求体仍保留 raw_effort_signal，
