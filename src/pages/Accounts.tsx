@@ -1,6 +1,9 @@
 
 
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Download,
   LayoutGrid,
   List,
@@ -26,6 +29,15 @@ import { exportAccounts } from "../services/accountService";
 import { useAccountStore } from "../stores/useAccountStore";
 import { useConfigStore } from "../stores/useConfigStore";
 import { Account, getAccountTier, ImportAccountEntry } from "../types/account";
+import {
+  hasAnyDedicatedArgonQuota,
+  isValidQuotaSortMetric,
+  nextSortStateOnMetricChange,
+  nextSortStateOnToggle,
+  sortAccounts,
+  type AccountSortState,
+  type QuotaSortMetric,
+} from "../utils/accountSort";
 import { isAccountAbnormal } from "../utils/accountStatus";
 import { cn } from "../utils/cn";
 import { isTauri } from "../utils/env";
@@ -105,6 +117,29 @@ function Accounts() {
   useEffect(() => {
     localStorage.setItem('accounts_view_mode', viewMode);
   }, [viewMode]);
+
+  const [sortState, setSortState] = useState<AccountSortState>(() => {
+    const savedMetric = localStorage.getItem('accounts_quota_sort_metric');
+    return {
+      key: null,
+      direction: null,
+      quotaMetric: isValidQuotaSortMetric(savedMetric) ? savedMetric : 'gemini_5h',
+    };
+  });
+
+  useEffect(() => {
+    localStorage.setItem('accounts_quota_sort_metric', sortState.quotaMetric);
+  }, [sortState.quotaMetric]);
+
+  const handleSortToggle = (key: 'quota' | 'last_used') => {
+    setSortState((prev) => nextSortStateOnToggle(prev, key));
+    setCurrentPage(1);
+  };
+
+  const handleQuotaMetricChange = (metric: QuotaSortMetric) => {
+    setSortState((prev) => nextSortStateOnMetricChange(prev, metric));
+    setCurrentPage(1);
+  };
 
   const location = useLocation();
   useEffect(() => {
@@ -330,11 +365,21 @@ function Accounts() {
     return searchedAccounts.filter((a) => getAccountTier(a) === filter);
   }, [searchedAccounts, filter]);
 
-  // Pagination Logic
+  const hasDedicatedArgonGroup = useMemo(
+    () => hasAnyDedicatedArgonQuota(filteredAccounts),
+    [filteredAccounts],
+  );
+
+  const sortedAccounts = useMemo(
+    () => sortAccounts(filteredAccounts, sortState),
+    [filteredAccounts, sortState],
+  );
+
+  // Pagination Logic (applied after global sort across all filtered accounts)
   const paginatedAccounts = useMemo(() => {
     const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
-    return filteredAccounts.slice(startIndex, startIndex + ITEMS_PER_PAGE);
-  }, [filteredAccounts, currentPage, ITEMS_PER_PAGE]);
+    return sortedAccounts.slice(startIndex, startIndex + ITEMS_PER_PAGE);
+  }, [sortedAccounts, currentPage, ITEMS_PER_PAGE]);
 
   const handlePageChange = (page: number) => {
     setCurrentPage(page);
@@ -902,6 +947,49 @@ function Accounts() {
           </button>
         </div>
 
+        {viewMode === "grid" && (
+          <div className="flex items-center gap-1 shrink-0">
+            <select
+              aria-label={t("accounts.table.quota_sort_target", "Quota sort target")}
+              value={sortState.quotaMetric}
+              onChange={(e) => handleQuotaMetricChange(e.target.value as QuotaSortMetric)}
+              className="cursor-pointer min-h-[28px] px-2 py-1 rounded-lg text-[11px] font-medium border border-gray-500 dark:border-gray-500 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-200 [color-scheme:light] dark:[color-scheme:dark] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              <option value="gemini_5h">{t("accounts.table.sort_metric_gemini_5h", "Gemini · 5H")}</option>
+              <option value="gemini_weekly">{t("accounts.table.sort_metric_gemini_weekly", "Gemini · Weekly")}</option>
+              <option value="claude_5h">{t("accounts.table.sort_metric_claude_5h", "Claude/GPT · 5H")}</option>
+              <option value="claude_weekly">{t("accounts.table.sort_metric_claude_weekly", "Claude/GPT · Weekly")}</option>
+              {(hasDedicatedArgonGroup || sortState.quotaMetric === "argon_weekly") && (
+                <option value="argon_weekly">{t("accounts.table.sort_metric_argon_weekly", "Gemini 4 · Weekly")}</option>
+              )}
+              <option value="reset_time">{t("accounts.table.sort_metric_reset_time", "Earliest Reset")}</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => handleSortToggle("quota")}
+              aria-pressed={sortState.key === "quota"}
+              aria-label={t("accounts.table.quota", "Model Quota")}
+              className={cn(
+                "cursor-pointer min-h-[28px] px-2 py-1 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500",
+                sortState.key === "quota"
+                  ? "border-blue-500 dark:border-blue-400 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300"
+                  : "border-gray-500 dark:border-gray-500 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-200 hover:border-blue-500",
+              )}
+              title={t("accounts.table.quota", "Model Quota")}
+            >
+              {sortState.key === "quota" ? (
+                sortState.direction === "asc" ? (
+                  <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                )
+              ) : (
+                <ArrowUpDown className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        )}
+
         {/* 过滤按钮组 - 图标化响应式 */}
         <div className="flex gap-0.5 bg-gray-100/80 dark:bg-base-200 p-1 rounded-xl border border-gray-200/50 dark:border-white/5 shrink-0">
           {/* 全部 */}
@@ -1185,6 +1273,11 @@ function Accounts() {
                 onWarmup={handleWarmup}
                 onUpdateLabel={handleUpdateLabel}
                 onViewError={(id: string) => setErrorAccountId(id)}
+                sortState={sortState}
+                hasArgonQuotaGroup={hasDedicatedArgonGroup}
+                onSortToggle={handleSortToggle}
+                onQuotaMetricChange={handleQuotaMetricChange}
+                totalSortedCount={sortedAccounts.length}
               />
             </div>
           </div>

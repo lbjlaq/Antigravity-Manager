@@ -65,6 +65,14 @@ import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { isValidationBlockActive } from '../../utils/accountStatus';
 import { parseTags } from '../../utils/tagUtils';
 import { isFlagshipModel } from '../../utils/modelCategory';
+import {
+    hasAnyDedicatedArgonQuota,
+    nextSortStateOnMetricChange,
+    nextSortStateOnToggle,
+    sortAccounts,
+    type AccountSortState,
+    type QuotaSortMetric,
+} from '../../utils/accountSort';
 import AccountActionsModal from './AccountActionsModal';
 
 // ============================================================================
@@ -92,6 +100,11 @@ interface AccountTableProps {
     /** 拖拽排序回调，当用户完成拖拽时触发 */
     onReorder?: (accountIds: string[]) => void;
     onViewError: (accountId: string) => void;
+    sortState?: AccountSortState;
+    hasArgonQuotaGroup?: boolean;
+    onSortToggle?: (key: 'quota' | 'last_used') => void;
+    onQuotaMetricChange?: (metric: QuotaSortMetric) => void;
+    totalSortedCount?: number;
 }
 
 interface SortableRowProps {
@@ -152,40 +165,6 @@ function isGroupProtected(
     } else {
         return protectedModels.some(m => m.toLowerCase().startsWith('claude') || m.toLowerCase().startsWith('gpt'));
     }
-}
-
-/**
- * 提取账号的最快配额重置时间（毫秒时间戳）
- * 用于表格排序
- */
-function extractAccountResetTime(account: Account): number | null {
-    let earliestTime: number | null = null;
-
-    // 优先从 quota_groups 的各个 bucket 获取最早重置时间
-    const groups = account.quota?.quota_groups || [];
-    for (const group of groups) {
-        for (const bucket of group.buckets || []) {
-            if (bucket.reset_time) {
-                const t = new Date(bucket.reset_time).getTime();
-                if (!isNaN(t) && (earliestTime === null || t < earliestTime)) {
-                    earliestTime = t;
-                }
-            }
-        }
-    }
-
-    // 也遍历 models 获取最早重置时间作为补充
-    const models = account.quota?.models || [];
-    for (const model of models) {
-        if (model.reset_time) {
-            const t = new Date(model.reset_time).getTime();
-            if (!isNaN(t) && (earliestTime === null || t < earliestTime)) {
-                earliestTime = t;
-            }
-        }
-    }
-
-    return earliestTime;
 }
 
 // ============================================================================
@@ -866,60 +845,78 @@ function AccountTable({
     onWarmup,
     onUpdateLabel,
     onViewError,
+    sortState,
+    hasArgonQuotaGroup,
+    onSortToggle,
+    onQuotaMetricChange,
+    totalSortedCount,
 }: AccountTableProps) {
     const { t } = useTranslation();
 
     const [activeId, setActiveId] = useState<string | null>(null);
-    // 排序状态配置: 支持按配额重置时间 (reset_time) 或最后使用时间 (last_used) 排序
-    const [sortConfig, setSortConfig] = useState<{
-        key: 'reset_time' | 'last_used' | null;
-        direction: 'asc' | 'desc' | null;
-    }>({
+    const [internalSortState, setInternalSortState] = useState<AccountSortState>({
         key: null,
         direction: null,
+        quotaMetric: 'gemini_5h',
     });
+    const [hasUserSorted, setHasUserSorted] = useState(false);
 
-    const isSortingActive = sortConfig.key !== null && sortConfig.direction !== null;
+    const isControlledSort = sortState !== undefined && onSortToggle !== undefined;
+    const effectiveSort = sortState ?? internalSortState;
+    const isSortingActive = effectiveSort.key !== null && effectiveSort.direction !== null;
+    const showArgonOption = useMemo(
+        () => hasArgonQuotaGroup ?? hasAnyDedicatedArgonQuota(accounts),
+        [hasArgonQuotaGroup, accounts]
+    );
 
-    const handleSortToggle = (key: 'reset_time' | 'last_used') => {
-        setSortConfig(prev => {
-            if (prev.key !== key) {
-                return { key, direction: 'asc' };
-            }
-            if (prev.direction === 'asc') {
-                return { key, direction: 'desc' };
-            }
-            return { key: null, direction: null };
-        });
+    const handleSortToggle = (key: 'quota' | 'last_used') => {
+        setHasUserSorted(true);
+        if (onSortToggle) {
+            onSortToggle(key);
+        } else {
+            setInternalSortState((prev) => nextSortStateOnToggle(prev, key));
+        }
     };
 
-    // 根据排序状态对 accounts 进行拦截排序
+    const handleMetricChange = (metric: QuotaSortMetric) => {
+        setHasUserSorted(true);
+        if (onQuotaMetricChange) {
+            onQuotaMetricChange(metric);
+        } else {
+            setInternalSortState((prev) => nextSortStateOnMetricChange(prev, metric));
+        }
+    };
+
     const sortedAccounts = useMemo(() => {
-        if (!isSortingActive) return accounts;
+        if (isControlledSort || !isSortingActive) return accounts;
+        return sortAccounts(accounts, effectiveSort);
+    }, [accounts, effectiveSort, isControlledSort, isSortingActive]);
 
-        return [...accounts].sort((a, b) => {
-            if (sortConfig.key === 'reset_time') {
-                const timeA = extractAccountResetTime(a);
-                const timeB = extractAccountResetTime(b);
+    const metricLabelMap: Record<QuotaSortMetric, string> = {
+        gemini_5h: t('accounts.table.sort_metric_gemini_5h', 'Gemini · 5H'),
+        gemini_weekly: t('accounts.table.sort_metric_gemini_weekly', 'Gemini · Weekly'),
+        claude_5h: t('accounts.table.sort_metric_claude_5h', 'Claude/GPT · 5H'),
+        claude_weekly: t('accounts.table.sort_metric_claude_weekly', 'Claude/GPT · Weekly'),
+        argon_weekly: t('accounts.table.sort_metric_argon_weekly', 'Gemini 4 · Weekly'),
+        reset_time: t('accounts.table.sort_metric_reset_time', 'Earliest Reset'),
+    };
 
-                // 没有 reset_time 的排到后面
-                if (timeA === null && timeB === null) return 0;
-                if (timeA === null) return 1;
-                if (timeB === null) return -1;
-
-                return sortConfig.direction === 'asc' ? timeA - timeB : timeB - timeA;
-            }
-
-            if (sortConfig.key === 'last_used') {
-                const timeA = a.last_used || 0;
-                const timeB = b.last_used || 0;
-
-                return sortConfig.direction === 'asc' ? timeA - timeB : timeB - timeA;
-            }
-
-            return 0;
+    const sortAnnouncement = useMemo(() => {
+        if (!hasUserSorted || !effectiveSort.key || !effectiveSort.direction) return '';
+        const column =
+            effectiveSort.key === 'quota'
+                ? metricLabelMap[effectiveSort.quotaMetric]
+                : t('accounts.table.last_used', 'Last Used');
+        const direction =
+            effectiveSort.direction === 'asc'
+                ? t('accounts.table.sort_direction_asc', 'ascending')
+                : t('accounts.table.sort_direction_desc', 'descending');
+        return t('accounts.table.sort_announcement', {
+            column,
+            direction,
+            count: totalSortedCount ?? sortedAccounts.length,
         });
-    }, [accounts, sortConfig, isSortingActive]);
+    }, [hasUserSorted, effectiveSort, metricLabelMap, sortedAccounts.length, totalSortedCount, t]);
 
     // 配置拖拽传感器
     const sensors = useSensors(
@@ -998,13 +995,14 @@ function AccountTable({
             onDragEnd={handleDragEnd}
         >
             <div className="overflow-x-auto">
+                <p role="status" className="sr-only">{sortAnnouncement}</p>
                 <table className="w-full">
                     <thead>
                         <tr className="border-b border-gray-100 dark:border-base-200 bg-gray-50 dark:bg-base-200">
-                            <th className="pl-2 py-2 text-left w-8">
+                            <th scope="col" className="pl-2 py-2 text-left w-8">
                                 <span className="sr-only">{t('accounts.drag_to_reorder')}</span>
                             </th>
-                            <th className="px-2 py-2 text-left w-10">
+                            <th scope="col" className="px-2 py-2 text-left w-10">
                                 <input
                                     type="checkbox"
                                     className="checkbox checkbox-sm rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
@@ -1012,7 +1010,7 @@ function AccountTable({
                                     onChange={onToggleAll}
                                 />
                             </th>
-                            <th className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider w-[300px] whitespace-nowrap">
+                            <th scope="col" className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider w-[300px] whitespace-nowrap">
                                 <div className="flex items-center gap-2">
                                     <span>{t('accounts.table.email')}</span>
                                     {selectedIds.size > 0 && (
@@ -1029,43 +1027,100 @@ function AccountTable({
                                     )}
                                 </div>
                             </th>
-                            <th className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider min-w-[340px] whitespace-nowrap">
-                                <button
-                                    type="button"
-                                    onClick={() => handleSortToggle('reset_time')}
-                                    className={cn(
-                                        "inline-flex items-center gap-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors uppercase font-medium",
-                                        sortConfig.key === 'reset_time' && "text-blue-600 dark:text-blue-400 font-semibold"
-                                    )}
-                                    title={t('accounts.table.sort_by_reset_time', '点击按配额重置时间排序')}
-                                >
-                                    <span>{t('accounts.table.quota', '模型配额')}</span>
-                                    {sortConfig.key === 'reset_time' ? (
-                                        sortConfig.direction === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" /> : <ArrowDown className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                                    ) : (
-                                        <ArrowUpDown className="w-3 h-3 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 opacity-60 hover:opacity-100" />
-                                    )}
-                                </button>
+                            <th
+                                scope="col"
+                                aria-sort={
+                                    effectiveSort.key === 'quota'
+                                        ? effectiveSort.direction === 'asc'
+                                            ? 'ascending'
+                                            : 'descending'
+                                        : undefined
+                                }
+                                className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider min-w-[340px] whitespace-nowrap"
+                            >
+                                <div className="inline-flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSortToggle('quota')}
+                                        className={cn(
+                                            'inline-flex items-center gap-1 min-h-[24px] px-1 -ml-1 rounded cursor-pointer transition-colors uppercase font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
+                                            effectiveSort.key === 'quota'
+                                                ? 'text-blue-700 dark:text-blue-300 font-semibold'
+                                                : 'text-gray-600 dark:text-gray-300 hover:text-blue-700 dark:hover:text-blue-300'
+                                        )}
+                                        title={t('accounts.table.sort_by_quota_metric', {
+                                            metric: metricLabelMap[effectiveSort.quotaMetric],
+                                            defaultValue: `Sort by ${metricLabelMap[effectiveSort.quotaMetric]}`,
+                                        })}
+                                    >
+                                        <span>{t('accounts.table.quota', '模型配额')}</span>
+                                        {effectiveSort.key === 'quota' ? (
+                                            effectiveSort.direction === 'asc' ? (
+                                                <ArrowUp className="w-3.5 h-3.5 text-blue-700 dark:text-blue-300" aria-hidden="true" />
+                                            ) : (
+                                                <ArrowDown className="w-3.5 h-3.5 text-blue-700 dark:text-blue-300" aria-hidden="true" />
+                                            )
+                                        ) : (
+                                            <ArrowUpDown className="w-3 h-3 text-gray-500 dark:text-gray-400 opacity-75 hover:opacity-100" aria-hidden="true" />
+                                        )}
+                                    </button>
+                                    <select
+                                        aria-label={t('accounts.table.quota_sort_target', 'Quota sort target')}
+                                        value={effectiveSort.quotaMetric}
+                                        onChange={(e) => handleMetricChange(e.target.value as QuotaSortMetric)}
+                                        className={cn(
+                                            'cursor-pointer min-h-[24px] px-1.5 py-0.5 rounded-md text-[11px] normal-case font-medium border transition-colors [color-scheme:light] dark:[color-scheme:dark] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
+                                            effectiveSort.key === 'quota'
+                                                ? 'border-blue-500 dark:border-blue-400 bg-blue-50/80 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200'
+                                                : 'border-gray-500 dark:border-gray-500 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-200 hover:border-blue-500 dark:hover:border-blue-400'
+                                        )}
+                                    >
+                                        <option value="gemini_5h">{metricLabelMap.gemini_5h}</option>
+                                        <option value="gemini_weekly">{metricLabelMap.gemini_weekly}</option>
+                                        <option value="claude_5h">{metricLabelMap.claude_5h}</option>
+                                        <option value="claude_weekly">{metricLabelMap.claude_weekly}</option>
+                                        {(showArgonOption || effectiveSort.quotaMetric === 'argon_weekly') && (
+                                            <option value="argon_weekly">{metricLabelMap.argon_weekly}</option>
+                                        )}
+                                        <option value="reset_time">{metricLabelMap.reset_time}</option>
+                                    </select>
+                                </div>
                             </th>
-                            <th className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider w-[90px] whitespace-nowrap">
+                            <th
+                                scope="col"
+                                aria-sort={
+                                    effectiveSort.key === 'last_used'
+                                        ? effectiveSort.direction === 'asc'
+                                            ? 'ascending'
+                                            : 'descending'
+                                        : undefined
+                                }
+                                className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider w-[90px] whitespace-nowrap"
+                            >
                                 <button
                                     type="button"
                                     onClick={() => handleSortToggle('last_used')}
                                     className={cn(
-                                        "inline-flex items-center gap-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors uppercase font-medium",
-                                        sortConfig.key === 'last_used' && "text-blue-600 dark:text-blue-400 font-semibold"
+                                        'inline-flex items-center gap-1 min-h-[24px] px-1 -ml-1 rounded cursor-pointer transition-colors uppercase font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
+                                        effectiveSort.key === 'last_used'
+                                            ? 'text-blue-700 dark:text-blue-300 font-semibold'
+                                            : 'text-gray-600 dark:text-gray-300 hover:text-blue-700 dark:hover:text-blue-300'
                                     )}
                                     title={t('accounts.table.sort_by_last_used', '点击按最后使用时间排序')}
                                 >
                                     <span>{t('accounts.table.last_used')}</span>
-                                    {sortConfig.key === 'last_used' ? (
-                                        sortConfig.direction === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" /> : <ArrowDown className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                                    {effectiveSort.key === 'last_used' ? (
+                                        effectiveSort.direction === 'asc' ? (
+                                            <ArrowUp className="w-3.5 h-3.5 text-blue-700 dark:text-blue-300" aria-hidden="true" />
+                                        ) : (
+                                            <ArrowDown className="w-3.5 h-3.5 text-blue-700 dark:text-blue-300" aria-hidden="true" />
+                                        )
                                     ) : (
-                                        <ArrowUpDown className="w-3 h-3 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 opacity-60 hover:opacity-100" />
+                                        <ArrowUpDown className="w-3 h-3 text-gray-500 dark:text-gray-400 opacity-75 hover:opacity-100" aria-hidden="true" />
                                     )}
                                 </button>
                             </th>
-                            <th className="px-1 py-1 text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider whitespace-nowrap sticky right-0 w-[136px] min-w-[136px] max-w-[136px] bg-gray-50 dark:bg-base-200 z-20 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center">{t('accounts.table.actions')}</th>
+                            <th scope="col" className="px-1 py-1 text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider whitespace-nowrap sticky right-0 w-[136px] min-w-[136px] max-w-[136px] bg-gray-50 dark:bg-base-200 z-20 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center">{t('accounts.table.actions')}</th>
                         </tr >
                     </thead >
                     <SortableContext items={accountIds} strategy={verticalListSortingStrategy}>
