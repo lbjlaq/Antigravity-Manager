@@ -649,6 +649,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("你好".to_string()),
+                output_config: None,
             }],
             system: Some(SystemPrompt::String(
                 "Project A Workspace: /src/backend".to_string(),
@@ -672,6 +673,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("你好".to_string()),
+                output_config: None,
             }],
             system: Some(SystemPrompt::String(
                 "Project B Workspace: /src/frontend".to_string(),
@@ -704,6 +706,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("你好".to_string()),
+                output_config: None,
             }],
             system: None,
             tools: Some(vec![Tool {
@@ -730,6 +733,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("你好".to_string()),
+                output_config: None,
             }],
             system: None,
             tools: None,
@@ -759,6 +763,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("你好".to_string()),
+                output_config: None,
             }],
             system: Some(SystemPrompt::String("Project A".to_string())),
             tools: None,
@@ -779,10 +784,12 @@ mod tests {
         req_turn2.messages.push(Message {
             role: "assistant".to_string(),
             content: MessageContent::String("你好！请问有什么可以帮助你？".to_string()),
+            output_config: None,
         });
         req_turn2.messages.push(Message {
             role: "user".to_string(),
             content: MessageContent::String("写个斐波那契数列".to_string()),
+            output_config: None,
         });
 
         let sid1 = SessionManager::extract_session_id(&req_turn1);
@@ -808,6 +815,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("你好".to_string()),
+                output_config: None,
             }],
             system: Some(SystemPrompt::String(malicious_sys.clone())),
             tools: None,
@@ -859,6 +867,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("你好".to_string()),
+                output_config: None,
             }],
             system: Some(SystemPrompt::String(user_prompt)),
             tools: None,
@@ -907,6 +916,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("1".to_string()),
+                output_config: None,
             }],
             system: None,
             tools: None,
@@ -926,10 +936,12 @@ mod tests {
         claude_turn2.messages.push(Message {
             role: "assistant".to_string(),
             content: MessageContent::String("You selected option 1".to_string()),
+            output_config: None,
         });
         claude_turn2.messages.push(Message {
             role: "user".to_string(),
             content: MessageContent::String("Next step".to_string()),
+            output_config: None,
         });
         assert_eq!(
             SessionManager::extract_session_id(&claude_turn1),
@@ -984,6 +996,7 @@ mod tests {
                     },
                     cache_control: None,
                 }]),
+                output_config: None,
             }],
             system: None,
             tools: None,
@@ -1003,10 +1016,12 @@ mod tests {
         claude_turn2.messages.push(Message {
             role: "assistant".to_string(),
             content: MessageContent::String("I see the image".to_string()),
+            output_config: None,
         });
         claude_turn2.messages.push(Message {
             role: "user".to_string(),
             content: MessageContent::String("What color is it?".to_string()),
+            output_config: None,
         });
         assert_eq!(
             SessionManager::extract_session_id(&claude_turn1),

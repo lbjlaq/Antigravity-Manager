@@ -238,6 +238,7 @@ pub async fn handle_warmup(
                 content: crate::proxy::mappers::claude::models::MessageContent::String(
                     "ping".to_string(),
                 ),
+                output_config: None,
             }],
             max_tokens: Some(1),
             stream: false,
