@@ -920,8 +920,10 @@ pub async fn import_custom_db(
     let account_id = account.id.clone();
     modules::account::set_current_account_id(&account_id)?;
 
-    // 自动触发刷新额度
-    let _ = internal_refresh_account_quota(&app, &mut account).await;
+    // 自动触发刷新额度（静默常驻模式下仅本地切换同步，不发送自动配额查询）
+    if !crate::modules::config::is_silent_mode_enabled() {
+        let _ = internal_refresh_account_quota(&app, &mut account).await;
+    }
 
     // 刷新托盘图标展示
     crate::modules::tray::update_tray_menus(&app);
@@ -987,8 +989,10 @@ pub async fn sync_account_from_db(
     let account_id = account.id.clone();
     modules::account::set_current_account_id_with_target(&account_id, current_target)?;
 
-    // 自动触发刷新额度
-    let _ = internal_refresh_account_quota(&app, &mut account).await;
+    // 自动触发刷新额度（静默常驻模式下仅本地切换同步，不发送自动配额查询）
+    if !crate::modules::config::is_silent_mode_enabled() {
+        let _ = internal_refresh_account_quota(&app, &mut account).await;
+    }
 
     // 刷新托盘图标展示
     crate::modules::tray::update_tray_menus(&app);

@@ -2504,6 +2504,91 @@ mod tests {
 
         std::env::remove_var("ABV_DATA_DIR");
     }
+
+    #[test]
+    fn test_should_run_recovered_warmup_respects_silent_mode_and_env_override() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_env = std::env::var("ANTIGRAVITY_SILENT_MODE").ok();
+        std::env::remove_var("ANTIGRAVITY_SILENT_MODE");
+
+        let mut cfg = crate::models::AppConfig::new();
+        cfg.scheduled_warmup.enabled = true;
+        cfg.silent_mode = false;
+        assert!(super::should_run_recovered_warmup(&cfg));
+
+        cfg.silent_mode = true;
+        assert!(!super::should_run_recovered_warmup(&cfg));
+
+        cfg.silent_mode = false;
+        std::env::set_var("ANTIGRAVITY_SILENT_MODE", "1");
+        assert!(!super::should_run_recovered_warmup(&cfg));
+
+        match prev_env {
+            Some(v) => std::env::set_var("ANTIGRAVITY_SILENT_MODE", v),
+            None => std::env::remove_var("ANTIGRAVITY_SILENT_MODE"),
+        }
+    }
+
+    #[test]
+    fn test_compute_refresh_slot_delays_staggers_batches_without_penalizing_single_account() {
+        assert_eq!(
+            super::compute_refresh_slot_delays_ms(0, 5, 1, 0.2, 999),
+            (0, 0)
+        );
+        assert_eq!(
+            super::compute_refresh_slot_delays_ms(0, 5, 0, 0.2, 999),
+            (0, 0)
+        );
+
+        let (init0, post0) = super::compute_refresh_slot_delays_ms(0, 5, 8, 0.2, 1600);
+        let (init1, _) = super::compute_refresh_slot_delays_ms(1, 5, 8, 0.2, 0);
+        let (init2, _) = super::compute_refresh_slot_delays_ms(2, 5, 8, 0.2, 0);
+        let (init4, _) = super::compute_refresh_slot_delays_ms(4, 5, 8, 0.2, 0);
+        let (init5, _) = super::compute_refresh_slot_delays_ms(5, 5, 8, 0.2, 0);
+
+        assert_eq!(init0, 0);
+        assert!(init1 >= 250 && init1 < init2 && init2 < init4);
+        assert_eq!(init5, 0);
+        assert!((200..550).contains(&post0));
+    }
+
+    #[test]
+    fn test_refresh_accounts_quotas_by_ids_empty_or_unknown_is_noop() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let temp_dir =
+            std::env::temp_dir().join(format!("abv_scoped_refresh_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let empty_stats = super::refresh_accounts_quotas_by_ids(&[]).await.unwrap();
+            assert_eq!(empty_stats.total, 0);
+            assert_eq!(empty_stats.success, 0);
+            assert_eq!(empty_stats.failed, 0);
+
+            let missing_stats = super::refresh_accounts_quotas_by_ids(&["missing-id".to_string()])
+                .await
+                .unwrap();
+            assert_eq!(missing_stats.total, 0);
+            assert_eq!(missing_stats.success, 0);
+            assert_eq!(missing_stats.failed, 0);
+        });
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
 
 /// Global account write lock to prevent corruption during concurrent operations
@@ -6685,10 +6770,69 @@ pub struct RefreshStats {
     pub details: Vec<String>,
 }
 
+pub(crate) fn should_run_recovered_warmup(app_config: &crate::models::AppConfig) -> bool {
+    app_config.scheduled_warmup.enabled
+        && !crate::modules::config::is_silent_mode_effective(app_config)
+}
+
+pub(crate) fn compute_refresh_slot_delays_ms(
+    slot_index: usize,
+    max_concurrent: usize,
+    total: usize,
+    base_slide_secs: f64,
+    jitter_seed_ms: u64,
+) -> (u64, u64) {
+    if total <= 1 {
+        return (0, 0);
+    }
+
+    let max_conc = max_concurrent.max(1);
+    let initial_ms = if slot_index > 0 && slot_index < max_conc {
+        (slot_index as u64)
+            .saturating_mul(250)
+            .saturating_add(jitter_seed_ms % 250)
+    } else {
+        0
+    };
+
+    let base_ms = (base_slide_secs.clamp(0.0, 10.0) * 1000.0).round() as u64;
+    let post_ms = base_ms.saturating_add((jitter_seed_ms / 16) % 350);
+    (initial_ms, post_ms)
+}
+
 /// Core logic to batch refresh all account quotas (decoupled from Tauri status)
 pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
+    refresh_quotas_internal(None).await
+}
+
+/// Refresh quota only for the explicitly specified account IDs (never touches other pool accounts)
+pub async fn refresh_accounts_quotas_by_ids(
+    account_ids: &[String],
+) -> Result<RefreshStats, String> {
+    refresh_quotas_internal(Some(account_ids)).await
+}
+
+async fn refresh_quotas_internal(target_ids: Option<&[String]>) -> Result<RefreshStats, String> {
     use futures::stream::{self, StreamExt};
     let start = std::time::Instant::now();
+
+    let scoped_ids: Option<std::collections::HashSet<String>> = target_ids.map(|ids| {
+        ids.iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect()
+    });
+    if scoped_ids
+        .as_ref()
+        .is_some_and(std::collections::HashSet::is_empty)
+    {
+        return Ok(RefreshStats {
+            total: 0,
+            success: 0,
+            failed: 0,
+            details: Vec::new(),
+        });
+    }
 
     let app_cfg = crate::modules::config::load_app_config().ok();
     let max_concurrent = app_cfg
@@ -6706,17 +6850,24 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
     } else {
         0.2
     };
-    let slide_delay = std::time::Duration::from_secs_f64(slide_delay_secs);
 
     crate::modules::logger::log_info(&format!(
-        "Starting batch refresh of all account quotas (sliding window: max {} concurrent, slot handoff delay {:.2}s)",
-        max_concurrent, slide_delay_secs
+        "Starting {} quota refresh (sliding window: max {} concurrent, base slot delay {:.2}s + jitter)",
+        if scoped_ids.is_some() { "scoped" } else { "batch" },
+        max_concurrent,
+        slide_delay_secs
     ));
     let accounts = list_accounts()?;
 
     let filtered_accounts: Vec<_> = accounts
         .into_iter()
         .filter(|account| {
+            if let Some(ref target_set) = scoped_ids {
+                if !target_set.contains(&account.id) {
+                    return false;
+                }
+            }
+
             // [MOD] Now we allow refreshing disabled and proxy_disabled accounts
             // to support forced re-sync from UI.
             //
@@ -6746,16 +6897,39 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
         .collect();
 
     let total = filtered_accounts.len();
+    if total == 0 {
+        return Ok(RefreshStats {
+            total: 0,
+            success: 0,
+            failed: 0,
+            details: Vec::new(),
+        });
+    }
 
     let mut success = 0;
     let mut failed = 0;
     let mut details = Vec::new();
     let mut updated_accounts = Vec::new();
 
-    // 滑动窗口：任一账号完成后等待配置的滑动延迟，再释放槽位给下一个账号；
-    // 不等待同批其他账号完成，也不会让任何账号等待整批屏障。
-    let mut stream = stream::iter(filtered_accounts)
-        .map(|mut account| async move {
+    // 滑动窗口：任一账号完成后等待带抖动的滑动延迟再释放槽位；
+    // 首批并发槽位错峰起步，避免同 IP 毫秒级同步突刺触发上游风控。
+    let mut stream = stream::iter(filtered_accounts.into_iter().enumerate())
+        .map(|(idx, mut account)| async move {
+            let jitter_seed = {
+                use rand::Rng;
+                rand::thread_rng().gen_range(0u64..10_000)
+            };
+            let (initial_delay_ms, post_delay_ms) = compute_refresh_slot_delays_ms(
+                idx,
+                max_concurrent,
+                total,
+                slide_delay_secs,
+                jitter_seed,
+            );
+            if initial_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(initial_delay_ms)).await;
+            }
+
             let email = account.email.clone();
             let account_id = account.id.clone();
             crate::modules::logger::log_info(&format!("  - Processing {}", email));
@@ -6785,9 +6959,9 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
             // 实时通知前端流式更新该账号状态（前端采用静默防抖更新，不闪烁、不弹窗、不全屏转圈）
             crate::modules::log_bridge::emit_accounts_refreshed();
 
-            // 滑动窗口：账号完成后等待配置的延迟，再把并发槽位让给下一个账号。
-            if !slide_delay.is_zero() {
-                tokio::time::sleep(slide_delay).await;
+            // 滑动窗口：账号完成后等待配置的延迟 + 随机抖动，再把并发槽位让给下一个账号。
+            if post_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(post_delay_ms)).await;
             }
             result
         })
@@ -6808,6 +6982,7 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
 
     // [FIX #3726] 批量刷新全部执行完毕后，统一一次性更新 accounts.json 大索引！(I/O 骤减 99.8%)
     if !updated_accounts.is_empty() {
+        let _lock = lock_account_file_updates()?;
         if let Ok(mut index) = load_account_index() {
             let mut dirty = false;
             for acc in updated_accounts {
@@ -6826,15 +7001,15 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
 
     let elapsed = start.elapsed();
     crate::modules::logger::log_info(&format!(
-        "Batch refresh completed: {} success, {} failed, took: {}ms",
+        "Quota refresh completed: {} success, {} failed, took: {}ms",
         success,
         failed,
         elapsed.as_millis()
     ));
 
-    // After quota refresh, immediately check and trigger warmup for weekly recovered models
-    tokio::spawn(async {
-        check_and_trigger_warmup_for_recovered_models().await;
+    // After quota refresh, check recovered models only for the refreshed scope (never bypasses silent mode)
+    tokio::spawn(async move {
+        check_and_trigger_warmup_for_accounts(scoped_ids).await;
     });
 
     Ok(RefreshStats {
@@ -6848,33 +7023,49 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
 /// Check and trigger warmup for models that have recovered to 100%
 /// Called automatically after quota refresh to enable immediate warmup
 pub async fn check_and_trigger_warmup_for_recovered_models() {
-    let accounts = match list_accounts() {
-        Ok(acc) => acc,
-        Err(_) => return,
-    };
+    check_and_trigger_warmup_for_accounts(None).await;
+}
 
-    // Load config to check if scheduled warmup is enabled
+async fn check_and_trigger_warmup_for_accounts(
+    target_ids: Option<std::collections::HashSet<String>>,
+) {
+    // Load config first to check silent mode before reading account files
     let app_config = match crate::modules::config::load_app_config() {
         Ok(cfg) => cfg,
         Err(_) => return,
     };
 
-    if !app_config.scheduled_warmup.enabled {
+    if !should_run_recovered_warmup(&app_config) {
+        return;
+    }
+
+    let accounts = match list_accounts() {
+        Ok(acc) => acc,
+        Err(_) => return,
+    };
+
+    let candidate_accounts: Vec<crate::models::Account> = accounts
+        .into_iter()
+        .filter(|account| {
+            target_ids
+                .as_ref()
+                .is_none_or(|set| set.contains(&account.id))
+                && !account.disabled
+                && !account.proxy_disabled
+                && !account.banned
+        })
+        .collect();
+
+    if candidate_accounts.is_empty() {
         return;
     }
 
     crate::modules::logger::log_info(&format!(
-        "[Warmup] Checking {} accounts for recovered models after quota refresh...",
-        accounts.len()
+        "[Warmup] Checking {} account(s) for recovered models after quota refresh...",
+        candidate_accounts.len()
     ));
 
-    for account in accounts {
-        // Skip disabled accounts
-        if account.disabled || account.proxy_disabled || account.banned {
-            continue;
-        }
-
-        // Trigger warmup check for this account
+    for account in candidate_accounts {
         crate::modules::scheduler::trigger_warmup_for_account(&account).await;
     }
 }

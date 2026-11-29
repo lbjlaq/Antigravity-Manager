@@ -6913,7 +6913,7 @@ pub async fn handle_images_generations_internal(
                                             &account_id,
                                             Some(&model_to_use),
                                         );
-                                    return Ok((json, email));
+                                    return Ok((json, email, account_id));
                                 }
 
                                 // [Fixes #3756] 上游虽返回 200，但未包含合法图片数据（如安全策略拦截、拒答或空候选集）
@@ -6997,15 +6997,19 @@ pub async fn handle_images_generations_internal(
     let mut images: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut used_email: Option<String> = None;
+    let mut used_account_ids: Vec<String> = Vec::new();
     let mut failure_statuses = FailureStatusTracker::default();
 
     while let Some(task) = tasks.join_next().await {
         match task {
             Ok(result) => match result {
-                Ok((gemini_resp, email_used)) => {
+                Ok((gemini_resp, email_used, account_id_used)) => {
                     // Capture the email from the first successful task for logging
                     if used_email.is_none() {
                         used_email = Some(email_used);
+                    }
+                    if !account_id_used.is_empty() && !used_account_ids.contains(&account_id_used) {
+                        used_account_ids.push(account_id_used);
                     }
                     let raw = gemini_resp.get("response").unwrap_or(&gemini_resp);
                     if let Some(parts) = raw
@@ -7091,10 +7095,12 @@ pub async fn handle_images_generations_internal(
         "data": images
     });
 
-    // [FIX] 图像生成成功后触发配额刷新 (Issue #1995)
-    tokio::spawn(async move {
-        let _ = account::refresh_all_quotas_logic().await;
-    });
+    // [FIX] 图像生成成功后仅刷新实际使用的账号配额 (Issue #1995)
+    if !state.token_manager.is_silent_mode() && !used_account_ids.is_empty() {
+        tokio::spawn(async move {
+            let _ = account::refresh_accounts_quotas_by_ids(&used_account_ids).await;
+        });
+    }
 
     let email_header = used_email.unwrap_or_default();
     Ok((email_header, openai_response))
@@ -7516,7 +7522,7 @@ pub async fn handle_images_edits(
                                         &account_id,
                                         Some(&model_to_use),
                                     );
-                                    return Ok((json, response_format.clone(), email));
+                                    return Ok((json, response_format.clone(), email, account_id));
                                 }
 
                                 // [Fixes #3756] 上游编辑接口虽返回 200，但未包含合法图片数据
@@ -7596,14 +7602,18 @@ pub async fn handle_images_edits(
     let mut images: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut used_email: Option<String> = None;
+    let mut used_account_ids: Vec<String> = Vec::new();
     let mut failure_statuses = FailureStatusTracker::default();
 
     while let Some(task) = tasks.join_next().await {
         match task {
             Ok(result) => match result {
-                Ok((gemini_resp, response_format, email_used)) => {
+                Ok((gemini_resp, response_format, email_used, account_id_used)) => {
                     if used_email.is_none() {
                         used_email = Some(email_used);
+                    }
+                    if !account_id_used.is_empty() && !used_account_ids.contains(&account_id_used) {
+                        used_account_ids.push(account_id_used);
                     }
                     let raw = gemini_resp.get("response").unwrap_or(&gemini_resp);
                     if let Some(parts) = raw
@@ -7687,9 +7697,11 @@ pub async fn handle_images_edits(
         "data": images
     });
 
-    tokio::spawn(async move {
-        let _ = account::refresh_all_quotas_logic().await;
-    });
+    if !state.token_manager.is_silent_mode() && !used_account_ids.is_empty() {
+        tokio::spawn(async move {
+            let _ = account::refresh_accounts_quotas_by_ids(&used_account_ids).await;
+        });
+    }
 
     let email_header = used_email.unwrap_or_default();
     Ok((

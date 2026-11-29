@@ -197,6 +197,10 @@ async fn fetch_remote_hub_release_with(force: bool) -> Option<HubRelease> {
                 return Some(release.clone());
             }
         }
+        if crate::modules::config::is_silent_mode_enabled() {
+            debug!("Silent mode active; skipping remote Hub /releases probe");
+            return cached.map(|(_, release)| release);
+        }
     }
 
     if let Some(release) = fetch_remote_hub_release_once().await {
@@ -281,6 +285,10 @@ pub async fn fetch_latest_linux_hub_version(force: bool) -> Option<String> {
                 return Some(version.clone());
             }
         }
+        if crate::modules::config::is_silent_mode_enabled() {
+            debug!("Silent mode active; skipping Linux Hub manifest probe");
+            return cached.map(|(_, version)| version);
+        }
     }
 
     let client = reqwest::Client::builder()
@@ -323,6 +331,10 @@ pub async fn try_detect_remote_hub_version() -> Option<String> {
 async fn try_detect_remote_hub_version_with(force: bool) -> Option<String> {
     if let Some(release) = fetch_remote_hub_release_with(force).await {
         return Some(release.version);
+    }
+
+    if !force && crate::modules::config::is_silent_mode_enabled() {
+        return None;
     }
 
     let url = get_official_updater_manifest_url();
@@ -871,5 +883,67 @@ files:
             Some("darwin")
         ));
         assert_eq!(proxy.hub_platform.as_deref(), Some("linux"));
+    }
+
+    #[test]
+    fn test_non_forced_remote_hub_probes_skip_network_when_silent_mode_enabled() {
+        let _guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_env = std::env::var("ANTIGRAVITY_SILENT_MODE").ok();
+        let prev_release = REMOTE_RELEASE_CACHE.write().ok().and_then(|mut g| g.take());
+        let prev_linux = LINUX_VERSION_CACHE.write().ok().and_then(|mut g| g.take());
+
+        std::env::set_var("ANTIGRAVITY_SILENT_MODE", "1");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Unpopulated caches must return None in silent mode without touching the network
+            assert!(fetch_remote_hub_release().await.is_none());
+            assert!(fetch_latest_linux_hub_version(false).await.is_none());
+            assert!(try_detect_remote_hub_version().await.is_none());
+
+            // Populated expired caches return stale cached values without network refresh
+            let expired = std::time::Instant::now() - std::time::Duration::from_secs(7 * 3600);
+            if let Ok(mut guard) = REMOTE_RELEASE_CACHE.write() {
+                *guard = Some((
+                    expired,
+                    HubRelease {
+                        version: "2.99.0".to_string(),
+                        execution_id: "123456".to_string(),
+                    },
+                ));
+            }
+            if let Ok(mut guard) = LINUX_VERSION_CACHE.write() {
+                *guard = Some((expired, "2.99.1".to_string()));
+            }
+
+            assert_eq!(
+                fetch_remote_hub_release().await.map(|r| r.version),
+                Some("2.99.0".to_string())
+            );
+            assert_eq!(
+                fetch_latest_linux_hub_version(false).await,
+                Some("2.99.1".to_string())
+            );
+            assert_eq!(
+                try_detect_remote_hub_version().await,
+                Some("2.99.0".to_string())
+            );
+        });
+
+        match prev_env {
+            Some(v) => std::env::set_var("ANTIGRAVITY_SILENT_MODE", v),
+            None => std::env::remove_var("ANTIGRAVITY_SILENT_MODE"),
+        }
+        if let Ok(mut guard) = REMOTE_RELEASE_CACHE.write() {
+            *guard = prev_release;
+        }
+        if let Ok(mut guard) = LINUX_VERSION_CACHE.write() {
+            *guard = prev_linux;
+        }
     }
 }
