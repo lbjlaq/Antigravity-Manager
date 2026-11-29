@@ -1719,6 +1719,9 @@ impl UpstreamClient {
             holder.set_headers_json(crate::proxy::payload_audit::header_pairs_to_redacted_json(
                 pairs,
             ));
+            if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                holder.set_account_id(aid.to_string());
+            }
         });
 
         let mut has_triggered_downgrade = false;

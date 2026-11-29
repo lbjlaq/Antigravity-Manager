@@ -251,6 +251,8 @@ pub(crate) struct UpstreamCapture {
     body: Option<String>,
     headers: Option<String>,
     attempts: Option<Vec<crate::proxy::upstream::client::FallbackAttemptLog>>,
+    account_id: Option<String>,
+    account_email: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -277,6 +279,34 @@ impl UpstreamRequestBodyHolder {
         if let Ok(mut lock) = self.0.lock() {
             lock.headers = Some(headers);
         }
+    }
+
+    pub fn set_account_id(&self, account_id: String) {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut lock) = self.0.lock() {
+            lock.account_id = Some(trimmed.to_string());
+        }
+    }
+
+    pub fn take_account_id(&self) -> Option<String> {
+        self.0.lock().ok().and_then(|mut g| g.account_id.take())
+    }
+
+    pub fn set_account_email(&self, account_email: String) {
+        let trimmed = account_email.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut lock) = self.0.lock() {
+            lock.account_email = Some(trimmed.to_string());
+        }
+    }
+
+    pub fn take_account_email(&self) -> Option<String> {
+        self.0.lock().ok().and_then(|mut g| g.account_email.take())
     }
 
     pub fn set_value(&self, val: &serde_json::Value) {

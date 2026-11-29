@@ -1227,6 +1227,8 @@ pub async fn monitor_middleware(
     let upstream_request_body = upstream_holder.take();
     let upstream_request_headers = upstream_holder.take_headers();
     let upstream_attempts = upstream_holder.take_attempts();
+    let captured_account_email = upstream_holder.take_account_email();
+    let captured_account_id = upstream_holder.take_account_id();
     let response_headers_json =
         crate::proxy::payload_audit::headers_to_redacted_json(response.headers());
 
@@ -1257,12 +1259,22 @@ pub async fn monitor_middleware(
         .unwrap_or("")
         .to_string();
 
-    // Extract account email from X-Account-Email header if present
-    let account_email = response
+    // Extract account email from X-Account-Email header, falling back to upstream capture
+    let header_account_email = response
         .headers()
         .get("X-Account-Email")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let account_email = resolve_logged_account_email(
+        header_account_email,
+        captured_account_email,
+        captured_account_id.as_deref(),
+        |aid| {
+            crate::modules::account::load_account(aid)
+                .ok()
+                .map(|acc| acc.email)
+        },
+    );
 
     // Extract mapped model from X-Mapped-Model header if present
     let mapped_model = response
@@ -2221,6 +2233,30 @@ pub async fn monitor_middleware(
     }
 }
 
+fn resolve_logged_account_email(
+    header_email: Option<String>,
+    captured_email: Option<String>,
+    captured_account_id: Option<&str>,
+    resolve_by_id: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    header_email
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            captured_email
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            captured_account_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(resolve_by_id)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::next_chunk_while_receiver_open;
@@ -2687,6 +2723,42 @@ mod tests {
         assert_eq!(
             resp_chunked_err.status(),
             axum::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn test_resolve_logged_account_email_falls_back_to_captured_account() {
+        assert_eq!(
+            super::resolve_logged_account_email(
+                Some("hdr@example.com".to_string()),
+                Some("cap@example.com".to_string()),
+                Some("acc-1"),
+                |_| Some("id@example.com".to_string()),
+            ),
+            Some("hdr@example.com".to_string())
+        );
+
+        assert_eq!(
+            super::resolve_logged_account_email(
+                None,
+                Some("cap@example.com".to_string()),
+                Some("acc-1"),
+                |_| Some("id@example.com".to_string()),
+            ),
+            Some("cap@example.com".to_string())
+        );
+
+        assert_eq!(
+            super::resolve_logged_account_email(
+                Some("   ".to_string()),
+                None,
+                Some("acc-42"),
+                |id| {
+                    assert_eq!(id, "acc-42");
+                    Some("resolved@example.com".to_string())
+                },
+            ),
+            Some("resolved@example.com".to_string())
         );
     }
 }
