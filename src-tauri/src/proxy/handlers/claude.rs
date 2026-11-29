@@ -1996,6 +1996,11 @@ pub async fn handle_messages(
             ),
         );
 
+        if let Some(ref recorder) = upstream_recorder {
+            recorder.0.set_account_id(account_id.clone());
+            recorder.0.set_account_email(email.clone());
+        }
+
         let mapped_model = token_manager
             .resolve_dynamic_model_for_account(&account_id, &mapped_model)
             .await;
@@ -2763,6 +2768,7 @@ pub async fn handle_messages(
                     Err(e) => {
                         return (
                             StatusCode::BAD_GATEWAY,
+                            [("X-Account-Email", email.as_str())],
                             format!("Failed to read body: {}", e),
                         )
                             .into_response()
@@ -2777,7 +2783,11 @@ pub async fn handle_messages(
                 let gemini_resp: Value = match serde_json::from_slice(&bytes) {
                     Ok(v) => v,
                     Err(e) => {
-                        return (StatusCode::BAD_GATEWAY, format!("Parse error: {}", e))
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            [("X-Account-Email", email.as_str())],
+                            format!("Parse error: {}", e),
+                        )
                             .into_response()
                     }
                 };
@@ -2801,6 +2811,7 @@ pub async fn handle_messages(
                         Err(e) => {
                             return (
                                 StatusCode::INTERNAL_SERVER_ERROR,
+                                [("X-Account-Email", email.as_str())],
                                 format!("Convert error: {}", e),
                             )
                                 .into_response()
@@ -2836,6 +2847,7 @@ pub async fn handle_messages(
                     Err(e) => {
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
+                            [("X-Account-Email", email.as_str())],
                             format!("Transform error: {}", e),
                         )
                             .into_response()
@@ -3509,10 +3521,13 @@ pub async fn handle_count_tokens(
         crate::proxy::thinking_store::ThinkingStore::global(),
     );
 
-    Json(json!({
-        "input_tokens": input_tokens
-    }))
-    .into_response()
+    (
+        [("X-Account-Email", "offline-estimate")],
+        Json(json!({
+            "input_tokens": input_tokens
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -5609,5 +5624,32 @@ mod warmup_tests {
         assert_eq!(with_store, base + 1_125);
 
         let _ = crate::modules::proxy_db::delete_thinking_records_for_session(&scope.store_key);
+    }
+
+    #[tokio::test]
+    async fn handle_count_tokens_tags_response_as_offline_estimate() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-id",
+            format!("count-tokens-header-{}", uuid::Uuid::new_v4())
+                .parse()
+                .unwrap(),
+        );
+        let resp = super::handle_count_tokens(
+            headers,
+            None,
+            Json(json!({
+                "model": "claude-sonnet-4-5",
+                "messages": [{ "role": "user", "content": "hello" }]
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("X-Account-Email")
+                .and_then(|v| v.to_str().ok()),
+            Some("offline-estimate")
+        );
     }
 }
