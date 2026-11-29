@@ -60,6 +60,14 @@ pub async fn init_or_update_global_proxy_pool(
         .clone()
 }
 
+/// Load `proxy.proxy_pool` from disk config and sync into `GLOBAL_PROXY_POOL` for offline callers.
+pub async fn get_or_init_global_proxy_pool_from_config() -> Arc<ProxyPoolManager> {
+    let pool_cfg = crate::modules::config::load_app_config()
+        .map(|cfg| cfg.proxy.proxy_pool)
+        .unwrap_or_default();
+    init_or_update_global_proxy_pool(pool_cfg).await
+}
+
 /// RAII 并发连接守卫：释放时自动递减对应代理的活跃连接计数
 #[derive(Debug)]
 pub struct ProxyInFlightGuard {
