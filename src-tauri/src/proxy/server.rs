@@ -824,6 +824,7 @@ impl AxumServer {
             .route("/accounts/import/db-custom", post(admin_import_custom_db))
             .route("/accounts/sync/db", post(admin_sync_account_from_db))
             .route("/stats/summary", get(admin_get_token_stats_summary))
+            .route("/stats/minute", get(admin_get_token_stats_minute))
             .route("/stats/hourly", get(admin_get_token_stats_hourly))
             .route("/stats/daily", get(admin_get_token_stats_daily))
             .route("/stats/weekly", get(admin_get_token_stats_weekly))
@@ -3354,16 +3355,34 @@ async fn admin_update_user_token(
     Ok(StatusCode::OK)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug, Default)]
 struct TokenStatsQuery {
     time_range: Option<String>,
+    #[serde(rename = "timeRange")]
+    time_range_camel: Option<String>,
+    start_ts: Option<i64>,
+    #[serde(rename = "startTs")]
+    start_ts_camel: Option<i64>,
+}
+
+impl TokenStatsQuery {
+    fn resolved_time_range(self) -> Option<String> {
+        self.time_range.or(self.time_range_camel)
+    }
+
+    fn resolved_parts(self) -> (Option<String>, Option<i64>) {
+        (
+            self.time_range.or(self.time_range_camel),
+            self.start_ts.or(self.start_ts_camel),
+        )
+    }
 }
 
 async fn admin_get_user_token_stats(
     Path(id): Path<String>,
     Query(query): Query<TokenStatsQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let stats = crate::commands::user_token::get_user_token_stats(id, query.time_range)
+    let stats = crate::commands::user_token::get_user_token_stats(id, query.resolved_time_range())
         .await
         .map_err(|e| {
             (
@@ -3377,7 +3396,8 @@ async fn admin_get_user_token_stats(
 async fn admin_get_user_tokens_ranking(
     Query(query): Query<TokenStatsQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let list = crate::commands::user_token::get_user_tokens_ranking(query.time_range)
+    let (time_range, start_ts) = query.resolved_parts();
+    let list = crate::commands::user_token::get_user_tokens_ranking(time_range, start_ts)
         .await
         .map_err(|e| {
             (
@@ -3470,6 +3490,8 @@ struct StatsPeriodQuery {
     hours: Option<i64>,
     days: Option<i64>,
     weeks: Option<i64>,
+    #[serde(alias = "start_ts")]
+    start_ts: Option<i64>,
     #[serde(alias = "view_mode")]
     view_mode: Option<String>,
 }
@@ -3499,7 +3521,8 @@ async fn admin_get_token_stats_minute(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let minutes = p.minutes.unwrap_or(60);
     let step_minutes = p.step_minutes.unwrap_or(1);
-    run_blocking_json(move || token_stats::get_minute_stats(minutes, step_minutes)).await
+    let start_ts = p.start_ts;
+    run_blocking_json(move || token_stats::get_minute_stats(minutes, step_minutes, start_ts)).await
 }
 
 async fn admin_get_token_stats_model_trend_minute(
@@ -3508,8 +3531,9 @@ async fn admin_get_token_stats_model_trend_minute(
     let minutes = p.minutes.unwrap_or(60);
     let step_minutes = p.step_minutes.unwrap_or(1);
     let view_mode = p.view_mode;
+    let start_ts = p.start_ts;
     run_blocking_json(move || {
-        token_stats::get_model_trend_minute(minutes, step_minutes, view_mode.as_deref())
+        token_stats::get_model_trend_minute(minutes, step_minutes, view_mode.as_deref(), start_ts)
     })
     .await
 }
@@ -3519,15 +3543,20 @@ async fn admin_get_token_stats_account_trend_minute(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let minutes = p.minutes.unwrap_or(60);
     let step_minutes = p.step_minutes.unwrap_or(1);
-    run_blocking_json(move || token_stats::get_account_trend_minute(minutes, step_minutes)).await
+    let start_ts = p.start_ts;
+    run_blocking_json(move || {
+        token_stats::get_account_trend_minute(minutes, step_minutes, start_ts)
+    })
+    .await
 }
 
 async fn admin_get_token_stats_hourly(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let hours = p.hours.unwrap_or(24);
-    let res = tokio::task::spawn_blocking(move || token_stats::get_hourly_stats(hours)).await;
-
+    let start_ts = p.start_ts;
+    let res =
+        tokio::task::spawn_blocking(move || token_stats::get_hourly_stats(hours, start_ts)).await;
     match res {
         Ok(Ok(stats)) => Ok(Json(stats)),
         Ok(Err(e)) => Err((
@@ -3547,7 +3576,9 @@ async fn admin_get_token_stats_daily(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let days = p.days.unwrap_or(7);
-    let res = tokio::task::spawn_blocking(move || token_stats::get_daily_stats(days)).await;
+    let start_ts = p.start_ts;
+    let res =
+        tokio::task::spawn_blocking(move || token_stats::get_daily_stats(days, start_ts)).await;
 
     match res {
         Ok(Ok(stats)) => Ok(Json(stats)),
@@ -3568,7 +3599,9 @@ async fn admin_get_token_stats_weekly(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let weeks = p.weeks.unwrap_or(4);
-    let res = tokio::task::spawn_blocking(move || token_stats::get_weekly_stats(weeks)).await;
+    let start_ts = p.start_ts;
+    let res =
+        tokio::task::spawn_blocking(move || token_stats::get_weekly_stats(weeks, start_ts)).await;
 
     match res {
         Ok(Ok(stats)) => Ok(Json(stats)),
@@ -3589,7 +3622,9 @@ async fn admin_get_token_stats_by_account(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let hours = p.hours.unwrap_or(168);
-    let res = tokio::task::spawn_blocking(move || token_stats::get_account_stats(hours)).await;
+    let start_ts = p.start_ts;
+    let res =
+        tokio::task::spawn_blocking(move || token_stats::get_account_stats(hours, start_ts)).await;
 
     match res {
         Ok(Ok(stats)) => Ok(Json(stats)),
@@ -3610,7 +3645,9 @@ async fn admin_get_token_stats_summary(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let hours = p.hours.unwrap_or(168);
-    let res = tokio::task::spawn_blocking(move || token_stats::get_summary_stats(hours)).await;
+    let start_ts = p.start_ts;
+    let res =
+        tokio::task::spawn_blocking(move || token_stats::get_summary_stats(hours, start_ts)).await;
 
     match res {
         Ok(Ok(stats)) => Ok(Json(stats)),
@@ -3632,8 +3669,9 @@ async fn admin_get_token_stats_by_model(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let hours = p.hours.unwrap_or(168);
     let view_mode = p.view_mode;
+    let start_ts = p.start_ts;
     let res = tokio::task::spawn_blocking(move || {
-        token_stats::get_model_stats(hours, view_mode.as_deref())
+        token_stats::get_model_stats(hours, view_mode.as_deref(), start_ts)
     })
     .await;
 
@@ -3657,8 +3695,9 @@ async fn admin_get_token_stats_model_trend_hourly(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let hours = p.hours.unwrap_or(24);
     let view_mode = p.view_mode;
+    let start_ts = p.start_ts;
     let res = tokio::task::spawn_blocking(move || {
-        token_stats::get_model_trend_hourly(hours, view_mode.as_deref())
+        token_stats::get_model_trend_hourly(hours, view_mode.as_deref(), start_ts)
     })
     .await;
 
@@ -3682,8 +3721,9 @@ async fn admin_get_token_stats_model_trend_daily(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let days = p.days.unwrap_or(7);
     let view_mode = p.view_mode;
+    let start_ts = p.start_ts;
     let res = tokio::task::spawn_blocking(move || {
-        token_stats::get_model_trend_daily(days, view_mode.as_deref())
+        token_stats::get_model_trend_daily(days, view_mode.as_deref(), start_ts)
     })
     .await;
 
@@ -3706,14 +3746,16 @@ async fn admin_get_token_stats_account_trend_hourly(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let hours = p.hours.unwrap_or(24);
-    run_blocking_json(move || token_stats::get_account_trend_hourly(hours)).await
+    let start_ts = p.start_ts;
+    run_blocking_json(move || token_stats::get_account_trend_hourly(hours, start_ts)).await
 }
 
 async fn admin_get_token_stats_account_trend_daily(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let days = p.days.unwrap_or(7);
-    run_blocking_json(move || token_stats::get_account_trend_daily(days)).await
+    let start_ts = p.start_ts;
+    run_blocking_json(move || token_stats::get_account_trend_daily(days, start_ts)).await
 }
 
 async fn admin_clear_token_stats() -> impl IntoResponse {
@@ -7051,6 +7093,67 @@ mod admin_parity_tests {
                 .unwrap()
                 .proxy
                 .capture_health_logs
+        );
+    }
+}
+
+#[cfg(test)]
+mod stats_query_deserialization_tests {
+    use super::*;
+    use axum::http::Uri;
+
+    #[test]
+    fn test_stats_period_query_camel_and_snake_case() {
+        let camel_uri: Uri =
+            "/stats/token/minute?minutes=1440&stepMinutes=5&startTs=1700000000&viewMode=requested"
+                .parse()
+                .unwrap();
+        let Query(camel) = Query::<StatsPeriodQuery>::try_from_uri(&camel_uri).unwrap();
+        assert_eq!(camel.minutes, Some(1440));
+        assert_eq!(camel.step_minutes, Some(5));
+        assert_eq!(camel.start_ts, Some(1_700_000_000));
+        assert_eq!(camel.view_mode.as_deref(), Some("requested"));
+
+        let snake_uri: Uri =
+            "/stats/token/minute?minutes=60&step_minutes=1&start_ts=1700000100&view_mode=routed"
+                .parse()
+                .unwrap();
+        let Query(snake) = Query::<StatsPeriodQuery>::try_from_uri(&snake_uri).unwrap();
+        assert_eq!(snake.minutes, Some(60));
+        assert_eq!(snake.step_minutes, Some(1));
+        assert_eq!(snake.start_ts, Some(1_700_000_100));
+        assert_eq!(snake.view_mode.as_deref(), Some("routed"));
+    }
+
+    #[test]
+    fn test_token_stats_query_camel_snake_and_dual_keys() {
+        let camel_uri: Uri = "/user-tokens/ranking?timeRange=daily&startTs=1700000000"
+            .parse()
+            .unwrap();
+        let Query(camel) = Query::<TokenStatsQuery>::try_from_uri(&camel_uri).unwrap();
+        assert_eq!(
+            camel.resolved_parts(),
+            (Some("daily".to_string()), Some(1_700_000_000))
+        );
+
+        let snake_uri: Uri = "/user-tokens/ranking?time_range=weekly&start_ts=1700000200"
+            .parse()
+            .unwrap();
+        let Query(snake) = Query::<TokenStatsQuery>::try_from_uri(&snake_uri).unwrap();
+        assert_eq!(
+            snake.resolved_parts(),
+            (Some("weekly".to_string()), Some(1_700_000_200))
+        );
+
+        // Legacy / dual-key clients sending both camelCase and snake_case must not 400
+        let dual_uri: Uri =
+            "/user-tokens/ranking?timeRange=daily&time_range=daily&startTs=1700000300&start_ts=1700000300"
+                .parse()
+                .unwrap();
+        let Query(dual) = Query::<TokenStatsQuery>::try_from_uri(&dual_uri).unwrap();
+        assert_eq!(
+            dual.resolved_parts(),
+            (Some("daily".to_string()), Some(1_700_000_300))
         );
     }
 }

@@ -1117,18 +1117,35 @@ pub struct UserTokenRankItem {
 }
 
 /// 查询用户 Token 的消耗排行榜
-pub fn get_user_tokens_ranking(time_range: &str) -> Result<Vec<UserTokenRankItem>, String> {
+pub fn get_user_tokens_ranking(
+    time_range: &str,
+    start_ts: Option<i64>,
+) -> Result<Vec<UserTokenRankItem>, String> {
     let conn = connect_db()?;
-    let now = Utc::now().timestamp();
+    get_user_tokens_ranking_with_conn(&conn, time_range, start_ts, chrono::Local::now())
+}
 
-    let start_time = match time_range {
-        "minute" => now - 3600,
-        "hourly" | "24h" => now - 86400,
-        "daily" | "7d" => now - 7 * 86400,
-        "weekly" | "30d" => now - 30 * 86400,
-        _ => 0,
+pub(crate) fn get_user_tokens_ranking_with_conn(
+    conn: &Connection,
+    time_range: &str,
+    start_ts: Option<i64>,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> Result<Vec<UserTokenRankItem>, String> {
+    let start_time = if let Some(ts) = start_ts {
+        ts.max(0)
+    } else {
+        let now = now_local.timestamp();
+        match time_range {
+            "minute" | "1h" => now.saturating_sub(3600).max(0),
+            "hourly" | "24h" => now.saturating_sub(86400).max(0),
+            "daily" | "today" => {
+                crate::modules::token_stats::local_day_start_timestamp(1, now_local)
+            }
+            "weekly" | "7d" => crate::modules::token_stats::local_day_start_timestamp(7, now_local),
+            "30d" => now.saturating_sub(30 * 86400).max(0),
+            _ => 0,
+        }
     };
-
     let mut stmt = conn
         .prepare(
             "SELECT 
@@ -1694,5 +1711,105 @@ mod tests {
         assert_eq!(stats.summary.total_requests, 2);
         assert_eq!(stats.summary.success_requests, 1);
         assert_eq!(stats.summary.failed_requests, 1);
+    }
+
+    #[test]
+    fn test_user_tokens_ranking_start_ts_and_fallbacks() {
+        use chrono::TimeZone;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE user_tokens (
+                id TEXT PRIMARY KEY,
+                token TEXT NOT NULL,
+                username TEXT NOT NULL,
+                description TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                expires_type TEXT NOT NULL,
+                expires_at INTEGER,
+                max_ips INTEGER NOT NULL DEFAULT 0,
+                total_tokens_used INTEGER NOT NULL DEFAULT 0,
+                total_requests INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE token_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_id TEXT NOT NULL,
+                request_time INTEGER NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO user_tokens (id, token, username, expires_type, total_tokens_used, total_requests)
+             VALUES ('t1', 'sk-1', 'alice', 'never', 999, 9)",
+            [],
+        )
+        .unwrap();
+
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2025, 6, 15, 14, 30, 0)
+            .unwrap();
+        let now = now_local.timestamp();
+        let today_midnight = chrono::Local
+            .with_ymd_and_hms(2025, 6, 15, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let six_days_ago_midnight = chrono::Local
+            .with_ymd_and_hms(2025, 6, 9, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+
+        // 8 days ago (all only)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 1000, 0)",
+            params![six_days_ago_midnight - 1],
+        )
+        .unwrap();
+        // 6 days ago 00:00:00 (weekly)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 200, 0)",
+            params![six_days_ago_midnight],
+        )
+        .unwrap();
+        // Yesterday 23:59:59 (hourly/24h + weekly, excluded by daily)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 100, 0)",
+            params![today_midnight - 1],
+        )
+        .unwrap();
+        // Today 00:00:00 (daily + hourly/24h + weekly)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 40, 0)",
+            params![today_midnight],
+        )
+        .unwrap();
+        // 10 minutes ago (minute + daily + hourly + weekly)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 10, 0)",
+            params![now - 600],
+        )
+        .unwrap();
+
+        let minute = get_user_tokens_ranking_with_conn(&conn, "minute", None, now_local).unwrap();
+        assert_eq!(minute[0].total_tokens, 10);
+
+        // Explicit start_ts overrides "minute" (e.g. minute 24h span)
+        let minute_24h =
+            get_user_tokens_ranking_with_conn(&conn, "minute", Some(now - 86400), now_local)
+                .unwrap();
+        assert_eq!(minute_24h[0].total_tokens, 150);
+
+        let daily = get_user_tokens_ranking_with_conn(&conn, "daily", None, now_local).unwrap();
+        assert_eq!(daily[0].total_tokens, 50);
+
+        let hourly = get_user_tokens_ranking_with_conn(&conn, "hourly", None, now_local).unwrap();
+        assert_eq!(hourly[0].total_tokens, 150);
+
+        let weekly = get_user_tokens_ranking_with_conn(&conn, "weekly", None, now_local).unwrap();
+        assert_eq!(weekly[0].total_tokens, 350);
+
+        let all = get_user_tokens_ranking_with_conn(&conn, "all", None, now_local).unwrap();
+        assert_eq!(all[0].total_tokens, 1350);
     }
 }
