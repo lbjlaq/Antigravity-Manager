@@ -1076,6 +1076,7 @@
         "status": {
             "running": "Service Running",
             "stopped": "Service Stopped",
+            "admin_only_port_hint": "Admin listener active, AI routes disabled",
             "accounts_available": "{{count}} Accounts Available",
             "processing": "Processing..."
         },

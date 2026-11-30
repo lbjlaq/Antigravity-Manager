@@ -2695,9 +2695,16 @@ print(response.choices[0].message.content)`;
                                                     : t('proxy.status.stopped')}
                                             </span>
                                         </div>
-                                        {status.running && (
+                                        {status.running ? (
                                             <span className="text-[10px] font-mono text-gray-400 dark:text-gray-500 truncate max-w-[130px]" title={status.base_url || `http://127.0.0.1:${appConfig.proxy.port || 8045}`}>
                                                 {status.base_url || `http://127.0.0.1:${appConfig.proxy.port || 8045}`}
+                                            </span>
+                                        ) : (
+                                            <span
+                                                className="text-[10px] text-gray-500 dark:text-gray-400 truncate max-w-[180px]"
+                                                title={`127.0.0.1:${appConfig.proxy.port || 8045}`}
+                                            >
+                                                {t('proxy.status.admin_only_port_hint', { defaultValue: 'Admin listener active, AI routes disabled' })}
                                             </span>
                                         )}
                                     </div>

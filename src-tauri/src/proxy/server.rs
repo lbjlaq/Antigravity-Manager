@@ -1501,6 +1501,29 @@ fn shallow_health_response() -> Response {
     .into_response()
 }
 
+fn stopped_shallow_health_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "status": "stopped",
+            "proxy_running": false,
+            "admin_only": true,
+            "version": env!("CARGO_PKG_VERSION")
+        })),
+    )
+        .into_response()
+}
+
+async fn is_proxy_forwarding_running(state: &AppState) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        state.is_running.read(),
+    )
+    .await
+    .map(|guard| *guard)
+    .unwrap_or(false)
+}
+
 async fn is_deep_health_allowed(
     state: &AppState,
     peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
@@ -1554,13 +1577,7 @@ async fn evaluate_deep_health(state: &AppState) -> DeepHealthSnapshot {
         }
     }
 
-    let running = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        state.is_running.read(),
-    )
-    .await
-    .map(|guard| *guard)
-    .unwrap_or(false);
+    let running = is_proxy_forwarding_running(state).await;
 
     let async_locks_ok = tokio::time::timeout(std::time::Duration::from_millis(500), async {
         let _mapping = state.custom_mapping.read().await;
@@ -1624,11 +1641,10 @@ async fn handle_health_check(
     is_admin_route: bool,
 ) -> Response {
     let want_deep = query.as_ref().is_some_and(|Query(q)| q.is_deep());
-    if !want_deep {
-        return shallow_health_response();
-    }
-
-    if !is_deep_health_allowed(&state, peer, &headers, is_admin_route).await {
+    if !want_deep || !is_deep_health_allowed(&state, peer, &headers, is_admin_route).await {
+        if !is_admin_route && !is_proxy_forwarding_running(&state).await {
+            return stopped_shallow_health_response();
+        }
         return shallow_health_response();
     }
 
@@ -6883,6 +6899,63 @@ mod admin_parity_tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn shallow_public_health_returns_503_when_stopped_while_admin_shallow_stays_ok() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let guard = crate::modules::config::TestDataDirGuard::new("stopped_health_shallow");
+        let state = build_health_test_state(guard.dir.clone());
+        state.monitor.set_enabled(true);
+        *state.is_running.write().await = false;
+
+        let app = axum::Router::new()
+            .route("/health", get(super::health_check_handler))
+            .route("/healthz", get(super::health_check_handler))
+            .route("/api/health", get(super::admin_health_check_handler))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::proxy::middleware::monitor::monitor_middleware,
+            ))
+            .with_state(state.clone());
+
+        for uri in ["/health", "/healthz"] {
+            let req = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "uri={uri}");
+            assert_eq!(body["status"], "stopped");
+            assert_eq!(body["proxy_running"], false);
+            assert_eq!(body["admin_only"], true);
+        }
+        assert!(
+            state.monitor.get_logs(10).await.is_empty(),
+            "stopped /health and /healthz 503 probes must not pollute proxy logs"
+        );
+
+        let admin_req = axum::http::Request::builder()
+            .uri("/api/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (admin_status, admin_body) =
+            response_json(app.clone().oneshot(admin_req).await.unwrap()).await;
+        assert_eq!(admin_status, StatusCode::OK);
+        assert_eq!(admin_body["status"], "ok");
+
+        *state.is_running.write().await = true;
+        let active_req = axum::http::Request::builder()
+            .uri("/healthz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (active_status, active_body) =
+            response_json(app.oneshot(active_req).await.unwrap()).await;
+        assert_eq!(active_status, StatusCode::OK);
+        assert_eq!(active_body["status"], "ok");
     }
 
     #[tokio::test]
