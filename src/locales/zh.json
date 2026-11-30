@@ -1067,6 +1067,7 @@
         "status": {
             "running": "服务运行中",
             "stopped": "服务已停止",
+            "admin_only_port_hint": "管理监听就绪，AI 转发已关闭",
             "accounts_available": "{{count}} 个账号可用",
             "processing": "处理中..."
         },
