@@ -2726,7 +2726,21 @@
         "account_disabled": "Disabled",
         "account_proxy_disabled": "Proxy Disabled",
         "missing_accounts_warning": "Some bound accounts no longer exist. You can remove them below.",
-        "all_accounts_hint": "This token can access all available accounts in the pool."
+        "all_accounts_hint": "This token can access all available accounts in the pool.",
+        "model_scope": "Model Scope",
+        "model_mode_all": "All Models",
+        "model_mode_allow": "Allowlist",
+        "model_mode_deny": "Blocklist",
+        "model_allow_count": "Allow {{count}}",
+        "model_deny_count": "Deny {{count}}",
+        "all_models_hint": "This token can access all enabled proxy models.",
+        "model_empty_allow_hint": "No rules added yet: an empty allowlist rejects all model requests.",
+        "model_empty_deny_hint": "No rules added yet: all models remain allowed.",
+        "model_pattern_placeholder": "e.g. *claude*, gemini-2.5-* (* and ? wildcards)",
+        "model_add_pattern": "Add",
+        "model_presets": "Quick Wildcards:",
+        "search_models_placeholder": "Filter model IDs to toggle...",
+        "no_models_found": "No matching model IDs"
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN Hub",

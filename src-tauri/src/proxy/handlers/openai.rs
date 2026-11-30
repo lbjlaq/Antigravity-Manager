@@ -2355,6 +2355,15 @@ pub async fn handle_chat_completions(
         Ok(gated) => gated,
         Err(rejection) => return Ok(rejection),
     };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        body.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+        Some(&gated.model),
+        "openai",
+        upstream_recorder.as_ref().map(|recorder| &recorder.0),
+    ) {
+        return Ok(rejection);
+    }
 
     let debug_cfg = state.debug_logging.read().await.clone();
     let original_body = debug_logger::is_enabled(&debug_cfg).then(|| {
@@ -3925,22 +3934,33 @@ pub async fn handle_completions(
     // 两者均为网关自答：直接返回，不罚号、不解绑粘性、不进入上游重试。
     // 未携带 model 的请求不在此处拦截（交由协议自身校验）。
     let gated_model = if let Some(requested_model) = body.get("model").and_then(|v| v.as_str()) {
-        match crate::proxy::handlers::common::enforce_model_gate_resolved_scoped(
+        let protocol = if is_responses_api {
+            "openai_responses"
+        } else {
+            "openai_completions"
+        };
+        let gated = match crate::proxy::handlers::common::enforce_model_gate_resolved_scoped(
             &state,
             Some(requested_model),
-            if is_responses_api {
-                "openai_responses"
-            } else {
-                "openai_completions"
-            },
+            protocol,
             upstream_recorder.as_ref().map(|recorder| &recorder.0),
             allowed_accounts.as_ref(),
         )
         .await
         {
-            Ok(gated) => Some(gated),
+            Ok(gated) => gated,
             Err(rejection) => return rejection,
+        };
+        if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+            user_identity.as_ref().map(|e| &e.0),
+            requested_model,
+            Some(&gated.model),
+            protocol,
+            upstream_recorder.as_ref().map(|recorder| &recorder.0),
+        ) {
+            return rejection;
         }
+        Some(gated)
     } else {
         None
     };
@@ -6176,8 +6196,17 @@ mod model_probe_compatibility_tests {
     }
 }
 
-pub async fn handle_list_models(State(state): State<AppState>) -> impl IntoResponse {
-    let entries = crate::proxy::handlers::common::collect_model_list_entries(&state).await;
+pub async fn handle_list_models(
+    State(state): State<AppState>,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
+) -> impl IntoResponse {
+    let entries = crate::proxy::handlers::common::collect_model_list_entries_scoped(
+        &state,
+        user_identity.as_ref().map(|e| &e.0),
+    )
+    .await;
     let data = crate::proxy::handlers::common::openai_style_model_objects(entries);
 
     Json(json!({
@@ -6200,7 +6229,7 @@ pub async fn handle_retrieve_model(
     };
 
     // [MODEL GATE] GET /v1/models/:model 探测端点同样接入门禁（含已下线模型族 404）
-    if let Err(rejection) = crate::proxy::handlers::common::enforce_model_gate_scoped(
+    let gated_model = match crate::proxy::handlers::common::enforce_model_gate_scoped(
         &state,
         Some(model.as_str()),
         "openai",
@@ -6209,6 +6238,16 @@ pub async fn handle_retrieve_model(
     )
     .await
     {
+        Ok(resolved) => resolved,
+        Err(rejection) => return rejection,
+    };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        model.as_str(),
+        Some(&gated_model),
+        "openai",
+        None,
+    ) {
         return rejection;
     }
 
@@ -6450,6 +6489,21 @@ pub async fn handle_images_generations(
     >,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let req_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gemini-3.1-flash-image");
+    let mapped_model = state.custom_mapping.read().await.get(req_model).cloned();
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        req_model,
+        mapped_model.as_deref(),
+        "openai",
+        None,
+    ) {
+        return Ok(rejection);
+    }
+
     match handle_images_generations_internal(
         state,
         headers,
@@ -7166,17 +7220,27 @@ pub async fn handle_images_edits(
         .cloned();
 
     // [MODEL GATE] 生图编辑同样在选号前做存在性校验（网关自答，不罚号）
-    if let Some((status, reason)) =
-        crate::proxy::common::model_gate::gate_inbound_model_exists_scoped(
-            Some(model.as_str()),
-            &state.custom_mapping,
-            &state.token_manager,
-            allowed_accounts.as_ref(),
-        )
-        .await
-        .rejection()
+    let gated_img_model = match crate::proxy::common::model_gate::gate_inbound_model_exists_scoped(
+        Some(model.as_str()),
+        &state.custom_mapping,
+        &state.token_manager,
+        allowed_accounts.as_ref(),
+    )
+    .await
     {
-        return Err((status, reason.to_string()));
+        decision if decision.rejection().is_some() => {
+            let (status, reason) = decision.rejection().unwrap();
+            return Err((status, reason.to_string()));
+        }
+        decision => decision.allowed_model().map(str::to_string),
+    };
+    if user_identity.as_ref().is_some_and(|e| {
+        !e.0.allows_model_request(model.as_str(), gated_img_model.as_deref())
+    }) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Model '{}' is not permitted for this API token", model),
+        ));
     }
     let affinity_key = crate::proxy::thinking_store::SessionScope::resolve(
         &headers,

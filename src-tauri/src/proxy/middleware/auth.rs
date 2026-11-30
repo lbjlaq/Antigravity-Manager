@@ -361,6 +361,7 @@ pub struct UserTokenIdentity {
     pub token: String,
     pub username: String,
     pub allowed_account_ids: Option<std::collections::HashSet<String>>,
+    pub model_access: Option<crate::models::account::ModelAccessRule>,
 }
 
 impl UserTokenIdentity {
@@ -372,11 +373,51 @@ impl UserTokenIdentity {
             allowed_account_ids: user_token
                 .allowed_account_ids
                 .map(|ids| ids.into_iter().collect()),
+            model_access: user_token.model_access,
         }
     }
 
     pub fn allowed_accounts(&self) -> Option<&std::collections::HashSet<String>> {
         self.allowed_account_ids.as_ref()
+    }
+
+    pub fn allows_listed_model(&self, model_id: &str) -> bool {
+        let Some(rule) = self.model_access.as_ref() else {
+            return true;
+        };
+        let clean = model_id
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(model_id.trim());
+        rule.allows(clean)
+    }
+
+    /// Check whether this token is permitted to invoke `requested_model` (and its optional resolved target).
+    pub fn allows_model_request(
+        &self,
+        requested_model: &str,
+        resolved_model: Option<&str>,
+    ) -> bool {
+        let Some(rule) = self.model_access.as_ref() else {
+            return true;
+        };
+        let req_clean = requested_model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(requested_model.trim());
+        let res_clean = resolved_model
+            .map(|m| m.trim().strip_prefix("models/").unwrap_or(m.trim()))
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case(req_clean));
+
+        match rule.mode {
+            crate::models::account::ModelAccessMode::All => true,
+            crate::models::account::ModelAccessMode::Allow => {
+                rule.allows(req_clean) || res_clean.is_some_and(|r| rule.allows(r))
+            }
+            crate::models::account::ModelAccessMode::Deny => {
+                rule.allows(req_clean) && res_clean.is_none_or(|r| rule.allows(r))
+            }
+        }
     }
 }
 

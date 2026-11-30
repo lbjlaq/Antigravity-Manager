@@ -17,6 +17,7 @@ use crate::proxy::{
 };
 
 struct PreparedAudioTranscription {
+    raw_model: String,
     resolved_model: String,
     gemini_request: Value,
 }
@@ -218,6 +219,7 @@ async fn prepare_audio_transcription_request(
     });
 
     PreparedAudioOutcome::Ready(PreparedAudioTranscription {
+        raw_model,
         resolved_model,
         gemini_request,
     })
@@ -232,12 +234,31 @@ pub async fn handle_audio_transcription(
     multipart: Multipart,
 ) -> Response {
     let PreparedAudioTranscription {
+        raw_model,
         resolved_model,
         gemini_request,
     } = match prepare_audio_transcription_request(&state.custom_mapping, multipart).await {
         PreparedAudioOutcome::Ready(prepared) => prepared,
         PreparedAudioOutcome::Reject(err_resp) => return err_resp,
     };
+
+    if let Some(ext) = user_identity.as_ref() {
+        let req_model = if raw_model.trim().is_empty() {
+            resolved_model.as_str()
+        } else {
+            raw_model.trim()
+        };
+        if !ext.0.allows_model_request(req_model, Some(&resolved_model)) {
+            return openai_audio_error_response(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "model_not_allowed",
+                format!("Model '{}' is not permitted for this API token", req_model),
+                Some("token model restricted"),
+                Some(&resolved_model),
+            );
+        }
+    }
 
     let allowed_accounts = user_identity
         .as_ref()
