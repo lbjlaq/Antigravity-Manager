@@ -54,7 +54,14 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
 
     // Modal states
     const [isActionsModalOpen, setIsActionsModalOpen] = useState(false);
+    const [actionsModalInitialView, setActionsModalInitialView] = useState<'menu' | 'tags'>('menu');
     const [isCopied, setIsCopied] = useState(false);
+
+    const openTagEditor = (e: React.MouseEvent) => {
+        e.stopPropagation();
+        setActionsModalInitialView('tags');
+        setIsActionsModalOpen(true);
+    };
 
     const handleCopyCredentials = async (e: React.MouseEvent) => {
         e.stopPropagation();
@@ -166,6 +173,15 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                             ) : (
                                 <BookCopy className="w-3.5 h-3.5" />
                             )}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={openTagEditor}
+                            className="p-1 rounded hover:bg-orange-50 dark:hover:bg-orange-950/30 text-gray-400 hover:text-orange-600 dark:hover:text-orange-400 transition-colors shrink-0"
+                            title={t('accounts.edit_label', '编辑标签')}
+                            aria-label={t('accounts.edit_label', '编辑标签')}
+                        >
+                            <Tag className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
                         <button
                             type="button"
@@ -336,19 +352,30 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                             >
                                 {formatAccountPriorityBadge(account, t('accounts.priority'))}
                             </span>
-                            {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章) */}
+                            {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章，点击直接编辑标签) */}
                             {tags.length > 0 && (
                                 <>
                                     {tags.slice(0, 2).map((tag, idx) => (
-                                        <span key={`${tag}-${idx}`} className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded-md font-bold bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300 border border-orange-200/50 dark:border-orange-800/50 shadow-sm">
-                                            <Tag className="w-2.5 h-2.5" />
+                                        <button
+                                            key={`${tag}-${idx}`}
+                                            type="button"
+                                            onClick={openTagEditor}
+                                            title={t('accounts.edit_label', '编辑标签')}
+                                            className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded-md font-bold bg-orange-100 hover:bg-orange-200/80 text-orange-700 dark:bg-orange-900/40 dark:hover:bg-orange-900/60 dark:text-orange-300 border border-orange-200/50 dark:border-orange-800/50 shadow-sm cursor-pointer transition-colors"
+                                        >
+                                            <Tag className="w-2.5 h-2.5" aria-hidden="true" />
                                             {tag}
-                                        </span>
+                                        </button>
                                     ))}
                                     {tags.length > 2 && (
-                                        <span className="text-[9px] px-1.5 py-0.5 rounded-md text-gray-500 bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 font-bold" title={tags.slice(2).join(', ')}>
+                                        <button
+                                            type="button"
+                                            onClick={openTagEditor}
+                                            className="text-[9px] px-1.5 py-0.5 rounded-md text-gray-500 hover:text-orange-700 bg-gray-100 hover:bg-orange-50 dark:bg-base-200 dark:hover:bg-orange-900/30 border border-gray-200 dark:border-base-300 font-bold cursor-pointer transition-colors"
+                                            title={tags.slice(2).join(', ')}
+                                        >
                                             +{tags.length - 2}
-                                        </span>
+                                        </button>
                                     )}
                                 </>
                             )}
@@ -516,7 +543,11 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                 {/* 4. 更多 */}
                 <button
                     type="button"
-                    onClick={(e) => { e.stopPropagation(); setIsActionsModalOpen(true); }}
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        setActionsModalInitialView('menu');
+                        setIsActionsModalOpen(true);
+                    }}
                     className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition-all bg-gray-50 hover:bg-indigo-50 dark:bg-base-200/50 dark:hover:bg-indigo-900/30 text-gray-700 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 border border-gray-200/60 dark:border-base-300"
                     title={t('common.more', '更多操作')}
                 >
@@ -529,6 +560,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
             <AccountActionsModal
                 isOpen={isActionsModalOpen}
                 onClose={() => setIsActionsModalOpen(false)}
+                initialView={actionsModalInitialView}
                 account={account}
                 onSwitch={onSwitch}
                 onWarmup={onWarmup}

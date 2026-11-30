@@ -314,7 +314,14 @@ function AccountRowContent({
     const isBanned = Boolean(account.banned);
 
     const [isActionsModalOpen, setIsActionsModalOpen] = useState(false);
+    const [actionsModalInitialView, setActionsModalInitialView] = useState<'menu' | 'tags'>('menu');
     const [isCopied, setIsCopied] = useState(false);
+
+    const openTagEditor = (e: React.MouseEvent) => {
+        e.stopPropagation();
+        setActionsModalInitialView('tags');
+        setIsActionsModalOpen(true);
+    };
 
     const handleCopyCredentials = async (e: React.MouseEvent) => {
         e.stopPropagation();
@@ -396,6 +403,15 @@ function AccountRowContent({
                             ) : (
                                 <BookCopy className="w-3.5 h-3.5" />
                             )}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={openTagEditor}
+                            className="p-1 rounded hover:bg-orange-50 dark:hover:bg-orange-950/30 text-gray-400 hover:text-orange-600 dark:hover:text-orange-400 transition-colors shrink-0"
+                            title={t('accounts.edit_label', '编辑标签')}
+                            aria-label={t('accounts.edit_label', '编辑标签')}
+                        >
+                            <Tag className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
                         <button
                             type="button"
@@ -595,19 +611,30 @@ function AccountRowContent({
                         >
                             {formatAccountPriorityBadge(account, t('accounts.priority'))}
                         </span>
-                        {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章) */}
+                        {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章，点击直接编辑标签) */}
                         {tags.length > 0 && (
                             <>
                                 {tags.slice(0, 2).map((tag, idx) => (
-                                    <span key={`${tag}-${idx}`} className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-md font-bold bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300 border border-orange-200/50 dark:border-orange-800/50 shadow-sm">
-                                        <Tag className="w-2.5 h-2.5" />
+                                    <button
+                                        key={`${tag}-${idx}`}
+                                        type="button"
+                                        onClick={openTagEditor}
+                                        title={t('accounts.edit_label', '编辑标签')}
+                                        className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-md font-bold bg-orange-100 hover:bg-orange-200/80 text-orange-700 dark:bg-orange-900/40 dark:hover:bg-orange-900/60 dark:text-orange-300 border border-orange-200/50 dark:border-orange-800/50 shadow-sm cursor-pointer transition-colors"
+                                    >
+                                        <Tag className="w-2.5 h-2.5" aria-hidden="true" />
                                         {tag}
-                                    </span>
+                                    </button>
                                 ))}
                                 {tags.length > 2 && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded-md text-gray-500 bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 font-bold" title={tags.slice(2).join(', ')}>
+                                    <button
+                                        type="button"
+                                        onClick={openTagEditor}
+                                        className="text-[10px] px-1.5 py-0.5 rounded-md text-gray-500 hover:text-orange-700 bg-gray-100 hover:bg-orange-50 dark:bg-base-200 dark:hover:bg-orange-900/30 border border-gray-200 dark:border-base-300 font-bold cursor-pointer transition-colors"
+                                        title={tags.slice(2).join(', ')}
+                                    >
                                         +{tags.length - 2}
-                                    </span>
+                                    </button>
                                 )}
                             </>
                         )}
@@ -780,7 +807,11 @@ function AccountRowContent({
                     {/* 4. 更多 */}
                     <button
                         className="flex items-center justify-center gap-0.5 px-1 py-1 rounded-lg text-xs font-semibold transition-all shadow-xs bg-gray-50 dark:bg-base-200 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-base-300 border border-gray-200 dark:border-base-300 active:scale-95"
-                        onClick={(e) => { e.stopPropagation(); setIsActionsModalOpen(true); }}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            setActionsModalInitialView('menu');
+                            setIsActionsModalOpen(true);
+                        }}
                         title={t('accounts.actions_modal.title', '账号操作管理')}
                     >
                         <MoreHorizontal className="w-3 h-3 flex-shrink-0" />
@@ -792,6 +823,7 @@ function AccountRowContent({
                 <AccountActionsModal
                     isOpen={isActionsModalOpen}
                     onClose={() => setIsActionsModalOpen(false)}
+                    initialView={actionsModalInitialView}
                     account={account}
                     onSwitch={(target) => onSwitch(target)}
                     onWarmup={onWarmup}

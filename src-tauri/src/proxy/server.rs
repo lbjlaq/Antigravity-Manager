@@ -278,6 +278,10 @@ struct AccountResponse {
     priority: u8,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     model_priorities: HashMap<String, u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_access: Option<crate::models::account::ModelAccessRule>,
     is_current: bool,
     disabled: bool,
     disabled_reason: Option<String>,
@@ -388,6 +392,8 @@ fn to_account_response(
         name: account.name.clone(),
         priority: account.priority,
         model_priorities: account.model_priorities.clone(),
+        custom_label: account.custom_label.clone(),
+        model_access: account.model_access.clone(),
         is_current: current_id.as_ref() == Some(&account.id),
         disabled: account.disabled,
         disabled_reason: account.disabled_reason.clone(),
@@ -1764,6 +1770,8 @@ async fn admin_list_accounts(
                 name: acc.name,
                 priority: acc.priority,
                 model_priorities: acc.model_priorities,
+                custom_label: acc.custom_label,
+                model_access: acc.model_access,
                 is_current,
                 disabled: acc.disabled,
                 disabled_reason: acc.disabled_reason,
@@ -1877,6 +1885,8 @@ async fn admin_get_current_account(
                 name: acc.name,
                 priority: acc.priority,
                 model_priorities: acc.model_priorities,
+                custom_label: acc.custom_label,
+                model_access: acc.model_access,
                 is_current: true,
                 disabled: acc.disabled,
                 disabled_reason: acc.disabled_reason,
