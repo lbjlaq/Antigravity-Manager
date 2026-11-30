@@ -3,6 +3,20 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.5-beta.8 (2026-11-30)**:
+        -   **[UserToken 模型黑白名单、`GET /v1/quota` 端点、429/403 故障转移加固与 `/health` 状态对齐] (Fixes #1817, Fixes #470, Fixes #2235, Fixes #2355, Fixes #2338, Fixes #2312, Fixes #2183, Fixes #3204, Fixes #3213, PR #4124, PR #4133, PR #4134, PR #4135, PR #4143, PR #4144, PR #4146, Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)**:
+            -   **细粒度 UserToken 模型准入与 `count_tokens` 映射校验**: 为每个代理令牌新增通配符模型白名单/黑名单（`Allow`/`Deny`/`All`），并在 Claude `/v1/messages/count_tokens` 入口同步解析 `custom_mapping` 后执行模型准入校验，防止受限令牌通过自定义别名探测禁用目标模型。(Fixes #1817, PR #4146, Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)
+            -   **多账号 429 快速轮换与出口 IP 地区 403 内存守卫**: 将 `scheduling_allows_grace(mode, pool_size)` 接入 OpenAI Chat Completions、Responses 与 Gemini 处理器，使多账号 `Balance` 与 `PerformanceFirst` 模式遭遇 429 时立即切号而不再原地 `GraceRetry`；新增 `ForbiddenApplyResult::Skipped`，避免出口 IP 地区限制 403 清空粘性会话或污染内存 `forbidden_models`；同时将 `INSUFFICIENT_G1_CREDITS_BALANCE` 归类为硬配额耗尽以快速避让。(Fixes #3213, Fixes #3204, PR #4124, Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)
+            -   **新增 `/v1/quota` 接口、停服 `/health` 返回 503 与音频/监控加固**: 新增 `GET /v1/quota` 编程式配额查询接口；代理停服时公开 `/health` 与 `/healthz` 返回 `503` 并支持停服状态下加载与编辑账号代理绑定；音频转写补充模型校验、容量错误切号及思考/拒答片段过滤，非 200 日志补全上游账号邮箱记录，Claude `count_tokens` 标记为 `offline-estimate`。(Fixes #470, Fixes #2235, Fixes #2183, Fixes #2312, Fixes #2355, Fixes #2338, PR #4133, PR #4134, PR #4135, PR #4143, PR #4144, Thanks to @UnnamedPeople-Chin)
+        -   **[跨协议思考模式映射、参数兼容与单通道流水线加固] (Fixes #4137, Ref #4019, Ref #3937, Ref #4129, Ref #4130, PR #4129, PR #4131, PR #4138, PR #4140, Thanks to @cubelikeplayDaniel, @charzhou)**:
+            -   **可配置思考模式映射与多客户端兼容**: 新增跨协议思考模式映射与动态档位覆盖面板，统一兼容客户端省略 `thinking.type` 及多协议推理强度参数，并优先采纳对话中途 `system` 控制消息中的 `output_config.effort`。(Fixes #4137, Ref #4019, Ref #3937, PR #4129, PR #4138, PR #4140, Thanks to @cubelikeplayDaniel, @charzhou)
+            -   **单通道轮次守卫与 CUA 标记清洗**: 强化跨协议单通道回合规范并清洗冗余的 CUA `::browser-complete` 子句，避免客户端过早截断工具调用或回复流。(Ref #4130, PR #4131, Thanks to @cubelikeplayDaniel)
+        -   **[账号标签与配额排序增强、双端 `storage.json` 兼容、WSL 同步与后台刷新优化] (Fixes #3039, Fixes #3115, Fixes #3258, Fixes #2340, Fixes #3173, Fixes #3199, Fixes #4121, Ref #3985, Ref #3993, Ref #3990, Ref #4120, PR #4122, PR #4125, PR #4126, PR #4132, PR #4136, PR #4139, PR #4142, PR #4145, Thanks to @UnnamedPeople-Chin, @zainulhasan, @koeria)**:
+            -   **账号管理与配额维度升级**: 支持别名搜索、多标签保存、快捷编辑及仪表盘标签展示；账号页与列表新增按细粒度模型与 5H/Weekly 窗口配额排序。(Fixes #3039, PR #4139, PR #4145, Thanks to @UnnamedPeople-Chin)
+            -   **跨环境凭据、OAuth、窗口状态与后台调度修复**: 兼容 Classic/IDE 双端及全新目录的 `storage.json` 解析，支持 WSL root 用户目录凭据同步与远程 NAS OAuth 回调端口保持；按操作范围精准收敛配额刷新并封堵静默模式泄漏、抖动批量轮询、预热系列去重以及恢复主窗口时保留最大化/全屏状态。(Fixes #3115, Fixes #3258, Fixes #2340, Fixes #4121, Fixes #3199, Fixes #3173, Ref #3985, Ref #3993, Ref #3990, Ref #4120, PR #4122, PR #4125, PR #4126, PR #4132, PR #4136, PR #4142, Thanks to @UnnamedPeople-Chin, @zainulhasan, @koeria)
+        -   **[原生 Headless 安装产物与 CI 回归构建解耦] (Ref #4043, Ref #4103, Ref #4104, Ref #4114, PR #4062, PR #4116, Thanks to @r4p0, @zainulhasan)**:
+            -   **Headless 独立发布与 CI 编译超时解耦**: 新增原生 Headless 服务端构建产物与一键安装脚本，并将 CI Rust 测试编译阶段与 5 分钟回归执行超时阈值解耦。(Ref #4043, Ref #4103, Ref #4104, Ref #4114, PR #4062, PR #4116, Thanks to @r4p0, @zainulhasan)
+
     *   **v5.0.5-beta.7 (2026-11-28)**:
         -   **[修复 Codex `additional_tools` / `type: "custom"` 工具透传、HTTP `101` 状态归类与账号异常筛选口径对齐] (PR #4128, Thanks to @cubelikeplayDaniel)**:
             -   **Codex `additional_tools`、`custom` 工具与命名空间历史保真**: 在 Responses SSE / 非流式 / WebSocket 全路径合并 `input` 项中的 `additional_tools`，为 `type: "custom"` 工具合成 `{ input: string }` 参数 Schema 并将 `custom_tool_call` 的 `input` 文本解包严格限定于已注册的 `type: "custom"` 工具名（避免误伤 OpenClaw `exec` 等标准 `function` 工具）；修复 Turn 2 工具历史 `namespace` 回填、`mcp__` 前缀边界限定以及 `payload_audit` 对 `name` / `namespace` / `input` / `tools` 的脱敏保留。(PR #4128, Thanks to @cubelikeplayDaniel)
