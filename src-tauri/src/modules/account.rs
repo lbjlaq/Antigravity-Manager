@@ -1750,14 +1750,43 @@ mod tests {
         let path_buf = dir.path().clone();
         create_account_file(&path_buf, acc_id, "account-scope-403@example.com");
 
-        let outcome =
-            mark_account_forbidden(acc_id, "Forbidden (403): Location not supported").unwrap();
+        let outcome = mark_account_forbidden(acc_id, "Forbidden (403): Access denied").unwrap();
         assert_eq!(outcome, ForbiddenApplyResult::AccountLocked);
 
         let reloaded = load_account(acc_id).unwrap();
         assert!(!reloaded.banned);
         assert!(reloaded.proxy_disabled);
         assert!(reloaded.quota.as_ref().unwrap().is_forbidden);
+        assert!(reloaded.forbidden_models.is_empty());
+
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[test]
+    fn test_mark_account_forbidden_skips_location_unsupported() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let acc_id = "test-location-403-acc";
+        let path_buf = dir.path().clone();
+        create_account_file(&path_buf, acc_id, "location-403@example.com");
+
+        let outcome = mark_account_forbidden_with_models(
+            acc_id,
+            "Forbidden (403): Location not supported",
+            Some("gemini-3.8-flash"),
+            Some("gemini-3.8-flash-high"),
+        )
+        .unwrap();
+        assert_eq!(outcome, ForbiddenApplyResult::Skipped);
+
+        let reloaded = load_account(acc_id).unwrap();
+        assert!(!reloaded.banned);
+        assert!(!reloaded.proxy_disabled);
+        assert!(!reloaded.quota.as_ref().is_some_and(|q| q.is_forbidden));
         assert!(reloaded.forbidden_models.is_empty());
 
         std::env::remove_var("ABV_DATA_DIR");
@@ -5480,6 +5509,8 @@ pub enum ForbiddenApplyResult {
     AccountLocked,
     /// 模型级 403：保留账号，只冻结对应模型。
     ModelLocked(String),
+    /// 非账号/模型封禁（如出口 IP 地区不支持）：跳过封禁与模型冻结，保留会话与账号池状态。
+    Skipped,
 }
 
 pub fn mark_account_forbidden(
@@ -5509,7 +5540,7 @@ pub fn mark_account_forbidden_with_models(
             "🌐 [Location] Account {} encountered location-unsupported 403; skipping account lock: {}",
             account_id, reason
         ));
-        return Ok(ForbiddenApplyResult::ModelLocked(String::new()));
+        return Ok(ForbiddenApplyResult::Skipped);
     }
 
     let _lock = ACCOUNT_INDEX_LOCK

@@ -6522,7 +6522,7 @@ mod oauth_callback_tests {
 }
 
 #[cfg(test)]
-mod admin_parity_tests {
+pub(crate) mod admin_parity_tests {
     use super::{
         DroidSyncRequest, DroidSyncStatusRequest, LogsFilterQuery, SetPreferredAccountRequest,
         StatsPeriodQuery,
@@ -6676,7 +6676,7 @@ mod admin_parity_tests {
         }
     }
 
-    fn build_test_app_state(data_dir: std::path::PathBuf) -> super::AppState {
+    pub(crate) fn build_test_app_state(data_dir: std::path::PathBuf) -> super::AppState {
         let token_manager = std::sync::Arc::new(crate::proxy::TokenManager::new(data_dir));
         let monitor = std::sync::Arc::new(crate::proxy::monitor::ProxyMonitor::new(100, None));
         let proxy_cfg = crate::proxy::config::ProxyConfig::default();

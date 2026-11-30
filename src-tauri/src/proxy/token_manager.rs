@@ -9099,16 +9099,22 @@ impl TokenManager {
             alt_model,
         )?;
 
-        // Clear sticky session if forbidden
-        self.session_accounts
-            .retain(|_, v| v.as_str() != account_id);
-
         match outcome {
+            crate::modules::account::ForbiddenApplyResult::Skipped => {
+                // 出口 IP 地区限制等假 403：保留账号池、模型可用性与现有粘性会话。
+                return Ok(());
+            }
             crate::modules::account::ForbiddenApplyResult::AccountLocked => {
+                // Clear sticky session if forbidden
+                self.session_accounts
+                    .retain(|_, v| v.as_str() != account_id);
                 // 账号级 403/封禁：从内存池中移除，避免重试时再次选中
                 self.remove_account(account_id);
             }
             crate::modules::account::ForbiddenApplyResult::ModelLocked(scope) => {
+                // Clear sticky session if forbidden
+                self.session_accounts
+                    .retain(|_, v| v.as_str() != account_id);
                 // 模型级 403：保留账号供其他模型使用，立即冻结当前模型。
                 // mark_account_forbidden 已经触发 reload；这里同步内存 token，
                 // 让本次请求的后续重试立即避开该模型。
@@ -9165,6 +9171,75 @@ mod tests {
     use super::*;
     use std::cmp::Ordering;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_set_forbidden_location_unsupported_does_not_poison_memory_or_sticky_session() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-token-manager-test-location-403-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let acc_json = serde_json::json!({
+            "id": "acc-loc",
+            "email": "loc@test.com",
+            "token": {
+                "access_token": "atk",
+                "refresh_token": "rtk",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            accounts_dir.join("acc-loc.json"),
+            serde_json::to_string_pretty(&acc_json).unwrap(),
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        manager.load_accounts().await.unwrap();
+        assert_eq!(manager.tokens.len(), 1);
+        manager.session_accounts.insert(
+            "sess-loc".to_string(),
+            SessionAccountBinding::new("acc-loc".to_string()),
+        );
+
+        manager
+            .set_forbidden_with_models(
+                "acc-loc",
+                "Forbidden (403): Location not supported",
+                Some("gemini-3.8-flash"),
+                Some("gemini-3.8-flash-high"),
+            )
+            .await
+            .unwrap();
+
+        let token = manager
+            .tokens
+            .get("acc-loc")
+            .expect("location 403 must keep account in pool");
+        assert!(
+            token.forbidden_models.is_empty(),
+            "location 403 must not insert empty or model scopes into forbidden_models: {:?}",
+            token.forbidden_models
+        );
+        assert_eq!(
+            manager
+                .session_accounts
+                .get("sess-loc")
+                .as_deref()
+                .map(|b| b.account_id.as_str()),
+            Some("acc-loc"),
+            "location 403 must preserve existing sticky session"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
 
     #[tokio::test]
     async fn test_empty_pool_error_reports_banned_accounts_instead_of_generic_429() {

@@ -3726,6 +3726,7 @@ pub(crate) fn estimate_claude_count_tokens_with_store(
 /// 并计入 ThinkingStore 中当前会话将要回填的历史思考/签名开销 (Fixes #4024)。
 /// 严格遵循官方 Schema 仅返回 input_tokens，彻底移除非标冗余 output_tokens 字段。
 pub async fn handle_count_tokens(
+    State(state): State<AppState>,
     headers: HeaderMap,
     user_identity: Option<
         axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
@@ -3733,10 +3734,14 @@ pub async fn handle_count_tokens(
     Json(body): Json<Value>,
 ) -> Response {
     if let Some(req_model) = body.get("model").and_then(Value::as_str) {
+        let resolved_model = {
+            let mapping = state.custom_mapping.read().await;
+            crate::proxy::common::model_gate::resolve_requested_model(req_model, &mapping)
+        };
         if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
             user_identity.as_ref().map(|e| &e.0),
             req_model,
-            None,
+            Some(resolved_model.as_str()),
             "claude",
             None,
         ) {
@@ -5860,6 +5865,9 @@ mod warmup_tests {
 
     #[tokio::test]
     async fn handle_count_tokens_tags_response_as_offline_estimate() {
+        let state = crate::proxy::server::admin_parity_tests::build_test_app_state(
+            std::env::temp_dir().join(format!("count-tokens-state-{}", uuid::Uuid::new_v4())),
+        );
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-session-id",
@@ -5868,6 +5876,7 @@ mod warmup_tests {
                 .unwrap(),
         );
         let resp = super::handle_count_tokens(
+            axum::extract::State(state),
             headers,
             None,
             Json(json!({
@@ -5883,5 +5892,60 @@ mod warmup_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("offline-estimate")
         );
+    }
+
+    #[tokio::test]
+    async fn handle_count_tokens_enforces_token_model_access_through_custom_mapping() {
+        use crate::models::account::{ModelAccessMode, ModelAccessRule};
+        use crate::proxy::middleware::auth::UserTokenIdentity;
+
+        let state = crate::proxy::server::admin_parity_tests::build_test_app_state(
+            std::env::temp_dir().join(format!("count-tokens-acl-{}", uuid::Uuid::new_v4())),
+        );
+        {
+            let mut mapping = state.custom_mapping.write().await;
+            mapping.insert(
+                "my-sonnet-alias".to_string(),
+                "gemini-3.8-flash-high".to_string(),
+            );
+            mapping.insert(
+                "my-allowed-alias".to_string(),
+                "claude-sonnet-4-6".to_string(),
+            );
+        }
+        let identity = UserTokenIdentity {
+            token_id: "tok-acl".into(),
+            token: "sk-acl".into(),
+            username: "alice".into(),
+            allowed_account_ids: None,
+            model_access: Some(ModelAccessRule {
+                mode: ModelAccessMode::Deny,
+                patterns: vec!["*gemini*".into()],
+            }),
+        };
+
+        let denied = super::handle_count_tokens(
+            axum::extract::State(state.clone()),
+            HeaderMap::new(),
+            Some(axum::extract::Extension(identity.clone())),
+            Json(json!({
+                "model": "my-sonnet-alias",
+                "messages": [{ "role": "user", "content": "hello" }]
+            })),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let allowed = super::handle_count_tokens(
+            axum::extract::State(state),
+            HeaderMap::new(),
+            Some(axum::extract::Extension(identity)),
+            Json(json!({
+                "model": "my-allowed-alias",
+                "messages": [{ "role": "user", "content": "hello" }]
+            })),
+        )
+        .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
     }
 }

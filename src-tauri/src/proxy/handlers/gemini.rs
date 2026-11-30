@@ -1193,6 +1193,8 @@ pub async fn handle_generate(
         }
 
         let sticky_cfg = token_manager.get_sticky_config().await;
+        let allow_grace =
+            crate::proxy::pipeline::rotation::scheduling_allows_grace(sticky_cfg.mode, pool_size);
         let http_plan = retry_state.plan_http_retry(
             &account_id,
             status_code,
@@ -1204,7 +1206,7 @@ pub async fn handle_generate(
             sticky_cfg.mode,
             config.request_type != "image_gen",
             sticky_cfg.max_wait_seconds,
-            true,
+            allow_grace,
             &classification,
         );
 
