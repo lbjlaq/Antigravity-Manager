@@ -264,7 +264,7 @@
             "release_success": "Successfully released account from QoS jail"
         },
         "account": "Account",
-        "search_placeholder": "Search email...",
+        "search_placeholder": "Search email, name, or tag...",
         "all": "All",
         "available": "Available",
         "low_quota": "Low Quota",

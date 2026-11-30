@@ -26,6 +26,7 @@ import { parseTags, formatTags, reorderTags } from '../../utils/tagUtils';
 export interface AccountActionsModalProps {
     isOpen: boolean;
     onClose: () => void;
+    initialView?: 'menu' | 'tags';
     account: Account;
     onSwitch: (targetIde: 'classic' | 'ide' | 'agy' | 'acp') => void;
     onWarmup?: () => void;
@@ -44,6 +45,7 @@ const PRESET_TAGS = ['主力', '备用', '高配', '测试', 'Claude', 'Gemini']
 export default function AccountActionsModal({
     isOpen,
     onClose,
+    initialView = 'menu',
     account,
     onSwitch,
     onWarmup,
@@ -57,7 +59,7 @@ export default function AccountActionsModal({
     isRefreshing = false,
 }: AccountActionsModalProps) {
     const { t } = useTranslation();
-    const [currentView, setCurrentView] = useState<'menu' | 'tags'>('menu');
+    const [currentView, setCurrentView] = useState<'menu' | 'tags'>(initialView);
 
     // Tags view state
     const [tags, setTags] = useState<string[]>([]);
@@ -67,19 +69,19 @@ export default function AccountActionsModal({
 
     useEffect(() => {
         if (isOpen) {
-            setCurrentView('menu');
+            setCurrentView(initialView);
             setTags(parseTags(account.custom_label));
             setInputValue('');
             setTagErrorMsg(null);
             setIsSavingTags(false);
         }
-    }, [isOpen, account.custom_label]);
+    }, [isOpen, initialView, account.custom_label]);
 
     useEffect(() => {
         if (!isOpen) return;
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.key === 'Escape') {
-                if (currentView === 'tags') {
+                if (currentView === 'tags' && initialView === 'menu') {
                     setCurrentView('menu');
                 } else {
                     onClose();
@@ -88,7 +90,7 @@ export default function AccountActionsModal({
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [isOpen, currentView, onClose]);
+    }, [isOpen, currentView, initialView, onClose]);
 
     if (!isOpen) return null;
 
@@ -165,7 +167,11 @@ export default function AccountActionsModal({
             if (onUpdateLabel) {
                 await onUpdateLabel(formatted);
             }
-            setCurrentView('menu');
+            if (initialView === 'tags') {
+                onClose();
+            } else {
+                setCurrentView('menu');
+            }
         } catch (err: any) {
             setTagErrorMsg(err?.message || t('accounts.tag_editor.save_failed', '保存标签失败'));
         } finally {
@@ -478,12 +484,18 @@ export default function AccountActionsModal({
                             <div className="flex items-center gap-3">
                                 <button
                                     type="button"
-                                    onClick={() => setCurrentView('menu')}
+                                    onClick={() => {
+                                        if (initialView === 'tags') {
+                                            onClose();
+                                        } else {
+                                            setCurrentView('menu');
+                                        }
+                                    }}
                                     className="p-1.5 -ml-1.5 rounded-lg hover:bg-gray-200 dark:hover:bg-base-300 text-gray-600 dark:text-gray-300 transition-colors flex items-center gap-1 text-xs font-semibold"
-                                    title={t('common.back', '返回')}
+                                    title={initialView === 'tags' ? t('common.close', '关闭') : t('common.back', '返回')}
                                 >
                                     <ChevronLeft size={16} />
-                                    <span>{t('common.back', '返回')}</span>
+                                    <span>{initialView === 'tags' ? t('common.close', '关闭') : t('common.back', '返回')}</span>
                                 </button>
                                 <div className="w-px h-4 bg-gray-200 dark:bg-base-300" />
                                 <div className="flex items-center gap-2">
@@ -630,7 +642,13 @@ export default function AccountActionsModal({
                             <button
                                 type="button"
                                 disabled={isSavingTags}
-                                onClick={() => setCurrentView('menu')}
+                                onClick={() => {
+                                    if (initialView === 'tags') {
+                                        onClose();
+                                    } else {
+                                        setCurrentView('menu');
+                                    }
+                                }}
                                 className="btn btn-sm btn-ghost text-gray-600 dark:text-gray-300"
                             >
                                 {t('common.cancel', '取消')}

@@ -29,6 +29,7 @@ import { exportAccounts } from "../services/accountService";
 import { useAccountStore } from "../stores/useAccountStore";
 import { useConfigStore } from "../stores/useConfigStore";
 import { Account, getAccountTier, ImportAccountEntry } from "../types/account";
+import { parseTags } from "../utils/tagUtils";
 import {
   hasAnyDedicatedArgonQuota,
   isValidQuotaSortMetric,
@@ -339,11 +340,19 @@ function Accounts() {
     setCurrentPage(1);
   }, [viewMode]);
 
-  // 搜索过滤逻辑
+  // 搜索过滤逻辑 (支持邮箱、账号名称和自定义标签/别名)
   const searchedAccounts = useMemo(() => {
-    if (!searchQuery) return accounts;
-    const lowQuery = searchQuery.toLowerCase();
-    return accounts.filter((a) => a.email.toLowerCase().includes(lowQuery));
+    const lowQuery = searchQuery.trim().toLowerCase();
+    if (!lowQuery) return accounts;
+    return accounts.filter(
+      (a) =>
+        a.email.toLowerCase().includes(lowQuery) ||
+        (a.name || "").toLowerCase().includes(lowQuery) ||
+        (a.custom_label || "").toLowerCase().includes(lowQuery) ||
+        parseTags(a.custom_label).some((tag) =>
+          tag.toLowerCase().includes(lowQuery)
+        )
+    );
   }, [accounts, searchQuery]);
 
   // 计算各筛选状态下的数量 (基于搜索结果)

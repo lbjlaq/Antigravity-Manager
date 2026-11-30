@@ -1,10 +1,11 @@
 import { useState, useMemo } from 'react';
-import { TrendingUp, ArrowRightLeft, Zap, Laptop, Code2, Terminal, Blocks } from 'lucide-react';
+import { TrendingUp, ArrowRightLeft, Zap, Laptop, Code2, Terminal, Blocks, Tag } from 'lucide-react';
 import { Account, ActiveClientsStatus, getAccountTier } from '../../types/account';
 import { isAccountAbnormal } from '../../utils/accountStatus';
 import { extractGroupQuotaPercentage, findQuotaModel } from '../../config/modelConfig';
 import { useTranslation } from 'react-i18next';
 import { ClientTarget } from '../../utils/dashboardGreeting';
+import { parseTags } from '../../utils/tagUtils';
 
 interface BestAccountsProps {
     accounts: Account[];
@@ -194,6 +195,32 @@ function BestAccounts({
 
     const currentTargetName = clientTargets.find(t => t.key === targetIde)?.label || t('accounts.client_classic', '经典款');
 
+    const renderAccountTags = (customLabel?: string) => {
+        const tags = parseTags(customLabel);
+        if (tags.length === 0) return null;
+        return (
+            <div className="flex items-center gap-1 flex-wrap mt-1">
+                {tags.slice(0, 2).map((tag, idx) => (
+                    <span
+                        key={`${tag}-${idx}`}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-orange-100 dark:bg-orange-900/35 text-orange-700 dark:text-orange-300 text-[10px] font-bold border border-orange-200/50 dark:border-orange-800/40"
+                    >
+                        <Tag className="w-2.5 h-2.5" aria-hidden="true" />
+                        {tag}
+                    </span>
+                ))}
+                {tags.length > 2 && (
+                    <span
+                        className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-base-200 text-gray-500 dark:text-gray-400 text-[10px] font-bold border border-gray-200 dark:border-base-300"
+                        title={tags.slice(2).join(', ')}
+                    >
+                        +{tags.length - 2}
+                    </span>
+                )}
+            </div>
+        );
+    };
+
     return (
         <div className="bg-white dark:bg-[#15161b] rounded-2xl p-5 shadow-sm dark:shadow-xl dark:shadow-black/40 border border-gray-100 dark:border-white/[0.10] h-full flex flex-col hover:shadow-md transition-shadow">
             {/* 标题栏与目标应用选择器 */}
@@ -237,6 +264,7 @@ function BestAccounts({
                             <div className="font-medium text-sm text-gray-900 dark:text-zinc-100 truncate" title={bestGeminiRender.email}>
                                 {bestGeminiRender.email}
                             </div>
+                            {renderAccountTags(bestGeminiRender.custom_label)}
                         </div>
                         <div className="ml-2 flex items-center gap-2">
                             <div className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/40 text-xs font-bold font-mono tabular-nums rounded-full shadow-xs">
@@ -265,6 +293,7 @@ function BestAccounts({
                             <div className="font-medium text-sm text-gray-900 dark:text-zinc-100 truncate" title={bestClaudeRender.email}>
                                 {bestClaudeRender.email}
                             </div>
+                            {renderAccountTags(bestClaudeRender.custom_label)}
                         </div>
                         <div className="ml-2 flex items-center gap-2">
                             <div className="px-2.5 py-0.5 bg-cyan-100 text-cyan-800 border border-cyan-200 dark:bg-cyan-500/20 dark:text-cyan-300 dark:border-cyan-500/40 text-xs font-bold font-mono tabular-nums rounded-full shadow-xs">

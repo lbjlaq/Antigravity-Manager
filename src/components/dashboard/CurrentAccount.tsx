@@ -18,6 +18,7 @@ import { useTranslation } from 'react-i18next';
 import { getGroupQuotaSummaries, GroupQuotaSummary } from '../../utils/quotaDisplay';
 import { GroupQuotaCard } from '../accounts/GroupQuotaCard';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
+import { parseTags } from '../../utils/tagUtils';
 import { isArgonModel } from '../../utils/modelCategory';
 import {
     ClientTarget,
@@ -196,7 +197,7 @@ function CurrentAccount({
                 </div>
             ) : (
                 <div className="space-y-4 flex-1 flex flex-col justify-between">
-                    <div className="flex items-center gap-3 mb-1">
+                    <div className="flex items-center gap-2 flex-wrap mb-1">
                         <div className="flex items-center gap-2 flex-1 min-w-0">
                             <Mail className="w-3.5 h-3.5 text-gray-400" />
                             <span
@@ -233,13 +234,32 @@ function CurrentAccount({
                             }
                         })()}
 
-                        {/* 自定义标签 */}
-                        {displayedAccount.custom_label && (
-                            <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-100 dark:bg-orange-900/30 text-orange-600 dark:text-orange-400 text-[10px] font-bold shadow-sm shrink-0">
-                                <Tag className="w-2.5 h-2.5" />
-                                {displayedAccount.custom_label}
-                            </span>
-                        )}
+                        {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章) */}
+                        {(() => {
+                            const tags = parseTags(displayedAccount.custom_label);
+                            if (tags.length === 0) return null;
+                            return (
+                                <div className="flex items-center gap-1 flex-wrap shrink-0">
+                                    {tags.slice(0, 2).map((tag, idx) => (
+                                        <span
+                                            key={`${tag}-${idx}`}
+                                            className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-100 dark:bg-orange-900/30 text-orange-600 dark:text-orange-400 text-[10px] font-bold shadow-sm border border-orange-200/50 dark:border-orange-800/40"
+                                        >
+                                            <Tag className="w-2.5 h-2.5" aria-hidden="true" />
+                                            {tag}
+                                        </span>
+                                    ))}
+                                    {tags.length > 2 && (
+                                        <span
+                                            className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-base-200 text-gray-500 dark:text-gray-400 text-[10px] font-bold border border-gray-200 dark:border-base-300"
+                                            title={tags.slice(2).join(', ')}
+                                        >
+                                            +{tags.length - 2}
+                                        </span>
+                                    )}
+                                </div>
+                            );
+                        })()}
                     </div>
 
                     {/* 统一分组展示: Gemini、Claude/第三方以及专属 Gemini 4 Argon */}

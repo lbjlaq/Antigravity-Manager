@@ -262,7 +262,7 @@
             "release_success": "已成功解除该账号的小黑屋限制，恢复正常调度"
         },
         "account": "账号",
-        "search_placeholder": "搜索邮箱...",
+        "search_placeholder": "搜索邮箱、名称或标签...",
         "all": "全部",
         "available": "可用",
         "low_quota": "低配额",

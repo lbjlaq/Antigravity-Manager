@@ -1722,18 +1722,44 @@ pub async fn auto_fetch_account_project_id(
     Ok(pid)
 }
 
+pub(crate) fn normalize_and_validate_account_label(
+    raw_label: &str,
+) -> Result<Option<String>, String> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for segment in raw_label.split([',', '，']) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > 15 {
+            return Err("单个标签长度不能超过15个字符".to_string());
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            tags.push(trimmed.to_string());
+        }
+    }
+
+    if tags.is_empty() {
+        return Ok(None);
+    }
+    if tags.len() > 8 {
+        return Err("最多只能添加 8 个标签".to_string());
+    }
+    Ok(Some(tags.join(",")))
+}
+
 /// 更新账号自定义标签
 #[tauri::command]
 pub async fn update_account_label(account_id: String, label: String) -> Result<(), String> {
-    // 验证标签长度（按字符数计算，支持中文）
-    if label.chars().count() > 15 {
-        return Err("标签长度不能超过15个字符".to_string());
-    }
+    let normalized = normalize_and_validate_account_label(&label)?;
 
     modules::logger::log_info(&format!(
         "更新账号标签: {} -> {:?}",
         account_id,
-        if label.is_empty() { "无" } else { &label }
+        normalized.as_deref().unwrap_or("无")
     ));
 
     // 1. 读取账号文件
@@ -1753,10 +1779,13 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
         serde_json::from_str(&content).map_err(|e| format!("解析账号文件失败: {}", e))?;
 
     // 2. 更新 custom_label 字段
-    if label.is_empty() {
-        account_json["custom_label"] = serde_json::Value::Null;
-    } else {
-        account_json["custom_label"] = serde_json::Value::String(label.clone());
+    match &normalized {
+        None => {
+            account_json["custom_label"] = serde_json::Value::Null;
+        }
+        Some(val) => {
+            account_json["custom_label"] = serde_json::Value::String(val.clone());
+        }
     }
 
     // 3. 保存到磁盘
@@ -1767,11 +1796,7 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
     modules::logger::log_info(&format!(
         "账号标签已更新: {} ({})",
         account_id,
-        if label.is_empty() {
-            "已清除".to_string()
-        } else {
-            label
-        }
+        normalized.unwrap_or_else(|| "已清除".to_string())
     ));
 
     Ok(())
@@ -2073,5 +2098,43 @@ mod agy_account_sync_tests {
             find_agy_account(vec![account("old", "old-token")], "unknown-token").unwrap_err();
         assert!(!error.contains("unknown-token"));
         assert!(find_agy_account(vec![account("empty", "")], "").is_err());
+    }
+}
+
+#[cfg(test)]
+mod label_validation_tests {
+    use super::normalize_and_validate_account_label;
+
+    #[test]
+    fn empty_or_whitespace_clears_label() {
+        assert_eq!(normalize_and_validate_account_label("").unwrap(), None);
+        assert_eq!(
+            normalize_and_validate_account_label(" ,  ， ").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn allows_multiple_tags_exceeding_15_total_chars() {
+        let raw = "主力账号,备用高配,Claude专用,测试环境";
+        assert!(raw.chars().count() > 15);
+        assert_eq!(
+            normalize_and_validate_account_label(raw).unwrap(),
+            Some("主力账号,备用高配,Claude专用,测试环境".to_string())
+        );
+    }
+
+    #[test]
+    fn handles_fullwidth_commas_and_case_insensitive_dedup() {
+        assert_eq!(
+            normalize_and_validate_account_label("Pro，pro, Backup , ").unwrap(),
+            Some("Pro,Backup".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_single_tag_over_15_chars_and_over_8_tags() {
+        assert!(normalize_and_validate_account_label("1234567890123456").is_err());
+        assert!(normalize_and_validate_account_label("t1,t2,t3,t4,t5,t6,t7,t8,t9").is_err());
     }
 }
