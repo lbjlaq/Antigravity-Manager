@@ -2691,7 +2691,21 @@
         "account_disabled": "已禁用",
         "account_proxy_disabled": "已停用代理",
         "missing_accounts_warning": "部分绑定的账号已不存在，可在下方移除。",
-        "all_accounts_hint": "此 Token 可访问账号池中的所有可用账号。"
+        "all_accounts_hint": "此 Token 可访问账号池中的所有可用账号。",
+        "model_scope": "模型范围",
+        "model_mode_all": "全部模型",
+        "model_mode_allow": "允许白名单",
+        "model_mode_deny": "禁止黑名单",
+        "model_allow_count": "允许 {{count}} 项",
+        "model_deny_count": "禁用 {{count}} 项",
+        "all_models_hint": "此 Token 可访问所有已启用的反代模型。",
+        "model_empty_allow_hint": "暂未添加规则：空白名单将拒绝所有模型请求。",
+        "model_empty_deny_hint": "暂未添加规则：所有模型均保持允许。",
+        "model_pattern_placeholder": "如 *claude*, gemini-2.5-*（支持 * 和 ? 通配符）",
+        "model_add_pattern": "添加",
+        "model_presets": "常用通配符：",
+        "search_models_placeholder": "搜索并勾选模型 ID...",
+        "no_models_found": "未找到匹配的模型 ID"
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN 中转站",

@@ -101,6 +101,15 @@ pub async fn handle_generate(
             Ok(gated) => gated,
             Err(rejection) => return Ok(rejection),
         };
+        if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+            user_identity.as_ref().map(|e| &e.0),
+            model_name.as_str(),
+            Some(&gated.model),
+            "gemini",
+            upstream_recorder.as_ref().map(|recorder| &recorder.0),
+        ) {
+            return Ok(rejection);
+        }
         return Ok(execute_count_tokens(
             state,
             headers,
@@ -162,6 +171,15 @@ pub async fn handle_generate(
         Ok(gated) => gated,
         Err(rejection) => return Ok(rejection),
     };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        model_name.as_str(),
+        Some(&gated.model),
+        "gemini",
+        upstream_recorder.as_ref().map(|recorder| &recorder.0),
+    ) {
+        return Ok(rejection);
+    }
 
     // 2. 获取 UpstreamClient 和 TokenManager
     let upstream = state.upstream.clone();
@@ -1360,8 +1378,15 @@ pub async fn handle_generate(
 
 pub async fn handle_list_models(
     State(state): State<AppState>,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let entries = crate::proxy::handlers::common::collect_model_list_entries(&state).await;
+    let entries = crate::proxy::handlers::common::collect_model_list_entries_scoped(
+        &state,
+        user_identity.as_ref().map(|e| &e.0),
+    )
+    .await;
     let models: Vec<_> = entries
         .into_iter()
         .map(|entry| {
@@ -1398,7 +1423,7 @@ pub async fn handle_get_model(
     };
 
     // [MODEL GATE] GET /v1beta/models/:model 探测端点同样接入门禁（含已下线模型族 404）
-    if let Err(rejection) = crate::proxy::handlers::common::enforce_model_gate_scoped(
+    let gated_model = match crate::proxy::handlers::common::enforce_model_gate_scoped(
         &state,
         Some(model_name.as_str()),
         "gemini",
@@ -1407,6 +1432,16 @@ pub async fn handle_get_model(
     )
     .await
     {
+        Ok(resolved) => resolved,
+        Err(rejection) => return rejection,
+    };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        model_name.as_str(),
+        Some(&gated_model),
+        "gemini",
+        None,
+    ) {
         return rejection;
     }
 
@@ -1507,6 +1542,15 @@ pub async fn handle_count_tokens(
         Ok(gated) => gated,
         Err(rejection) => return rejection,
     };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        model_name.as_str(),
+        Some(&gated.model),
+        "gemini",
+        None,
+    ) {
+        return rejection;
+    }
 
     execute_count_tokens(
         state,
