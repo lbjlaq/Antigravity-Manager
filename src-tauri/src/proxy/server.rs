@@ -648,6 +648,7 @@ impl AxumServer {
             .route("/props", get(handlers::openai::handle_props))
             .route("/v1/props", get(handlers::openai::handle_props))
             // OpenAI Protocol (Chat & Universal Models)
+            .route("/v1/quota", get(handlers::quota::handle_get_quota))
             .route("/v1/models", get(handlers::openai::handle_list_models))
             .route(
                 "/v1/models/:model",
