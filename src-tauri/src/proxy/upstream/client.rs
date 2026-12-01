@@ -1466,6 +1466,16 @@ impl UpstreamClient {
         extra_headers: std::collections::HashMap<String, String>,
         account_id: Option<&str>,
     ) -> Result<UpstreamCallResult, String> {
+        // Enforce the final canonical model after tier selection and account-specific rewrites,
+        // before creating a client or performing any network/credential side effects.
+        if matches!(
+            method,
+            "generateContent" | "streamGenerateContent" | "countTokens"
+        ) {
+            if let Some(ctx) = crate::proxy::pipeline::budget::current() {
+                ctx.check_model_access(&body)?;
+            }
+        }
         let Some(remaining_secs) = crate::proxy::pipeline::budget::remaining_secs() else {
             // 无入口上下文（后台任务 / 辅助调用 / 单测）：行为不变
             return self

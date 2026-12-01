@@ -3503,7 +3503,11 @@ pub async fn handle_messages(
 
     // 所有尝试均失败：仅当全部结构化失败状态均为 429 时返回 429，一旦包含网络/看门狗超时则降级为 504/502/503
     let final_status = failure_statuses.final_status();
-    let response_status = normalize_claude_error_status(final_status.as_u16());
+    let response_status = crate::proxy::pipeline::terminal::protocol_error_status(
+        "claude",
+        final_status.as_u16(),
+        &last_error,
+    );
     let headers = crate::proxy::handlers::common::build_token_error_headers_for_protocol(
         "claude",
         last_mapped_model.as_deref(),

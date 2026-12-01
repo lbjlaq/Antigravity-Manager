@@ -2304,6 +2304,12 @@ pub async fn handle_chat_completions(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
+    if let (Some(ctx), Some(identity)) = (
+        crate::proxy::pipeline::budget::current(),
+        user_identity.as_ref(),
+    ) {
+        ctx.set_model_access(identity.model_access.clone(), &model_name);
+    }
     // [FIX] Only redirect non-native image aliases (dall-e / midjourney) to the
     // images-generations shim. Native Gemini image models (gemini-3-pro-image*) must
     // flow through the normal pipeline (transform_openai_request -> resolve_request_config),
@@ -7944,12 +7950,21 @@ async fn handle_websocket_session(
             crate::proxy::mappers::openai::request::collect_custom_tool_names_from_value(
                 openai_body.get("tools"),
             );
-        let response_result = handle_chat_completions(
-            State(state.clone()),
-            headers.clone(),
-            None,
-            user_identity.clone(),
-            Json(openai_body),
+        let request_context = crate::proxy::pipeline::budget::RequestContext::new(
+            crate::proxy::pipeline::budget::deadline_now(),
+        );
+        if let Some(identity) = &user_identity {
+            request_context.set_model_access(identity.model_access.clone(), "");
+        }
+        let response_result = crate::proxy::pipeline::budget::scope(
+            request_context.clone(),
+            handle_chat_completions(
+                State(state.clone()),
+                headers.clone(),
+                None,
+                user_identity.clone(),
+                Json(openai_body),
+            ),
         )
         .await;
 

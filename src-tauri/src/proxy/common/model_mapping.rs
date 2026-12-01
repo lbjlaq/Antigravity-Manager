@@ -926,7 +926,7 @@ pub fn resolve_adaptive_target_scoped(
         }
         "auto:claude-opus" => {
             if let Some(tm) = token_manager {
-                let positive_models = tm.models_with_positive_quota();
+                let positive_models = tm.models_with_positive_quota_scoped(allowed_accounts);
                 // 1. 优先 5.5
                 if positive_models
                     .iter()
@@ -957,7 +957,7 @@ pub fn resolve_adaptive_target_scoped(
         }
         "auto:claude-opus-4-7" => {
             if let Some(tm) = token_manager {
-                let positive_models = tm.models_with_positive_quota();
+                let positive_models = tm.models_with_positive_quota_scoped(allowed_accounts);
                 // 1. 原生 4-7 支持时直连
                 if positive_models
                     .iter()
