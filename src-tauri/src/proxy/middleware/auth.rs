@@ -229,6 +229,9 @@ async fn auth_middleware_internal(
                 {
                     crate::proxy::pipeline::budget::set_allow_local_files(false);
                     let identity = UserTokenIdentity::from_user_token(user_token);
+                    if let Some(ctx) = crate::proxy::pipeline::budget::current() {
+                        ctx.set_model_access(identity.model_access.clone(), "");
+                    }
                     // 注入 identity 到请求
                     let (mut parts, body) = request.into_parts();
                     parts.extensions.insert(identity);
@@ -306,6 +309,9 @@ async fn auth_middleware_internal(
                 {
                     crate::proxy::pipeline::budget::set_allow_local_files(false);
                     let identity = UserTokenIdentity::from_user_token(user_token);
+                    if let Some(ctx) = crate::proxy::pipeline::budget::current() {
+                        ctx.set_model_access(identity.model_access.clone(), "");
+                    }
 
                     // [FIX] 将身份信息注入到请求 extensions 中，而不是响应
                     // 这样 monitor_middleware 在处理请求时就能获取到 identity
@@ -398,26 +404,13 @@ impl UserTokenIdentity {
         requested_model: &str,
         resolved_model: Option<&str>,
     ) -> bool {
+        if let Some(ctx) = crate::proxy::pipeline::budget::current() {
+            ctx.set_model_access(self.model_access.clone(), requested_model);
+        }
         let Some(rule) = self.model_access.as_ref() else {
             return true;
         };
-        let req_clean = requested_model
-            .trim()
-            .strip_prefix("models/")
-            .unwrap_or(requested_model.trim());
-        let res_clean = resolved_model
-            .map(|m| m.trim().strip_prefix("models/").unwrap_or(m.trim()))
-            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case(req_clean));
-
-        match rule.mode {
-            crate::models::account::ModelAccessMode::All => true,
-            crate::models::account::ModelAccessMode::Allow => {
-                rule.allows(req_clean) || res_clean.is_some_and(|r| rule.allows(r))
-            }
-            crate::models::account::ModelAccessMode::Deny => {
-                rule.allows(req_clean) && res_clean.is_none_or(|r| rule.allows(r))
-            }
-        }
+        rule.allows_request(requested_model, resolved_model)
     }
 }
 

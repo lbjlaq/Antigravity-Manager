@@ -6084,9 +6084,19 @@ impl TokenManager {
     ///
     /// 供模型列表归一使用：只有真实有额度的变体才会把基底模型带入列表。
     pub fn models_with_positive_quota(&self) -> Vec<String> {
+        self.models_with_positive_quota_scoped(None)
+    }
+
+    pub fn models_with_positive_quota_scoped(
+        &self,
+        allowed_accounts: Option<&HashSet<String>>,
+    ) -> Vec<String> {
         let mut positive: HashSet<String> = HashSet::new();
         for entry in self.tokens.iter() {
             let token = entry.value();
+            if allowed_accounts.is_some_and(|ids| !ids.contains(entry.key())) {
+                continue;
+            }
             for (model, quota) in token.model_quotas.iter() {
                 if *quota > 0 && !token.is_model_forbidden(model) {
                     positive.insert(model.clone());

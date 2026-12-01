@@ -1651,6 +1651,10 @@ pub async fn execute_count_tokens(
     let mut inner_body = body.clone();
     if let Some(obj) = inner_body.as_object_mut() {
         obj.remove("safetySettings");
+        obj.insert(
+            "model".to_string(),
+            json!(format!("models/{}", config.final_model)),
+        );
     }
     let wrapped_body = json!({
         "request": inner_body,
@@ -1671,6 +1675,16 @@ pub async fn execute_count_tokens(
     {
         Ok(r) => r,
         Err(e) => {
+            if crate::proxy::pipeline::terminal::classify(&e)
+                == Some(crate::proxy::pipeline::terminal::UpstreamTerminal::ModelAccess)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error":
+                    crate::proxy::upstream::client::strip_internal_markers(&e)})),
+                )
+                    .into_response();
+            }
             tracing::warn!(
                 "[Gemini] Upstream call error for countTokens ({}), falling back to PipelineTokenEstimator",
                 e

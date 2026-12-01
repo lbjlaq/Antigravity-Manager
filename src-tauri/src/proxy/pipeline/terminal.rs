@@ -43,8 +43,12 @@ pub const REPLAY_CAP_TERMINAL_MARKER: &str = "[upstream_replay_cap_terminal]";
 /// 且发生在首字节预算之内：既不是“上游慢”，也不是账号故障
 pub const TRANSPORT_RESET_TERMINAL_MARKER: &str = "[upstream_transport_reset_terminal]";
 
+/// 最终模型不符合 API Token 的访问规则。
+pub const MODEL_ACCESS_TERMINAL_MARKER: &str = "[gateway_model_access_denied]";
+
 /// 全部内部标记：写给客户端前逐一剔除
-pub const ALL_TERMINAL_MARKERS: [&str; 6] = [
+pub const ALL_TERMINAL_MARKERS: [&str; 7] = [
+    MODEL_ACCESS_TERMINAL_MARKER,
     UPLOAD_STAGE_TERMINAL_MARKER,
     UPLOAD_STALLED_TERMINAL_MARKER,
     FIRST_BYTE_STAGE_TERMINAL_MARKER,
@@ -59,6 +63,8 @@ pub const ALL_TERMINAL_MARKERS: [&str; 6] = [
 /// 区分它们只是为了状态码与排障措辞（阶段时间线 / 日志）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamTerminal {
+    /// Local authorization failure; never retry, penalize, or unbind an account.
+    ModelAccess,
     /// 首字节预算耗尽：上游排队或大上下文 prefill 慢
     FirstByte,
     /// 上传阶段被截断：底层传输错误或大 body 单次尝试策略
@@ -97,6 +103,7 @@ impl UpstreamTerminal {
     /// 稳定标识（日志 / 阶段时间线 / metrics 分桶用）
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ModelAccess => "model_access_denied",
             Self::FirstByte => "first_byte_timeout",
             Self::Upload => "upload_aborted",
             Self::UploadStalled => "upload_stalled",
@@ -109,6 +116,7 @@ impl UpstreamTerminal {
     /// 写进错误文本的内部标记
     pub fn marker(self) -> &'static str {
         match self {
+            Self::ModelAccess => MODEL_ACCESS_TERMINAL_MARKER,
             Self::FirstByte => FIRST_BYTE_STAGE_TERMINAL_MARKER,
             Self::Upload => UPLOAD_STAGE_TERMINAL_MARKER,
             Self::UploadStalled => UPLOAD_STALLED_TERMINAL_MARKER,
@@ -140,6 +148,7 @@ impl UpstreamTerminal {
     pub fn disposition(self) -> TerminalDisposition {
         TerminalDisposition {
             status: match self {
+                Self::ModelAccess => StatusCode::FORBIDDEN,
                 Self::FirstByte | Self::Upload | Self::UploadStalled | Self::GlobalBudget => {
                     StatusCode::GATEWAY_TIMEOUT
                 }
@@ -147,7 +156,10 @@ impl UpstreamTerminal {
                 Self::TransportReset => StatusCode::BAD_GATEWAY,
             },
             penalize_account: false,
-            stop_rotation: matches!(self, Self::GlobalBudget | Self::ReplayCap),
+            stop_rotation: matches!(
+                self,
+                Self::GlobalBudget | Self::ReplayCap | Self::ModelAccess
+            ),
             abandon_sticky_account: matches!(
                 self,
                 Self::FirstByte | Self::GlobalBudget | Self::TransportReset
@@ -156,7 +168,10 @@ impl UpstreamTerminal {
                 self,
                 Self::Upload | Self::UploadStalled | Self::TransportReset
             ),
-            cross_account_replay_allowed: !matches!(self, Self::Upload | Self::UploadStalled),
+            cross_account_replay_allowed: !matches!(
+                self,
+                Self::Upload | Self::UploadStalled | Self::ModelAccess
+            ),
         }
     }
 }
@@ -253,6 +268,9 @@ impl TerminalDisposition {
 
 /// 从上游错误文本里识别终态分类；普通网络错误 / 上游 HTTP 错误返回 `None`
 pub fn classify(error_text: &str) -> Option<UpstreamTerminal> {
+    if error_text.starts_with(MODEL_ACCESS_TERMINAL_MARKER) {
+        return Some(UpstreamTerminal::ModelAccess);
+    }
     if error_text.contains(GATEWAY_BUDGET_TERMINAL_MARKER) {
         return Some(UpstreamTerminal::GlobalBudget);
     }
@@ -441,6 +459,16 @@ pub fn protocol_status(protocol: &str, status: u16) -> StatusCode {
         ("claude", 403) => StatusCode::SERVICE_UNAVAILABLE,
         ("claude", 529) => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// Local authorization failures must retain 403 even for clients whose upstream
+/// 403s are translated to temporary capacity errors.
+pub fn protocol_error_status(protocol: &str, status: u16, error_text: &str) -> StatusCode {
+    if classify(error_text) == Some(UpstreamTerminal::ModelAccess) {
+        StatusCode::FORBIDDEN
+    } else {
+        protocol_status(protocol, status)
     }
 }
 

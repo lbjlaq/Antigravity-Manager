@@ -57,6 +57,7 @@ pub struct RequestContext {
     upstream_calls: AtomicUsize,
     estimated_tokens: AtomicU32,
     allow_local_files: AtomicBool,
+    model_access: parking_lot::RwLock<Option<(crate::models::account::ModelAccessRule, String)>>,
 }
 
 impl RequestContext {
@@ -66,11 +67,41 @@ impl RequestContext {
             upstream_calls: AtomicUsize::new(0),
             estimated_tokens: AtomicU32::new(0),
             allow_local_files: AtomicBool::new(false),
+            model_access: parking_lot::RwLock::new(None),
         })
     }
 
     pub fn set_allow_local_files(&self, allow: bool) {
         self.allow_local_files.store(allow, Ordering::Relaxed);
+    }
+
+    /// Authentication installs the rule before dispatch. Adapters only supply the original alias.
+    pub fn set_model_access(
+        &self,
+        rule: Option<crate::models::account::ModelAccessRule>,
+        requested: &str,
+    ) {
+        *self.model_access.write() = rule.map(|rule| (rule, requested.to_owned()));
+    }
+
+    pub fn check_model_access(&self, body: &serde_json::Value) -> Result<(), String> {
+        let policy = self.model_access.read();
+        let Some((rule, requested)) = policy.as_ref() else {
+            return Ok(());
+        };
+        let target = body
+            .get("model")
+            .or_else(|| body.pointer("/request/model"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if !target.is_empty() && rule.allows_request(requested, Some(target)) {
+            return Ok(());
+        }
+        Err(format!(
+            "{}Model '{}' is not permitted for this API token",
+            super::terminal::MODEL_ACCESS_TERMINAL_MARKER,
+            target
+        ))
     }
 
     fn remaining_secs(&self) -> u64 {
@@ -90,6 +121,7 @@ impl RequestContext {
             upstream_calls: AtomicUsize::new(0),
             estimated_tokens: AtomicU32::new(self.estimated_tokens.load(Ordering::Relaxed)),
             allow_local_files: AtomicBool::new(self.allow_local_files.load(Ordering::Relaxed)),
+            model_access: parking_lot::RwLock::new(self.model_access.read().clone()),
         })
     }
 

@@ -334,6 +334,7 @@ pub async fn handle_audio_transcription(
                     token_manager.mark_account_transient_failure(&account_id, 30, &e);
                 }
                 if attempt + 1 < max_attempts
+                    && !terminal.is_some_and(|t| t.disposition().stop_rotation)
                     && !matches!(
                         last_status,
                         StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT

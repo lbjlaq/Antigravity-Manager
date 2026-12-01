@@ -125,6 +125,27 @@ pub struct ModelAccessRule {
 }
 
 impl ModelAccessRule {
+    /// Aliases may grant access, but a deny rule always checks the actual target too.
+    pub fn allows_request(&self, requested_model: &str, resolved_model: Option<&str>) -> bool {
+        let req_clean = requested_model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(requested_model.trim());
+        let res_clean = resolved_model
+            .map(|m| m.trim().strip_prefix("models/").unwrap_or(m.trim()))
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case(req_clean));
+
+        match self.mode {
+            crate::models::account::ModelAccessMode::All => true,
+            crate::models::account::ModelAccessMode::Allow => {
+                self.allows(req_clean) || res_clean.is_some_and(|r| self.allows(r))
+            }
+            crate::models::account::ModelAccessMode::Deny => {
+                self.allows(req_clean) && res_clean.is_none_or(|r| self.allows(r))
+            }
+        }
+    }
+
     /// 判定指定模型是否满足该账号的模型访问规则
     pub fn allows(&self, model: &str) -> bool {
         match self.mode {
