@@ -25,6 +25,7 @@ import { HourlyUsagePoint } from './HourlyTrendBarCard';
 import { ModelShareItem } from './TopModelsShareCard';
 import { DayUsagePoint } from './ActivityHeatmapCard';
 import { AccountTokenStats, TokenStatsAggregated } from '../../pages/TokenStats';
+import { formatTokenStatsAxisTick } from '../../utils/tokenStatsRange';
 
 interface TokenStatsSummary {
     total_input_tokens: number;
@@ -1073,24 +1074,7 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                                 <XAxis
                                     dataKey="period"
                                     tick={{ fontSize: 10, fill: '#8e8e93', fontFamily: 'monospace' }}
-                                    tickFormatter={(val) => {
-                                        if (timeRange === 'minute') {
-                                            const parts = val.split(' ');
-                                            return parts.length > 1 ? parts[1] : val;
-                                        }
-                                        if (timeRange === 'hourly') return val.split(' ')[1] || val;
-                                        if (timeRange === 'daily') return val.split('-').slice(1).join('/');
-                                        if (timeRange === 'weekly') {
-                                            const parts = val.split('-W');
-                                            if (parts.length > 1) {
-                                                const weekNum = parseInt(parts[1], 10);
-                                                return t('token_stats.week_number', 'Week {{week}}', { week: weekNum });
-                                            }
-                                            return val;
-                                        }
-                                        if (timeRange === 'all') return val.split('-').slice(1).join('/');
-                                        return val;
-                                    }}
+                                    tickFormatter={(val) => formatTokenStatsAxisTick(val, timeRange)}
                                     axisLine={false}
                                     tickLine={false}
                                 />
@@ -1120,24 +1104,7 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                                 <XAxis
                                     dataKey="period"
                                     tick={{ fontSize: 10, fill: '#8e8e93', fontFamily: 'monospace' }}
-                                    tickFormatter={(val) => {
-                                        if (timeRange === 'minute') {
-                                            const parts = val.split(' ');
-                                            return parts.length > 1 ? parts[1] : val;
-                                        }
-                                        if (timeRange === 'hourly') return val.split(' ')[1] || val;
-                                        if (timeRange === 'daily') return val.split('-').slice(1).join('/');
-                                        if (timeRange === 'weekly') {
-                                            const parts = val.split('-W');
-                                            if (parts.length > 1) {
-                                                const weekNum = parseInt(parts[1], 10);
-                                                return t('token_stats.week_number', 'Week {{week}}', { week: weekNum });
-                                            }
-                                            return val;
-                                        }
-                                        if (timeRange === 'all') return val.split('-').slice(1).join('/');
-                                        return val;
-                                    }}
+                                    tickFormatter={(val) => formatTokenStatsAxisTick(val, timeRange)}
                                     axisLine={false}
                                     tickLine={false}
                                 />

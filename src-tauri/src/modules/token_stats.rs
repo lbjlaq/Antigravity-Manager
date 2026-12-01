@@ -341,18 +341,114 @@ fn populate_weekly_usage_with_conn(
     Ok(())
 }
 
+fn resolve_cutoff_from_minutes(minutes: i64, start_ts: Option<i64>, now_ts: i64) -> i64 {
+    if let Some(ts) = start_ts {
+        return ts.max(0);
+    }
+    if minutes <= 0 {
+        0
+    } else {
+        now_ts.saturating_sub(minutes.saturating_mul(60)).max(0)
+    }
+}
+
+fn resolve_cutoff_from_hours(hours: i64, start_ts: Option<i64>, now_ts: i64) -> i64 {
+    if let Some(ts) = start_ts {
+        return ts.max(0);
+    }
+    if hours <= 0 {
+        0
+    } else {
+        now_ts.saturating_sub(hours.saturating_mul(3600)).max(0)
+    }
+}
+
+pub(crate) fn local_day_start_timestamp(
+    days: i64,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> i64 {
+    if days <= 0 {
+        return 0;
+    }
+    use chrono::TimeZone;
+    let Some(target_date) = now_local
+        .date_naive()
+        .checked_sub_days(chrono::Days::new((days - 1) as u64))
+    else {
+        return 0;
+    };
+    if let Some(naive_midnight) = target_date.and_hms_opt(0, 0, 0) {
+        if let Some(local_dt) = chrono::Local
+            .from_local_datetime(&naive_midnight)
+            .earliest()
+        {
+            return local_dt.timestamp().max(0);
+        }
+    }
+    // Handle DST spring-forward gaps occurring right at 00:00:00 by taking 1s after previous day's 23:59:59.
+    if let Some(first_valid_ts) = target_date
+        .pred_opt()
+        .and_then(|prev| prev.and_hms_opt(23, 59, 59))
+        .and_then(|dt| chrono::Local.from_local_datetime(&dt).latest())
+        .map(|dt| dt.timestamp().saturating_add(1).max(0))
+    {
+        return first_valid_ts;
+    }
+    now_local
+        .timestamp()
+        .saturating_sub(days.saturating_mul(86400))
+        .max(0)
+}
+
+fn resolve_cutoff_from_days(
+    days: i64,
+    start_ts: Option<i64>,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> i64 {
+    if let Some(ts) = start_ts {
+        return ts.max(0);
+    }
+    local_day_start_timestamp(days, now_local)
+}
+
+fn resolve_cutoff_from_weeks(weeks: i64, start_ts: Option<i64>, now_ts: i64) -> i64 {
+    if let Some(ts) = start_ts {
+        return ts.max(0);
+    }
+    if weeks <= 0 {
+        0
+    } else {
+        now_ts
+            .saturating_sub(weeks.saturating_mul(7).saturating_mul(86400))
+            .max(0)
+    }
+}
+
 /// Get minute-level aggregated stats for a time range
 pub fn get_minute_stats(
     minutes: i64,
     step_minutes: i64,
+    start_ts: Option<i64>,
 ) -> Result<Vec<TokenStatsAggregated>, String> {
     let conn = connect_db()?;
+    get_minute_stats_with_conn(
+        &conn,
+        minutes,
+        step_minutes,
+        start_ts,
+        chrono::Local::now().timestamp(),
+    )
+}
+
+pub(crate) fn get_minute_stats_with_conn(
+    conn: &Connection,
+    minutes: i64,
+    step_minutes: i64,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<Vec<TokenStatsAggregated>, String> {
     let step_secs = step_minutes.max(1) * 60;
-    let cutoff = if minutes <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (minutes * 60)
-    };
+    let cutoff = resolve_cutoff_from_minutes(minutes, start_ts, now_ts);
 
     let mut stmt = conn
         .prepare(
@@ -392,33 +488,40 @@ pub fn get_minute_stats(
 }
 
 /// Get hourly aggregated stats for a time range
-pub fn get_hourly_stats(hours: i64) -> Result<Vec<TokenStatsAggregated>, String> {
+pub fn get_hourly_stats(
+    hours: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<TokenStatsAggregated>, String> {
     let conn = connect_db()?;
-    let cutoff_bucket = if hours <= 0 {
-        String::new()
-    } else {
-        let cutoff = chrono::Local::now() - chrono::Duration::hours(hours);
-        cutoff.format("%Y-%m-%d %H:00").to_string()
-    };
+    get_hourly_stats_with_conn(&conn, hours, start_ts, chrono::Local::now().timestamp())
+}
+
+pub(crate) fn get_hourly_stats_with_conn(
+    conn: &Connection,
+    hours: i64,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
 
     let mut stmt = conn
         .prepare(
-            "SELECT hour_bucket, 
-                SUM(total_input_tokens) as input, 
-                SUM(total_output_tokens) as output,
-                SUM(total_cached_tokens) as cached,
-                SUM(total_reasoning_tokens) as reasoning,
+            "SELECT strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime')) as hour_bucket,
+                SUM(input_tokens) as input,
+                SUM(output_tokens) as output,
+                SUM(cached_tokens) as cached,
+                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
                 SUM(total_tokens) as total,
-                SUM(request_count) as count
-         FROM token_stats_hourly 
-         WHERE hour_bucket >= ?1
+                COUNT(*) as count
+         FROM token_usage
+         WHERE timestamp >= ?1
          GROUP BY hour_bucket
          ORDER BY hour_bucket ASC",
         )
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map([cutoff_bucket], |row| {
+        .query_map([cutoff], |row| {
             Ok(TokenStatsAggregated {
                 period: row.get(0)?,
                 total_input_tokens: row.get(1)?,
@@ -439,33 +542,40 @@ pub fn get_hourly_stats(hours: i64) -> Result<Vec<TokenStatsAggregated>, String>
 }
 
 /// Get daily aggregated stats for a time range
-pub fn get_daily_stats(days: i64) -> Result<Vec<TokenStatsAggregated>, String> {
+pub fn get_daily_stats(
+    days: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<TokenStatsAggregated>, String> {
     let conn = connect_db()?;
-    let cutoff_bucket = if days <= 0 {
-        String::new()
-    } else {
-        let cutoff = chrono::Local::now() - chrono::Duration::days(days);
-        cutoff.format("%Y-%m-%d").to_string()
-    };
+    get_daily_stats_with_conn(&conn, days, start_ts, chrono::Local::now())
+}
+
+pub(crate) fn get_daily_stats_with_conn(
+    conn: &Connection,
+    days: i64,
+    start_ts: Option<i64>,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    let cutoff = resolve_cutoff_from_days(days, start_ts, now_local);
 
     let mut stmt = conn
         .prepare(
-            "SELECT substr(hour_bucket, 1, 10) as day_bucket, 
-                SUM(total_input_tokens) as input, 
-                SUM(total_output_tokens) as output,
-                SUM(total_cached_tokens) as cached,
-                SUM(total_reasoning_tokens) as reasoning,
+            "SELECT strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime')) as day_bucket,
+                SUM(input_tokens) as input,
+                SUM(output_tokens) as output,
+                SUM(cached_tokens) as cached,
+                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
                 SUM(total_tokens) as total,
-                SUM(request_count) as count
-         FROM token_stats_hourly 
-         WHERE substr(hour_bucket, 1, 10) >= ?1
+                COUNT(*) as count
+         FROM token_usage
+         WHERE timestamp >= ?1
          GROUP BY day_bucket
          ORDER BY day_bucket ASC",
         )
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map([cutoff_bucket], |row| {
+        .query_map([cutoff], |row| {
             Ok(TokenStatsAggregated {
                 period: row.get(0)?,
                 total_input_tokens: row.get(1)?,
@@ -486,14 +596,21 @@ pub fn get_daily_stats(days: i64) -> Result<Vec<TokenStatsAggregated>, String> {
 }
 
 /// Get weekly aggregated stats
-pub fn get_weekly_stats(weeks: i64) -> Result<Vec<TokenStatsAggregated>, String> {
+pub fn get_weekly_stats(
+    weeks: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<TokenStatsAggregated>, String> {
     let conn = connect_db()?;
-    let cutoff_timestamp = if weeks <= 0 {
-        0
-    } else {
-        let cutoff = chrono::Local::now() - chrono::Duration::weeks(weeks);
-        cutoff.timestamp()
-    };
+    get_weekly_stats_with_conn(&conn, weeks, start_ts, chrono::Local::now().timestamp())
+}
+
+pub(crate) fn get_weekly_stats_with_conn(
+    conn: &Connection,
+    weeks: i64,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    let cutoff_timestamp = resolve_cutoff_from_weeks(weeks, start_ts, now_ts);
 
     let mut stmt = conn
         .prepare(
@@ -501,7 +618,7 @@ pub fn get_weekly_stats(weeks: i64) -> Result<Vec<TokenStatsAggregated>, String>
                 SUM(input_tokens) as input, 
                 SUM(output_tokens) as output,
                 SUM(cached_tokens) as cached,
-                SUM(reasoning_tokens) as reasoning,
+                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
                 SUM(total_tokens) as total,
                 COUNT(*) as count
          FROM token_usage 
@@ -533,33 +650,40 @@ pub fn get_weekly_stats(weeks: i64) -> Result<Vec<TokenStatsAggregated>, String>
 }
 
 /// Get per-account statistics for a time range
-pub fn get_account_stats(hours: i64) -> Result<Vec<AccountTokenStats>, String> {
+pub fn get_account_stats(
+    hours: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<AccountTokenStats>, String> {
     let conn = connect_db()?;
-    let cutoff_bucket = if hours <= 0 {
-        String::new()
-    } else {
-        let cutoff = chrono::Local::now() - chrono::Duration::hours(hours);
-        cutoff.format("%Y-%m-%d %H:00").to_string()
-    };
+    get_account_stats_with_conn(&conn, hours, start_ts, chrono::Local::now().timestamp())
+}
+
+pub(crate) fn get_account_stats_with_conn(
+    conn: &Connection,
+    hours: i64,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<Vec<AccountTokenStats>, String> {
+    let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
 
     let mut stmt = conn
         .prepare(
             "SELECT account_email,
-                SUM(total_input_tokens) as input, 
-                SUM(total_output_tokens) as output,
-                SUM(total_cached_tokens) as cached,
-                SUM(total_reasoning_tokens) as reasoning,
+                SUM(input_tokens) as input,
+                SUM(output_tokens) as output,
+                SUM(cached_tokens) as cached,
+                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
                 SUM(total_tokens) as total,
-                SUM(request_count) as count
-         FROM token_stats_hourly 
-         WHERE hour_bucket >= ?1
+                COUNT(*) as count
+         FROM token_usage
+         WHERE timestamp >= ?1
          GROUP BY account_email
          ORDER BY total DESC",
         )
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map([cutoff_bucket], |row| {
+        .query_map([cutoff], |row| {
             Ok(AccountTokenStats {
                 account_email: row.get(0)?,
                 total_input_tokens: row.get(1)?,
@@ -580,78 +704,45 @@ pub fn get_account_stats(hours: i64) -> Result<Vec<AccountTokenStats>, String> {
 }
 
 /// Get summary statistics for a time range
-pub fn get_summary_stats(hours: i64) -> Result<TokenStatsSummary, String> {
+pub fn get_summary_stats(hours: i64, start_ts: Option<i64>) -> Result<TokenStatsSummary, String> {
     let conn = connect_db()?;
-    let cutoff_bucket = if hours <= 0 {
-        String::new()
-    } else {
-        let cutoff = chrono::Local::now() - chrono::Duration::hours(hours);
-        cutoff.format("%Y-%m-%d %H:00").to_string()
-    };
+    get_summary_stats_with_conn(&conn, hours, start_ts, chrono::Local::now().timestamp())
+}
 
-    let (total_input, total_output, total_cached, total_reasoning, total, requests): (
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-    ) = conn
-        .query_row(
-            "SELECT COALESCE(SUM(total_input_tokens), 0),
-                COALESCE(SUM(total_output_tokens), 0),
-                COALESCE(SUM(total_cached_tokens), 0),
-                COALESCE(SUM(total_reasoning_tokens), 0),
+pub(crate) fn get_summary_stats_with_conn(
+    conn: &Connection,
+    hours: i64,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<TokenStatsSummary, String> {
+    let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
+
+    conn.query_row(
+        "SELECT COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cached_tokens), 0),
+                COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0),
                 COALESCE(SUM(total_tokens), 0),
-                COALESCE(SUM(request_count), 0)
-         FROM token_stats_hourly 
-         WHERE hour_bucket >= ?1",
-            [&cutoff_bucket],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )
-        .map_err(|e| e.to_string())?;
-
-    let unique_accounts: u64 = conn
-        .query_row(
-            "SELECT COUNT(DISTINCT account_email) FROM token_stats_hourly WHERE hour_bucket >= ?1",
-            [&cutoff_bucket],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-
-    let cutoff_timestamp = if hours <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (hours * 3600)
-    };
-
-    let avg_ttft_ms: Option<f64> = conn
-        .query_row(
-            "SELECT ROUND(AVG(ttft_ms), 1) FROM token_usage WHERE timestamp >= ?1 AND ttft_ms IS NOT NULL AND ttft_ms > 0",
-            [cutoff_timestamp],
-            |row| row.get(0),
-        )
-        .unwrap_or(None);
-
-    Ok(TokenStatsSummary {
-        total_input_tokens: total_input,
-        total_output_tokens: total_output,
-        total_cached_tokens: total_cached,
-        total_reasoning_tokens: total_reasoning,
-        total_tokens: total,
-        total_requests: requests,
-        unique_accounts,
-        avg_ttft_ms,
-    })
+                COUNT(*),
+                COUNT(DISTINCT account_email),
+                ROUND(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms ELSE NULL END), 1)
+         FROM token_usage
+         WHERE timestamp >= ?1",
+        [cutoff],
+        |row| {
+            Ok(TokenStatsSummary {
+                total_input_tokens: row.get(0)?,
+                total_output_tokens: row.get(1)?,
+                total_cached_tokens: row.get(2)?,
+                total_reasoning_tokens: row.get(3)?,
+                total_tokens: row.get(4)?,
+                total_requests: row.get(5)?,
+                unique_accounts: row.get(6)?,
+                avg_ttft_ms: row.get(7)?,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn model_column_expr(view_mode: Option<&str>) -> &'static str {
@@ -664,13 +755,26 @@ fn model_column_expr(view_mode: Option<&str>) -> &'static str {
 pub fn get_model_stats(
     hours: i64,
     view_mode: Option<&str>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<ModelTokenStats>, String> {
     let conn = connect_db()?;
-    let cutoff = if hours <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (hours * 3600)
-    };
+    get_model_stats_with_conn(
+        &conn,
+        hours,
+        view_mode,
+        start_ts,
+        chrono::Local::now().timestamp(),
+    )
+}
+
+pub(crate) fn get_model_stats_with_conn(
+    conn: &Connection,
+    hours: i64,
+    view_mode: Option<&str>,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<Vec<ModelTokenStats>, String> {
+    let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
 
     let model_expr = model_column_expr(view_mode);
     let sql = format!(
@@ -678,7 +782,7 @@ pub fn get_model_stats(
                 SUM(input_tokens) as input,
                 SUM(output_tokens) as output,
                 SUM(cached_tokens) as cached,
-                SUM(reasoning_tokens) as reasoning,
+                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
                 SUM(total_tokens) as total,
                 COUNT(*) as count,
                 ROUND(AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms ELSE NULL END), 1) as avg_ttft
@@ -717,14 +821,29 @@ pub fn get_model_trend_minute(
     minutes: i64,
     step_minutes: i64,
     view_mode: Option<&str>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<ModelTrendPoint>, String> {
     let conn = connect_db()?;
+    get_model_trend_minute_with_conn(
+        &conn,
+        minutes,
+        step_minutes,
+        view_mode,
+        start_ts,
+        chrono::Local::now().timestamp(),
+    )
+}
+
+pub(crate) fn get_model_trend_minute_with_conn(
+    conn: &Connection,
+    minutes: i64,
+    step_minutes: i64,
+    view_mode: Option<&str>,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<Vec<ModelTrendPoint>, String> {
     let step_secs = step_minutes.max(1) * 60;
-    let cutoff = if minutes <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (minutes * 60)
-    };
+    let cutoff = resolve_cutoff_from_minutes(minutes, start_ts, now_ts);
 
     let model_expr = model_column_expr(view_mode);
     let sql = format!(
@@ -767,13 +886,26 @@ pub fn get_model_trend_minute(
 pub fn get_model_trend_hourly(
     hours: i64,
     view_mode: Option<&str>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<ModelTrendPoint>, String> {
     let conn = connect_db()?;
-    let cutoff = if hours <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (hours * 3600)
-    };
+    get_model_trend_hourly_with_conn(
+        &conn,
+        hours,
+        view_mode,
+        start_ts,
+        chrono::Local::now().timestamp(),
+    )
+}
+
+pub(crate) fn get_model_trend_hourly_with_conn(
+    conn: &Connection,
+    hours: i64,
+    view_mode: Option<&str>,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<Vec<ModelTrendPoint>, String> {
+    let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
 
     let model_expr = model_column_expr(view_mode);
     let sql = format!(
@@ -816,13 +948,20 @@ pub fn get_model_trend_hourly(
 pub fn get_model_trend_daily(
     days: i64,
     view_mode: Option<&str>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<ModelTrendPoint>, String> {
     let conn = connect_db()?;
-    let cutoff = if days <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (days * 24 * 3600)
-    };
+    get_model_trend_daily_with_conn(&conn, days, view_mode, start_ts, chrono::Local::now())
+}
+
+pub(crate) fn get_model_trend_daily_with_conn(
+    conn: &Connection,
+    days: i64,
+    view_mode: Option<&str>,
+    start_ts: Option<i64>,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> Result<Vec<ModelTrendPoint>, String> {
+    let cutoff = resolve_cutoff_from_days(days, start_ts, now_local);
 
     let model_expr = model_column_expr(view_mode);
     let sql = format!(
@@ -865,14 +1004,27 @@ pub fn get_model_trend_daily(
 pub fn get_account_trend_minute(
     minutes: i64,
     step_minutes: i64,
+    start_ts: Option<i64>,
 ) -> Result<Vec<AccountTrendPoint>, String> {
     let conn = connect_db()?;
+    get_account_trend_minute_with_conn(
+        &conn,
+        minutes,
+        step_minutes,
+        start_ts,
+        chrono::Local::now().timestamp(),
+    )
+}
+
+pub(crate) fn get_account_trend_minute_with_conn(
+    conn: &Connection,
+    minutes: i64,
+    step_minutes: i64,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<Vec<AccountTrendPoint>, String> {
     let step_secs = step_minutes.max(1) * 60;
-    let cutoff = if minutes <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (minutes * 60)
-    };
+    let cutoff = resolve_cutoff_from_minutes(minutes, start_ts, now_ts);
 
     let mut stmt = conn
         .prepare(
@@ -913,13 +1065,21 @@ pub fn get_account_trend_minute(
         .collect())
 }
 
-pub fn get_account_trend_hourly(hours: i64) -> Result<Vec<AccountTrendPoint>, String> {
+pub fn get_account_trend_hourly(
+    hours: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<AccountTrendPoint>, String> {
     let conn = connect_db()?;
-    let cutoff = if hours <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (hours * 3600)
-    };
+    get_account_trend_hourly_with_conn(&conn, hours, start_ts, chrono::Local::now().timestamp())
+}
+
+pub(crate) fn get_account_trend_hourly_with_conn(
+    conn: &Connection,
+    hours: i64,
+    start_ts: Option<i64>,
+    now_ts: i64,
+) -> Result<Vec<AccountTrendPoint>, String> {
+    let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
 
     let mut stmt = conn
         .prepare(
@@ -960,13 +1120,21 @@ pub fn get_account_trend_hourly(hours: i64) -> Result<Vec<AccountTrendPoint>, St
         .collect())
 }
 
-pub fn get_account_trend_daily(days: i64) -> Result<Vec<AccountTrendPoint>, String> {
+pub fn get_account_trend_daily(
+    days: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<AccountTrendPoint>, String> {
     let conn = connect_db()?;
-    let cutoff = if days <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (days * 24 * 3600)
-    };
+    get_account_trend_daily_with_conn(&conn, days, start_ts, chrono::Local::now())
+}
+
+pub(crate) fn get_account_trend_daily_with_conn(
+    conn: &Connection,
+    days: i64,
+    start_ts: Option<i64>,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> Result<Vec<AccountTrendPoint>, String> {
+    let cutoff = resolve_cutoff_from_days(days, start_ts, now_local);
 
     let mut stmt = conn
         .prepare(
@@ -1223,5 +1391,379 @@ mod tests {
 
         assert_eq!(m_migrated, "gemini-3.8-flash-low");
         assert_eq!(req_migrated.as_deref(), Some("claude-haiku-4-5-20251001"));
+    }
+
+    fn setup_in_memory_token_usage_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE token_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                account_email TEXT NOT NULL,
+                model TEXT NOT NULL,
+                requested_model TEXT,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                ttft_ms REAL
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_usage(
+        conn: &Connection,
+        timestamp: i64,
+        account_email: &str,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) {
+        let total = input_tokens + output_tokens;
+        conn.execute(
+            "INSERT INTO token_usage (timestamp, account_email, model, requested_model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms)
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, 10, 5, ?6, 120.0)",
+            params![timestamp, account_email, model, input_tokens, output_tokens, total],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cross_module_consistency_for_rolling_hour_and_explicit_start_ts() {
+        use chrono::TimeZone;
+        let conn = setup_in_memory_token_usage_db();
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2025, 3, 15, 14, 40, 0)
+            .unwrap();
+        let now = now_local.timestamp();
+
+        // Two rows in the first half of the cutoff hour (13:25 and 13:38:20) -> outside rolling 1h
+        insert_usage(
+            &conn,
+            now - 4500,
+            "a@example.com",
+            "gemini-2.5-pro",
+            100,
+            50,
+        );
+        insert_usage(
+            &conn,
+            now - 3700,
+            "b@example.com",
+            "claude-sonnet",
+            200,
+            100,
+        );
+        // Two rows inside rolling 1h (13:41:40 in the same clock hour as 13:38:20, plus 14:38:20)
+        insert_usage(
+            &conn,
+            now - 3500,
+            "a@example.com",
+            "gemini-2.5-pro",
+            300,
+            150,
+        );
+        insert_usage(&conn, now - 100, "b@example.com", "claude-sonnet", 400, 200);
+
+        for start_ts in [None, Some(now - 3600)] {
+            let summary = get_summary_stats_with_conn(&conn, 1, start_ts, now).unwrap();
+            let accounts = get_account_stats_with_conn(&conn, 1, start_ts, now).unwrap();
+            let models = get_model_stats_with_conn(&conn, 1, None, start_ts, now).unwrap();
+            let hourly = get_hourly_stats_with_conn(&conn, 1, start_ts, now).unwrap();
+            let minute = get_minute_stats_with_conn(&conn, 60, 1, start_ts, now).unwrap();
+            let model_trend_h =
+                get_model_trend_hourly_with_conn(&conn, 1, None, start_ts, now).unwrap();
+            let account_trend_h =
+                get_account_trend_hourly_with_conn(&conn, 1, start_ts, now).unwrap();
+            let model_trend_m =
+                get_model_trend_minute_with_conn(&conn, 60, 1, None, start_ts, now).unwrap();
+            let account_trend_m =
+                get_account_trend_minute_with_conn(&conn, 60, 1, start_ts, now).unwrap();
+
+            assert_eq!(summary.total_tokens, 1050);
+            assert_eq!(summary.total_requests, 2);
+            assert_eq!(
+                accounts.iter().map(|a| a.total_tokens).sum::<u64>(),
+                summary.total_tokens
+            );
+            assert_eq!(
+                models.iter().map(|m| m.total_tokens).sum::<u64>(),
+                summary.total_tokens
+            );
+            assert_eq!(
+                hourly.iter().map(|h| h.total_tokens).sum::<u64>(),
+                summary.total_tokens
+            );
+            assert_eq!(
+                minute.iter().map(|m| m.total_tokens).sum::<u64>(),
+                summary.total_tokens
+            );
+            assert_eq!(
+                accounts.iter().map(|a| a.request_count).sum::<u64>(),
+                summary.total_requests
+            );
+            assert_eq!(
+                models.iter().map(|m| m.request_count).sum::<u64>(),
+                summary.total_requests
+            );
+            assert_eq!(
+                model_trend_h
+                    .iter()
+                    .flat_map(|p| p.model_data.values())
+                    .sum::<u64>(),
+                summary.total_tokens
+            );
+            assert_eq!(
+                account_trend_h
+                    .iter()
+                    .flat_map(|p| p.account_data.values())
+                    .sum::<u64>(),
+                summary.total_tokens
+            );
+            assert_eq!(
+                model_trend_m
+                    .iter()
+                    .flat_map(|p| p.model_data.values())
+                    .sum::<u64>(),
+                summary.total_tokens
+            );
+            assert_eq!(
+                account_trend_m
+                    .iter()
+                    .flat_map(|p| p.account_data.values())
+                    .sum::<u64>(),
+                summary.total_tokens
+            );
+        }
+    }
+
+    #[test]
+    fn daily_stats_local_midnight_boundaries() {
+        use chrono::TimeZone;
+        let conn = setup_in_memory_token_usage_db();
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2025, 6, 15, 14, 30, 0)
+            .unwrap();
+        let today_midnight = chrono::Local
+            .with_ymd_and_hms(2025, 6, 15, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let six_days_ago_midnight = chrono::Local
+            .with_ymd_and_hms(2025, 6, 9, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        // 7 days ago 23:59:59 (excluded by days=7, included by days=0)
+        insert_usage(
+            &conn,
+            six_days_ago_midnight - 1,
+            "a@example.com",
+            "m1",
+            10,
+            0,
+        );
+        // 6 days ago 00:00:00 (included by days=7)
+        insert_usage(&conn, six_days_ago_midnight, "a@example.com", "m1", 20, 0);
+        // Yesterday 23:59:59 (excluded by days=1, included by days=7)
+        insert_usage(&conn, today_midnight - 1, "a@example.com", "m1", 30, 0);
+        // Today 00:00:00 (included by days=1)
+        insert_usage(&conn, today_midnight, "a@example.com", "m1", 40, 0);
+
+        let d1 = get_daily_stats_with_conn(&conn, 1, None, now_local).unwrap();
+        assert_eq!(d1.iter().map(|d| d.total_tokens).sum::<u64>(), 40);
+
+        let d7 = get_daily_stats_with_conn(&conn, 7, None, now_local).unwrap();
+        assert_eq!(d7.iter().map(|d| d.total_tokens).sum::<u64>(), 90);
+
+        let all = get_daily_stats_with_conn(&conn, 0, None, now_local).unwrap();
+        assert_eq!(all.iter().map(|d| d.total_tokens).sum::<u64>(), 100);
+
+        // Saturating overflow safety for extreme inputs
+        assert_eq!(
+            resolve_cutoff_from_minutes(i64::MAX, None, now_local.timestamp()),
+            0
+        );
+        assert_eq!(
+            resolve_cutoff_from_hours(i64::MAX, None, now_local.timestamp()),
+            0
+        );
+        assert_eq!(resolve_cutoff_from_days(i64::MAX, None, now_local), 0);
+        assert_eq!(
+            resolve_cutoff_from_weeks(i64::MAX, None, now_local.timestamp()),
+            0
+        );
+        assert_eq!(
+            resolve_cutoff_from_hours(1, Some(-50), now_local.timestamp()),
+            0
+        );
+
+        let mt_d1 = get_model_trend_daily_with_conn(&conn, 1, None, None, now_local).unwrap();
+        assert_eq!(
+            mt_d1
+                .iter()
+                .flat_map(|p| p.model_data.values())
+                .sum::<u64>(),
+            40
+        );
+        let at_d7 = get_account_trend_daily_with_conn(&conn, 7, None, now_local).unwrap();
+        assert_eq!(
+            at_d7
+                .iter()
+                .flat_map(|p| p.account_data.values())
+                .sum::<u64>(),
+            90
+        );
+    }
+
+    #[test]
+    fn explicit_start_ts_overrides_period_across_all_queries() {
+        use chrono::TimeZone;
+        let conn = setup_in_memory_token_usage_db();
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2025, 3, 15, 14, 30, 0)
+            .unwrap();
+        let now = now_local.timestamp();
+
+        insert_usage(&conn, now - 40 * 86400, "a@example.com", "m1", 100, 0);
+        insert_usage(&conn, now - 100, "b@example.com", "m2", 200, 0);
+
+        // start_ts = Some(0) overrides narrow periods to return all-time
+        assert_eq!(
+            get_summary_stats_with_conn(&conn, 1, Some(0), now)
+                .unwrap()
+                .total_tokens,
+            300
+        );
+        assert_eq!(
+            get_hourly_stats_with_conn(&conn, 1, Some(0), now)
+                .unwrap()
+                .iter()
+                .map(|x| x.total_tokens)
+                .sum::<u64>(),
+            300
+        );
+        assert_eq!(
+            get_daily_stats_with_conn(&conn, 1, Some(0), now_local)
+                .unwrap()
+                .iter()
+                .map(|x| x.total_tokens)
+                .sum::<u64>(),
+            300
+        );
+        assert_eq!(
+            get_weekly_stats_with_conn(&conn, 1, Some(0), now)
+                .unwrap()
+                .iter()
+                .map(|x| x.total_tokens)
+                .sum::<u64>(),
+            300
+        );
+
+        // start_ts = Some(now - 200) overrides all-time (0) to return only recent row
+        let cutoff = Some(now - 200);
+        assert_eq!(
+            get_minute_stats_with_conn(&conn, 0, 1, cutoff, now)
+                .unwrap()
+                .iter()
+                .map(|x| x.total_tokens)
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_hourly_stats_with_conn(&conn, 0, cutoff, now)
+                .unwrap()
+                .iter()
+                .map(|x| x.total_tokens)
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_daily_stats_with_conn(&conn, 0, cutoff, now_local)
+                .unwrap()
+                .iter()
+                .map(|x| x.total_tokens)
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_weekly_stats_with_conn(&conn, 0, cutoff, now)
+                .unwrap()
+                .iter()
+                .map(|x| x.total_tokens)
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_account_stats_with_conn(&conn, 0, cutoff, now)
+                .unwrap()
+                .iter()
+                .map(|x| x.total_tokens)
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_summary_stats_with_conn(&conn, 0, cutoff, now)
+                .unwrap()
+                .total_tokens,
+            200
+        );
+        assert_eq!(
+            get_model_stats_with_conn(&conn, 0, None, cutoff, now)
+                .unwrap()
+                .iter()
+                .map(|x| x.total_tokens)
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_model_trend_minute_with_conn(&conn, 0, 1, None, cutoff, now)
+                .unwrap()
+                .iter()
+                .flat_map(|p| p.model_data.values())
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_model_trend_hourly_with_conn(&conn, 0, None, cutoff, now)
+                .unwrap()
+                .iter()
+                .flat_map(|p| p.model_data.values())
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_model_trend_daily_with_conn(&conn, 0, None, cutoff, now_local)
+                .unwrap()
+                .iter()
+                .flat_map(|p| p.model_data.values())
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_account_trend_minute_with_conn(&conn, 0, 1, cutoff, now)
+                .unwrap()
+                .iter()
+                .flat_map(|p| p.account_data.values())
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_account_trend_hourly_with_conn(&conn, 0, cutoff, now)
+                .unwrap()
+                .iter()
+                .flat_map(|p| p.account_data.values())
+                .sum::<u64>(),
+            200
+        );
+        assert_eq!(
+            get_account_trend_daily_with_conn(&conn, 0, cutoff, now_local)
+                .unwrap()
+                .iter()
+                .flat_map(|p| p.account_data.values())
+                .sum::<u64>(),
+            200
+        );
     }
 }

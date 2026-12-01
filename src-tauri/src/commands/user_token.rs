@@ -159,9 +159,10 @@ pub async fn get_user_token_stats(
 #[tauri::command]
 pub async fn get_user_tokens_ranking(
     time_range: Option<String>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<UserTokenRankItem>, String> {
     let range = time_range.unwrap_or_else(|| "all".to_string());
-    user_token_db::get_user_tokens_ranking(&range)
+    user_token_db::get_user_tokens_ranking(&range, start_ts)
 }
 
 #[cfg(test)]

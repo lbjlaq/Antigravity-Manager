@@ -1865,41 +1865,58 @@ pub use crate::modules::token_stats::{AccountTokenStats, TokenStatsAggregated, T
 pub async fn get_token_stats_minute(
     minutes: i64,
     step_minutes: i64,
+    start_ts: Option<i64>,
 ) -> Result<Vec<TokenStatsAggregated>, String> {
-    crate::modules::token_stats::get_minute_stats(minutes, step_minutes)
+    crate::modules::token_stats::get_minute_stats(minutes, step_minutes, start_ts)
 }
 
 #[tauri::command]
-pub async fn get_token_stats_hourly(hours: i64) -> Result<Vec<TokenStatsAggregated>, String> {
-    crate::modules::token_stats::get_hourly_stats(hours)
+pub async fn get_token_stats_hourly(
+    hours: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    crate::modules::token_stats::get_hourly_stats(hours, start_ts)
 }
 
 #[tauri::command]
-pub async fn get_token_stats_daily(days: i64) -> Result<Vec<TokenStatsAggregated>, String> {
-    crate::modules::token_stats::get_daily_stats(days)
+pub async fn get_token_stats_daily(
+    days: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    crate::modules::token_stats::get_daily_stats(days, start_ts)
 }
 
 #[tauri::command]
-pub async fn get_token_stats_weekly(weeks: i64) -> Result<Vec<TokenStatsAggregated>, String> {
-    crate::modules::token_stats::get_weekly_stats(weeks)
+pub async fn get_token_stats_weekly(
+    weeks: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    crate::modules::token_stats::get_weekly_stats(weeks, start_ts)
 }
 
 #[tauri::command]
-pub async fn get_token_stats_by_account(hours: i64) -> Result<Vec<AccountTokenStats>, String> {
-    crate::modules::token_stats::get_account_stats(hours)
+pub async fn get_token_stats_by_account(
+    hours: i64,
+    start_ts: Option<i64>,
+) -> Result<Vec<AccountTokenStats>, String> {
+    crate::modules::token_stats::get_account_stats(hours, start_ts)
 }
 
 #[tauri::command]
-pub async fn get_token_stats_summary(hours: i64) -> Result<TokenStatsSummary, String> {
-    crate::modules::token_stats::get_summary_stats(hours)
+pub async fn get_token_stats_summary(
+    hours: i64,
+    start_ts: Option<i64>,
+) -> Result<TokenStatsSummary, String> {
+    crate::modules::token_stats::get_summary_stats(hours, start_ts)
 }
 
 #[tauri::command]
 pub async fn get_token_stats_by_model(
     hours: i64,
     view_mode: Option<String>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<crate::modules::token_stats::ModelTokenStats>, String> {
-    crate::modules::token_stats::get_model_stats(hours, view_mode.as_deref())
+    crate::modules::token_stats::get_model_stats(hours, view_mode.as_deref(), start_ts)
 }
 
 #[tauri::command]
@@ -1907,46 +1924,57 @@ pub async fn get_token_stats_model_trend_minute(
     minutes: i64,
     step_minutes: i64,
     view_mode: Option<String>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<crate::modules::token_stats::ModelTrendPoint>, String> {
-    crate::modules::token_stats::get_model_trend_minute(minutes, step_minutes, view_mode.as_deref())
+    crate::modules::token_stats::get_model_trend_minute(
+        minutes,
+        step_minutes,
+        view_mode.as_deref(),
+        start_ts,
+    )
 }
 
 #[tauri::command]
 pub async fn get_token_stats_model_trend_hourly(
     hours: i64,
     view_mode: Option<String>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<crate::modules::token_stats::ModelTrendPoint>, String> {
-    crate::modules::token_stats::get_model_trend_hourly(hours, view_mode.as_deref())
+    crate::modules::token_stats::get_model_trend_hourly(hours, view_mode.as_deref(), start_ts)
 }
 
 #[tauri::command]
 pub async fn get_token_stats_model_trend_daily(
     days: i64,
     view_mode: Option<String>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<crate::modules::token_stats::ModelTrendPoint>, String> {
-    crate::modules::token_stats::get_model_trend_daily(days, view_mode.as_deref())
+    crate::modules::token_stats::get_model_trend_daily(days, view_mode.as_deref(), start_ts)
 }
 
 #[tauri::command]
 pub async fn get_token_stats_account_trend_minute(
     minutes: i64,
     step_minutes: i64,
+    start_ts: Option<i64>,
 ) -> Result<Vec<crate::modules::token_stats::AccountTrendPoint>, String> {
-    crate::modules::token_stats::get_account_trend_minute(minutes, step_minutes)
+    crate::modules::token_stats::get_account_trend_minute(minutes, step_minutes, start_ts)
 }
 
 #[tauri::command]
 pub async fn get_token_stats_account_trend_hourly(
     hours: i64,
+    start_ts: Option<i64>,
 ) -> Result<Vec<crate::modules::token_stats::AccountTrendPoint>, String> {
-    crate::modules::token_stats::get_account_trend_hourly(hours)
+    crate::modules::token_stats::get_account_trend_hourly(hours, start_ts)
 }
 
 #[tauri::command]
 pub async fn get_token_stats_account_trend_daily(
     days: i64,
+    start_ts: Option<i64>,
 ) -> Result<Vec<crate::modules::token_stats::AccountTrendPoint>, String> {
-    crate::modules::token_stats::get_account_trend_daily(days)
+    crate::modules::token_stats::get_account_trend_daily(days, start_ts)
 }
 
 #[tauri::command]
