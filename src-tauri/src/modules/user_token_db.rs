@@ -1116,18 +1116,29 @@ pub struct UserTokenRankItem {
     pub percentage: f64,
 }
 
+fn ranking_start_time(now: i64, time_range: &str) -> i64 {
+    match time_range {
+        "minute" | "minute_1h" | "1h" => now - 3600,
+        "minute_24h" | "hourly" | "daily" | "24h" => now - 86400,
+        "7d" => now - 7 * 86400,
+        "30d" => now - 30 * 86400,
+        "weekly" | "12w" | "84d" => now - 84 * 86400,
+        _ => 0,
+    }
+}
+
 /// 查询用户 Token 的消耗排行榜
 pub fn get_user_tokens_ranking(time_range: &str) -> Result<Vec<UserTokenRankItem>, String> {
     let conn = connect_db()?;
-    let now = Utc::now().timestamp();
+    get_user_tokens_ranking_with_conn(&conn, Utc::now().timestamp(), time_range)
+}
 
-    let start_time = match time_range {
-        "minute" => now - 3600,
-        "hourly" | "24h" => now - 86400,
-        "daily" | "7d" => now - 7 * 86400,
-        "weekly" | "30d" => now - 30 * 86400,
-        _ => 0,
-    };
+fn get_user_tokens_ranking_with_conn(
+    conn: &Connection,
+    now: i64,
+    time_range: &str,
+) -> Result<Vec<UserTokenRankItem>, String> {
+    let start_time = ranking_start_time(now, time_range);
 
     let mut stmt = conn
         .prepare(
@@ -1694,5 +1705,87 @@ mod tests {
         assert_eq!(stats.summary.total_requests, 2);
         assert_eq!(stats.summary.success_requests, 1);
         assert_eq!(stats.summary.failed_requests, 1);
+    }
+
+    #[test]
+    fn ranking_start_time_matches_dashboard_windows() {
+        let now = 1_700_000_000;
+        assert_eq!(ranking_start_time(now, "minute"), now - 3600);
+        assert_eq!(ranking_start_time(now, "minute_1h"), now - 3600);
+        assert_eq!(ranking_start_time(now, "1h"), now - 3600);
+        assert_eq!(ranking_start_time(now, "minute_24h"), now - 86400);
+        assert_eq!(ranking_start_time(now, "hourly"), now - 86400);
+        assert_eq!(ranking_start_time(now, "daily"), now - 86400);
+        assert_eq!(ranking_start_time(now, "24h"), now - 86400);
+        assert_eq!(ranking_start_time(now, "7d"), now - 7 * 86400);
+        assert_eq!(ranking_start_time(now, "30d"), now - 30 * 86400);
+        assert_eq!(ranking_start_time(now, "weekly"), now - 84 * 86400);
+        assert_eq!(ranking_start_time(now, "12w"), now - 84 * 86400);
+        assert_eq!(ranking_start_time(now, "84d"), now - 84 * 86400);
+        assert_eq!(ranking_start_time(now, "all"), 0);
+    }
+
+    #[test]
+    fn get_user_tokens_ranking_with_conn_respects_aligned_cutoffs() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE user_tokens (
+                id TEXT PRIMARY KEY,
+                token TEXT NOT NULL,
+                username TEXT NOT NULL,
+                description TEXT,
+                enabled INTEGER NOT NULL,
+                expires_type TEXT NOT NULL,
+                expires_at INTEGER,
+                max_ips INTEGER NOT NULL,
+                total_tokens_used INTEGER NOT NULL,
+                total_requests INTEGER NOT NULL
+            );
+            CREATE TABLE token_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_id TEXT NOT NULL,
+                request_time INTEGER NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL
+            );",
+        )
+        .expect("schema");
+
+        conn.execute(
+            "INSERT INTO user_tokens (id, token, username, description, enabled, expires_type, expires_at, max_ips, total_tokens_used, total_requests)
+             VALUES ('tok-1', 'sk-1', 'alice', NULL, 1, 'never', NULL, 0, 1000, 4)",
+            [],
+        )
+        .expect("insert token");
+
+        let now = 1_700_000_000;
+        for (ts, input, output) in [
+            (now - 3000, 100, 50),        // within 1h
+            (now - 20 * 3600, 200, 100),  // within 24h (minute_24h, hourly, daily)
+            (now - 50 * 86400, 400, 100), // within 84d (weekly)
+            (now - 90 * 86400, 50, 0),    // outside 84d (all only)
+        ] {
+            conn.execute(
+                "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens)
+                 VALUES ('tok-1', ?1, ?2, ?3)",
+                params![ts, input, output],
+            )
+            .expect("insert log");
+        }
+
+        let rank_minute = get_user_tokens_ranking_with_conn(&conn, now, "minute").unwrap();
+        assert_eq!(rank_minute[0].total_tokens, 150);
+
+        let rank_minute_24h = get_user_tokens_ranking_with_conn(&conn, now, "minute_24h").unwrap();
+        assert_eq!(rank_minute_24h[0].total_tokens, 450);
+
+        let rank_daily = get_user_tokens_ranking_with_conn(&conn, now, "daily").unwrap();
+        assert_eq!(rank_daily[0].total_tokens, 450);
+
+        let rank_weekly = get_user_tokens_ranking_with_conn(&conn, now, "weekly").unwrap();
+        assert_eq!(rank_weekly[0].total_tokens, 950);
+
+        let rank_all = get_user_tokens_ranking_with_conn(&conn, now, "all").unwrap();
+        assert_eq!(rank_all[0].total_tokens, 1000);
     }
 }

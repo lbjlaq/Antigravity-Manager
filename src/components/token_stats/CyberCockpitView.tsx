@@ -33,6 +33,7 @@ interface CyberCockpitViewProps {
     modelShareItems: ModelShareItem[];
     accountData: AccountTokenStats[];
     timeRange: 'minute' | 'hourly' | 'daily' | 'weekly' | 'all';
+    minuteSpan?: '1h' | '24h';
     totalEstimatedCost: number;
     cacheMetrics: { hitRate: number; savings: number };
     formatNumber: (n: number) => string;
@@ -64,6 +65,7 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
     modelShareItems = [],
     accountData = [],
     timeRange,
+    minuteSpan = '1h',
     totalEstimatedCost,
     cacheMetrics,
     formatNumber,
@@ -85,9 +87,15 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
         const fetchUserRankings = async () => {
             try {
                 setUserTokensLoading(true);
+                const effectiveTimeRange =
+                    timeRange === 'minute'
+                        ? minuteSpan === '24h'
+                            ? 'minute_24h'
+                            : 'minute'
+                        : timeRange;
                 const res = await invoke<UserTokenRankItem[]>('get_user_tokens_ranking', {
-                    timeRange,
-                    time_range: timeRange,
+                    timeRange: effectiveTimeRange,
+                    time_range: effectiveTimeRange,
                 });
                 if (isMounted && Array.isArray(res)) {
                     setUserTokensRank(res);
@@ -104,7 +112,7 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
         return () => {
             isMounted = false;
         };
-    }, [timeRange, summary]);
+    }, [timeRange, minuteSpan, summary]);
 
     // 1. 输入输出比例与生成比（兼顾 Claude 历史未合并 prompt 模式）
     const inOutRatio = useMemo(() => {

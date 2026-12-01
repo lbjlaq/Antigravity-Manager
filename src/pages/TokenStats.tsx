@@ -988,6 +988,7 @@ const TokenStats: React.FC = () => {
                             modelShareItems={modelShareItems}
                             accountData={accountData}
                             timeRange={timeRange}
+                            minuteSpan={minuteSpan}
                             totalEstimatedCost={totalEstimatedCost}
                             cacheMetrics={cacheMetrics}
                             formatNumber={formatNumber}
