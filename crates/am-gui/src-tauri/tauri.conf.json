@@ -21,8 +21,7 @@
         "visible": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "dragDropEnabled": false,
-        "additionalBrowserArgs": "--disable-background-networking --disable-component-update --disable-features=Translate --js-flags=--max-old-space-size=192"
+        "dragDropEnabled": false
       }
     ],
     "security": {

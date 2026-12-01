@@ -394,19 +394,26 @@ fn patch_ui_state(app: tauri::AppHandle, patch: UiStateConfig) -> Result<UiState
 }
 
 #[tauri::command]
-fn show_main_window(app: tauri::AppHandle, tab: Option<String>) -> Result<(), String> {
-    tray::show_main_window(&app);
-    if let Some(target_tab) = tab {
-        if !target_tab.is_empty() {
-            let _ = app.emit("tray://navigate-tab", target_tab);
+async fn show_main_window(app: tauri::AppHandle, tab: Option<String>) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tray::dispatch(&app, move |app| {
+        let visible = tray::activate_main_window(app);
+        if visible {
+            if let Some(tab) = tab.filter(|tab| !tab.is_empty()) {
+                let _ = app.emit("tray://navigate-tab", tab);
+            }
         }
+        let _ = tx.send(visible);
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+        Ok(Ok(true)) => Ok(()),
+        _ => Err("Could not open the main window".into()),
     }
-    Ok(())
 }
 
 #[tauri::command]
 fn hide_mini_popover(app: tauri::AppHandle) -> Result<(), String> {
-    tray::hide_mini_window(&app);
+    tray::dispatch(&app, tray::hide_mini_window);
     Ok(())
 }
 
@@ -959,6 +966,48 @@ async fn install_update(
     controller.apply_and_restart(&app).await
 }
 
+fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let label = window.label();
+    match event {
+        tauri::WindowEvent::Focused(false) if label == "mini" => {
+            tray::dispatch(window.app_handle(), |app| {
+                if !tray::is_mini_pinned()
+                    && app.get_webview_window("mini").is_some_and(|w| {
+                        matches!(w.is_visible(), Ok(true)) && matches!(w.is_focused(), Ok(false))
+                    })
+                {
+                    tray::record_mini_blur();
+                    tray::hide_mini_window(app);
+                }
+            });
+        }
+        tauri::WindowEvent::CloseRequested { api, .. } if label == "main" => {
+            if !tray::is_app_exiting() {
+                let cfg = AppConfig::load();
+                if tray::is_tray_available() && cfg.tray.enabled && cfg.tray.close_to_tray {
+                    api.prevent_close();
+                    if cfg.tray.lightweight_mode {
+                        tray::dispatch(window.app_handle(), tray::enter_lightweight_mode);
+                    } else {
+                        let _ = window.hide();
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = window
+                                .app_handle()
+                                .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                        }
+                        tray::schedule_main_idle_reclaim(window.app_handle());
+                    }
+                } else {
+                    tray::mark_app_exiting();
+                    window.app_handle().exit(0);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 跨平台单实例守卫（macOS / Windows / Linux 通用；进程异常退出时内核自动释放端口）。
@@ -1002,14 +1051,16 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
-            single_instance::spawn_activation_listener(activation_listener, app.handle().clone());
+            tray::start_window_actions(app.handle())?;
             tray::apply_macos_dock_icon();
             if let Some(icon) = app.default_window_icon().cloned() {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.set_icon(icon);
                 }
             }
-            let _ = tray::init_tray(app.handle());
+            if let Err(err) = tray::init_tray(app.handle()) {
+                eprintln!("[Tray] Initialization failed: {err}");
+            }
             tray::apply_startup_launch_policy(app.handle());
             updater::spawn_auto_check_scheduler(app.handle().clone());
             if let Some(daemon) = daemon_cell.lock().ok().and_then(|mut g| g.take()) {
@@ -1020,38 +1071,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {});
             Ok(())
         })
-        .on_window_event(|window, event| {
-            let label = window.label();
-            match event {
-                tauri::WindowEvent::Focused(false) if label == "mini" => {
-                    tray::record_mini_blur();
-                    if !tray::is_mini_pinned() {
-                        tray::hide_mini_window(window.app_handle());
-                    }
-                }
-                tauri::WindowEvent::CloseRequested { api, .. } if label == "main" => {
-                    if !tray::is_app_exiting() {
-                        let cfg = AppConfig::load();
-                        if tray::is_tray_available() && cfg.tray.enabled && cfg.tray.close_to_tray {
-                            api.prevent_close();
-                            if cfg.tray.lightweight_mode {
-                                tray::enter_lightweight_mode(window.app_handle());
-                            } else {
-                                let _ = window.hide();
-                                #[cfg(target_os = "macos")]
-                                {
-                                    let _ = window
-                                        .app_handle()
-                                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
-                                }
-                                tray::schedule_main_idle_reclaim(window.app_handle());
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        })
+        .on_window_event(handle_window_event)
         .invoke_handler(tauri::generate_handler![
             get_stats_report,
             get_active_hosts,
@@ -1119,14 +1139,20 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building antigravity manager application");
 
-    app.run(|app_handle, event| match event {
+    let mut activation_listener = Some(activation_listener);
+    app.run(move |app_handle, event| match event {
         tauri::RunEvent::Ready => {
             if tray::take_lightweight_on_ready() {
-                tray::enter_lightweight_mode(app_handle);
+                tray::dispatch(app_handle, tray::enter_lightweight_mode);
+            }
+            if let Some(listener) = activation_listener.take() {
+                single_instance::spawn_activation_listener(listener, app_handle.clone());
             }
         }
         // 当轻量模式销毁全部前端 WebView 窗口时阻止主进程自动退出，保持后台托盘常驻
-        tauri::RunEvent::ExitRequested { api, .. } => {
+        tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } => {
             if !tray::is_app_exiting() && tray::is_tray_available() {
                 api.prevent_exit();
             }

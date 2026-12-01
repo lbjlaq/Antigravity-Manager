@@ -27,7 +27,7 @@ const ACTIVATE_FAIL: &[u8] = b"AM-FAIL-V1\n";
 /// 第二实例连接既有实例的最长等待。
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
 /// 首实例唤起主窗口的最长等待：跨线程投递 + 可能的窗口重建。
-const ACTIVATE_TIMEOUT: Duration = Duration::from_millis(2500);
+const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 单次请求/回执读写超时。
 const IO_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -126,16 +126,12 @@ fn serve_activation(mut stream: TcpStream, app: &tauri::AppHandle) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// 把「显示主窗口」投递到 UI 线程并等待结果，避免在激活线程里直接碰窗口。
+/// Wait for the same serialized restore used by tray clicks.
 fn request_activation(app: &tauri::AppHandle) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
-    let handle = app.clone();
-    let posted = app.run_on_main_thread(move || {
-        let _ = tx.send(crate::tray::activate_main_window(&handle));
+    crate::tray::dispatch(app, move |handle| {
+        let _ = tx.send(crate::tray::activate_main_window(handle));
     });
-    if posted.is_err() {
-        return false;
-    }
     rx.recv_timeout(ACTIVATE_TIMEOUT).unwrap_or(false)
 }
 

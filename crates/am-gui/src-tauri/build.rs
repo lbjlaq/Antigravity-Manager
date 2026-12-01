@@ -137,5 +137,12 @@ fn ensure_am_sidecar() {
 
 fn main() {
     ensure_am_sidecar();
-    tauri_build::build()
+    tauri_build::build();
+    if env::var("TARGET").is_ok_and(|target| target.ends_with("windows-msvc")) {
+        // libtest uses the same common-controls manifest as the GUI binary.
+        println!(
+            "cargo:rustc-link-search=native={}",
+            env::var("OUT_DIR").unwrap()
+        );
+    }
 }

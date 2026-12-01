@@ -325,6 +325,11 @@ function parseTodayReport(report: any): TodayStatsState {
 }
 
 export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleTheme }) => {
+  useEffect(() => {
+    if (isTauri()) {
+      void import('@tauri-apps/api/event').then(({ emit }) => emit('tray://mini-ready'));
+    }
+  }, []);
   const [viewMode, setViewMode] = useState<MiniViewMode>('switch');
   const viewModeRef = useRef<MiniViewMode>(viewMode);
   viewModeRef.current = viewMode;
