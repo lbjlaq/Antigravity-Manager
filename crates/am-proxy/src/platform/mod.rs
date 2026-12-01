@@ -385,13 +385,38 @@ enum ShellKind {
 fn detect_shell_rc(home: &Path) -> (ShellKind, PathBuf) {
     #[cfg(target_os = "windows")]
     {
-        let pwsh7 = home.join(r"Documents\PowerShell\Microsoft.PowerShell_profile.ps1");
-        let win_ps = home.join(r"Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1");
-        let ps_module_path = std::env::var("PSModulePath").unwrap_or_default();
-        let looks_like_ps5 = !ps_module_path.contains(r"PowerShell\7")
-            && win_ps.parent().map(|p| p.exists()).unwrap_or(false)
-            && !pwsh7.parent().map(|p| p.exists()).unwrap_or(false);
-        return (ShellKind::Pwsh, if looks_like_ps5 { win_ps } else { pwsh7 });
+        let docs = dirs::document_dir().unwrap_or_else(|| home.join("Documents"));
+        let ps7 = std::env::var_os("PSModulePath")
+            .and_then(|paths| {
+                std::env::split_paths(&paths).find_map(|dir| {
+                    let parent = dir.parent()?;
+                    let folder = parent.file_name()?;
+                    if folder.eq_ignore_ascii_case("PowerShell")
+                        || parent
+                            .parent()
+                            .and_then(Path::file_name)
+                            .is_some_and(|n| n.eq_ignore_ascii_case("PowerShell"))
+                    {
+                        Some(true)
+                    } else if folder.eq_ignore_ascii_case("WindowsPowerShell") {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| {
+                docs.join("PowerShell").exists() || !docs.join("WindowsPowerShell").exists()
+            });
+        let folder = if ps7 {
+            "PowerShell"
+        } else {
+            "WindowsPowerShell"
+        };
+        return (
+            ShellKind::Pwsh,
+            docs.join(folder).join("Microsoft.PowerShell_profile.ps1"),
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -438,8 +463,17 @@ fn all_shell_rc_candidates(home: &Path) -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        paths.push(home.join(r"Documents\PowerShell\Microsoft.PowerShell_profile.ps1"));
-        paths.push(home.join(r"Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"));
+        for docs in dirs::document_dir()
+            .into_iter()
+            .chain(std::iter::once(home.join("Documents")))
+        {
+            for folder in ["PowerShell", "WindowsPowerShell"] {
+                let profile = docs.join(folder).join("Microsoft.PowerShell_profile.ps1");
+                if !paths.contains(&profile) {
+                    paths.push(profile);
+                }
+            }
+        }
     }
     paths
 }
@@ -487,7 +521,11 @@ pub fn install_shell_hook(proxy_http_url: &str) -> Result<PathBuf, ProxyError> {
         .ok_or_else(|| ProxyError::UnsupportedPlatform("Cannot resolve home directory".into()))?;
 
     let (shell, rc_path) = detect_shell_rc(&home);
-    let existing = std::fs::read_to_string(&rc_path).unwrap_or_default();
+    let existing = match std::fs::read_to_string(&rc_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
     let already_managed = existing.contains(HOOK_START);
     let cleaned = strip_hook_block(&existing);
 
@@ -508,10 +546,28 @@ pub fn install_shell_hook(proxy_http_url: &str) -> Result<PathBuf, ProxyError> {
             no_proxy = no_proxy
         ),
         ShellKind::Pwsh => format!(
-            "{start}\r\nfunction agy {{\r\n  $env:HTTP_PROXY=\"{url}\"; $env:HTTPS_PROXY=\"{url}\"; $env:ALL_PROXY=\"{url}\"; $env:http_proxy=\"{url}\"; $env:https_proxy=\"{url}\"; $env:all_proxy=\"{url}\"; $env:NO_PROXY=\"{no_proxy}\"; $env:no_proxy=\"{no_proxy}\"; $env:NODE_USE_ENV_PROXY=\"1\"\r\n  $bin = (Get-Command agy -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source\r\n  if ($bin) {{ & $bin @args }}\r\n}}\r\n{end}\r\n",
+            r#"{start}
+function agy {{
+  $bin = (Get-Command agy -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+  $values = @{{ HTTP_PROXY='{url}'; HTTPS_PROXY='{url}'; ALL_PROXY='{url}'; NO_PROXY='{no_proxy}'; NODE_USE_ENV_PROXY='1' }}
+  $previous = @{{}}
+  try {{
+    foreach ($key in $values.Keys) {{
+      $previous[$key] = [Environment]::GetEnvironmentVariable($key)
+      [Environment]::SetEnvironmentVariable($key, $values[$key])
+    }}
+    & $bin @args
+  }} finally {{
+    foreach ($key in $previous.Keys) {{
+      [Environment]::SetEnvironmentVariable($key, $previous[$key])
+    }}
+  }}
+}}
+{end}
+"#,
             start = HOOK_START,
             end = HOOK_END,
-            url = proxy_http_url,
+            url = proxy_http_url.replace("'", "''"),
             no_proxy = no_proxy
         ),
         ShellKind::Zsh | ShellKind::Bash => format!(
@@ -554,6 +610,9 @@ pub fn uninstall_shell_hook() -> Result<(), ProxyError> {
     for p in all_shell_rc_candidates(&home) {
         if p.exists() {
             let content = std::fs::read_to_string(&p)?;
+            if !content.contains(HOOK_START) {
+                continue;
+            }
             let cleaned = strip_hook_block(&content);
             if cleaned != content {
                 std::fs::write(&p, cleaned)?;
@@ -799,7 +858,13 @@ sh.Run \"\"\"{bin}\"\"\", 1, False\r\n",
             no_proxy = esc_vbs(no_proxy),
             bin = esc_vbs(&bin_str),
         );
-        std::fs::write(&vbs_path, vbs_content)?;
+        // WSH interprets unmarked text using the system ANSI code page.
+        let script: Vec<u8> = [0xfeff]
+            .into_iter()
+            .chain(vbs_content.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&vbs_path, script)?;
 
         let lnk_path = desktop.join(lnk_name);
         let esc_ps = |s: &str| s.replace('\'', "''");
