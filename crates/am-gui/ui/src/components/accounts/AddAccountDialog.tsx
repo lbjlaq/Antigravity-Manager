@@ -165,6 +165,13 @@ export function AddAccountDialog({
     setOauthUrlCopied(false);
   }, [isOpen, activeTab, oauthUrl]);
 
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = dialog.current;
+    if (!isOpen || !node) return;
+    node.showModal();
+    return () => node.close();
+  }, [isOpen]);
   if (!isOpen) return null;
 
   const clientKey = accountType === 'enterprise' ? 'antigravity_gcp' : 'antigravity';
@@ -368,8 +375,11 @@ export function AddAccountDialog({
   };
 
   return createPortal(
-    <div
-      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in-0 duration-150"
+    <dialog
+      ref={dialog}
+      aria-labelledby="add-account-title"
+      onCancel={(event) => { event.preventDefault(); void handleClose(); }}
+      className="fixed inset-0 m-0 w-full max-w-none h-full max-h-none bg-transparent backdrop:bg-black/50 backdrop:backdrop-blur-sm open:flex items-center justify-center p-4 animate-in fade-in-0 duration-150"
       onClick={handleClose}
     >
       <div
@@ -384,7 +394,7 @@ export function AddAccountDialog({
           <X className="w-4 h-4" />
         </button>
 
-        <h3 className="font-bold text-base mb-4">
+        <h3 id="add-account-title" className="font-bold text-base mb-4">
           {reauthEmail
             ? tUi(lang, 'oauth_reauth_title', { email: reauthEmail })
             : tUi(lang, 'add_acc_title')}
@@ -660,7 +670,7 @@ export function AddAccountDialog({
           )}
         </div>
       </div>
-    </div>,
+    </dialog>,
     document.body
   );
 }
