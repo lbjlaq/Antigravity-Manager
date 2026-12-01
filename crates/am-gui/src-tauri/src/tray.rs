@@ -495,10 +495,52 @@ pub fn toggle_mini_popover(app: &tauri::AppHandle, rect: Option<tauri::Rect>) {
         (0.0, 0.0, 1920.0, 1080.0, 1.0)
     };
 
-    let physical_w = MINI_WIDTH * scale_factor;
-    let physical_h = MINI_HEIGHT * scale_factor;
+    let (position, size) = mini_bounds(rect, (mon_x, mon_y, mon_w, mon_h), scale_factor);
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_position(position);
+    let _ = window.set_size(size);
 
-    let (mut win_x, mut win_y) = if let Some(r) = rect {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+
+    if let Err(err) = window.show() {
+        eprintln!("[Tray] Cannot show mini: {err}");
+        show_main_window(app);
+        return;
+    }
+    let _ = window.set_focus();
+    MINI_VIEW_ACTIVE.store(true, Ordering::Relaxed);
+    let _ = app.emit("tray://mini-opened", ());
+}
+
+/// Use the target monitor's pixels throughout. On a mixed-DPI desktop the
+/// hidden window may still have the scale factor of its previous monitor.
+fn mini_bounds(
+    rect: Option<tauri::Rect>,
+    work_area: (f64, f64, f64, f64),
+    scale_factor: f64,
+) -> (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>) {
+    let (mon_x, mon_y, mon_w, mon_h) = work_area;
+    let mon_w = mon_w.max(1.0);
+    let mon_h = mon_h.max(1.0);
+    let margin_x = (8.0 * scale_factor)
+        .round()
+        .min(((mon_w - 1.0) / 2.0).floor().max(0.0));
+    let margin_y = (8.0 * scale_factor)
+        .round()
+        .min(((mon_h - 1.0) / 2.0).floor().max(0.0));
+    let physical_w = (MINI_WIDTH * scale_factor)
+        .round()
+        .min(mon_w - 2.0 * margin_x)
+        .max(1.0);
+    let physical_h = (MINI_HEIGHT * scale_factor)
+        .round()
+        .min(mon_h - 2.0 * margin_y)
+        .max(1.0);
+
+    let (win_x, win_y) = if let Some(r) = rect {
         let (tray_x, tray_y) = match r.position {
             tauri::Position::Physical(p) => (p.x as f64, p.y as f64),
             tauri::Position::Logical(p) => (p.x * scale_factor, p.y * scale_factor),
@@ -522,43 +564,16 @@ pub fn toggle_mini_popover(app: &tauri::AppHandle, rect: Option<tauri::Rect>) {
         )
     };
 
-    let margin = 8.0 * scale_factor;
-    if win_x < mon_x + margin {
-        win_x = mon_x + margin;
-    }
-    if win_x + physical_w > mon_x + mon_w - margin {
-        win_x = mon_x + mon_w - physical_w - margin;
-    }
-    if win_y < mon_y + margin {
-        win_y = mon_y + margin;
-    }
-    if win_y + physical_h > mon_y + mon_h - margin {
-        win_y = mon_y + mon_h - physical_h - margin;
-    }
-
-    let _ = window.set_always_on_top(true);
-    let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-        MINI_WIDTH,
-        MINI_HEIGHT,
-    )));
-    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-        win_x as i32,
-        win_y as i32,
-    )));
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-    }
-
-    if let Err(err) = window.show() {
-        eprintln!("[Tray] Cannot show mini: {err}");
-        show_main_window(app);
-        return;
-    }
-    let _ = window.set_focus();
-    MINI_VIEW_ACTIVE.store(true, Ordering::Relaxed);
-    let _ = app.emit("tray://mini-opened", ());
+    let x = win_x
+        .round()
+        .clamp(mon_x + margin_x, mon_x + mon_w - margin_x - physical_w);
+    let y = win_y
+        .round()
+        .clamp(mon_y + margin_y, mon_y + mon_h - margin_y - physical_h);
+    (
+        tauri::PhysicalPosition::new(x as i32, y as i32),
+        tauri::PhysicalSize::new(physical_w as u32, physical_h as u32),
+    )
 }
 
 struct TrayMenuTexts {
@@ -840,6 +855,27 @@ mod windows_tests {
     #[cfg(target_env = "msvc")]
     #[link(name = "resource", kind = "static", modifiers = "-bundle")]
     extern "C" {}
+
+    #[test]
+    fn fits_popover_to_scaled_work_area() {
+        // A secondary display to the left with a bottom taskbar at 200%.
+        let tray = tauri::Rect {
+            position: tauri::PhysicalPosition::new(-100, 800).into(),
+            size: tauri::PhysicalSize::new(32, 32).into(),
+        };
+        let (pos, size) = mini_bounds(Some(tray), (-1280., 0., 1280., 800.), 2.);
+        assert_eq!(
+            (pos.x, pos.y, size.width, size.height),
+            (-736, 16, 720, 768)
+        );
+        let (pos, size) = mini_bounds(None, (0., -1080., 1920., 1040.), 1.25);
+        assert_eq!(
+            (pos.x, pos.y, size.width, size.height),
+            (1440, -1035, 450, 525)
+        );
+        let (pos, size) = mini_bounds(None, (0., 0., 1., 1.), 2.);
+        assert_eq!((pos.x, pos.y, size.width, size.height), (0, 0, 1, 1));
+    }
 
     fn wait_for_content(window: &tauri::WebviewWindow, mini: bool) -> bool {
         let until = std::time::Instant::now() + Duration::from_secs(12);
