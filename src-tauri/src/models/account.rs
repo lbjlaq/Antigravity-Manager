@@ -1052,7 +1052,9 @@ impl Account {
                             let current_observed_at = current
                                 .observed_at
                                 .unwrap_or(quota.last_updated.saturating_mul(1000));
-                            if current_observed_at <= observed_at && !previous.is_expired(now_ts) {
+                            if current_observed_at <= observed_at
+                                && (!previous.is_expired(now_ts) || current.is_expired(now_ts))
+                            {
                                 *current = previous;
                             }
                         } else if !has_fresh_groups || !previous.is_expired(now_ts) {
@@ -2351,5 +2353,108 @@ mod tests {
         assert!(!deny_rule.allows("gemini-2.5-pro"));
         assert!(deny_rule.allows("claude-3-5-sonnet"));
         assert!(deny_rule.allows("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn account_update_quota_rejects_older_expired_snapshot_over_newer_expired_bucket() {
+        let now = chrono::Utc::now().timestamp();
+        let past_reset_newer = chrono::DateTime::from_timestamp(now - 1800, 0)
+            .unwrap()
+            .to_rfc3339();
+        let past_reset_older = chrono::DateTime::from_timestamp(now - 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let future_reset = chrono::DateTime::from_timestamp(now + 7200, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let token = TokenData::new(
+            "test".into(),
+            "test".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new("test".into(), "test@test.invalid".into(), token);
+
+        // 1. Both previous (newer) and incoming (older) have expired reset_time: keep newer previous.
+        let mut newer_expired = QuotaData::new();
+        newer_expired.last_updated = now - 60;
+        newer_expired.quota_groups = Some(vec![crate::models::quota::QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![crate::models::quota::QuotaBucket {
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining_fraction: 0.9,
+                reset_time: past_reset_newer.clone(),
+                observed_at: Some((now - 60) * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        account.update_quota(newer_expired);
+
+        let mut older_expired = QuotaData::new();
+        older_expired.last_updated = now - 120;
+        older_expired.quota_groups = Some(vec![crate::models::quota::QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![crate::models::quota::QuotaBucket {
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining_fraction: 0.2,
+                reset_time: past_reset_older,
+                observed_at: Some((now - 120) * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        account.update_quota(older_expired);
+
+        let retained = &account
+            .quota
+            .as_ref()
+            .unwrap()
+            .quota_groups
+            .as_ref()
+            .unwrap()[0]
+            .buckets[0];
+        assert_eq!(retained.reset_time, past_reset_newer);
+        assert_eq!(retained.observed_at, Some((now - 60) * 1000));
+
+        // 2. Fresh non-expired snapshot still replaces an expired previous bucket (#4048 invariant).
+        let mut fresh_non_expired = QuotaData::new();
+        fresh_non_expired.last_updated = now - 90;
+        fresh_non_expired.quota_groups = Some(vec![crate::models::quota::QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![crate::models::quota::QuotaBucket {
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining_fraction: 1.0,
+                reset_time: future_reset.clone(),
+                observed_at: Some((now - 90) * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        account.update_quota(fresh_non_expired);
+
+        let updated = &account
+            .quota
+            .as_ref()
+            .unwrap()
+            .quota_groups
+            .as_ref()
+            .unwrap()[0]
+            .buckets[0];
+        assert_eq!(updated.reset_time, future_reset);
     }
 }
