@@ -5,6 +5,20 @@
 
 ---
 
+## v0.0.7 (2026-12-01)
+
+### English
+
+- **Fixed Double-Click Icon Failing to Wake Hidden Main Window (Fixes #4155, PR #4156, thanks to @mkbk13067)**:
+  - Upgraded the `127.0.0.1:49271` single-instance lock into a **lock + activation channel** (`single_instance.rs`): secondary launches now send `AM-ACTIVATE-V1` to the running primary instance, which brings the main window to the foreground on the UI thread (rebuilding it if reclaimed by lightweight mode) and replies with `AM-OK-V1` / `AM-FAIL-V1`.
+  - Eliminated silent failure modes when the port is occupied by an unresponsive peer or when main window reconstruction fails: Windows now displays a native `MessageBoxW` error dialog with recovery instructions, and `tray::show_main_window` logs reconstruction errors while `tray::activate_main_window` reports final window visibility.
+
+### 中文
+
+- **修复双击图标无法唤起已隐藏主窗口的问题（Fixes #4155，PR #4156，感谢 @mkbk13067）**：
+  - 将 `127.0.0.1:49271` 单实例锁升级为**锁 + 激活通道**（`single_instance.rs`）：第二次启动应用时向首实例发送 `AM-ACTIVATE-V1` 激活请求，由首实例在 UI 线程唤起主窗口（必要时重建被轻量模式回收的窗口）并返回 `AM-OK-V1` / `AM-FAIL-V1` 回执。
+  - 消除端口被无响应实例/其他程序占用以及窗口重建失败时的静默退出：Windows 下新增原生 `MessageBoxW` 错误提示弹窗说明处置办法，`tray::show_main_window` 记录重建失败日志，并新增 `tray::activate_main_window` 返回窗口最终可见状态。
+
 ## v0.0.6 (2026-11-28)
 
 ### English
