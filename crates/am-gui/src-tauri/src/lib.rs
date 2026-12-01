@@ -1,4 +1,5 @@
 mod oauth_flow;
+mod single_instance;
 mod tray;
 mod updater;
 
@@ -960,11 +961,13 @@ async fn install_update(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 跨平台原子单实例锁（macOS / Windows / Linux 通用；进程异常退出时内核自动释放端口）
-    let _single_instance_guard = match std::net::TcpListener::bind("127.0.0.1:49271") {
-        Ok(listener) => listener,
-        Err(_) => {
-            eprintln!("Antigravity Manager is already running (single-instance lock active).");
+    // 跨平台单实例守卫（macOS / Windows / Linux 通用；进程异常退出时内核自动释放端口）。
+    // 端口同时承担激活通道：第二实例不再静默退出，而是请首实例把主窗口带到前台（Refs #4155）。
+    let activation_listener = match single_instance::acquire() {
+        single_instance::Acquired::Primary(listener) => listener,
+        single_instance::Acquired::Activated => return,
+        single_instance::Acquired::Unresponsive(reason) => {
+            single_instance::report_unresponsive(&reason);
             return;
         }
     };
@@ -999,6 +1002,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            single_instance::spawn_activation_listener(activation_listener, app.handle().clone());
             tray::apply_macos_dock_icon();
             if let Some(icon) = app.default_window_icon().cloned() {
                 if let Some(win) = app.get_webview_window("main") {

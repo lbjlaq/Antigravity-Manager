@@ -308,11 +308,26 @@ pub fn show_main_window(app: &tauri::AppHandle) {
         }
         MINI_VIEW_ACTIVE.store(false, Ordering::Relaxed);
     }
-    if let Ok(main) = ensure_main_window(app) {
-        let _ = main.unminimize();
-        let _ = main.show();
-        let _ = main.set_focus();
+    match ensure_main_window(app) {
+        Ok(main) => {
+            let _ = main.unminimize();
+            let _ = main.show();
+            let _ = main.set_focus();
+        }
+        // 重建失败在过去是静默忽略的：用户只看到「点了没反应」。
+        Err(e) => eprintln!("[Tray] 主窗口唤起失败: {e}"),
     }
+}
+
+/// 把主窗口带到前台，返回窗口最终是否可见。
+///
+/// [`show_main_window`] 对重建失败只做静默忽略，调用方无法区分「已唤起」与
+/// 「重建失败」；单实例激活通道需要这个结果来决定回执，避免回应成功而窗口仍然不出现。
+pub fn activate_main_window(app: &tauri::AppHandle) -> bool {
+    show_main_window(app);
+    app.get_webview_window("main")
+        .map(|win| win.is_visible().unwrap_or(false))
+        .unwrap_or(false)
 }
 
 pub fn toggle_main_window(app: &tauri::AppHandle) {
