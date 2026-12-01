@@ -3,6 +3,14 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.5-beta.9 (2026-12-01)**:
+        -   **[Token 统计时间范围统一与跨模块口径对齐、UserToken 今日请求真实统计] (Fixes #4147, PR #4148, PR #4152, Thanks to @Lin-xun1113, @UnnamedPeople-Chin)**:
+            -   **统一时间窗语义与精确截止边界**: 将 Token 统计页顶部切换整理为严格单调的时间范围（`分钟 (1h|24h)` → `今日` → `24小时` → `近7天` → `全部历史`），前端刷新时冻结统一 `startTs` 并透传至全部 Tauri 与 HTTP 接口；后端 `hourly/daily/account/summary` 统一查询 `token_usage` 消除 0–59 分钟整点桶偏移与 `daily` 多算 1 天的问题，对齐用户排行并同步全部 12 语种文案。(Fixes #4147, PR #4148, Thanks to @Lin-xun1113)
+            -   **UserToken 概览接入今日真实请求数**: 在 `user_token_db` 新增基于本地午夜的 `count_today_requests()` 查询，替换 `get_user_token_summary` 中硬编码的 `today_requests: 0`。(PR #4152, Thanks to @UnnamedPeople-Chin)
+        -   **[最终出站模型 ACL 校验、账号范围自适应路由与配置并发发布序列化] (Ref #1817, PR #4153, PR #4154, Thanks to @DNAlec)**:
+            -   **协议无关最终模型准入与授权账号配额路由**: 在协议无关的上游传输入口校验最终规范模型（封堵分层路由与图片别名绕过黑名单），规则随请求上下文透传至图片子任务与 WebSocket 请求，拒绝直接返回 `403` 且不重试、不惩罚账号、不解绑会话（Claude 保留本地 `403` 不再转 `503`）；Opus 自适应路由改为仅统计 Token 授权账号的正配额。(Ref #1817, PR #4153, Thanks to @DNAlec)
+            -   **配置版本乐观锁（HTTP 409）与运行态发布序列化**: 引入 `config_revision` 原子版本校验以拒绝并发旧快照覆盖（旧快照返回 `409 Conflict`，成功返回完整配置与新版本）；通用保存与模型映射、安全设置、日志开关、固定账号及代理绑定共享异步发布锁（先落盘再更新内存）；配套前端 `configCoordinator` 排队保存与字段级草稿合并，并更新 `docs/API_REFERENCE.md`。(PR #4154, Thanks to @DNAlec)
+
     *   **v5.0.5-beta.8 (2026-11-30)**:
         -   **[UserToken 模型黑白名单、`GET /v1/quota` 端点、429/403 故障转移加固与 `/health` 状态对齐] (Fixes #1817, Fixes #470, Fixes #2235, Fixes #2355, Fixes #2338, Fixes #2312, Fixes #2183, Fixes #3204, Fixes #3213, PR #4124, PR #4133, PR #4134, PR #4135, PR #4143, PR #4144, PR #4146, Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)**:
             -   **细粒度 UserToken 模型准入与 `count_tokens` 映射校验**: 为每个代理令牌新增通配符模型白名单/黑名单（`Allow`/`Deny`/`All`），并在 Claude `/v1/messages/count_tokens` 入口同步解析 `custom_mapping` 后执行模型准入校验，防止受限令牌通过自定义别名探测禁用目标模型。(Fixes #1817, PR #4146, Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)
