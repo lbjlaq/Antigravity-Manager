@@ -38,14 +38,14 @@ async fn unbind_account_proxy_impl(
     let servers = state.active_axum_servers().await;
     if servers.is_empty() {
         let pool = crate::proxy::proxy_pool::get_or_init_global_proxy_pool_from_config().await;
-        pool.unbind_account_proxy(account_id).await;
+        pool.unbind_account_proxy(account_id).await?;
         return Ok(());
     }
     for server in servers {
         server
             .proxy_pool_manager
             .unbind_account_proxy(account_id.clone())
-            .await;
+            .await?;
     }
     Ok(())
 }

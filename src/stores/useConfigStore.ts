@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { AppConfig } from '../types/config';
 import * as configService from '../services/configService';
 import i18n from '../i18n';
+import { ConfigCoordinator } from '../services/configCoordinator';
 
 // 规范化语言编码 (兼容方言与区域代码别名)
 export function normalizeLanguageCode(code: string): string {
@@ -17,51 +18,21 @@ export function normalizeLanguageCode(code: string): string {
     return code;
 }
 
-// 竞态隔离与尾随批处理锁：杜绝高频连续操作（如快速连续切换语言、主题或滑块）时后端 I/O 乱序回滚
-let activeSavePromise: Promise<void> | null = null;
-let queuedConfig: AppConfig | null = null;
-let queuedWaiters: Array<{ resolve: () => void; reject: (err: unknown) => void }> = [];
-let saveSequence = 0;
-
-async function flushPersist(config: AppConfig): Promise<void> {
-    await configService.saveConfig(config);
-    const { isTauri } = await import('../utils/env');
-    if (isTauri()) {
-        const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('set_window_theme', { theme: config.theme }).catch(() => {});
-    }
-}
-
-async function executeSaveQueue(config: AppConfig): Promise<void> {
-    if (activeSavePromise) {
-        queuedConfig = config;
-        return new Promise<void>((resolve, reject) => {
-            queuedWaiters.push({ resolve, reject });
-        });
-    }
-
-    activeSavePromise = (async () => {
-        try {
-            await flushPersist(config);
-        } finally {
-            while (queuedConfig) {
-                const nextConfig = queuedConfig;
-                const waiters = queuedWaiters;
-                queuedConfig = null;
-                queuedWaiters = [];
-                try {
-                    await flushPersist(nextConfig);
-                    waiters.forEach(w => w.resolve());
-                } catch (err) {
-                    waiters.forEach(w => w.reject(err));
-                }
+const coordinator = new ConfigCoordinator(
+    {
+        load: configService.loadConfig,
+        save: async config => {
+            const saved = await configService.saveConfig(config);
+            const { isTauri } = await import('../utils/env');
+            if (isTauri()) {
+                const { invoke } = await import('@tauri-apps/api/core');
+                await invoke('set_window_theme', { theme: saved.theme }).catch(() => {});
             }
-            activeSavePromise = null;
-        }
-    })();
-
-    return activeSavePromise;
-}
+            return saved;
+        },
+    },
+    config => useConfigStore.setState({ config }),
+);
 
 interface ConfigState {
     config: AppConfig | null;
@@ -72,7 +43,9 @@ interface ConfigState {
     loadConfig: () => Promise<void>;
     saveConfig: (config: AppConfig, silent?: boolean) => Promise<void>;
     setConfigLocal: (config: AppConfig) => void;
-    syncConfigLocal: (updater: (cfg: AppConfig) => AppConfig) => void;
+    syncConfigLocal: (update: (cfg: AppConfig) => AppConfig) => void;
+    updateConfig: (update: (config: AppConfig) => AppConfig) => Promise<void>;
+    mutateConfig: (action: () => Promise<unknown>) => Promise<void>;
     updateTheme: (theme: string) => Promise<void>;
     updateLanguage: (language: string) => Promise<void>;
     toggleShowAllQuotas: () => void;
@@ -90,41 +63,53 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     loadConfig: async () => {
         set({ loading: true, error: null });
         try {
-            const config = await configService.loadConfig();
-            set({ config, loading: false });
+            await coordinator.load();
         } catch (error) {
-            set({ error: String(error), loading: false });
+            set({ error: String(error) });
+        } finally {
+            set({ loading: false });
         }
     },
 
-    saveConfig: async (config: AppConfig, silent: boolean = false) => {
-        const currentSeq = ++saveSequence;
-        // 1. 同步立即乐观更新 Zustand store 状态
-        // 确保所有订阅组件与后续读操作即刻获取最新配置，彻底消灭渲染时差与闭包陈旧值
-        set({ config, loading: !silent, error: null });
-
+    saveConfig: async (config: AppConfig, silent = false) => {
+        set({ loading: !silent, error: null });
         try {
-            // 2. 串行/尾随有序持久化，杜绝连续点击触发并发写竞态
-            await executeSaveQueue(config);
-            if (currentSeq === saveSequence) {
-                set({ loading: false });
-            }
+            await coordinator.save(config);
         } catch (error) {
-            if (currentSeq === saveSequence) {
-                set({ error: String(error), loading: false });
-            }
+            set({ error: String(error) });
+            throw error;
+        } finally {
+            set({ loading: false });
+        }
+    },
+
+    // Dedicated endpoints advance the server revision. Reload through the same queue
+    // instead of blessing a locally patched snapshot with an obsolete revision.
+    setConfigLocal: () => {
+        void get().loadConfig();
+    },
+    syncConfigLocal: () => {
+        void get().loadConfig();
+    },
+
+    updateConfig: async update => {
+        set({ error: null });
+        try {
+            await coordinator.update(update);
+        } catch (error) {
+            set({ error: String(error) });
             throw error;
         }
     },
 
-    setConfigLocal: (config: AppConfig) => {
-        set({ config });
-    },
-
-    syncConfigLocal: (updater: (cfg: AppConfig) => AppConfig) => {
-        const current = get().config;
-        if (!current) return;
-        set({ config: updater(current) });
+    mutateConfig: async action => {
+        set({ error: null });
+        try {
+            await coordinator.mutate(action);
+        } catch (error) {
+            set({ error: String(error) });
+            throw error;
+        }
     },
 
     updateTheme: async (theme: string) => {
@@ -132,7 +117,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         if (!current || current.theme === theme) return;
 
         localStorage.setItem('app-theme-preference', theme);
-        const latest = await configService.loadConfig().catch(() => get().config || current);
+        const latest = get().config || current;
         const newConfig = { ...latest, theme };
         await get().saveConfig(newConfig, true);
 
@@ -153,12 +138,10 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         // 1. 同步切换物理布局方向
         document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
 
-        // 2. 同步乐观更新 store 内存态，落盘前拉取最新配置防止回写陈旧字段
-        set({ config: { ...current, language: normalized } });
-        const savePromise = (async () => {
-            const latest = await configService.loadConfig().catch(() => get().config || current);
-            await get().saveConfig({ ...latest, language: normalized }, true);
-        })();
+        // 2. 同步立即乐观更新 store 内存态并挂载异步落盘任务
+        const latest = get().config || current;
+        const newConfig = { ...latest, language: normalized };
+        const savePromise = get().saveConfig(newConfig, true);
 
         // 3. 切换 i18n 并等待落盘完成
         await i18n.changeLanguage(normalized);
@@ -182,15 +165,14 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         const { config } = get();
         if (!config) return;
 
-        const latest = await configService.loadConfig().catch(() => get().config || config);
-        const hiddenItems = latest.hidden_menu_items || [];
+        const hiddenItems = config.hidden_menu_items || [];
         const isHidden = hiddenItems.includes(path);
 
         const newHiddenItems = isHidden
             ? hiddenItems.filter(item => item !== path)
             : [...hiddenItems, path];
 
-        const newConfig = { ...latest, hidden_menu_items: newHiddenItems };
+        const newConfig = { ...config, hidden_menu_items: newHiddenItems };
         await get().saveConfig(newConfig, true);
     },
 

@@ -720,6 +720,7 @@ pub async fn set_proxy_monitor_enabled(
     state: State<'_, ProxyServiceState>,
     enabled: bool,
 ) -> Result<(), String> {
+    let _publication = crate::modules::config::lock_config_publication().await?;
     crate::modules::config::update_app_config_if(|cfg| {
         if cfg.proxy.enable_logging != enabled {
             cfg.proxy.enable_logging = enabled;
@@ -741,6 +742,7 @@ pub async fn set_proxy_capture_health_logs(
     state: State<'_, ProxyServiceState>,
     enabled: bool,
 ) -> Result<(), String> {
+    let _publication = crate::modules::config::lock_config_publication().await?;
     crate::modules::config::update_app_config_if(|cfg| {
         if cfg.proxy.capture_health_logs != enabled {
             cfg.proxy.capture_health_logs = enabled;
@@ -929,19 +931,15 @@ pub async fn update_model_mapping(
     config: ProxyConfig,
     state: State<'_, ProxyServiceState>,
 ) -> Result<(), String> {
-    // 1. 如果服务正在运行，立即同步所有活跃服务器实例的内存映射
+    let _publication = crate::modules::config::lock_config_publication().await?;
+    let saved = crate::modules::config::update_app_config(|app_config| {
+        app_config.proxy.custom_mapping = config.custom_mapping;
+        app_config.proxy.custom_mapping_expose = config.custom_mapping_expose;
+    })?;
     for server in state.active_axum_servers().await {
-        server.update_mapping(&config).await;
+        server.update_mapping(&saved.proxy).await;
         tracing::debug!("后端服务已接收全量模型映射配置");
     }
-
-    // 2. 无论是否运行，都保存到全局配置持久化
-    let custom_mapping = config.custom_mapping;
-    let custom_mapping_expose = config.custom_mapping_expose;
-    crate::modules::config::update_app_config(|app_config| {
-        app_config.proxy.custom_mapping = custom_mapping;
-        app_config.proxy.custom_mapping_expose = custom_mapping_expose;
-    })?;
 
     Ok(())
 }
@@ -998,6 +996,7 @@ pub async fn set_preferred_account(
     state: State<'_, ProxyServiceState>,
     account_id: Option<String>,
 ) -> Result<(), String> {
+    let _publication = crate::modules::config::lock_config_publication().await?;
     let managers = state.active_token_managers().await;
     if managers.is_empty() {
         return Err("服务未运行".to_string());

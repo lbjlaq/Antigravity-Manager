@@ -544,7 +544,8 @@ pub async fn save_config(
     app: tauri::AppHandle,
     proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
     mut config: AppConfig,
-) -> Result<(), String> {
+) -> Result<AppConfig, String> {
+    let _publication = modules::config::lock_config_publication().await?;
     // 确保保存的 User-Agent 满足最低版本要求 (>= 4.3.0) 避免上游拒绝
     if let Some(ref ua) = config.proxy.user_agent_override {
         config.proxy.user_agent_override = Some(crate::constants::sanitize_egress_user_agent(ua));
@@ -732,7 +733,7 @@ pub async fn save_config(
             .await;
     }
 
-    Ok(())
+    Ok(config)
 }
 
 // --- OAuth 命令 ---
