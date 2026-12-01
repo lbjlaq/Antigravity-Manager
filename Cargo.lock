@@ -92,6 +92,7 @@ name = "am-gui"
 version = "0.0.7"
 dependencies = [
  "am-core",
+ "auto-launch",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -108,6 +109,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "windows-registry",
 ]
 
 [[package]]

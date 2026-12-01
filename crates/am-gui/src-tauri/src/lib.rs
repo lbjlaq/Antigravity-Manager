@@ -2,6 +2,8 @@ mod oauth_flow;
 mod single_instance;
 mod tray;
 mod updater;
+#[cfg(windows)]
+mod windows_autostart;
 
 use am_core::config::{AppConfig, UiStateConfig};
 use am_core::stats::MasterAnalyticsReport;
@@ -439,6 +441,9 @@ fn toggle_auto_launch(app: tauri::AppHandle, enable: bool) -> Result<bool, Strin
     use tauri_plugin_autostart::ManagerExt;
     let autolaunch = app.autolaunch();
     if enable {
+        #[cfg(windows)]
+        windows_autostart::enable(&app)?;
+        #[cfg(not(windows))]
         autolaunch
             .enable()
             .map_err(|e| format!("Failed to enable auto-launch: {}", e))?;
@@ -460,7 +465,12 @@ fn toggle_auto_launch(app: tauri::AppHandle, enable: bool) -> Result<bool, Strin
 #[tauri::command]
 fn is_auto_launch_enabled(app: tauri::AppHandle) -> Result<bool, String> {
     use tauri_plugin_autostart::ManagerExt;
-    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+    let enabled = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    if enabled {
+        return windows_autostart::registered(&app);
+    }
+    Ok(enabled)
 }
 
 #[tauri::command]

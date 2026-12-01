@@ -244,16 +244,10 @@ pub fn enter_lightweight_mode(app: &tauri::AppHandle) {
 ///   - 若系统无托盘或用户关闭了托盘 / 免打扰启动 -> 回退显示主窗口
 ///   - 若开启免打扰启动 -> 不弹主窗口留在托盘；同时开启轻量模式时在 Ready 阶段直接释放前端进程
 pub fn apply_startup_launch_policy(app: &tauri::AppHandle) {
-    let launched_by_autostart = std::env::args().any(|arg| {
-        let lower = arg.to_ascii_lowercase();
-        lower == "--minimized"
-            || lower == "--silent"
-            || lower == "--hidden"
-            || lower == "-s"
-            || lower == "/minimized"
-            || lower.contains("--minimized")
-            || lower.contains("--silent")
-            || lower.contains("--hidden")
+    let launched_by_autostart = std::env::args_os().skip(1).any(|arg| {
+        ["--minimized", "--silent", "--hidden", "-s", "/minimized"]
+            .iter()
+            .any(|flag| arg.eq_ignore_ascii_case(flag))
     });
 
     if !launched_by_autostart {
