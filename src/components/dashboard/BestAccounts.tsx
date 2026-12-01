@@ -126,7 +126,7 @@ function BestAccounts({
             ))
             .map(a => {
                 const tier = getAccountTier(a);
-                const isPaid = tier === 'ultra' || tier === 'pro';
+                const isPaid = tier === 'ultra' || tier === 'pro' || tier === 'plus';
                 const quotaVal = get5HourQuota('gemini', a);
 
                 // 付费账号享有显著阶梯优先级 (+1000)，同梯队内按 5h 内可用配额从多到少排序
@@ -154,7 +154,7 @@ function BestAccounts({
             ))
             .map(a => {
                 const tier = getAccountTier(a);
-                const isPaid = tier === 'ultra' || tier === 'pro';
+                const isPaid = tier === 'ultra' || tier === 'pro' || tier === 'plus';
                 const quotaVal = get5HourQuota('claude', a);
 
                 // 付费账号享有显著阶梯优先级 (+1000)，同梯队内按 5h 内可用配额从多到少排序

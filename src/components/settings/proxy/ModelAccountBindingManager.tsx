@@ -340,6 +340,8 @@ export default function ModelAccountBindingManager({
                                                         ? 'bg-purple-100 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300'
                                                         : tier === 'pro'
                                                         ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                                                        : tier === 'plus'
+                                                        ? 'bg-teal-100 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300'
                                                         : 'bg-gray-200 text-gray-600 dark:bg-base-300 dark:text-gray-400'
                                                 }`}>
                                                     {tier}

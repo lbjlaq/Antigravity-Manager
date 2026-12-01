@@ -188,7 +188,7 @@ pub struct ProxyToken {
     pub email: String,
     pub account_path: PathBuf, // 账号文件路径，用于更新
     pub project_id: Option<String>,
-    pub subscription_tier: Option<String>, // "FREE" | "PRO" | "ULTRA"
+    pub subscription_tier: Option<String>, // "FREE" | "PLUS" | "PRO" | "ULTRA" | "ENTERPRISE"
     pub remaining_quota: Option<i32>,      // [FIX #563] Remaining quota for priority sorting
     pub protected_models: HashSet<String>, // [NEW #621]
     pub forbidden_models: HashSet<String>, // [NEW] 模型级 403 冻结（只影响对应模型）
@@ -2446,7 +2446,7 @@ impl TokenManager {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        // 【新增】提取订阅等级 (subscription_tier 为 "FREE" | "PRO" | "ULTRA" | "ENTERPRISE")
+        // 【新增】提取订阅等级 (subscription_tier 为 "FREE" | "PLUS" | "PRO" | "ULTRA" | "ENTERPRISE")
         let subscription_tier = account
             .get("quota")
             .and_then(|q| q.get("subscription_tier"))
@@ -10475,10 +10475,13 @@ mod tests {
             None,
             Some(50),
         );
+        let plus = create_test_token("plus@test.com", Some("PLUS"), 1.0, None, Some(50));
         let free = create_test_token("free@test.com", Some("FREE"), 1.0, None, Some(50));
 
         assert_eq!(compare_tokens(&ultra, &pro), Ordering::Less);
         assert_eq!(compare_tokens(&ultra, &premium), Ordering::Less);
+        assert_eq!(compare_tokens(&pro, &plus), Ordering::Less);
+        assert_eq!(compare_tokens(&plus, &free), Ordering::Less);
         assert_eq!(compare_tokens(&pro, &free), Ordering::Less);
         assert_eq!(compare_tokens(&premium, &free), Ordering::Less);
         assert_eq!(compare_tokens(&advanced, &free), Ordering::Less);

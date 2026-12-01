@@ -90,12 +90,15 @@ export interface TokenData {
     oauth_client_key?: string;
 }
 
+export type AccountTier = 'ultra' | 'pro' | 'plus' | 'enterprise' | 'free';
+
 export interface QuotaData {
     models: ModelQuota[];
     last_updated: number;
     is_forbidden?: boolean;
     forbidden_reason?: string;
-    subscription_tier?: string;  // 订阅类型: FREE/PRO/ULTRA
+    subscription_tier?: string;  // 订阅类型: FREE/PLUS/PRO/ULTRA/ENTERPRISE
+    raw_tier?: string;
     model_forwarding_rules?: Record<string, string>; // 废弃模型转发表
     quota_groups?: QuotaGroup[]; // 按模型组的配额摘要 (weekly + 5h 双窗口)
 }
@@ -148,7 +151,7 @@ export interface DeviceProfileVersion {
 }
 
 /**
- * 解析账号的订阅等级 ('ultra' | 'pro' | 'free')
+ * 解析账号的订阅等级 ('ultra' | 'pro' | 'plus' | 'enterprise' | 'free')
  *
  * 只依据 `quota.subscription_tier` —— 即后端 `loadCodeAssist` 回填的权威值。
  * 关键词表与 Rust 侧 `normalize_subscription_tier` 保持严格一致，避免前后端判定分叉。
@@ -157,8 +160,9 @@ export interface DeviceProfileVersion {
  * **完全相同的全量目录**（都含 claude-* / gpt-*，且 remainingFraction 恒为 1），
  * 用它推断会把所有免费号判成 Pro —— 这正是「free 账号被标记成 pro」的根因。
  */
-export function getAccountTier(account: { quota?: QuotaData | null; token?: { is_gcp_tos?: boolean; oauth_client_key?: string } }): 'ultra' | 'pro' | 'enterprise' | 'free' {
+export function getAccountTier(account: { quota?: QuotaData | null; token?: { is_gcp_tos?: boolean; oauth_client_key?: string } }): AccountTier {
     const rawTier = account.quota?.subscription_tier?.trim().toLowerCase();
+    const fallbackRawTier = account.quota?.raw_tier?.trim().toLowerCase();
     const clientKey = account.token?.oauth_client_key?.trim().toLowerCase();
     const isEnterpriseClient = Boolean(clientKey && (clientKey === 'antigravity_gcp' || clientKey.includes('gcp') || clientKey.includes('vertex')));
 
@@ -166,12 +170,20 @@ export function getAccountTier(account: { quota?: QuotaData | null; token?: { is
         return 'enterprise';
     }
 
-    if (!rawTier) return 'free';
+    if (!rawTier) {
+        if (fallbackRawTier?.includes('plus')) return 'plus';
+        return 'free';
+    }
 
     // Ultra 档（"helium" 是 Ultra 的内部代号：GDP_HELIUM / GOOGLE_ONE_HELIUM）
     if (rawTier.includes('ultra') || rawTier.includes('helium')) return 'ultra';
+    // Google AI Plus：g1-plus-tier / "Google AI Plus"（兼容旧缓存 FREE + raw_tier=g1-plus-tier）
+    if (rawTier.includes('plus')) return 'plus';
     // 免费档：free-tier / "Antigravity Starter Quota"
-    if (rawTier.includes('free') || rawTier.includes('starter')) return 'free';
+    if (rawTier.includes('free') || rawTier.includes('starter')) {
+        if (fallbackRawTier?.includes('plus')) return 'plus';
+        return 'free';
+    }
     // 付费档：g1-pro-tier / "Google AI Pro" / premium / advanced
     if (
         rawTier.includes('pro') ||
@@ -212,7 +224,7 @@ export const hasAccountArgonCapability = hasAccountFlagshipCapability;
 export function checkFlagshipEligibility(
     groups: QuotaGroup[] = [],
     models: ModelQuota[] = [],
-    tier?: 'ultra' | 'pro' | 'enterprise' | 'free'
+    tier?: AccountTier
 ): boolean {
     // 判据 1: Ultra 旗舰套餐 / Enterprise 企业授权（原生全量支持旗舰模型，共享或内置高阶池）
     if (tier === 'ultra' || tier === 'enterprise') {
@@ -266,7 +278,7 @@ export const checkArgonEligibility = checkFlagshipEligibility;
  * 订阅等级的展示文案。所有徽标都应使用它，避免直接把后端的原始字符串
  * （如 "Antigravity Starter Quota"）渲染到界面上。
  */
-export function getTierLabel(tier: 'ultra' | 'pro' | 'enterprise' | 'free'): string {
+export function getTierLabel(tier: AccountTier): string {
     return tier.toUpperCase();
 }
 

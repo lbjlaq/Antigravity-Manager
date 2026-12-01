@@ -47,7 +47,7 @@ import { useTranslation } from "react-i18next";
 import { motion } from "framer-motion";
 import { useLocation } from "react-router-dom";
 
-type FilterType = "all" | "pro" | "ultra" | "enterprise" | "free" | "abnormal";
+type FilterType = "all" | "pro" | "plus" | "ultra" | "enterprise" | "free" | "abnormal";
 type ViewMode = "list" | "grid";
 
 
@@ -146,7 +146,7 @@ function Accounts() {
   useEffect(() => {
     if (location.state && (location.state as any).filter) {
       const targetFilter = (location.state as any).filter as FilterType;
-      if (['all', 'pro', 'ultra', 'enterprise', 'free', 'abnormal'].includes(targetFilter)) {
+      if (['all', 'pro', 'plus', 'ultra', 'enterprise', 'free', 'abnormal'].includes(targetFilter)) {
         setFilter(targetFilter);
       }
     }
@@ -360,6 +360,7 @@ function Accounts() {
     return {
       all: searchedAccounts.length,
       pro: searchedAccounts.filter((a) => getAccountTier(a) === "pro").length,
+      plus: searchedAccounts.filter((a) => getAccountTier(a) === "plus").length,
       ultra: searchedAccounts.filter((a) => getAccountTier(a) === "ultra").length,
       enterprise: searchedAccounts.filter((a) => getAccountTier(a) === "enterprise").length,
       free: searchedAccounts.filter((a) => getAccountTier(a) === "free").length,
@@ -1042,6 +1043,28 @@ function Accounts() {
                 : "bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400"
             )}>
               {filterCounts.pro}
+            </span>
+          </button>
+
+          {/* PLUS */}
+          <button
+            className={cn(
+              "flex px-2 md:px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 md:gap-1.5 whitespace-nowrap shrink-0",
+              filter === 'plus'
+                ? "bg-white dark:bg-base-100 text-teal-600 dark:text-teal-400 shadow-sm ring-1 ring-black/5"
+                : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
+            )}
+            onClick={() => setFilter('plus')}
+            title={`${t('accounts.plus', 'PLUS')} (${filterCounts.plus})`}
+          >
+            <span className="hidden md:inline">{t('accounts.plus', 'PLUS')}</span>
+            <span className={cn(
+              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              filter === 'plus'
+                ? "bg-teal-100 dark:bg-teal-500/20 text-teal-600 dark:text-teal-400"
+                : "bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400"
+            )}>
+              {filterCounts.plus}
             </span>
           </button>
 

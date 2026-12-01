@@ -2,7 +2,7 @@
  * Standalone verification for Argon eligibility across Ultra, Pro, and Free tiers.
  * Run: npx tsx src/utils/__tests__/argonCapability.test.ts
  */
-import { hasAccountArgonCapability, checkArgonEligibility, type QuotaData } from '../../types/account';
+import { getAccountTier, getTierLabel, hasAccountArgonCapability, checkArgonEligibility, type QuotaData } from '../../types/account';
 import { getGroupQuotaSummaries, getModelQuotaDisplay, isSupportedDisplayModel, formatFlagshipBadgeLabel } from '../quotaDisplay';
 import { inferModelGroup } from '../../config/modelConfig';
 import { extractGemini4Codename } from '../modelCategory';
@@ -375,6 +375,37 @@ test('Stale Gemini 4 Argon 0% group does not shadow active Neon/Carbon models on
         proAccountWithZombieArgon.quota.quota_groups
     );
     assertEqual(neonDisplay.percentage, 86, 'gemini-4-neon not zeroed by zombie Argon group');
+});
+
+test('Google AI Plus (g1-plus-tier) resolves to plus, exposes 5h+weekly buckets, and is not flagship', () => {
+    const plusAccount = {
+        quota: {
+            last_updated: Date.now(),
+            subscription_tier: 'FREE',
+            raw_tier: 'g1-plus-tier',
+            quota_groups: [
+                {
+                    display_name: 'Gemini Models',
+                    buckets: [
+                        { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.99, reset_time: '2026-12-08T12:00:00Z' },
+                        { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 1.0, reset_time: '2026-12-01T19:00:00Z' },
+                    ]
+                }
+            ],
+            models: [
+                { name: 'gemini-4-hydrogen-high', percentage: 100, reset_time: '2026-12-01T19:00:00Z' }
+            ]
+        } as QuotaData
+    };
+
+    const tier = getAccountTier(plusAccount);
+    assertEqual(tier, 'plus', 'g1-plus-tier raw_tier upgrades legacy FREE cache to plus');
+    assertEqual(getTierLabel(tier), 'PLUS', 'PLUS label');
+    assertEqual(hasAccountArgonCapability(plusAccount), false, 'Plus does not grant flagship capability');
+    const summaries = getGroupQuotaSummaries(plusAccount.quota.quota_groups, plusAccount.quota.models, tier);
+    const geminiSummary = summaries.find(s => s.key === 'gemini');
+    assertEqual(geminiSummary?.fiveHour?.percentage, 100, 'Plus retains 5h quota bucket');
+    assertEqual(geminiSummary?.weekly?.percentage, 99, 'Plus retains weekly quota bucket');
 });
 
 console.log(`Passed: ${passed}, Failed: ${failed}`);
