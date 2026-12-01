@@ -1232,6 +1232,29 @@ pub(crate) fn get_user_tokens_ranking_with_conn(
     Ok(list)
 }
 
+fn count_requests_since_with_conn(conn: &Connection, since_ts: i64) -> Result<i64, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM token_usage_logs WHERE request_time >= ?1",
+            params![since_ts],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to count token requests: {}", e))?;
+    Ok(count.max(0))
+}
+
+/// Count user token requests recorded since local midnight today.
+pub fn count_today_requests() -> Result<i64, String> {
+    let conn = connect_db()?;
+    let today_start = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| Utc::now().timestamp() - 86400);
+    count_requests_since_with_conn(&conn, today_start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1711,6 +1734,30 @@ mod tests {
         assert_eq!(stats.summary.total_requests, 2);
         assert_eq!(stats.summary.success_requests, 1);
         assert_eq!(stats.summary.failed_requests, 1);
+    }
+
+    #[test]
+    fn count_requests_since_with_conn_counts_from_cutoff_inclusive() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE token_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_id TEXT NOT NULL,
+                request_time INTEGER NOT NULL
+            );",
+        )
+        .expect("schema");
+
+        let cutoff = 1_700_000_000;
+        for ts in [cutoff - 1, cutoff, cutoff + 120] {
+            conn.execute(
+                "INSERT INTO token_usage_logs (token_id, request_time) VALUES ('tok-1', ?1)",
+                params![ts],
+            )
+            .expect("insert log");
+        }
+
+        assert_eq!(count_requests_since_with_conn(&conn, cutoff).unwrap(), 2);
     }
 
     #[test]
