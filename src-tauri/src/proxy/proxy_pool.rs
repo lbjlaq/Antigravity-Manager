@@ -295,6 +295,7 @@ pub async fn bind_account_proxy_persistent(
         return pool.bind_account_to_proxy(account_id, proxy_id).await;
     }
 
+    let _publication = crate::modules::config::lock_config_publication().await?;
     crate::modules::config::try_update_app_config(|app_config| {
         let entry = app_config
             .proxy
@@ -1064,6 +1065,7 @@ impl ProxyPoolManager {
         account_id: String,
         proxy_id: String,
     ) -> Result<(), String> {
+        let _publication = crate::modules::config::lock_config_publication().await?;
         // 检查代理是否存在
         {
             let config = self.config.read().await;
@@ -1083,12 +1085,16 @@ impl ProxyPoolManager {
             )?;
         }
 
-        // 更新内存中的绑定
-        self.account_bindings
-            .insert(account_id.clone(), proxy_id.clone());
-
-        // 持久化到配置文件
-        self.persist_bindings().await;
+        // Persist first, preserving bindings written through other server instances.
+        let saved = crate::modules::config::update_app_config(|app_config| {
+            app_config
+                .proxy
+                .proxy_pool
+                .account_bindings
+                .insert(account_id.clone(), proxy_id.clone());
+        })?;
+        self.config.write().await.account_bindings = saved.proxy.proxy_pool.account_bindings;
+        self.sync_bindings_from_config().await;
 
         tracing::info!(
             "[ProxyPool] Bound account {} to proxy {}",
@@ -1099,13 +1105,19 @@ impl ProxyPoolManager {
     }
 
     /// 解绑账号代理
-    pub async fn unbind_account_proxy(&self, account_id: String) {
-        self.account_bindings.remove(&account_id);
-
-        // 持久化到配置文件
-        self.persist_bindings().await;
-
+    pub async fn unbind_account_proxy(&self, account_id: String) -> Result<(), String> {
+        let _publication = crate::modules::config::lock_config_publication().await?;
+        let saved = crate::modules::config::update_app_config(|app_config| {
+            app_config
+                .proxy
+                .proxy_pool
+                .account_bindings
+                .remove(&account_id);
+        })?;
+        self.config.write().await.account_bindings = saved.proxy.proxy_pool.account_bindings;
+        self.sync_bindings_from_config().await;
         tracing::info!("[ProxyPool] Unbound account {}", account_id);
+        Ok(())
     }
 
     /// 获取账号当前绑定的代理ID
@@ -1142,26 +1154,6 @@ impl ProxyPoolManager {
             "[ProxyPool] Re-synced {} account bindings from config (hot-reload)",
             snapshot.len()
         );
-    }
-
-    /// 持久化绑定关系到配置文件
-    async fn persist_bindings(&self) {
-        // 获取当前绑定快照
-        let bindings = self.get_all_bindings_snapshot();
-        let bindings_for_disk = bindings.clone();
-
-        // 更新配置中的绑定关系
-        {
-            let mut config = self.config.write().await;
-            config.account_bindings = bindings;
-        }
-
-        // 保存到磁盘（在 CONFIG_WRITE_LOCK 下仅更新 account_bindings，避免覆盖并发配置变更）
-        if let Err(e) = crate::modules::config::update_app_config(|app_config| {
-            app_config.proxy.proxy_pool.account_bindings = bindings_for_disk;
-        }) {
-            tracing::error!("[ProxyPool] Failed to persist bindings: {}", e);
-        }
     }
 
     /// 批量检查代理健康状态

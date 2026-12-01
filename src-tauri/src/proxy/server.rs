@@ -2355,6 +2355,12 @@ async fn admin_save_config(
     State(state): State<AppState>,
     Json(payload): Json<SaveConfigWrapper>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _publication = config::lock_config_publication().await.map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+    })?;
     let mut new_config = payload.config;
     // 确保保存的 User-Agent 满足最低版本要求 (>= 4.3.0)，与桌面端 save_config 保持一致
     if let Some(ref ua) = new_config.proxy.user_agent_override {
@@ -2368,7 +2374,11 @@ async fn admin_save_config(
     // 1. 持久化（序列化写锁并保留专用接口管理的字段，防止旧前端快照回写覆盖）
     let new_config = config::save_generic_app_config(new_config).map_err(|e| {
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            if e.starts_with("CONFIG_CONFLICT:") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
             Json(ErrorResponse { error: e }),
         )
     })?;
@@ -2503,7 +2513,7 @@ async fn admin_save_config(
         Some(new_config.proxy.experimental.enable_global_compaction_strip),
     );
 
-    Ok(StatusCode::OK)
+    Ok(Json(new_config))
 }
 
 // [FIX Web Mode] Get proxy pool config
@@ -2561,7 +2571,13 @@ async fn admin_unbind_account_proxy(
     state
         .proxy_pool_manager
         .unbind_account_proxy(payload.account_id)
-        .await;
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error }),
+            )
+        })?;
     Ok(StatusCode::OK)
 }
 
@@ -2635,6 +2651,12 @@ async fn admin_set_proxy_capture_health_logs(
     State(state): State<AppState>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _publication = config::lock_config_publication().await.map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+    })?;
     let enabled = payload
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -2686,18 +2708,18 @@ async fn admin_update_model_mapping(
     State(state): State<AppState>,
     Json(payload): Json<UpdateMappingWrapper>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _publication = config::lock_config_publication().await.map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+    })?;
     let config = payload.config;
-
-    // 1. 更新内存状态 (热更新)
-    {
-        let mut mapping = state.custom_mapping.write().await;
-        *mapping = config.custom_mapping.clone();
-    }
 
     // 2. 持久化到硬盘 (修复 #1149)
     let custom_mapping = config.custom_mapping;
     let custom_mapping_expose = config.custom_mapping_expose;
-    crate::modules::config::update_app_config(|app_config| {
+    let saved = crate::modules::config::update_app_config(|app_config| {
         app_config.proxy.custom_mapping = custom_mapping;
         app_config.proxy.custom_mapping_expose = custom_mapping_expose;
     })
@@ -2707,6 +2729,8 @@ async fn admin_update_model_mapping(
             Json(ErrorResponse { error: e }),
         )
     })?;
+
+    *state.custom_mapping.write().await = saved.proxy.custom_mapping;
 
     logger::log_info("[API] 模型映射已通过 API 热更新并保存");
     Ok(StatusCode::OK)
@@ -2758,6 +2782,12 @@ async fn admin_set_preferred_account(
     State(state): State<AppState>,
     Json(payload): Json<SetPreferredAccountRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _publication = config::lock_config_publication().await.map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+    })?;
     // 过滤空字符串为 None，与桌面端 set_preferred_account 命令保持一致
     let cleaned_id = payload.account_id.filter(|s| !s.trim().is_empty());
 
@@ -2783,6 +2813,12 @@ async fn admin_set_proxy_monitor_enabled(
     State(state): State<AppState>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _publication = config::lock_config_publication().await.map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+    })?;
     let enabled = payload
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -5509,6 +5545,12 @@ async fn admin_update_security_config(
     State(state): State<AppState>,
     Json(payload): Json<UpdateSecurityConfigWrapper>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _publication = config::lock_config_publication().await.map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+    })?;
     let security_cfg = payload.config;
     let app_config = crate::modules::config::update_app_config(|app_config| {
         app_config.proxy.security_monitor = security_cfg;
@@ -7012,6 +7054,194 @@ pub(crate) mod admin_parity_tests {
     }
 
     #[tokio::test]
+    async fn review_regressions_config_publication_serializes_dedicated_writes() {
+        use axum::{extract::State, Json};
+        use std::time::Duration;
+        let guard = crate::modules::config::TestDataDirGuard::new("review_config_publish");
+        let state = build_test_app_state(guard.dir.clone());
+        let mut initial = crate::modules::config::load_app_config().unwrap();
+        initial.proxy.proxy_pool.proxies.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"review-proxy", "name":"review", "url":"http://127.0.0.1:9",
+                "enabled":false, "priority":0, "tags":[], "is_healthy":true
+            }))
+            .unwrap(),
+        );
+        let revision = initial.config_revision;
+        let mapping_guard = state.custom_mapping.write().await;
+        let full_state = state.clone();
+        let full = tokio::spawn(async move {
+            super::admin_save_config(
+                State(full_state),
+                Json(super::SaveConfigWrapper { config: initial }),
+            )
+            .await
+            .map(|_| ())
+        });
+        // Hold a real publication boundary after disk commit, then race the dedicated entries.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while crate::modules::config::load_app_config()
+                .unwrap()
+                .config_revision
+                == revision
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let dedicated_state = state.clone();
+        let dedicated = tokio::spawn(async move {
+            let mut mapping = crate::proxy::config::ProxyConfig::default();
+            mapping
+                .custom_mapping
+                .insert("review".into(), "gemini-2.5-flash".into());
+            super::admin_update_model_mapping(
+                State(dedicated_state.clone()),
+                Json(super::UpdateMappingWrapper { config: mapping }),
+            )
+            .await
+            .unwrap();
+            let mut security = crate::proxy::config::SecurityMonitorConfig::default();
+            security.blacklist.enabled = true;
+            super::admin_update_security_config(
+                State(dedicated_state.clone()),
+                Json(super::UpdateSecurityConfigWrapper { config: security }),
+            )
+            .await
+            .unwrap();
+            super::admin_set_proxy_monitor_enabled(
+                State(dedicated_state.clone()),
+                Json(serde_json::json!({"enabled":true})),
+            )
+            .await
+            .unwrap();
+            super::admin_bind_account_proxy(
+                State(dedicated_state.clone()),
+                Json(super::BindAccountProxyRequest {
+                    account_id: "account".into(),
+                    proxy_id: "review-proxy".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!dedicated.is_finished());
+        drop(mapping_guard);
+        tokio::time::timeout(Duration::from_secs(5), full)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dedicated)
+            .await
+            .unwrap()
+            .unwrap();
+        let disk = crate::modules::config::load_app_config().unwrap();
+        assert_eq!(
+            *state.custom_mapping.read().await,
+            disk.proxy.custom_mapping
+        );
+        assert!(disk.proxy.security_monitor.blacklist.enabled);
+        assert_eq!(
+            serde_json::to_value(&state.security.read().await.security_monitor).unwrap(),
+            serde_json::to_value(&disk.proxy.security_monitor).unwrap()
+        );
+        assert!(state.monitor.is_enabled() && disk.proxy.enable_logging);
+        assert_eq!(
+            state.proxy_pool_manager.get_all_bindings_snapshot(),
+            disk.proxy.proxy_pool.account_bindings
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::admin_unbind_account_proxy(
+                State(state.clone()),
+                Json(super::UnbindAccountProxyRequest {
+                    account_id: "account".into(),
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(state
+            .proxy_pool_manager
+            .get_all_bindings_snapshot()
+            .is_empty());
+        assert!(crate::modules::config::load_app_config()
+            .unwrap()
+            .proxy
+            .proxy_pool
+            .account_bindings
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn review_regressions_admin_rejects_stale_config_without_runtime_or_disk_changes() {
+        use axum::response::IntoResponse;
+        let guard = crate::modules::config::TestDataDirGuard::new("review_config_cas");
+        let state = build_test_app_state(guard.dir.clone());
+        let first = crate::modules::config::load_app_config().unwrap();
+        assert!(first.config_revision > 0);
+        let mut changed = first.clone();
+        changed
+            .proxy
+            .custom_mapping
+            .insert("review-alias".into(), "claude-opus-5-5".into());
+        let saved_response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::admin_save_config(
+                axum::extract::State(state.clone()),
+                axum::Json(super::SaveConfigWrapper { config: changed }),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_response();
+        let (_, saved_json) = response_json(saved_response).await;
+        let saved: crate::models::AppConfig = serde_json::from_value(saved_json).unwrap();
+        assert!(saved.config_revision > first.config_revision);
+        let disk_path = guard.dir.join("gui_config.json");
+        let before = std::fs::read(&disk_path).unwrap();
+        let mut stale = first;
+        stale.theme = "dark".into();
+        let rejected = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::admin_save_config(
+                axum::extract::State(state.clone()),
+                axum::Json(super::SaveConfigWrapper { config: stale }),
+            ),
+        )
+        .await
+        .unwrap()
+        .err()
+        .expect("stale full snapshot must conflict");
+        assert_eq!(rejected.0, axum::http::StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&disk_path).unwrap(), before);
+        assert_eq!(
+            state
+                .custom_mapping
+                .read()
+                .await
+                .get("review-alias")
+                .map(String::as_str),
+            Some("claude-opus-5-5")
+        );
+        // The returned revision permits a subsequent edit, until a dedicated mutation advances it.
+        let mut next = saved;
+        next.theme = "dark".into();
+        crate::modules::config::save_generic_app_config(next.clone()).unwrap();
+        assert!(crate::modules::config::save_generic_app_config(next)
+            .unwrap_err()
+            .starts_with("CONFIG_CONFLICT:"));
+        let latest = crate::modules::config::load_app_config().unwrap();
+        crate::modules::config::update_app_config(|cfg| cfg.language = "zh".into()).unwrap();
+        assert!(crate::modules::config::save_generic_app_config(latest).is_err());
+    }
+
+    #[tokio::test]
     async fn admin_save_config_preserves_preferred_account_and_hot_reloads_scheduling_and_monitor()
     {
         let guard = crate::modules::config::TestDataDirGuard::new("admin_save_parity");
@@ -7032,7 +7262,8 @@ pub(crate) mod admin_parity_tests {
 
         // Now send a stale AppConfig payload (still carrying acc-old) with updated scheduling,
         // circuit breaker, and enable_logging=false
-        let mut stale = initial.clone();
+        let mut stale = crate::modules::config::load_app_config().unwrap();
+        stale.proxy.preferred_account_id = initial.proxy.preferred_account_id.clone();
         stale.proxy.scheduling.mode = crate::proxy::sticky_config::SchedulingMode::Balance;
         stale.proxy.scheduling.max_wait_seconds = 123;
         stale.proxy.enable_logging = false;

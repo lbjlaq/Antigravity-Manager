@@ -4,6 +4,7 @@ import ModalDialog from '../common/ModalDialog';
 import { useTranslation } from 'react-i18next';
 import { request as invoke } from '../../utils/request';
 import { useConfigStore } from '../../stores/useConfigStore';
+import { rebaseConfigDraft } from '../../services/configCoordinator';
 import { Trash2, Search, X, ChevronLeft, ChevronRight, RefreshCw, User, Clock, Settings, HardDrive, Database, Check, FileWarning } from 'lucide-react';
 
 import { AppConfig, ExperimentalConfig } from '../../types/config';
@@ -632,6 +633,16 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
     // 日志存储与维护配置状态
     const [showLogSettings, setShowLogSettings] = useState(false);
     const [appConfig, setAppConfig] = useState<AppConfig | null>(null);
+    const sharedConfig = useConfigStore(state => state.config);
+    const configBase = useRef<AppConfig | null>(null);
+    useEffect(() => {
+        if (!sharedConfig) return;
+        setAppConfig(current => {
+            const next = rebaseConfigDraft({ base: configBase.current, draft: current ?? sharedConfig, conflict: null }, sharedConfig);
+            configBase.current = next.base;
+            return next.draft;
+        });
+    }, [sharedConfig]);
     const [isSavingConfig, setIsSavingConfig] = useState(false);
     const [saveSuccess, setSaveSuccess] = useState(false);
     const [isClearCacheModalOpen, setIsClearCacheModalOpen] = useState(false);
@@ -734,6 +745,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
             ]) as AppConfig;
 
             if (config && config.proxy) {
+                configBase.current = config;
                 setAppConfig(config);
                 useConfigStore.getState().setConfigLocal(config);
                 setIsLoggingEnabled(config.proxy.enable_logging);
@@ -808,7 +820,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
     const toggleLogging = async () => {
         const newState = !isLoggingEnabled;
         try {
-            await invoke('set_proxy_monitor_enabled', { enabled: newState });
+            await useConfigStore.getState().mutateConfig(() => invoke('set_proxy_monitor_enabled', { enabled: newState }));
             setIsLoggingEnabled(newState);
             setAppConfig(prev =>
                 prev ? { ...prev, proxy: { ...prev.proxy, enable_logging: newState } } : prev
@@ -825,7 +837,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
     const toggleCaptureHealthLogs = async () => {
         const newState = !captureHealthLogs;
         try {
-            await invoke('set_proxy_capture_health_logs', { enabled: newState });
+            await useConfigStore.getState().mutateConfig(() => invoke('set_proxy_capture_health_logs', { enabled: newState }));
             setCaptureHealthLogs(newState);
             setAppConfig(prev =>
                 prev ? { ...prev, proxy: { ...prev.proxy, capture_health_logs: newState } } : prev
@@ -1071,14 +1083,8 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
         if (!appConfig) return;
         setIsSavingConfig(true);
         try {
-            await invoke('save_config', { config: appConfig });
-            const refreshed = await invoke<AppConfig>('load_config').catch(() => null);
-            if (refreshed && typeof refreshed === 'object' && refreshed.proxy) {
-                setAppConfig(refreshed);
-                useConfigStore.getState().setConfigLocal(refreshed);
-            } else {
-                await useConfigStore.getState().loadConfig();
-            }
+            await useConfigStore.getState().saveConfig(appConfig);
+            setAppConfig(useConfigStore.getState().config);
             setSaveSuccess(true);
             fetchDbDiskSize();
             fetchErrorLogDiskSize();

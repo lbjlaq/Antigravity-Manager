@@ -368,6 +368,7 @@ export interface ClassicAutoSwitchConfig {
 }
 
 export interface AppConfig {
+    config_revision?: number;
     language: string;
     theme: string;
     auto_refresh: boolean;

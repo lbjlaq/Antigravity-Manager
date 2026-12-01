@@ -11,6 +11,19 @@ use crate::models::AppConfig;
 /// so concurrent admin endpoints and generic `save_config` calls never interleave.
 static CONFIG_WRITE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
+// Acquire before component locks; never reacquire in hot-reload helpers. Keep disk
+// commit and runtime publication in one order across full saves and dedicated writes.
+static CONFIG_PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn lock_config_publication() -> Result<tokio::sync::MutexGuard<'static, ()>, String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        CONFIG_PUBLISH_LOCK.lock(),
+    )
+    .await
+    .map_err(|_| "Timed out waiting for configuration publication".to_string())
+}
+
 static CLI_SILENT_MODE_OVERRIDE: AtomicBool = AtomicBool::new(false);
 
 fn parse_bool_env_value(val: Option<&str>) -> bool {
@@ -57,10 +70,10 @@ fn load_app_config_unlocked(auto_persist_on_change: bool) -> Result<AppConfig, S
     let config_path = data_dir.join(CONFIG_FILE);
 
     if !config_path.exists() {
-        let config = AppConfig::new();
+        let mut config = AppConfig::new();
         // [FIX #1460] Persist initial config to prevent new API Key on every refresh
         if auto_persist_on_change {
-            if let Err(e) = save_app_config_unlocked(&config) {
+            if let Err(e) = save_app_config_unlocked(&mut config) {
                 tracing::warn!(
                     "Failed to persist initial config to {}: {}. An in-memory config will be used; the next start may generate a new API key if the file is still missing.",
                     config_path.display(),
@@ -74,11 +87,11 @@ fn load_app_config_unlocked(auto_persist_on_change: bool) -> Result<AppConfig, S
     let content = fs::read_to_string(&config_path)
         .map_err(|e| format!("failed_to_read_config_file: {}", e))?;
 
-    let (config, modified) = parse_and_migrate_config(&content)?;
+    let (mut config, modified) = parse_and_migrate_config(&content)?;
 
     // If migration occurred or empty config was generated, auto-save once to clean up the file
-    if modified && auto_persist_on_change {
-        if let Err(e) = save_app_config_unlocked(&config) {
+    if (modified || config.config_revision == 0) && auto_persist_on_change {
+        if let Err(e) = save_app_config_unlocked(&mut config) {
             tracing::warn!(
                 "Failed to persist healed or migrated config to {}: {}. An in-memory config will be used; the next start may generate a new API key if the file is still empty.",
                 config_path.display(),
@@ -107,7 +120,7 @@ pub fn load_app_config() -> Result<AppConfig, String> {
 
     let (config, modified) = parse_and_migrate_config(&content)?;
 
-    if modified {
+    if modified || config.config_revision == 0 {
         let _guard = CONFIG_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -413,10 +426,28 @@ pub fn parse_and_migrate_config(content: &str) -> Result<(AppConfig, bool), Stri
     Ok((config, modified))
 }
 
-fn save_app_config_unlocked(config: &AppConfig) -> Result<(), String> {
+fn save_app_config_unlocked(config: &mut AppConfig) -> Result<(), String> {
     let data_dir = get_data_dir()?;
     let config_path = data_dir.join(CONFIG_FILE);
 
+    // Every persisted mutation advances the revision, including dedicated endpoints.
+    // Do not call load_app_config here: migration could recursively acquire the write lock.
+    let previous_revision = if config_path.exists() {
+        let raw = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
+        if raw.trim().is_empty() {
+            0
+        } else {
+            let json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            json.get("config_revision")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        }
+    } else {
+        0
+    };
+    config.config_revision = previous_revision
+        .checked_add(1)
+        .ok_or("Configuration revision exhausted")?;
     let content = serde_json::to_string_pretty(config)
         .map_err(|e| format!("failed_to_serialize_config: {}", e))?;
 
@@ -429,7 +460,7 @@ pub fn save_app_config(config: &AppConfig) -> Result<(), String> {
     let _guard = CONFIG_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    save_app_config_unlocked(config)
+    save_app_config_unlocked(&mut config.clone())
 }
 
 /// Atomically read-modify-write `gui_config.json` under `CONFIG_WRITE_LOCK`.
@@ -442,7 +473,7 @@ where
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut cfg = load_app_config_unlocked(false)?;
     mutator(&mut cfg);
-    save_app_config_unlocked(&cfg)?;
+    save_app_config_unlocked(&mut cfg)?;
     Ok(cfg)
 }
 
@@ -457,7 +488,7 @@ where
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut cfg = load_app_config_unlocked(false)?;
     let out = mutator(&mut cfg)?;
-    save_app_config_unlocked(&cfg)?;
+    save_app_config_unlocked(&mut cfg)?;
     Ok((cfg, out))
 }
 
@@ -473,7 +504,7 @@ where
     let mut cfg = load_app_config_unlocked(false)?;
     let changed = mutator(&mut cfg);
     if changed {
-        save_app_config_unlocked(&cfg)?;
+        save_app_config_unlocked(&mut cfg)?;
     }
     Ok((cfg, changed))
 }
@@ -490,15 +521,17 @@ pub fn save_generic_app_config(mut incoming: AppConfig) -> Result<AppConfig, Str
     let data_dir = get_data_dir()?;
     let config_path = data_dir.join(CONFIG_FILE);
     if config_path.exists() {
-        if let Ok(disk) = load_app_config_unlocked(false) {
-            incoming.proxy.preferred_account_id = disk.proxy.preferred_account_id;
-            incoming.proxy.security_monitor = disk.proxy.security_monitor;
-            incoming.proxy.image_scheduler = disk.proxy.image_scheduler;
-            incoming.proxy.proxy_pool.account_bindings = disk.proxy.proxy_pool.account_bindings;
+        let disk = load_app_config_unlocked(false)?;
+        if incoming.config_revision == 0 || incoming.config_revision != disk.config_revision {
+            return Err("CONFIG_CONFLICT: Configuration changed; reload before saving".into());
         }
+        incoming.proxy.preferred_account_id = disk.proxy.preferred_account_id;
+        incoming.proxy.security_monitor = disk.proxy.security_monitor;
+        incoming.proxy.image_scheduler = disk.proxy.image_scheduler;
+        incoming.proxy.proxy_pool.account_bindings = disk.proxy.proxy_pool.account_bindings;
     }
 
-    save_app_config_unlocked(&incoming)?;
+    save_app_config_unlocked(&mut incoming)?;
     Ok(incoming)
 }
 
@@ -514,7 +547,7 @@ pub(crate) struct TestDataDirGuard {
 impl TestDataDirGuard {
     pub fn new(prefix: &str) -> Self {
         // Acquire TEST_CONFIG_LOCK before SHARED_TEST_ENV_LOCK (same order as commands::proxy::tests)
-        // so tests writing gui_config.json via ProxyPoolManager::persist_bindings() cannot race ABV_DATA_DIR.
+        // so tests writing gui_config.json via ProxyPoolManager cannot race ABV_DATA_DIR.
         let config_lock = crate::proxy::config::TEST_CONFIG_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -654,7 +687,7 @@ mod tests {
         save_app_config(&on_disk).expect("seed disk config");
 
         // 2. Simulate a stale frontend AppConfig snapshot attempting to save an unrelated theme edit
-        let mut stale = AppConfig::new();
+        let mut stale = load_app_config().unwrap();
         stale.theme = "dark".to_string();
         stale.proxy.preferred_account_id = Some("stale-account-id".to_string());
         stale.proxy.security_monitor.blacklist.enabled = false;

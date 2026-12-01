@@ -43,6 +43,7 @@ import {
 } from 'lucide-react';
 import { AppConfig, ProxyConfig, StickySessionConfig, ExperimentalConfig, RECOMMENDED_PROMPT_REWRITE_PRESETS } from '../types/config';
 import { useConfigStore } from '../stores/useConfigStore';
+import { rebaseConfigDraft } from '../services/configCoordinator';
 import HelpTooltip from '../components/common/HelpTooltip';
 import ModalDialog from '../components/common/ModalDialog';
 import { showToast } from '../components/common/ToastContainer';
@@ -189,6 +190,16 @@ export default function ApiProxy() {
     });
 
     const [appConfig, setAppConfig] = useState<AppConfig | null>(null);
+    const sharedConfig = useConfigStore(state => state.config);
+    const configBase = useRef<AppConfig | null>(null);
+    useEffect(() => {
+        if (!sharedConfig) return;
+        setAppConfig(current => {
+            const next = rebaseConfigDraft({ base: configBase.current, draft: current ?? sharedConfig, conflict: null }, sharedConfig);
+            configBase.current = next.base;
+            return next.draft;
+        });
+    }, [sharedConfig]);
     const [activeMenuTab, setActiveMenuTab] = useState<'settings' | 'models' | 'guard' | 'cli' | 'protocols'>('settings');
     const [configLoading, setConfigLoading] = useState(true);
     const [configError, setConfigError] = useState<string | null>(null);
@@ -631,10 +642,13 @@ export default function ApiProxy() {
         setConfigLoading(true);
         setConfigError(null);
         try {
-            const config = await invoke<AppConfig>('load_config');
+            await useConfigStore.getState().loadConfig();
+            const current = useConfigStore.getState();
+            if (current.error) throw new Error(current.error);
+            const config = current.config;
             if (config && typeof config === 'object' && config.proxy) {
                 setAppConfig(config);
-                useConfigStore.getState().setConfigLocal(config);
+                configBase.current = config;
 
                 // 恢复 Cloudflared 持久化状态
                 if (config.cloudflared) {
@@ -674,31 +688,10 @@ export default function ApiProxy() {
         // 1. 立即更新本地页面 UI 状态，确保交互流畅
         setAppConfig(newConfig);
         try {
-            await invoke('save_config', { config: newConfig });
-            // 2. 落盘成功后回读权威配置（保留后端专用接口维护的字段）并同步全局 store
-            const refreshed = await invoke<AppConfig>('load_config').catch(() => null);
-            if (refreshed && typeof refreshed === 'object' && refreshed.proxy) {
-                setAppConfig(refreshed);
-                useConfigStore.getState().setConfigLocal(refreshed);
-            } else {
-                useConfigStore.getState().syncConfigLocal(cfg => ({
-                    ...newConfig,
-                    proxy: {
-                        ...newConfig.proxy,
-                        preferred_account_id: cfg.proxy.preferred_account_id,
-                        proxy_pool: newConfig.proxy.proxy_pool
-                            ? {
-                                  ...newConfig.proxy.proxy_pool,
-                                  account_bindings:
-                                      cfg.proxy.proxy_pool?.account_bindings ??
-                                      newConfig.proxy.proxy_pool.account_bindings,
-                              }
-                            : cfg.proxy.proxy_pool,
-                    },
-                }));
-            }
+            await useConfigStore.getState().saveConfig(newConfig, true);
+            setAppConfig(useConfigStore.getState().config);
         } catch (error) {
-            setAppConfig(prevConfig);
+            setAppConfig(useConfigStore.getState().config ?? prevConfig);
             console.error('保存配置失败:', error);
             showToast(`${t('common.error')}: ${error}`, 'error');
         }
@@ -707,12 +700,8 @@ export default function ApiProxy() {
     const handleSaveProxySettings = async () => {
         if (!appConfig) return;
         try {
-            await invoke('save_config', { config: appConfig });
-            const refreshed = await invoke<AppConfig>('load_config');
-            if (refreshed) {
-                setAppConfig(refreshed);
-                useConfigStore.getState().setConfigLocal(refreshed);
-            }
+            await useConfigStore.getState().saveConfig(appConfig);
+            setAppConfig(useConfigStore.getState().config);
             showToast(t('common.saved'), 'success');
         } catch (error) {
             console.error('保存配置失败:', error);
@@ -733,16 +722,11 @@ export default function ApiProxy() {
                 saved_user_agent: overrideUa
             });
             try {
-                await invoke('save_config', {
-                    config: {
-                        ...appConfig,
-                        proxy: {
-                            ...appConfig.proxy,
-                            user_agent_override: overrideUa,
-                            saved_user_agent: overrideUa
-                        }
-                    }
-                });
+                await useConfigStore.getState().saveConfig({
+                    ...appConfig,
+                    proxy: { ...appConfig.proxy, user_agent_override: overrideUa, saved_user_agent: overrideUa }
+                }, true);
+                setAppConfig(useConfigStore.getState().config);
             } catch (e) {
                 console.error('Failed to sync UA config before test:', e);
             }
@@ -1225,37 +1209,14 @@ export default function ApiProxy() {
         setLoading(true);
         try {
             if (status.running) {
-                await invoke('stop_proxy_service');
-                const newConfig = {
-                    ...appConfig,
-                    proxy: {
-                        ...appConfig.proxy,
-                        auto_start: false
-                    }
-                };
-                setAppConfig(newConfig);
-                useConfigStore.getState().syncConfigLocal(cfg => ({
-                    ...cfg,
-                    proxy: { ...cfg.proxy, auto_start: false },
-                }));
-                await invoke('save_config', { config: newConfig });
+                // The dedicated command already persists auto_start and advances the revision.
+                await useConfigStore.getState().mutateConfig(() => invoke('stop_proxy_service'));
             } else {
-                const newConfig = {
-                    ...appConfig,
-                    proxy: {
-                        ...appConfig.proxy,
-                        auto_start: true
-                    }
-                };
-                setAppConfig(newConfig);
-                useConfigStore.getState().syncConfigLocal(cfg => ({
-                    ...cfg,
-                    proxy: { ...cfg.proxy, auto_start: true },
-                }));
-                await invoke('save_config', { config: newConfig });
-                // 使用当前的 appConfig.proxy 启动
-                await invoke('start_proxy_service', { config: newConfig.proxy });
+                const newConfig = { ...appConfig, proxy: { ...appConfig.proxy, auto_start: true } };
+                await useConfigStore.getState().saveConfig(newConfig, true);
+                await useConfigStore.getState().mutateConfig(() => invoke('start_proxy_service', { config: newConfig.proxy }));
             }
+            setAppConfig(useConfigStore.getState().config);
             await loadStatus();
         } catch (error: any) {
             showToast(t('proxy.dialog.operate_failed', { error: error.toString() }), 'error');
