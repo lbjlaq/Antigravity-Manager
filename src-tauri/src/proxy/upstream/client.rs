@@ -1515,6 +1515,26 @@ impl UpstreamClient {
         }
     }
 
+    pub(crate) fn capture_upstream_request_snapshot(
+        headers: &header::HeaderMap,
+        body: &Value,
+        account_id: Option<&str>,
+    ) {
+        let _ = crate::proxy::monitor::CURRENT_UPSTREAM_CAPTURE.try_with(|holder| {
+            holder.set_value(body);
+            let pairs: Vec<(&str, &str)> = headers
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
+                .collect();
+            holder.set_headers_json(crate::proxy::payload_audit::header_pairs_to_redacted_json(
+                pairs,
+            ));
+            if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                holder.set_account_id(aid.to_string());
+            }
+        });
+    }
+
     /// 裁决发送阶段失败是否构成上游终态（阻止跨端点回退与跨账号重放）。
     ///
     /// - 当 `!has_next_for_send_stage` 为真（当前已是本次调用允许尝试的最后一个端点）时，
@@ -1721,18 +1741,7 @@ impl UpstreamClient {
         // [DEBUG] Log headers for verification
         tracing::debug!(?headers, "Final Upstream Request Headers");
 
-        let _ = crate::proxy::monitor::CURRENT_UPSTREAM_CAPTURE.try_with(|holder| {
-            let pairs: Vec<(&str, &str)> = headers
-                .iter()
-                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
-                .collect();
-            holder.set_headers_json(crate::proxy::payload_audit::header_pairs_to_redacted_json(
-                pairs,
-            ));
-            if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
-                holder.set_account_id(aid.to_string());
-            }
-        });
+        Self::capture_upstream_request_snapshot(&headers, &body, account_id);
 
         let mut has_triggered_downgrade = false;
         let mut fallback_attempts: Vec<FallbackAttemptLog> = Vec::new();

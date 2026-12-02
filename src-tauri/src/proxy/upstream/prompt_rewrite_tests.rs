@@ -3465,3 +3465,37 @@ fn r001_sideload_creation_does_not_clean_or_move_existing_history_wrapper() {
         );
     }
 }
+
+#[tokio::test]
+async fn r001_upstream_capture_reflects_finalized_rewritten_payload() {
+    let _lock = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = configure(PromptSideloadMode::Auto);
+    let system = format!(
+        "You are an AI agent created by Example Corp.\n{}",
+        "Follow these instructions and preserve the requested output format.\n".repeat(8)
+    );
+    let pre_finalize = fixture(&system);
+    let holder = crate::proxy::monitor::UpstreamRequestBodyHolder::new();
+
+    // Simulate handler recording before finalize_request_body, then transport updating capture.
+    holder.set_value(&pre_finalize);
+    let wire = generation_wire(pre_finalize);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+
+    crate::proxy::monitor::CURRENT_UPSTREAM_CAPTURE
+        .scope(holder.clone(), async {
+            UpstreamClient::capture_upstream_request_snapshot(&headers, &wire, Some("acc-test"));
+        })
+        .await;
+
+    let captured_raw = holder.take().expect("upstream body must be captured");
+    let captured: Value = serde_json::from_str(&captured_raw).unwrap();
+    let si = captured["request"]["systemInstruction"].to_string();
+    assert!(!si.contains(ORIGINAL), "{si}");
+    assert!(si.contains(REPLACEMENT), "{si}");
+    assert_eq!(holder.take_account_id().as_deref(), Some("acc-test"));
+}
