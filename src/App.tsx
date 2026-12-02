@@ -26,6 +26,10 @@ import { isTauri } from './utils/env';
 import { request as invoke } from './utils/request';
 import { AdminAuthGuard } from './components/common/AdminAuthGuard';
 import { showToast } from './components/common/ToastContainer';
+import {
+  dismissHubUpdateNoticePermanently,
+  isHubUpdateNoticeDismissed,
+} from './utils/hubUpdateNotice';
 import MiniView from './components/layout/MiniView';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
@@ -310,13 +314,13 @@ function App() {
   // 文案走 i18n（hub_update.available），各语言仅翻译尾部说明，版本前缀保持统一
   useEffect(() => {
     if (typeof window !== 'undefined' && window.location.search.includes('mini')) return;
-    if (hubUpdateNoticeShown) return;
+    if (hubUpdateNoticeShown || isHubUpdateNoticeDismissed()) return;
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
         const res = await invoke<{ current: string; latest: string | null; update_available: boolean }>('check_hub_update');
         if (cancelled || hubUpdateNoticeShown) return;
-        if (res?.update_available && res.latest) {
+        if (res?.update_available && res.latest && !isHubUpdateNoticeDismissed(res.latest)) {
           hubUpdateNoticeShown = true;
           showToast(
             t('hub_update.available', {
@@ -324,7 +328,13 @@ function App() {
               defaultValue: 'antigravity hub latest: {{version}}',
             }),
             'info',
-            8000
+            8000,
+            {
+              action: {
+                label: t('hub_update.dont_show_again', "Don't show again"),
+                onClick: () => dismissHubUpdateNoticePermanently(),
+              },
+            }
           );
         }
       } catch {

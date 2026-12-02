@@ -5,7 +5,8 @@
         "desc": "Chế độ khách hàng điều khiển trực tiếp và các mức token tùy chỉnh đã bị gỡ bỏ: các mô hình có thinkingLevel lấy mức từ phân hạng của mô hình (low / medium / high), các mô hình còn lại dùng thinkingBudget mặc định chính thức. Mức suy nghĩ do client gửi chỉ áp dụng cho mô hình không có hậu tố để chọn đúng mô hình phân hạng."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — bỏ qua nếu các yêu cầu vẫn hoạt động bình thường"
+        "available": "antigravity hub latest: {{version}} — bỏ qua nếu các yêu cầu vẫn hoạt động bình thường",
+        "dont_show_again": "Không hiển thị lại"
     },
     "common": {
         "empty": "Trống",
@@ -544,7 +545,11 @@
         "warmup_success": "Kiểm tra lại tài khoản thành công! Đã khôi phục hoạt động.",
         "warmup_failed_warning": "Đã xóa khóa nhưng kiểm tra chưa hoàn toàn thành công. Vui lòng kiểm tra proxy.",
         "warmup_failed_warning_with_reason": "Đã xóa khóa nhưng kiểm tra lại thất bại: {{reason}}",
-        "clear_forbidden_failed": "Xóa trạng thái 403 thất bại"
+        "clear_forbidden_failed": "Xóa trạng thái 403 thất bại",
+        "selected_count": "Đã chọn {{count}}",
+        "clear_selection": "Bỏ chọn",
+        "select_all": "Chọn tất cả tài khoản",
+        "select_account": "Chọn {{email}}"
     },
     "settings": {
         "save": "Lưu Cài đặt",

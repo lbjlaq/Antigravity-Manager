@@ -74,6 +74,7 @@ import {
     type QuotaSortMetric,
 } from '../../utils/accountSort';
 import AccountActionsModal from './AccountActionsModal';
+import SelectionCheckbox from './SelectionCheckbox';
 
 // ============================================================================
 // 类型定义
@@ -236,7 +237,7 @@ function SortableAccountRow({
             )}
         >
             {/* 拖拽手柄 */}
-            <td className="pl-2 py-1 w-8 align-middle">
+            <td className="pl-2 pr-0 py-1.5 w-8 min-w-[32px] align-middle">
                 <div
                     {...(!isDragDisabled ? attributes : {})}
                     {...(!isDragDisabled ? listeners : {})}
@@ -252,14 +253,15 @@ function SortableAccountRow({
                 </div>
             </td>
             {/* 复选框 */}
-            <td className="px-2 py-1 w-10 align-middle">
-                <input
-                    type="checkbox"
-                    className="checkbox checkbox-sm rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
-                    checked={selected}
-                    onChange={onSelect}
-                    disabled={isRefreshing}
-                />
+            <td className="px-1 py-1.5 w-9 min-w-[36px] align-middle">
+                <div className="flex items-center justify-center">
+                    <SelectionCheckbox
+                        checked={selected}
+                        disabled={isRefreshing}
+                        onChange={onSelect}
+                        ariaLabel={t('accounts.select_account', { email: account.email, defaultValue: 'Select {{email}}' })}
+                    />
+                </div>
             </td>
             <AccountRowContent
                 account={account}
@@ -387,7 +389,7 @@ function AccountRowContent({
                 <div className="flex flex-col gap-1 min-w-0">
                     <div className="flex items-center gap-1.5 min-w-0">
                         <span className={cn(
-                            "font-medium text-sm break-all transition-colors",
+                            "font-medium text-sm truncate min-w-0 transition-colors",
                             isRowActive ? "text-blue-700 dark:text-blue-400" : "text-gray-900 dark:text-base-content"
                         )} title={account.email}>
                             {account.email}
@@ -757,14 +759,14 @@ function AccountRowContent({
 
             {/* 操作列 */}
             <td className={cn(
-                "px-1 py-1 sticky right-0 w-[136px] min-w-[136px] max-w-[136px] z-10 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center align-middle",
+                "px-1 py-1 sticky right-0 w-[164px] min-w-[164px] max-w-[164px] z-10 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center align-middle",
                 // 动态背景色处理
-                isCurrent
+                isRowActive
                     ? "bg-[#f1f6ff] dark:bg-[#1e2330]" // 接近 blue-50/50 的实色
                     : "bg-white dark:bg-base-100",
-                !isCurrent && "group-hover:bg-gray-50 dark:group-hover:bg-base-200"
+                !isRowActive && "group-hover:bg-gray-50 dark:group-hover:bg-base-200"
             )}>
-                <div className="grid grid-cols-2 gap-1 w-full max-w-[128px] mx-auto">
+                <div className="grid grid-cols-2 gap-1 w-full max-w-[156px] mx-auto">
                     {/* 1. 切换（点击向上展开 4 个客户端微标选项） */}
                     <AccountSwitchMenu
                         accountId={account.id}
@@ -970,32 +972,6 @@ function AccountTable({
     const accountIds = useMemo(() => sortedAccounts.map(a => a.id), [sortedAccounts]);
     const activeAccount = useMemo(() => sortedAccounts.find(a => a.id === activeId), [sortedAccounts, activeId]);
 
-    const [isCopyingSelected, setIsCopyingSelected] = useState(false);
-    const handleCopySelectedCredentials = async (e: React.MouseEvent) => {
-        e.stopPropagation();
-        if (selectedIds.size === 0 || isCopyingSelected) return;
-        try {
-            setIsCopyingSelected(true);
-            const response = await exportAccounts(Array.from(selectedIds));
-            if (response.accounts && response.accounts.length > 0) {
-                const content = JSON.stringify(response.accounts, null, 2);
-                const ok = await copyToClipboard(content);
-                if (ok) {
-                    showToast(t('accounts.selected_credentials_copied', {
-                        count: response.accounts.length,
-                        defaultValue: `已复制 ${response.accounts.length} 个账号凭据到剪贴板`,
-                    }), 'success');
-                }
-            } else {
-                showToast(t('accounts.no_credentials_found', '未获取到账号凭据'), 'warning');
-            }
-        } catch (err) {
-            showToast(`${t('common.error')}: ${err}`, 'error');
-        } finally {
-            setIsCopyingSelected(false);
-        }
-    };
-
     const handleDragStart = (event: DragStartEvent) => {
         if (isSortingActive) return;
         setActiveId(event.active.id as string);
@@ -1038,33 +1014,21 @@ function AccountTable({
                 <table className="w-full">
                     <thead>
                         <tr className="border-b border-gray-100 dark:border-base-200 bg-gray-50 dark:bg-base-200">
-                            <th scope="col" className="pl-2 py-2 text-left w-8">
+                            <th scope="col" className="pl-2 pr-0 py-2 text-left w-8 min-w-[32px] align-middle">
                                 <span className="sr-only">{t('accounts.drag_to_reorder')}</span>
                             </th>
-                            <th scope="col" className="px-2 py-2 text-left w-10">
-                                <input
-                                    type="checkbox"
-                                    className="checkbox checkbox-sm rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
-                                    checked={accounts.length > 0 && selectedIds.size === accounts.length}
-                                    onChange={onToggleAll}
-                                />
+                            <th scope="col" className="px-1 py-2 text-center w-9 min-w-[36px] align-middle">
+                                <div className="flex items-center justify-center">
+                                    <SelectionCheckbox
+                                        checked={accounts.length > 0 && selectedIds.size === accounts.length}
+                                        indeterminate={selectedIds.size > 0 && selectedIds.size < accounts.length}
+                                        onChange={onToggleAll}
+                                        ariaLabel={t('accounts.select_all', 'Select all accounts')}
+                                    />
+                                </div>
                             </th>
                             <th scope="col" className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider w-[300px] whitespace-nowrap">
-                                <div className="flex items-center gap-2">
-                                    <span>{t('accounts.table.email')}</span>
-                                    {selectedIds.size > 0 && (
-                                        <button
-                                            type="button"
-                                            onClick={handleCopySelectedCredentials}
-                                            disabled={isCopyingSelected}
-                                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium normal-case bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50 border border-blue-200 dark:border-blue-800/60 shadow-xs transition-colors"
-                                            title={t('accounts.copy_selected_credentials_tooltip', '复制所有选中账号凭据 (JSON)')}
-                                        >
-                                            <BookCopy className="w-3 h-3" />
-                                            <span>{t('accounts.copy_selected_credentials', '复制所有凭据')} ({selectedIds.size})</span>
-                                        </button>
-                                    )}
-                                </div>
+                                <span>{t('accounts.table.email')}</span>
                             </th>
                             <th
                                 scope="col"
@@ -1159,7 +1123,7 @@ function AccountTable({
                                     )}
                                 </button>
                             </th>
-                            <th scope="col" className="px-1 py-1 text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider whitespace-nowrap sticky right-0 w-[136px] min-w-[136px] max-w-[136px] bg-gray-50 dark:bg-base-200 z-20 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center">{t('accounts.table.actions')}</th>
+                            <th scope="col" className="px-1 py-1 text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider whitespace-nowrap sticky right-0 w-[164px] min-w-[164px] max-w-[164px] bg-gray-50 dark:bg-base-200 z-20 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center">{t('accounts.table.actions')}</th>
                         </tr >
                     </thead >
                     <SortableContext items={accountIds} strategy={verticalListSortingStrategy}>
@@ -1200,18 +1164,19 @@ function AccountTable({
                         <table className="w-full bg-white dark:bg-base-100 shadow-2xl rounded-lg border border-blue-200 dark:border-blue-800">
                             <tbody>
                                 <tr className="bg-blue-50 dark:bg-blue-900/30">
-                                    <td className="pl-2 py-1 w-8">
+                                    <td className="pl-2 pr-0 py-1.5 w-8 min-w-[32px] align-middle">
                                         <div className="flex items-center justify-center w-6 h-6 text-blue-500">
                                             <GripVertical className="w-4 h-4" />
                                         </div>
                                     </td>
-                                    <td className="px-2 py-1 w-10">
-                                        <input
-                                            type="checkbox"
-                                            className="checkbox checkbox-xs rounded border-2"
-                                            checked={selectedIds.has(activeAccount.id)}
-                                            readOnly
-                                        />
+                                    <td className="px-1 py-1.5 w-9 min-w-[36px] align-middle">
+                                        <div className="flex items-center justify-center">
+                                            <SelectionCheckbox
+                                                checked={selectedIds.has(activeAccount.id)}
+                                                onChange={() => { }}
+                                                ariaLabel={t('accounts.select_account', { email: activeAccount.email, defaultValue: 'Select {{email}}' })}
+                                            />
+                                        </div>
                                     </td>
                                     <AccountRowContent
                                         account={activeAccount}

@@ -5,7 +5,8 @@
         "desc": "クライアント直接制御とカスタム Token 階層は廃止されました。thinkingLevel を持つモデルはモデル階層（low / medium / high）でレベルが決まり、それ以外は公式の thinkingBudget 既定値に従います。クライアント指定の思考強度は接尾辞なし（ベース）モデルでの階層選択にのみ使用されます。"
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — リクエストが正常であれば無視してください"
+        "available": "antigravity hub latest: {{version}} — リクエストが正常であれば無視してください",
+        "dont_show_again": "今後表示しない"
     },
     "common": {
         "loading": "読み込み中...",
@@ -544,7 +545,11 @@
         "warmup_success": "アカウントの再検証に成功しました！正常に復帰しました。",
         "warmup_failed_warning": "ロックは解除されましたが、検証に完全にはパスしませんでした。プロキシを確認してください。",
         "warmup_failed_warning_with_reason": "ロックは解除されましたが、再検証に失敗しました: {{reason}}",
-        "clear_forbidden_failed": "403状態の解除に失敗しました"
+        "clear_forbidden_failed": "403状態の解除に失敗しました",
+        "selected_count": "{{count}} 件選択中",
+        "clear_selection": "選択解除",
+        "select_all": "すべてのアカウントを選択",
+        "select_account": "{{email}} を選択"
     },
     "settings": {
         "save": "設定を保存",

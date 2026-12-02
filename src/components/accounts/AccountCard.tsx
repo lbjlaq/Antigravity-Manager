@@ -21,6 +21,7 @@ import { isValidationBlockActive } from '../../utils/accountStatus';
 import { parseTags } from '../../utils/tagUtils';
 import { isFlagshipModel } from '../../utils/modelCategory';
 import AccountActionsModal from './AccountActionsModal';
+import SelectionCheckbox from './SelectionCheckbox';
 
 interface AccountCardProps {
     account: Account;
@@ -146,13 +147,13 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
         >
 
             {/* Header: Checkbox + Email + Badges */}
-            <div className="flex-none flex items-start gap-3 mb-2">
-                <input
-                    type="checkbox"
-                    className="mt-1 checkbox checkbox-xs rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
+            <div className="flex-none flex items-start gap-2.5 mb-2">
+                <SelectionCheckbox
                     checked={selected}
-                    onChange={() => onSelect()}
-                    onClick={(e) => e.stopPropagation()}
+                    disabled={isRefreshing}
+                    onChange={onSelect}
+                    ariaLabel={t('accounts.select_account', { email: account.email, defaultValue: 'Select {{email}}' })}
+                    className="mt-0.5 -ml-1 shrink-0"
                 />
                 <div className="flex-1 min-w-0 flex flex-col gap-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">

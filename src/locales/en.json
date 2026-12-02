@@ -5,7 +5,8 @@
         "desc": "Client-direct control and custom token tiers are retired: models exposing thinkingLevel take their level from the model tier (low / medium / high), while other models follow the official thinkingBudget default. Client-provided effort only applies to bare (suffix-less) models to pick the concrete tier model."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — ignore if requests are working normally"
+        "available": "antigravity hub latest: {{version}} — ignore if requests are working normally",
+        "dont_show_again": "Don't show again"
     },
     "common": {
         "loading": "Loading...",
@@ -687,7 +688,11 @@
         "warmup_success": "Account re-probe succeeded! Restored to active pool.",
         "warmup_failed_warning": "Lock cleared, but probe did not fully pass. Please check your proxy node.",
         "warmup_failed_warning_with_reason": "Lock cleared, but re-probe failed: {{reason}}",
-        "clear_forbidden_failed": "Failed to clear 403 status"
+        "clear_forbidden_failed": "Failed to clear 403 status",
+        "selected_count": "{{count}} selected",
+        "clear_selection": "Clear",
+        "select_all": "Select all accounts",
+        "select_account": "Select {{email}}"
     },
     "settings": {
         "save": "Save Settings",

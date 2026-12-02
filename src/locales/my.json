@@ -5,7 +5,8 @@
         "desc": "Client ကိုယ်တိုင်ထိန်းချုပ်မုဒ်နှင့် စိတ်ကြိုက် Token အဆင့်များ ပိတ်သိမ်းပြီးဖြစ်သည်- thinkingLevel ပါသော မော်ဒယ်များသည် မော်ဒယ်အဆင့် (low / medium / high) မှ အဆင့်ကို ယူမည်ဖြစ်ပြီး ကျန်မော်ဒယ်များသည် တရားဝင် thinkingBudget မူလတန်ဖိုးကို လိုက်နာမည်။ Client မှ ပေးပို့သော တွေးခေါ်မှုအားသည် suffix မပါသော မော်ဒယ်များတွင်သာ သီးခြားအဆင့်မော်ဒယ် ရွေးချယ်ရန် အသုံးပြုမည်။"
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — တောင်းဆိုမှုများ ပုံမှန်အတိုင်း အလုပ်လုပ်နေပါက လျစ်လျူရှုပါ"
+        "available": "antigravity hub latest: {{version}} — တောင်းဆိုမှုများ ပုံမှန်အတိုင်း အလုပ်လုပ်နေပါက လျစ်လျူရှုပါ",
+        "dont_show_again": "Jangan tunjuk lagi"
     },
     "common": {
         "loading": "Memuatkan...",
@@ -542,7 +543,11 @@
         "warmup_success": "အကောင့်စစ်ဆေးခြင်း အောင်မြင်ပါသည်! ပုံမှန်အခြေအနေသို့ ပြန်လည်ရောက်ရှိပါပြီ။",
         "warmup_failed_warning": "လော့ခ်ဖယ်ရှားပြီးဖြစ်သော်လည်း စစ်ဆေးမှု လုံးဝမအောင်မြင်သေးပါ၊ ပရောက်စီကို စစ်ဆေးပါ။",
         "warmup_failed_warning_with_reason": "လော့ခ်ဖယ်ရှားပြီးဖြစ်သော်လည်း ပြန်လည်စစ်ဆေးမှု မအောင်မြင်ပါ: {{reason}}",
-        "clear_forbidden_failed": "403 အခြေအနေ ရှင်းလင်းခြင်း မအောင်မြင်ပါ"
+        "clear_forbidden_failed": "403 အခြေအနေ ရှင်းလင်းခြင်း မအောင်မြင်ပါ",
+        "selected_count": "{{count}} dipilih",
+        "clear_selection": "Kosongkan",
+        "select_all": "Pilih semua akaun",
+        "select_account": "Pilih {{email}}"
     },
     "settings": {
         "save": "Simpan Tetapan",

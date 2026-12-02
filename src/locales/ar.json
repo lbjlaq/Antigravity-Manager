@@ -5,7 +5,8 @@
         "desc": "تم إيقاف التحكم المباشر من العميل ومستويات الرموز المخصصة: النماذج التي توفر thinkingLevel تأخذ المستوى من فئتها (low / medium / high)، أما البقية فتتبع القيمة الافتراضية الرسمية thinkingBudget. جهد التفكير المرسل من العميل يُطبّق فقط على النماذج بدون لاحقة لاختيار طراز الفئة المحدد."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — تجاهل ذلك إذا كانت الطلبات تعمل بشكل طبيعي"
+        "available": "antigravity hub latest: {{version}} — تجاهل ذلك إذا كانت الطلبات تعمل بشكل طبيعي",
+        "dont_show_again": "عدم الإظهار مجدداً"
     },
     "common": {
         "loading": "جاري التحميل...",
@@ -542,7 +543,11 @@
         "warmup_success": "نجح فحص الحساب! تم استعادته إلى المجموعة النشطة.",
         "warmup_failed_warning": "تمت إزالة القفل، لكن الفحص لم يكتمل بنجاح. يرجى التحقق من الخادم الوكيل.",
         "warmup_failed_warning_with_reason": "تمت إزالة القفل، لكن إعادة الفحص فشلت: {{reason}}",
-        "clear_forbidden_failed": "فشل مسح حالة 403"
+        "clear_forbidden_failed": "فشل مسح حالة 403",
+        "selected_count": "تم تحديد {{count}}",
+        "clear_selection": "مسح التحديد",
+        "select_all": "تحديد جميع الحسابات",
+        "select_account": "تحديد {{email}}"
     },
     "settings": {
         "save": "حفظ الإعدادات",

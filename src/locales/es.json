@@ -5,7 +5,8 @@
         "desc": "El control directo del cliente y los niveles de tokens personalizados quedan retirados: los modelos con thinkingLevel toman el nivel de su escalón (low / medium / high) y el resto usa el thinkingBudget oficial por defecto. El esfuerzo enviado por el cliente solo se aplica a modelos sin sufijo para elegir el modelo de escalón concreto."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — ignora esto si las solicitudes funcionan con normalidad"
+        "available": "antigravity hub latest: {{version}} — ignora esto si las solicitudes funcionan con normalidad",
+        "dont_show_again": "No volver a mostrar"
     },
     "common": {
         "loading": "Cargando...",
@@ -544,7 +545,11 @@
         "warmup_success": "¡Reprueba de cuenta exitosa! Restaurada al grupo activo.",
         "warmup_failed_warning": "Bloqueo eliminado, pero la prueba no pasó por completo. Verifique su proxy.",
         "warmup_failed_warning_with_reason": "Bloqueo eliminado, pero la comprobación falló: {{reason}}",
-        "clear_forbidden_failed": "Error al limpiar el estado 403"
+        "clear_forbidden_failed": "Error al limpiar el estado 403",
+        "selected_count": "{{count}} seleccionados",
+        "clear_selection": "Limpiar",
+        "select_all": "Seleccionar todas las cuentas",
+        "select_account": "Seleccionar {{email}}"
     },
     "settings": {
         "save": "Guardar Configuración",
