@@ -2528,6 +2528,7 @@ async fn admin_save_config(
         Some(new_config.proxy.experimental.thinking_max_memory_turns),
         Some(new_config.proxy.experimental.enable_global_compaction_strip),
     );
+    crate::proxy::config::set_request_type_mode(&new_config.proxy.experimental.request_type_mode);
 
     Ok(Json(new_config))
 }

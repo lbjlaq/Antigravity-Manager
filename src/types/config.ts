@@ -345,6 +345,7 @@ export interface PinnedQuotaModelsConfig {
 export interface ExperimentalConfig {
     enable_usage_scaling: boolean;
     payload_storage_mode?: 'simple' | 'full';
+    request_type_mode?: 'agent' | 'standard' | 'none';
     log_retention_days?: number;
     thinking_store_enabled?: boolean;
     thinking_retention_days?: number;

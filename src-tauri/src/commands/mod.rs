@@ -604,6 +604,7 @@ pub async fn save_config(
         Some(config.proxy.experimental.thinking_max_memory_turns),
         Some(config.proxy.experimental.enable_global_compaction_strip),
     );
+    crate::proxy::config::set_request_type_mode(&config.proxy.experimental.request_type_mode);
 
     // 同步监控开关与健康检查日志捕获开关
     let monitor_lock = proxy_state.monitor.read().await;
@@ -661,6 +662,7 @@ pub async fn save_config(
             Some(config.proxy.experimental.thinking_max_memory_turns),
             Some(config.proxy.experimental.enable_global_compaction_strip),
         );
+        crate::proxy::config::set_request_type_mode(&config.proxy.experimental.request_type_mode);
         // 更新代理池配置
         instance
             .axum_server

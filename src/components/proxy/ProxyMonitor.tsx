@@ -1067,7 +1067,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
         setAppConfig(updatedConfig);
     };
 
-    const updateExperimentalField = (field: 'payload_storage_mode' | 'thinking_retention_days', value: any) => {
+    const updateExperimentalField = (field: 'payload_storage_mode' | 'request_type_mode' | 'thinking_retention_days', value: any) => {
         if (!appConfig) return;
         const currentExp: ExperimentalConfig = appConfig.proxy?.experimental || {
             enable_usage_scaling: true,
@@ -1338,6 +1338,23 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
                                     </div>
                                     <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight">
                                         {t('proxy.config.experimental.payload_storage_mode_desc', { defaultValue: '简要模式避免工具参数与图片撑爆日志库；排错时可切完整模式。' })}
+                                    </p>
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-medium text-gray-600 dark:text-gray-300 mb-1">
+                                        {t('proxy.config.experimental.request_type_mode_label', { defaultValue: '非联网请求 requestType' })}
+                                    </label>
+                                    <select
+                                        className="select select-xs select-bordered bg-gray-50 dark:bg-base-200 border-gray-300 dark:border-base-300 text-gray-800 dark:text-white w-full text-xs"
+                                        value={appConfig.proxy.experimental?.request_type_mode || 'agent'}
+                                        onChange={(e) => updateExperimentalField('request_type_mode', e.target.value)}
+                                    >
+                                        <option value="agent">{t('proxy.config.experimental.request_type_agent', { defaultValue: 'agent (默认，4× 配额计费)' })}</option>
+                                        <option value="standard">{t('proxy.config.experimental.request_type_standard', { defaultValue: 'standard (1× 配额计费)' })}</option>
+                                        <option value="none">{t('proxy.config.experimental.request_type_none', { defaultValue: 'none (1× 配额计费)' })}</option>
+                                    </select>
+                                    <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight mt-1">
+                                        {t('proxy.config.experimental.request_type_mode_desc', { defaultValue: 'CLI 1.5.17+ 对 custom-agent 请求按 4× 配额计费；切换 standard/none 可按 1× 计费。联网请求不受影响。' })}
                                     </p>
                                 </div>
                             </div>

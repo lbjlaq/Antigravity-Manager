@@ -386,6 +386,7 @@ pub async fn ensure_admin_server(
         Some(config.experimental.thinking_max_memory_turns),
         Some(config.experimental.enable_global_compaction_strip),
     );
+    crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
 
     // Ensure monitor exists
     let monitor = {
@@ -547,6 +548,7 @@ pub async fn ensure_admin_server(
         Some(config.experimental.thinking_max_memory_turns),
         Some(config.experimental.enable_global_compaction_strip),
     );
+    crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
 
     Ok(())
 }
