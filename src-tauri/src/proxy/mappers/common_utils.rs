@@ -231,16 +231,34 @@ pub fn resolve_request_config(
         );
     }
 
-    RequestConfig {
+    // [FIX #4160] 非联网请求的 requestType 可配置（agent/standard/none）：
+    // Antigravity CLI 1.5.17+ 对 custom-agent 请求按 4× 配额计费，
+    // 用户可通过 experimental.request_type_mode 切换为 standard/none 以按 1× 计费
+    let request_type_mode = crate::proxy::config::get_request_type_mode();
+    let non_networking_request_type = match request_type_mode.as_str() {
+        "standard" => "standard",
+        "none" => "none",
+        _ => "agent",
+    };
+
+    let request_config = RequestConfig {
         request_type: if enable_networking {
             "web_search".to_string()
         } else {
-            "agent".to_string()
+            non_networking_request_type.to_string()
         },
         inject_google_search: enable_networking,
         final_model,
         image_config: None,
-    }
+    };
+
+    tracing::info!(
+        "[Common-Utils] Final requestType={} for model {}",
+        request_config.request_type,
+        request_config.final_model
+    );
+
+    request_config
 }
 
 /// Legacy wrapper for backward compatibility and simple usage
