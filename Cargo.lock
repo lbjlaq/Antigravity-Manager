@@ -92,6 +92,7 @@ name = "am-gui"
 version = "0.0.7"
 dependencies = [
  "am-core",
+ "auto-launch",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -108,6 +109,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "windows-registry",
 ]
 
 [[package]]
@@ -115,6 +117,7 @@ name = "am-proxy"
 version = "0.0.5"
 dependencies = [
  "dirs 5.0.1",
+ "jsonc-parser",
  "serde",
  "serde_json",
  "sysinfo",
@@ -2510,6 +2513,12 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "jsonc-parser"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ecded084f9b9a718d39668a42657c32253663d1f6afb3fbb9134f0305f73f48"
 
 [[package]]
 name = "jsonptr"

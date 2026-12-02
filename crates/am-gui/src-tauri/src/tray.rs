@@ -3,11 +3,12 @@ use am_core::types::TargetHost;
 use am_core::AntigravityManager;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
+#[cfg(windows)]
+use tauri::Listener;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    window::Color,
     Emitter, Manager, WebviewUrl,
 };
 
@@ -25,6 +26,45 @@ static LIGHTWEIGHT_ON_READY: AtomicBool = AtomicBool::new(false);
 static LAST_BLUR_TIME_MS: AtomicI64 = AtomicI64::new(0);
 static MINI_IDLE_GEN: AtomicU64 = AtomicU64::new(0);
 static MAIN_IDLE_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+type WindowAction = Box<dyn FnOnce() + Send>;
+#[cfg(windows)]
+struct WindowActions(std::sync::mpsc::Sender<WindowAction>);
+
+/// WebView2 creation pumps Windows messages. Never create a WebView inside a
+/// tray, window or synchronous IPC callback. Serialize reclaim with reopen.
+pub fn start_window_actions(app: &tauri::AppHandle) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<WindowAction>();
+        std::thread::Builder::new()
+            .name("window-actions".into())
+            .spawn(move || {
+                for action in rx {
+                    action();
+                }
+            })?;
+        app.manage(WindowActions(tx));
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+    Ok(())
+}
+
+pub fn dispatch(app: &tauri::AppHandle, action: impl FnOnce(&tauri::AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    #[cfg(windows)]
+    let posted = app
+        .state::<WindowActions>()
+        .0
+        .send(Box::new(move || action(&handle)));
+    #[cfg(not(windows))]
+    let posted = app.run_on_main_thread(move || action(&handle));
+    if posted.is_err() {
+        eprintln!("[Tray] Window action worker stopped");
+    }
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -67,6 +107,30 @@ pub fn cancel_mini_idle_reclaim() {
     MINI_IDLE_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
+fn destroy_window(window: tauri::WebviewWindow) {
+    if let Err(err) = window.destroy() {
+        eprintln!("[Tray] Cannot destroy {}: {err}", window.label());
+        return;
+    }
+    // Destroy is posted to the event loop. A queued reopen must not reuse
+    // the handle that is about to be removed from Tauri's window registry.
+    #[cfg(windows)]
+    {
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while window
+            .app_handle()
+            .get_webview_window(window.label())
+            .is_some()
+        {
+            if std::time::Instant::now() >= until {
+                eprintln!("[Tray] Timed out reclaiming {}", window.label());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 pub fn cancel_main_idle_reclaim() {
     MAIN_IDLE_GEN.fetch_add(1, Ordering::SeqCst);
 }
@@ -77,19 +141,21 @@ pub fn schedule_mini_idle_reclaim(app: &tauri::AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(MINI_IDLE_RECLAIM_SECS)).await;
-        if MINI_IDLE_GEN.load(Ordering::SeqCst) != gen
-            || is_mini_pinned()
-            || MINI_VIEW_ACTIVE.load(Ordering::Relaxed)
-        {
-            return;
-        }
-        if let Some(win) = handle.get_webview_window("mini") {
-            let visible = win.is_visible().unwrap_or(false);
-            if !visible {
-                let _ = win.destroy();
-                am_core::trim_process_memory();
+        dispatch(&handle, move |handle| {
+            if MINI_IDLE_GEN.load(Ordering::SeqCst) != gen
+                || is_mini_pinned()
+                || MINI_VIEW_ACTIVE.load(Ordering::Relaxed)
+            {
+                return;
             }
-        }
+            if let Some(win) = handle.get_webview_window("mini") {
+                let visible = win.is_visible().unwrap_or(true);
+                if !visible {
+                    destroy_window(win);
+                    am_core::trim_process_memory();
+                }
+            }
+        });
     });
 }
 
@@ -99,16 +165,24 @@ pub fn schedule_main_idle_reclaim(app: &tauri::AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(MAIN_IDLE_RECLAIM_SECS)).await;
-        if MAIN_IDLE_GEN.load(Ordering::SeqCst) != gen || !is_tray_available() || is_app_exiting() {
-            return;
-        }
-        let still_hidden = handle
-            .get_webview_window("main")
-            .map(|m| !m.is_visible().unwrap_or(true))
-            .unwrap_or(false);
-        if still_hidden {
-            enter_lightweight_mode(&handle);
-        }
+        dispatch(&handle, move |handle| {
+            if MAIN_IDLE_GEN.load(Ordering::SeqCst) != gen
+                || !is_tray_available()
+                || is_app_exiting()
+            {
+                return;
+            }
+            let still_hidden = handle
+                .get_webview_window("main")
+                .map(|m| !m.is_visible().unwrap_or(true))
+                .unwrap_or(false);
+            if still_hidden {
+                if let Some(main) = handle.get_webview_window("main") {
+                    destroy_window(main);
+                    am_core::trim_process_memory();
+                }
+            }
+        });
     });
 }
 
@@ -148,12 +222,12 @@ pub fn ensure_main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow
 pub fn enter_lightweight_mode(app: &tauri::AppHandle) {
     cancel_main_idle_reclaim();
     if let Some(main) = app.get_webview_window("main") {
-        let _ = main.destroy();
+        destroy_window(main);
     }
     if !is_mini_pinned() {
         cancel_mini_idle_reclaim();
         if let Some(mini) = app.get_webview_window("mini") {
-            let _ = mini.destroy();
+            destroy_window(mini);
         }
         MINI_VIEW_ACTIVE.store(false, Ordering::Relaxed);
     }
@@ -170,16 +244,10 @@ pub fn enter_lightweight_mode(app: &tauri::AppHandle) {
 ///   - 若系统无托盘或用户关闭了托盘 / 免打扰启动 -> 回退显示主窗口
 ///   - 若开启免打扰启动 -> 不弹主窗口留在托盘；同时开启轻量模式时在 Ready 阶段直接释放前端进程
 pub fn apply_startup_launch_policy(app: &tauri::AppHandle) {
-    let launched_by_autostart = std::env::args().any(|arg| {
-        let lower = arg.to_ascii_lowercase();
-        lower == "--minimized"
-            || lower == "--silent"
-            || lower == "--hidden"
-            || lower == "-s"
-            || lower == "/minimized"
-            || lower.contains("--minimized")
-            || lower.contains("--silent")
-            || lower.contains("--hidden")
+    let launched_by_autostart = std::env::args_os().skip(1).any(|arg| {
+        ["--minimized", "--silent", "--hidden", "-s", "/minimized"]
+            .iter()
+            .any(|flag| arg.eq_ignore_ascii_case(flag))
     });
 
     if !launched_by_autostart {
@@ -209,36 +277,43 @@ pub fn apply_startup_launch_policy(app: &tauri::AppHandle) {
 pub fn ensure_mini_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
     cancel_mini_idle_reclaim();
     if let Some(win) = app.get_webview_window("mini") {
-        let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
         return Ok(win);
     }
 
-    #[allow(unused_mut)]
-    let mut builder =
+    let builder =
         tauri::WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("index.html?mini=1".into()))
             .title("Antigravity Mini")
             .inner_size(MINI_WIDTH, MINI_HEIGHT)
             .decorations(false)
             .resizable(false)
             .shadow(true)
-            .transparent(true)
+            .transparent(!cfg!(target_os = "windows"))
             .always_on_top(false)
             .visible(false)
             .skip_taskbar(true)
             .disable_drag_drop_handler();
 
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
+    let (ready, listener) = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = app.once("tray://mini-ready", move |_| {
+            let _ = tx.send(());
+        });
+        (rx, listener)
+    };
+    let window = builder.build();
+    #[cfg(windows)]
     {
-        builder = builder.additional_browser_args(
-            "--disable-background-networking --disable-component-update --disable-features=Translate --js-flags=--max-old-space-size=128",
-        );
+        let rendered = window.is_ok() && ready.recv_timeout(Duration::from_secs(10)).is_ok();
+        app.unlisten(listener);
+        if let Ok(window) = &window {
+            if !rendered {
+                destroy_window(window.clone());
+                return Err("Timed out waiting for mini content".into());
+            }
+        }
     }
-
-    let win = builder
-        .build()
-        .map_err(|e| format!("Failed to build mini window: {}", e))?;
-    let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
-    Ok(win)
+    window.map_err(|e| format!("Failed to build mini window: {e}"))
 }
 
 /// 在 macOS 非打包开发态 (`cargo run`) 及切换 ActivationPolicy::Regular 后显式注入高清 Dock 图标，
@@ -274,7 +349,7 @@ pub fn hide_mini_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("mini") {
         if cfg.tray.lightweight_mode && !main_open && !is_mini_pinned() {
             cancel_mini_idle_reclaim();
-            let _ = win.destroy();
+            destroy_window(win);
             am_core::trim_process_memory();
         } else {
             let _ = win.hide();
@@ -370,7 +445,11 @@ pub fn toggle_mini_popover(app: &tauri::AppHandle, rect: Option<tauri::Rect>) {
 
     let window = match ensure_mini_window(app) {
         Ok(w) => w,
-        Err(_) => return,
+        Err(err) => {
+            eprintln!("[Tray] {err}");
+            show_main_window(app);
+            return;
+        }
     };
 
     let mut target_monitor = window
@@ -397,8 +476,8 @@ pub fn toggle_mini_popover(app: &tauri::AppHandle, rect: Option<tauri::Rect>) {
     }
 
     let (mon_x, mon_y, mon_w, mon_h, scale_factor) = if let Some(ref m) = target_monitor {
-        let pos = m.position();
-        let sz = m.size();
+        let pos = &m.work_area().position;
+        let sz = &m.work_area().size;
         (
             pos.x as f64,
             pos.y as f64,
@@ -410,10 +489,52 @@ pub fn toggle_mini_popover(app: &tauri::AppHandle, rect: Option<tauri::Rect>) {
         (0.0, 0.0, 1920.0, 1080.0, 1.0)
     };
 
-    let physical_w = MINI_WIDTH * scale_factor;
-    let physical_h = MINI_HEIGHT * scale_factor;
+    let (position, size) = mini_bounds(rect, (mon_x, mon_y, mon_w, mon_h), scale_factor);
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_position(position);
+    let _ = window.set_size(size);
 
-    let (mut win_x, mut win_y) = if let Some(r) = rect {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+
+    if let Err(err) = window.show() {
+        eprintln!("[Tray] Cannot show mini: {err}");
+        show_main_window(app);
+        return;
+    }
+    let _ = window.set_focus();
+    MINI_VIEW_ACTIVE.store(true, Ordering::Relaxed);
+    let _ = app.emit("tray://mini-opened", ());
+}
+
+/// Use the target monitor's pixels throughout. On a mixed-DPI desktop the
+/// hidden window may still have the scale factor of its previous monitor.
+fn mini_bounds(
+    rect: Option<tauri::Rect>,
+    work_area: (f64, f64, f64, f64),
+    scale_factor: f64,
+) -> (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>) {
+    let (mon_x, mon_y, mon_w, mon_h) = work_area;
+    let mon_w = mon_w.max(1.0);
+    let mon_h = mon_h.max(1.0);
+    let margin_x = (8.0 * scale_factor)
+        .round()
+        .min(((mon_w - 1.0) / 2.0).floor().max(0.0));
+    let margin_y = (8.0 * scale_factor)
+        .round()
+        .min(((mon_h - 1.0) / 2.0).floor().max(0.0));
+    let physical_w = (MINI_WIDTH * scale_factor)
+        .round()
+        .min(mon_w - 2.0 * margin_x)
+        .max(1.0);
+    let physical_h = (MINI_HEIGHT * scale_factor)
+        .round()
+        .min(mon_h - 2.0 * margin_y)
+        .max(1.0);
+
+    let (win_x, win_y) = if let Some(r) = rect {
         let (tray_x, tray_y) = match r.position {
             tauri::Position::Physical(p) => (p.x as f64, p.y as f64),
             tauri::Position::Logical(p) => (p.x * scale_factor, p.y * scale_factor),
@@ -437,43 +558,16 @@ pub fn toggle_mini_popover(app: &tauri::AppHandle, rect: Option<tauri::Rect>) {
         )
     };
 
-    let margin = 8.0 * scale_factor;
-    if win_x < mon_x + margin {
-        win_x = mon_x + margin;
-    }
-    if win_x + physical_w > mon_x + mon_w - margin {
-        win_x = mon_x + mon_w - physical_w - margin;
-    }
-    if win_y < mon_y + margin {
-        win_y = mon_y + margin;
-    }
-    if win_y + physical_h > mon_y + mon_h - margin {
-        win_y = mon_y + mon_h - physical_h - margin;
-    }
-
-    let _ = window.set_decorations(false);
-    let _ = window.set_resizable(false);
-    let _ = window.set_shadow(true);
-    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-    let _ = window.set_always_on_top(true);
-    let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-        MINI_WIDTH,
-        MINI_HEIGHT,
-    )));
-    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-        win_x as i32,
-        win_y as i32,
-    )));
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-    }
-
-    let _ = window.show();
-    let _ = window.set_focus();
-    MINI_VIEW_ACTIVE.store(true, Ordering::Relaxed);
-    let _ = app.emit("tray://mini-opened", ());
+    let x = win_x
+        .round()
+        .clamp(mon_x + margin_x, mon_x + mon_w - margin_x - physical_w);
+    let y = win_y
+        .round()
+        .clamp(mon_y + margin_y, mon_y + mon_h - margin_y - physical_h);
+    (
+        tauri::PhysicalPosition::new(x as i32, y as i32),
+        tauri::PhysicalSize::new(physical_w as u32, physical_h as u32),
+    )
 }
 
 struct TrayMenuTexts {
@@ -641,17 +735,22 @@ pub fn init_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
     let left_is_menu = cfg.tray.left_click_action.eq_ignore_ascii_case("menu");
 
-    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+    let builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip("Antigravity Manager")
         .menu(&menu)
         .show_menu_on_left_click(left_is_menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open_main" => {
-                show_main_window(app);
+                dispatch(app, show_main_window);
             }
             "toggle_mini" => {
-                toggle_mini_popover(app, None);
+                dispatch(app, |app| {
+                    let rect = app
+                        .tray_by_id(TRAY_ID)
+                        .and_then(|tray| tray.rect().ok().flatten());
+                    toggle_mini_popover(app, rect);
+                });
             }
             "smart_ide" => {
                 let app_handle = app.clone();
@@ -698,17 +797,15 @@ pub fn init_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 let app = tray.app_handle();
                 let cfg = AppConfig::load();
                 match cfg.tray.left_click_action.to_ascii_lowercase().as_str() {
-                    "main" => toggle_main_window(app),
+                    "main" => dispatch(app, toggle_main_window),
                     "menu" => {}
-                    _ => toggle_mini_popover(app, Some(rect)),
+                    _ => dispatch(app, move |app| toggle_mini_popover(app, Some(rect))),
                 }
             }
         });
 
     #[cfg(target_os = "macos")]
-    {
-        builder = builder.icon_as_template(true);
-    }
+    let builder = builder.icon_as_template(true);
 
     let tray = builder.build(app)?;
     if !cfg.tray.enabled {
@@ -735,7 +832,117 @@ pub fn sync_tray_config(app: &tauri::AppHandle, cfg: &AppConfig) {
         TRAY_AVAILABLE.store(false, Ordering::SeqCst);
     }
     if !cfg.tray.enabled {
-        hide_mini_window(app);
-        show_main_window(app);
+        dispatch(app, |app| {
+            hide_mini_window(app);
+            show_main_window(app);
+        });
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    // Tauri embeds common-controls v6 in the application binary. Link the
+    // same resource into the libtest executable for TaskDialogIndirect.
+    #[cfg(target_env = "msvc")]
+    #[link(name = "resource", kind = "static", modifiers = "-bundle")]
+    extern "C" {}
+
+    #[test]
+    fn fits_popover_to_scaled_work_area() {
+        // A secondary display to the left with a bottom taskbar at 200%.
+        let tray = tauri::Rect {
+            position: tauri::PhysicalPosition::new(-100, 800).into(),
+            size: tauri::PhysicalSize::new(32, 32).into(),
+        };
+        let (pos, size) = mini_bounds(Some(tray), (-1280., 0., 1280., 800.), 2.);
+        assert_eq!(
+            (pos.x, pos.y, size.width, size.height),
+            (-736, 16, 720, 768)
+        );
+        let (pos, size) = mini_bounds(None, (0., -1080., 1920., 1040.), 1.25);
+        assert_eq!(
+            (pos.x, pos.y, size.width, size.height),
+            (1440, -1035, 450, 525)
+        );
+        let (pos, size) = mini_bounds(None, (0., 0., 1., 1.), 2.);
+        assert_eq!((pos.x, pos.y, size.width, size.height), (0, 0, 1, 1));
+    }
+
+    fn wait_for_content(window: &tauri::WebviewWindow, mini: bool) -> bool {
+        let until = std::time::Instant::now() + Duration::from_secs(12);
+        let script = format!(
+            "!!(document.querySelector('#root button') && document.body.innerText.trim().length > 0 && (location.search === '?mini=1') === {mini})"
+        );
+        while std::time::Instant::now() < until {
+            let (tx, rx) = mpsc::channel();
+            if window
+                .eval_with_callback(&script, move |v| {
+                    let _ = tx.send(v);
+                })
+                .is_err()
+            {
+                break;
+            }
+            if rx.recv_timeout(Duration::from_secs(1)).as_deref() == Ok("true") {
+                let visible = window.is_visible().unwrap_or(false);
+                eprintln!("Rendered {} (visible={visible})", window.label());
+                return visible;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop, WebView2 and built UI assets"]
+    fn webview2_reopens_both_windows_with_content() {
+        let mut context = tauri::generate_context!();
+        context.config_mut().identifier = "com.antigravity.manager.tray-test".into();
+        // Run the native windows with isolated storage, without the daemon,
+        // activation socket, updater or commands that write user preferences.
+        let app = tauri::Builder::default()
+            .any_thread()
+            .on_window_event(crate::handle_window_event)
+            .build(context)
+            .unwrap();
+        let (result_tx, result_rx) = mpsc::channel();
+        let exit_code = app.run_return(move |app, event| match event {
+            tauri::RunEvent::Ready => {
+                start_window_actions(app).unwrap();
+                init_tray(app).unwrap();
+                let tx = result_tx.clone();
+                dispatch(app, move |app| {
+                    let ok = (0..3).all(|_| {
+                        toggle_mini_popover(app, None);
+                        if !app
+                            .get_webview_window("mini")
+                            .is_some_and(|w| wait_for_content(&w, true))
+                        {
+                            return false;
+                        }
+                        show_main_window(app);
+                        if !app
+                            .get_webview_window("main")
+                            .is_some_and(|w| wait_for_content(&w, false))
+                        {
+                            return false;
+                        }
+                        enter_lightweight_mode(app);
+                        true
+                    });
+                    let _ = tx.send(ok);
+                    app.exit(if ok { 0 } else { 1 });
+                });
+            }
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } => api.prevent_exit(),
+            _ => {}
+        });
+        assert_eq!(exit_code, 0);
+        assert_eq!(result_rx.try_recv(), Ok(true));
     }
 }

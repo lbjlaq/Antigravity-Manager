@@ -613,7 +613,33 @@ impl SwitchEngine {
     }
 
     /// 跨平台优雅激活/唤起目标应用窗口至前台 (冷启动或前台聚焦，自动回收子进程防止 `<defunct>` 僵尸)
-    pub fn activate_application(app_name: &str) {
+    pub(super) fn application_launcher(
+        app_name: &'static str,
+    ) -> Result<impl FnOnce() -> Result<()>> {
+        #[cfg(windows)]
+        let executable = {
+            let target = if app_name == "Antigravity IDE" {
+                am_proxy::TargetApp::AntigravityIde
+            } else {
+                am_proxy::TargetApp::AntigravityApp
+            };
+            am_proxy::resolve_target_binary(target)?
+        };
+        Ok(move || {
+            #[cfg(windows)]
+            {
+                std::process::Command::new(executable)
+                    .env_remove("ELECTRON_RUN_AS_NODE")
+                    .spawn()?;
+            }
+            #[cfg(not(windows))]
+            Self::activate_application(app_name);
+            Ok(())
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn activate_application(app_name: &str) {
         #[cfg(target_os = "macos")]
         {
             let is_ide = app_name.contains("IDE");
@@ -637,23 +663,6 @@ impl SwitchEngine {
             let mut osa = std::process::Command::new("osascript");
             osa.arg("-e").arg(&script);
             crate::runtime::spawn_and_reap(osa);
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(local_app) = dirs::data_local_dir() {
-                let exe = local_app
-                    .join("Programs")
-                    .join(app_name)
-                    .join(format!("{}.exe", app_name));
-                if exe.exists() {
-                    let _ = std::process::Command::new(exe)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                }
-            }
         }
 
         #[cfg(target_os = "linux")]

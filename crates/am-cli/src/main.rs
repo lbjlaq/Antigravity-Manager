@@ -749,6 +749,16 @@ async fn handle_proxy(action: ProxyAction) -> Result<()> {
                 "cli" | "agy" => am_proxy::TargetApp::AgyCli,
                 other => return Err(anyhow!("Unknown target: {} (use app, ide, or cli)", other)),
             };
+            if target_app == am_proxy::TargetApp::AgyCli {
+                let status =
+                    std::process::Command::new(am_proxy::resolve_target_binary(target_app)?)
+                        .envs(am_proxy::launcher::build_proxy_env(&proxy_url))
+                        .status()?;
+                if !status.success() {
+                    return Err(anyhow!("agy exited with {status}"));
+                }
+                return Ok(());
+            }
             let pid = am_proxy::launch_with_proxy(target_app, &proxy_url, &[])?;
             println!(
                 "🚀 Launched {} with No-TUN proxy {} (PID: {})",

@@ -55,6 +55,19 @@ impl SwitchEngine {
         Ok(())
     }
 
+    fn restart_host(
+        host: &'static str,
+        account: &crate::types::Account,
+        stop: fn(),
+        launch: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        stop();
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = Self::apply_host_credentials(host, account, false);
+        Self::clean_stale_session_caches();
+        launch()
+    }
+
     /// 切换 Antigravity 原生独立客户端
     pub fn switch_classic_app(account: &crate::types::Account, force_restart: bool) -> Result<()> {
         tracing::info!(
@@ -72,6 +85,7 @@ impl SwitchEngine {
         Self::clean_stale_session_caches();
 
         // 4. 探查运行状态与版本
+        let launch = Self::application_launcher("Antigravity")?;
         let running = Self::is_classic_running();
         let version_res = crate::version::get_antigravity_version(TargetHost::App);
 
@@ -132,31 +146,19 @@ impl SwitchEngine {
                 }
 
                 tracing::warn!("[Classic] Language server did not respawn within timeout; falling back to full restart.");
-                Self::kill_classic_app();
-                std::thread::sleep(Duration::from_millis(500));
-                let _ = Self::apply_host_credentials("Antigravity", account, false);
-                Self::clean_stale_session_caches();
-                Self::activate_application("Antigravity");
+                return Self::restart_host("Antigravity", account, Self::kill_classic_app, launch);
             } else {
                 tracing::warn!(
                     "[Classic] No language_server subprocess found; performing full restart."
                 );
-                Self::kill_classic_app();
-                std::thread::sleep(Duration::from_millis(500));
-                let _ = Self::apply_host_credentials("Antigravity", account, false);
-                Self::clean_stale_session_caches();
-                Self::activate_application("Antigravity");
+                return Self::restart_host("Antigravity", account, Self::kill_classic_app, launch);
             }
         } else if running && !allow_hot_switch {
             // 完整重启路径
-            Self::kill_classic_app();
-            std::thread::sleep(Duration::from_millis(500));
-            let _ = Self::apply_host_credentials("Antigravity", account, false);
-            Self::clean_stale_session_caches();
-            Self::activate_application("Antigravity");
+            return Self::restart_host("Antigravity", account, Self::kill_classic_app, launch);
         } else {
             // 未运行，冷启动
-            Self::activate_application("Antigravity");
+            launch()?;
         }
 
         Ok(())
@@ -175,6 +177,7 @@ impl SwitchEngine {
         Self::ensure_file_credentials_flushed(account);
         Self::clean_stale_session_caches();
 
+        let launch = Self::application_launcher("Antigravity IDE")?;
         let running = Self::is_ide_running();
 
         if running && !force_restart {
@@ -208,28 +211,16 @@ impl SwitchEngine {
 
                 // 超时降级为完整重启，避免留下“窗口存活但 AI 引擎已死”的残状态
                 tracing::warn!("[IDE] Language server did not respawn within timeout; falling back to full restart.");
-                Self::kill_ide_app();
-                std::thread::sleep(Duration::from_millis(500));
-                let _ = Self::apply_host_credentials("Antigravity IDE", account, false);
-                Self::clean_stale_session_caches();
-                Self::activate_application("Antigravity IDE");
+                return Self::restart_host("Antigravity IDE", account, Self::kill_ide_app, launch);
             } else {
                 // 0 命中回退完整重启，严禁静默 no-op
                 tracing::warn!("[IDE] No active background language_server/agy subprocess found; falling back to full restart.");
-                Self::kill_ide_app();
-                std::thread::sleep(Duration::from_millis(500));
-                let _ = Self::apply_host_credentials("Antigravity IDE", account, false);
-                Self::clean_stale_session_caches();
-                Self::activate_application("Antigravity IDE");
+                return Self::restart_host("Antigravity IDE", account, Self::kill_ide_app, launch);
             }
         } else if running && force_restart {
-            Self::kill_ide_app();
-            std::thread::sleep(Duration::from_millis(500));
-            let _ = Self::apply_host_credentials("Antigravity IDE", account, false);
-            Self::clean_stale_session_caches();
-            Self::activate_application("Antigravity IDE");
+            return Self::restart_host("Antigravity IDE", account, Self::kill_ide_app, launch);
         } else {
-            Self::activate_application("Antigravity IDE");
+            launch()?;
         }
 
         Ok(())

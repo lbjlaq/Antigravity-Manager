@@ -1,5 +1,5 @@
 use crate::types::{ProxyError, TargetApp};
-use serde_json::Value;
+use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -74,48 +74,126 @@ pub fn ide_user_settings_path() -> Option<PathBuf> {
 pub fn get_ide_settings_proxy() -> Option<String> {
     let path = ide_user_settings_path()?;
     let raw = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    val.get("http.proxy")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let root = CstRootNode::parse(raw.trim_start_matches('\u{feff}'), &Default::default()).ok()?;
+    root.object_value()?
+        .get("http.proxy")?
+        .value()?
+        .as_string_lit()?
+        .decoded_value()
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
-/// 同步或清除 Antigravity IDE 用户级 `settings.json` 的代理与本地回环绕过配置（零侵入 .app，直启也生效）
+const IDE_BYPASS: [&str; 5] = ["localhost", "127.0.0.1", "::1", "127.0.0.0/8", "*.local"];
+
+/// Edit only the requested properties, retaining JSONC comments and unrelated settings.
+fn edit_ide_proxy(
+    raw: &str,
+    proxy_url: Option<&str>,
+    legacy_only: bool,
+) -> Result<String, ProxyError> {
+    let (bom, text) = raw
+        .strip_prefix('\u{feff}')
+        .map_or(("", raw), |text| ("\u{feff}", text));
+    let root = CstRootNode::parse(text, &Default::default())
+        .map_err(|e| ProxyError::Protocol(format!("Cannot parse IDE settings: {e}")))?;
+    let obj = root
+        .object_value_or_create()
+        .ok_or_else(|| ProxyError::Protocol("IDE settings must be an object".into()))?;
+    if legacy_only {
+        let field = |name| {
+            obj.get(name)?
+                .value()?
+                .as_string_lit()?
+                .decoded_value()
+                .ok()
+        };
+        let bypass = obj.array_value("http.noProxy").map(|a| {
+            a.elements()
+                .into_iter()
+                .map(|n| n.as_string_lit()?.decoded_value().ok())
+                .collect::<Option<Vec<_>>>()
+        });
+        if field("http.proxySupport").as_deref() != Some("override")
+            || field("http.proxy").as_deref()
+                != Some(&format!("http://127.0.0.1:{}", crate::DEFAULT_RELAY_PORT))
+            || !bypass.flatten().is_some_and(|items| items == IDE_BYPASS)
+        {
+            return Ok(raw.into());
+        }
+    }
+    if let Some(url) = proxy_url {
+        for (key, value) in [
+            ("http.proxy", CstInputValue::String(url.into())),
+            (
+                "http.proxySupport",
+                CstInputValue::String("override".into()),
+            ),
+            (
+                "http.noProxy",
+                CstInputValue::Array(IDE_BYPASS.map(|s| CstInputValue::String(s.into())).into()),
+            ),
+        ] {
+            if let Some(prop) = obj.get(key) {
+                prop.set_value(value);
+            } else {
+                obj.append(key, value);
+            }
+        }
+    } else {
+        for key in ["http.proxy", "http.proxySupport", "http.noProxy"] {
+            if let Some(prop) = obj.get(key) {
+                prop.remove();
+            }
+        }
+    }
+    Ok(format!("{bom}{root}"))
+}
+
 pub fn sync_ide_proxy_settings(proxy_url: Option<&str>) -> Result<(), ProxyError> {
+    update_ide_settings(proxy_url.map(str::trim).filter(|s| !s.is_empty()), false)
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn migrating_legacy_proxy_preserves_jsonc_and_user_owned_settings() {
+        let original = "{\r\n  // editor preferences\r\n  \"editor.tabSize\": 4,\r\n}";
+        let relay = format!("http://127.0.0.1:{}", crate::DEFAULT_RELAY_PORT);
+        let managed = edit_ide_proxy(original, Some(&relay), false).unwrap();
+        let migrated = edit_ide_proxy(&managed, None, true).unwrap();
+        assert!(migrated.contains("// editor preferences"));
+        assert!(migrated.contains("\"editor.tabSize\": 4"));
+        assert!(!migrated.contains("http.proxy"));
+        let custom = edit_ide_proxy(original, Some("http://example.local:8080"), false).unwrap();
+        assert_eq!(edit_ide_proxy(&custom, None, true).unwrap(), custom);
+        assert!(edit_ide_proxy("{invalid", None, false).is_err());
+    }
+}
+
+fn update_ide_settings(proxy_url: Option<&str>, legacy_only: bool) -> Result<(), ProxyError> {
     let Some(path) = ide_user_settings_path() else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut obj = if path.exists() {
-        let raw = std::fs::read_to_string(&path).unwrap_or_default();
-        serde_json::from_str::<serde_json::Map<String, Value>>(&raw).unwrap_or_default()
-    } else {
-        serde_json::Map::new()
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if proxy_url.is_none() {
+                return Ok(());
+            }
+            String::from("{}")
+        }
+        Err(err) => return Err(err.into()),
     };
-
-    match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(url) => {
-            obj.insert("http.proxy".into(), Value::String(url.to_string()));
-            obj.insert("http.proxySupport".into(), Value::String("override".into()));
-            obj.insert(
-                "http.noProxy".into(),
-                serde_json::json!(["localhost", "127.0.0.1", "::1", "127.0.0.0/8", "*.local"]),
-            );
+    let updated = edit_ide_proxy(&raw, proxy_url, legacy_only)?;
+    if updated != raw {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        None => {
-            obj.remove("http.proxy");
-            obj.remove("http.proxySupport");
-            obj.remove("http.noProxy");
-        }
+        std::fs::write(path, updated)?;
     }
-
-    let formatted = serde_json::to_string_pretty(&Value::Object(obj))
-        .map_err(|e| ProxyError::Protocol(e.to_string()))?;
-    std::fs::write(&path, formatted)?;
     Ok(())
 }
 
@@ -278,10 +356,10 @@ pub fn launch_with_proxy(
     extra_args: &[String],
 ) -> Result<u32, ProxyError> {
     let bin = resolve_target_binary(target)?;
-
     if target == TargetApp::AntigravityIde {
-        // 清理历史写入的 http.proxySupport=override，避免 VS Code proxy-agent 拦截内置 Webview 本地回环流量
-        let _ = sync_ide_proxy_settings(None);
+        if let Err(err) = update_ide_settings(None, true) {
+            tracing::warn!("Could not migrate legacy IDE proxy settings: {err}");
+        }
     }
 
     if matches!(

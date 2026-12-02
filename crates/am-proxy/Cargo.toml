@@ -12,6 +12,7 @@ thiserror = "2.0"
 tracing = "0.1"
 dirs = "5.0"
 url = "2.5"
+jsonc-parser = { version = "0.34.0", features = ["cst"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 sysinfo = "0.31"
