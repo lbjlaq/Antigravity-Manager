@@ -1871,7 +1871,12 @@ mod tests {
 
         migrate_legacy_unmapped_models(&conn);
 
-        // 迁移后，根据 default_custom_mapping，claude-haiku-4-5-20251001 实际路由为 gemini-3.8-flash-low，而 requested_model 为原始请求名
+        // 迁移后，根据 default_custom_mapping 动态路由解析结果更新 model，requested_model 保留原始请求名
+        let expected_routed = crate::proxy::common::model_mapping::resolve_model_route(
+            "claude-haiku-4-5-20251001",
+            &crate::proxy::config::default_custom_mapping(),
+        );
+        assert_ne!(expected_routed, "claude-haiku-4-5-20251001");
         let (m_migrated, req_migrated): (String, Option<String>) = conn
             .query_row(
                 "SELECT model, requested_model FROM token_usage WHERE timestamp = 1700000100",
@@ -1880,7 +1885,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(m_migrated, "gemini-3.8-flash-low");
+        assert_eq!(m_migrated, expected_routed);
         assert_eq!(req_migrated.as_deref(), Some("claude-haiku-4-5-20251001"));
     }
 
