@@ -180,6 +180,10 @@ pub fn init_db() -> Result<(), String> {
         "CREATE INDEX IF NOT EXISTS idx_token_requested_model ON token_usage (requested_model)",
         [],
     );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_token_timestamp_ttft ON token_usage (timestamp, ttft_ms) WHERE ttft_ms IS NOT NULL AND ttft_ms > 0",
+        [],
+    );
     add_column_if_missing(
         &conn,
         "token_stats_hourly",
@@ -247,7 +251,8 @@ pub fn record_usage(
     ttft_ms: Option<f64>,
 ) -> Result<(), String> {
     let conn = connect_db()?;
-    let timestamp = chrono::Local::now().timestamp();
+    let now = chrono::Local::now();
+    let timestamp = now.timestamp();
     // Canonicalize input tokens when protocol reports uncached incremental prompt tokens separately from cached tokens
     let canonical_input = if cached_tokens > 0 && input_tokens < cached_tokens {
         input_tokens.saturating_add(cached_tokens)
@@ -263,7 +268,7 @@ pub fn record_usage(
         params![timestamp, account_email, model, requested_model, canonical_input, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms],
     ).map_err(|e| e.to_string())?;
 
-    let hour_bucket = chrono::Local::now().format("%Y-%m-%d %H:00").to_string();
+    let hour_bucket = now.format("%Y-%m-%d %H:00").to_string();
     conn.execute(
         "INSERT INTO token_stats_hourly (hour_bucket, account_email, total_input_tokens, total_output_tokens, total_cached_tokens, total_reasoning_tokens, total_tokens, request_count)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
@@ -424,6 +429,406 @@ fn resolve_cutoff_from_weeks(weeks: i64, start_ts: Option<i64>, now_ts: i64) -> 
     }
 }
 
+struct HourlyWindowSplit {
+    head_range: Option<(i64, i64)>,
+    tail_bucket: Option<String>,
+}
+
+fn can_use_hourly_table(conn: &Connection) -> bool {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_stats_hourly' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !has_table {
+        return false;
+    }
+    let has_hourly_rows: bool = conn
+        .query_row("SELECT 1 FROM token_stats_hourly LIMIT 1", [], |_| Ok(true))
+        .unwrap_or(false);
+    if has_hourly_rows {
+        return true;
+    }
+    let has_raw_rows: bool = conn
+        .query_row("SELECT 1 FROM token_usage LIMIT 1", [], |_| Ok(true))
+        .unwrap_or(false);
+    !has_raw_rows
+}
+
+fn split_hourly_window(cutoff: i64) -> Option<HourlyWindowSplit> {
+    if cutoff <= 0 {
+        return Some(HourlyWindowSplit {
+            head_range: None,
+            tail_bucket: None,
+        });
+    }
+    use chrono::{TimeZone, Timelike};
+    let dt = chrono::Local.timestamp_opt(cutoff, 0).single()?;
+    let current_bucket = dt.format("%Y-%m-%d %H:00").to_string();
+    let offset_secs = (dt.minute() * 60 + dt.second()) as i64;
+    if offset_secs == 0 {
+        // Fall back to raw token_usage if two consecutive hours share the same local bucket label (DST fall-back).
+        let prev_dt = chrono::Local
+            .timestamp_opt(cutoff.checked_sub(3600)?, 0)
+            .single()?;
+        if prev_dt.format("%Y-%m-%d %H:00").to_string() == current_bucket {
+            return None;
+        }
+        return Some(HourlyWindowSplit {
+            head_range: None,
+            tail_bucket: Some(current_bucket),
+        });
+    }
+    let next_hour_ts = cutoff.checked_add(3600 - offset_secs)?;
+    let next_dt = chrono::Local.timestamp_opt(next_hour_ts, 0).single()?;
+    let next_bucket = next_dt.format("%Y-%m-%d %H:00").to_string();
+    if next_dt.minute() != 0 || next_dt.second() != 0 || next_bucket <= current_bucket {
+        return None;
+    }
+    Some(HourlyWindowSplit {
+        head_range: Some((cutoff, next_hour_ts)),
+        tail_bucket: Some(next_bucket),
+    })
+}
+
+fn merge_aggregated_row(
+    map: &mut std::collections::BTreeMap<String, TokenStatsAggregated>,
+    item: TokenStatsAggregated,
+) {
+    if let Some(existing) = map.get_mut(&item.period) {
+        existing.total_input_tokens += item.total_input_tokens;
+        existing.total_output_tokens += item.total_output_tokens;
+        existing.total_cached_tokens += item.total_cached_tokens;
+        existing.total_reasoning_tokens += item.total_reasoning_tokens;
+        existing.total_tokens += item.total_tokens;
+        existing.request_count += item.request_count;
+    } else {
+        map.insert(item.period.clone(), item);
+    }
+}
+
+fn query_aggregated_hybrid(
+    conn: &Connection,
+    split: &HourlyWindowSplit,
+    raw_period_expr: &str,
+    hourly_period_expr: &str,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    let mut map = std::collections::BTreeMap::new();
+
+    if let Some((head_start, head_end)) = split.head_range {
+        let raw_sql = format!(
+            "SELECT {period} as period_bucket,
+                SUM(input_tokens) as input,
+                SUM(output_tokens) as output,
+                SUM(cached_tokens) as cached,
+                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
+                SUM(total_tokens) as total,
+                COUNT(*) as count
+             FROM token_usage
+             WHERE timestamp >= ?1 AND timestamp < ?2
+             GROUP BY period_bucket",
+            period = raw_period_expr
+        );
+        let mut stmt = conn.prepare(&raw_sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![head_start, head_end], |row| {
+                Ok(TokenStatsAggregated {
+                    period: row.get(0)?,
+                    total_input_tokens: row.get(1)?,
+                    total_output_tokens: row.get(2)?,
+                    total_cached_tokens: row.get(3)?,
+                    total_reasoning_tokens: row.get(4)?,
+                    total_tokens: row.get(5)?,
+                    request_count: row.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            merge_aggregated_row(&mut map, row.map_err(|e| e.to_string())?);
+        }
+    }
+
+    let hourly_sql = match &split.tail_bucket {
+        Some(_) => format!(
+            "SELECT {period} as period_bucket,
+                SUM(total_input_tokens) as input,
+                SUM(total_output_tokens) as output,
+                SUM(total_cached_tokens) as cached,
+                SUM(COALESCE(total_reasoning_tokens, 0)) as reasoning,
+                SUM(total_tokens) as total,
+                SUM(request_count) as count
+             FROM token_stats_hourly
+             WHERE hour_bucket >= ?1
+             GROUP BY period_bucket",
+            period = hourly_period_expr
+        ),
+        None => format!(
+            "SELECT {period} as period_bucket,
+                SUM(total_input_tokens) as input,
+                SUM(total_output_tokens) as output,
+                SUM(total_cached_tokens) as cached,
+                SUM(COALESCE(total_reasoning_tokens, 0)) as reasoning,
+                SUM(total_tokens) as total,
+                SUM(request_count) as count
+             FROM token_stats_hourly
+             GROUP BY period_bucket",
+            period = hourly_period_expr
+        ),
+    };
+    let mut stmt = conn.prepare(&hourly_sql).map_err(|e| e.to_string())?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok(TokenStatsAggregated {
+            period: row.get(0)?,
+            total_input_tokens: row.get(1)?,
+            total_output_tokens: row.get(2)?,
+            total_cached_tokens: row.get(3)?,
+            total_reasoning_tokens: row.get(4)?,
+            total_tokens: row.get(5)?,
+            request_count: row.get(6)?,
+        })
+    };
+    match &split.tail_bucket {
+        Some(bucket) => {
+            let rows = stmt
+                .query_map([bucket], map_row)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                merge_aggregated_row(&mut map, row.map_err(|e| e.to_string())?);
+            }
+        }
+        None => {
+            let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
+            for row in rows {
+                merge_aggregated_row(&mut map, row.map_err(|e| e.to_string())?);
+            }
+        }
+    }
+
+    Ok(map.into_values().collect())
+}
+
+fn merge_account_row(
+    map: &mut std::collections::HashMap<String, AccountTokenStats>,
+    item: AccountTokenStats,
+) {
+    if let Some(existing) = map.get_mut(&item.account_email) {
+        existing.total_input_tokens += item.total_input_tokens;
+        existing.total_output_tokens += item.total_output_tokens;
+        existing.total_cached_tokens += item.total_cached_tokens;
+        existing.total_reasoning_tokens += item.total_reasoning_tokens;
+        existing.total_tokens += item.total_tokens;
+        existing.request_count += item.request_count;
+    } else {
+        map.insert(item.account_email.clone(), item);
+    }
+}
+
+fn query_account_stats_hybrid(
+    conn: &Connection,
+    split: &HourlyWindowSplit,
+) -> Result<Vec<AccountTokenStats>, String> {
+    let mut map = std::collections::HashMap::new();
+
+    if let Some((head_start, head_end)) = split.head_range {
+        let mut stmt = conn
+            .prepare(
+                "SELECT account_email,
+                    SUM(input_tokens) as input,
+                    SUM(output_tokens) as output,
+                    SUM(cached_tokens) as cached,
+                    SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
+                    SUM(total_tokens) as total,
+                    COUNT(*) as count
+                 FROM token_usage
+                 WHERE timestamp >= ?1 AND timestamp < ?2
+                 GROUP BY account_email",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![head_start, head_end], |row| {
+                Ok(AccountTokenStats {
+                    account_email: row.get(0)?,
+                    total_input_tokens: row.get(1)?,
+                    total_output_tokens: row.get(2)?,
+                    total_cached_tokens: row.get(3)?,
+                    total_reasoning_tokens: row.get(4)?,
+                    total_tokens: row.get(5)?,
+                    request_count: row.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            merge_account_row(&mut map, row.map_err(|e| e.to_string())?);
+        }
+    }
+
+    let hourly_sql = match &split.tail_bucket {
+        Some(_) => {
+            "SELECT account_email,
+                SUM(total_input_tokens) as input,
+                SUM(total_output_tokens) as output,
+                SUM(total_cached_tokens) as cached,
+                SUM(COALESCE(total_reasoning_tokens, 0)) as reasoning,
+                SUM(total_tokens) as total,
+                SUM(request_count) as count
+             FROM token_stats_hourly
+             WHERE hour_bucket >= ?1
+             GROUP BY account_email"
+        }
+        None => {
+            "SELECT account_email,
+                SUM(total_input_tokens) as input,
+                SUM(total_output_tokens) as output,
+                SUM(total_cached_tokens) as cached,
+                SUM(COALESCE(total_reasoning_tokens, 0)) as reasoning,
+                SUM(total_tokens) as total,
+                SUM(request_count) as count
+             FROM token_stats_hourly
+             GROUP BY account_email"
+        }
+    };
+    let mut stmt = conn.prepare(hourly_sql).map_err(|e| e.to_string())?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok(AccountTokenStats {
+            account_email: row.get(0)?,
+            total_input_tokens: row.get(1)?,
+            total_output_tokens: row.get(2)?,
+            total_cached_tokens: row.get(3)?,
+            total_reasoning_tokens: row.get(4)?,
+            total_tokens: row.get(5)?,
+            request_count: row.get(6)?,
+        })
+    };
+    match &split.tail_bucket {
+        Some(bucket) => {
+            let rows = stmt
+                .query_map([bucket], map_row)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                merge_account_row(&mut map, row.map_err(|e| e.to_string())?);
+            }
+        }
+        None => {
+            let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
+            for row in rows {
+                merge_account_row(&mut map, row.map_err(|e| e.to_string())?);
+            }
+        }
+    }
+
+    let mut result: Vec<AccountTokenStats> = map.into_values().collect();
+    result.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| a.account_email.cmp(&b.account_email))
+    });
+    Ok(result)
+}
+
+fn query_account_trend_hybrid(
+    conn: &Connection,
+    split: &HourlyWindowSplit,
+    raw_period_expr: &str,
+    hourly_period_expr: &str,
+) -> Result<Vec<AccountTrendPoint>, String> {
+    let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
+        std::collections::BTreeMap::new();
+
+    if let Some((head_start, head_end)) = split.head_range {
+        let raw_sql = format!(
+            "SELECT {period} as period_bucket,
+                account_email,
+                SUM(total_tokens) as total
+             FROM token_usage
+             WHERE timestamp >= ?1 AND timestamp < ?2
+             GROUP BY period_bucket, account_email",
+            period = raw_period_expr
+        );
+        let mut stmt = conn.prepare(&raw_sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![head_start, head_end], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (period, account, total) = row.map_err(|e| e.to_string())?;
+            *trend_map
+                .entry(period)
+                .or_default()
+                .entry(account)
+                .or_insert(0) += total;
+        }
+    }
+
+    let hourly_sql = match &split.tail_bucket {
+        Some(_) => format!(
+            "SELECT {period} as period_bucket,
+                account_email,
+                SUM(total_tokens) as total
+             FROM token_stats_hourly
+             WHERE hour_bucket >= ?1
+             GROUP BY period_bucket, account_email",
+            period = hourly_period_expr
+        ),
+        None => format!(
+            "SELECT {period} as period_bucket,
+                account_email,
+                SUM(total_tokens) as total
+             FROM token_stats_hourly
+             GROUP BY period_bucket, account_email",
+            period = hourly_period_expr
+        ),
+    };
+    let mut stmt = conn.prepare(&hourly_sql).map_err(|e| e.to_string())?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, u64>(2)?,
+        ))
+    };
+    match &split.tail_bucket {
+        Some(bucket) => {
+            let rows = stmt
+                .query_map([bucket], map_row)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (period, account, total) = row.map_err(|e| e.to_string())?;
+                *trend_map
+                    .entry(period)
+                    .or_default()
+                    .entry(account)
+                    .or_insert(0) += total;
+            }
+        }
+        None => {
+            let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
+            for row in rows {
+                let (period, account, total) = row.map_err(|e| e.to_string())?;
+                *trend_map
+                    .entry(period)
+                    .or_default()
+                    .entry(account)
+                    .or_insert(0) += total;
+            }
+        }
+    }
+
+    Ok(trend_map
+        .into_iter()
+        .map(|(period, account_data)| AccountTrendPoint {
+            period,
+            account_data,
+        })
+        .collect())
+}
+
 /// Get minute-level aggregated stats for a time range
 pub fn get_minute_stats(
     minutes: i64,
@@ -503,6 +908,16 @@ pub(crate) fn get_hourly_stats_with_conn(
     now_ts: i64,
 ) -> Result<Vec<TokenStatsAggregated>, String> {
     let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
+    if can_use_hourly_table(conn) {
+        if let Some(split) = split_hourly_window(cutoff) {
+            return query_aggregated_hybrid(
+                conn,
+                &split,
+                "strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime'))",
+                "hour_bucket",
+            );
+        }
+    }
 
     let mut stmt = conn
         .prepare(
@@ -557,6 +972,16 @@ pub(crate) fn get_daily_stats_with_conn(
     now_local: chrono::DateTime<chrono::Local>,
 ) -> Result<Vec<TokenStatsAggregated>, String> {
     let cutoff = resolve_cutoff_from_days(days, start_ts, now_local);
+    if can_use_hourly_table(conn) {
+        if let Some(split) = split_hourly_window(cutoff) {
+            return query_aggregated_hybrid(
+                conn,
+                &split,
+                "strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime'))",
+                "SUBSTR(hour_bucket, 1, 10)",
+            );
+        }
+    }
 
     let mut stmt = conn
         .prepare(
@@ -611,6 +1036,16 @@ pub(crate) fn get_weekly_stats_with_conn(
     now_ts: i64,
 ) -> Result<Vec<TokenStatsAggregated>, String> {
     let cutoff_timestamp = resolve_cutoff_from_weeks(weeks, start_ts, now_ts);
+    if can_use_hourly_table(conn) {
+        if let Some(split) = split_hourly_window(cutoff_timestamp) {
+            return query_aggregated_hybrid(
+                conn,
+                &split,
+                "strftime('%Y-W%W', datetime(timestamp, 'unixepoch', 'localtime'))",
+                "strftime('%Y-W%W', hour_bucket)",
+            );
+        }
+    }
 
     let mut stmt = conn
         .prepare(
@@ -665,6 +1100,11 @@ pub(crate) fn get_account_stats_with_conn(
     now_ts: i64,
 ) -> Result<Vec<AccountTokenStats>, String> {
     let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
+    if can_use_hourly_table(conn) {
+        if let Some(split) = split_hourly_window(cutoff) {
+            return query_account_stats_hybrid(conn, &split);
+        }
+    }
 
     let mut stmt = conn
         .prepare(
@@ -716,6 +1156,37 @@ pub(crate) fn get_summary_stats_with_conn(
     now_ts: i64,
 ) -> Result<TokenStatsSummary, String> {
     let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
+    if can_use_hourly_table(conn) {
+        if let Some(split) = split_hourly_window(cutoff) {
+            let accounts = query_account_stats_hybrid(conn, &split)?;
+            let mut summary = TokenStatsSummary {
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                total_cached_tokens: 0,
+                total_reasoning_tokens: 0,
+                total_tokens: 0,
+                total_requests: 0,
+                unique_accounts: accounts.len() as u64,
+                avg_ttft_ms: None,
+            };
+            for account in accounts {
+                summary.total_input_tokens += account.total_input_tokens;
+                summary.total_output_tokens += account.total_output_tokens;
+                summary.total_cached_tokens += account.total_cached_tokens;
+                summary.total_reasoning_tokens += account.total_reasoning_tokens;
+                summary.total_tokens += account.total_tokens;
+                summary.total_requests += account.request_count;
+            }
+            summary.avg_ttft_ms = conn
+                .query_row(
+                    "SELECT ROUND(AVG(ttft_ms), 1) FROM token_usage WHERE timestamp >= ?1 AND ttft_ms IS NOT NULL AND ttft_ms > 0",
+                    [cutoff],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(summary);
+        }
+    }
 
     conn.query_row(
         "SELECT COALESCE(SUM(input_tokens), 0),
@@ -1080,6 +1551,16 @@ pub(crate) fn get_account_trend_hourly_with_conn(
     now_ts: i64,
 ) -> Result<Vec<AccountTrendPoint>, String> {
     let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
+    if can_use_hourly_table(conn) {
+        if let Some(split) = split_hourly_window(cutoff) {
+            return query_account_trend_hybrid(
+                conn,
+                &split,
+                "strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime'))",
+                "hour_bucket",
+            );
+        }
+    }
 
     let mut stmt = conn
         .prepare(
@@ -1135,6 +1616,16 @@ pub(crate) fn get_account_trend_daily_with_conn(
     now_local: chrono::DateTime<chrono::Local>,
 ) -> Result<Vec<AccountTrendPoint>, String> {
     let cutoff = resolve_cutoff_from_days(days, start_ts, now_local);
+    if can_use_hourly_table(conn) {
+        if let Some(split) = split_hourly_window(cutoff) {
+            return query_account_trend_hybrid(
+                conn,
+                &split,
+                "strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime'))",
+                "SUBSTR(hour_bucket, 1, 10)",
+            );
+        }
+    }
 
     let mut stmt = conn
         .prepare(
@@ -1765,5 +2256,343 @@ mod tests {
                 .sum::<u64>(),
             200
         );
+    }
+
+    fn setup_hybrid_token_stats_db() -> Connection {
+        let conn = setup_in_memory_token_usage_db();
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_token_timestamp_ttft
+                ON token_usage (timestamp, ttft_ms)
+                WHERE ttft_ms IS NOT NULL AND ttft_ms > 0;
+            CREATE TABLE token_stats_hourly (
+                hour_bucket TEXT NOT NULL,
+                account_email TEXT NOT NULL,
+                total_input_tokens INTEGER NOT NULL DEFAULT 0,
+                total_output_tokens INTEGER NOT NULL DEFAULT 0,
+                total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+                total_reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                request_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (hour_bucket, account_email)
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_usage_with_hourly(
+        conn: &Connection,
+        timestamp: i64,
+        account_email: &str,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        ttft_ms: f64,
+    ) {
+        use chrono::TimeZone;
+        let total = input_tokens + output_tokens;
+        conn.execute(
+            "INSERT INTO token_usage (timestamp, account_email, model, requested_model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms)
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, 10, 5, ?6, ?7)",
+            params![timestamp, account_email, model, input_tokens, output_tokens, total, ttft_ms],
+        )
+        .unwrap();
+        let hour_bucket = chrono::Local
+            .timestamp_opt(timestamp, 0)
+            .single()
+            .unwrap()
+            .format("%Y-%m-%d %H:00")
+            .to_string();
+        conn.execute(
+            "INSERT INTO token_stats_hourly (hour_bucket, account_email, total_input_tokens, total_output_tokens, total_cached_tokens, total_reasoning_tokens, total_tokens, request_count)
+             VALUES (?1, ?2, ?3, ?4, 10, 5, ?5, 1)
+             ON CONFLICT(hour_bucket, account_email) DO UPDATE SET
+                total_input_tokens = total_input_tokens + ?3,
+                total_output_tokens = total_output_tokens + ?4,
+                total_cached_tokens = total_cached_tokens + 10,
+                total_reasoning_tokens = total_reasoning_tokens + 5,
+                total_tokens = total_tokens + ?5,
+                request_count = request_count + 1",
+            params![hour_bucket, account_email, input_tokens, output_tokens, total],
+        )
+        .unwrap();
+    }
+
+    fn agg_signature(
+        items: Vec<TokenStatsAggregated>,
+    ) -> Vec<(String, u64, u64, u64, u64, u64, u64)> {
+        items
+            .into_iter()
+            .map(|x| {
+                (
+                    x.period,
+                    x.total_input_tokens,
+                    x.total_output_tokens,
+                    x.total_cached_tokens,
+                    x.total_reasoning_tokens,
+                    x.total_tokens,
+                    x.request_count,
+                )
+            })
+            .collect()
+    }
+
+    fn account_signature(
+        items: Vec<AccountTokenStats>,
+    ) -> Vec<(String, u64, u64, u64, u64, u64, u64)> {
+        items
+            .into_iter()
+            .map(|x| {
+                (
+                    x.account_email,
+                    x.total_input_tokens,
+                    x.total_output_tokens,
+                    x.total_cached_tokens,
+                    x.total_reasoning_tokens,
+                    x.total_tokens,
+                    x.request_count,
+                )
+            })
+            .collect()
+    }
+
+    fn summary_signature(s: TokenStatsSummary) -> (u64, u64, u64, u64, u64, u64, u64, Option<f64>) {
+        (
+            s.total_input_tokens,
+            s.total_output_tokens,
+            s.total_cached_tokens,
+            s.total_reasoning_tokens,
+            s.total_tokens,
+            s.total_requests,
+            s.unique_accounts,
+            s.avg_ttft_ms,
+        )
+    }
+
+    fn trend_signature(
+        items: Vec<AccountTrendPoint>,
+    ) -> Vec<(String, std::collections::BTreeMap<String, u64>)> {
+        items
+            .into_iter()
+            .map(|p| (p.period, p.account_data.into_iter().collect()))
+            .collect()
+    }
+
+    #[test]
+    fn hybrid_hourly_table_matches_raw_token_usage_across_all_cutoffs() {
+        use chrono::TimeZone;
+        let raw_conn = setup_in_memory_token_usage_db();
+        let hybrid_conn = setup_hybrid_token_stats_db();
+
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2025, 3, 15, 14, 40, 0)
+            .unwrap();
+        let now = now_local.timestamp();
+        let today_midnight = chrono::Local
+            .with_ymd_and_hms(2025, 3, 15, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+
+        let samples = [
+            (
+                now - 21 * 86400,
+                "a@example.com",
+                "gemini-pro",
+                120,
+                30,
+                80.0,
+            ),
+            (
+                now - 8 * 86400,
+                "b@example.com",
+                "claude-sonnet",
+                140,
+                40,
+                110.0,
+            ),
+            (
+                today_midnight - 120,
+                "c@example.com",
+                "gemini-flash",
+                160,
+                20,
+                95.0,
+            ),
+            (
+                today_midnight + 1800,
+                "a@example.com",
+                "gemini-pro",
+                210,
+                90,
+                130.0,
+            ),
+            // Two rows inside the same cutoff hour for 1h rolling window (13:20 vs 13:50)
+            (now - 4800, "b@example.com", "claude-sonnet", 250, 50, 200.0),
+            (now - 3000, "a@example.com", "gemini-pro", 300, 100, 150.0),
+            (now - 3000, "c@example.com", "gemini-flash", 90, 10, 140.0),
+            (now - 120, "b@example.com", "claude-sonnet", 400, 200, 160.0),
+        ];
+
+        for (ts, email, model, input, output, ttft) in samples {
+            raw_conn
+                .execute(
+                    "INSERT INTO token_usage (timestamp, account_email, model, requested_model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms)
+                     VALUES (?1, ?2, ?3, ?3, ?4, ?5, 10, 5, ?6, ?7)",
+                    params![ts, email, model, input, output, input + output, ttft],
+                )
+                .unwrap();
+            insert_usage_with_hourly(&hybrid_conn, ts, email, model, input, output, ttft);
+        }
+
+        // Check rolling mid-hour (1h), 24h, All Time (hours=0 & start_ts=Some(0)), and midnight Today
+        for (hours, days, weeks, start_ts) in [
+            (1, 1, 1, None),
+            (1, 1, 1, Some(now - 3600)),
+            (24, 1, 1, Some(today_midnight)),
+            (168, 7, 1, None),
+            (0, 0, 0, None),
+            (1, 1, 1, Some(0)),
+        ] {
+            assert_eq!(
+                agg_signature(
+                    get_hourly_stats_with_conn(&hybrid_conn, hours, start_ts, now).unwrap()
+                ),
+                agg_signature(get_hourly_stats_with_conn(&raw_conn, hours, start_ts, now).unwrap())
+            );
+            assert_eq!(
+                agg_signature(
+                    get_daily_stats_with_conn(&hybrid_conn, days, start_ts, now_local).unwrap()
+                ),
+                agg_signature(
+                    get_daily_stats_with_conn(&raw_conn, days, start_ts, now_local).unwrap()
+                )
+            );
+            assert_eq!(
+                agg_signature(
+                    get_weekly_stats_with_conn(&hybrid_conn, weeks, start_ts, now).unwrap()
+                ),
+                agg_signature(get_weekly_stats_with_conn(&raw_conn, weeks, start_ts, now).unwrap())
+            );
+            assert_eq!(
+                account_signature(
+                    get_account_stats_with_conn(&hybrid_conn, hours, start_ts, now).unwrap()
+                ),
+                account_signature(
+                    get_account_stats_with_conn(&raw_conn, hours, start_ts, now).unwrap()
+                )
+            );
+            assert_eq!(
+                summary_signature(
+                    get_summary_stats_with_conn(&hybrid_conn, hours, start_ts, now).unwrap()
+                ),
+                summary_signature(
+                    get_summary_stats_with_conn(&raw_conn, hours, start_ts, now).unwrap()
+                )
+            );
+            assert_eq!(
+                trend_signature(
+                    get_account_trend_hourly_with_conn(&hybrid_conn, hours, start_ts, now).unwrap()
+                ),
+                trend_signature(
+                    get_account_trend_hourly_with_conn(&raw_conn, hours, start_ts, now).unwrap()
+                )
+            );
+            assert_eq!(
+                trend_signature(
+                    get_account_trend_daily_with_conn(&hybrid_conn, days, start_ts, now_local)
+                        .unwrap()
+                ),
+                trend_signature(
+                    get_account_trend_daily_with_conn(&raw_conn, days, start_ts, now_local)
+                        .unwrap()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_queries_read_preaggregated_hourly_table_for_full_hours() {
+        use chrono::TimeZone;
+        let conn = setup_hybrid_token_stats_db();
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2025, 3, 15, 14, 40, 0)
+            .unwrap();
+        let now = now_local.timestamp();
+        let cutoff = now - 3600; // 13:40:00
+
+        // Boundary partial hour [13:40, 14:00): row ONLY in token_usage
+        insert_usage(&conn, cutoff + 60, "a@example.com", "m1", 100, 50);
+
+        // Full hour 14:00: row ONLY in token_stats_hourly to prove full hours skip token_usage
+        let next_bucket = chrono::Local
+            .with_ymd_and_hms(2025, 3, 15, 14, 0, 0)
+            .unwrap()
+            .format("%Y-%m-%d %H:00")
+            .to_string();
+        conn.execute(
+            "INSERT INTO token_stats_hourly (hour_bucket, account_email, total_input_tokens, total_output_tokens, total_cached_tokens, total_reasoning_tokens, total_tokens, request_count)
+             VALUES (?1, 'a@example.com', 200, 100, 20, 10, 300, 2), (?1, 'b@example.com', 50, 50, 0, 0, 100, 1)",
+            [&next_bucket],
+        )
+        .unwrap();
+
+        let summary = get_summary_stats_with_conn(&conn, 1, None, now).unwrap();
+        assert_eq!(summary.total_tokens, 550);
+        assert_eq!(summary.total_requests, 4);
+        // 'a@example.com' appears in both raw head and hourly tail, counted once.
+        assert_eq!(summary.unique_accounts, 2);
+        assert_eq!(summary.avg_ttft_ms, Some(120.0));
+
+        let hourly = get_hourly_stats_with_conn(&conn, 1, None, now).unwrap();
+        assert_eq!(hourly.iter().map(|h| h.total_tokens).sum::<u64>(), 550);
+
+        let daily = get_daily_stats_with_conn(&conn, 1, Some(cutoff), now_local).unwrap();
+        assert_eq!(daily.iter().map(|d| d.total_tokens).sum::<u64>(), 550);
+
+        let weekly = get_weekly_stats_with_conn(&conn, 1, Some(cutoff), now).unwrap();
+        assert_eq!(weekly.iter().map(|w| w.total_tokens).sum::<u64>(), 550);
+
+        let accounts = get_account_stats_with_conn(&conn, 1, None, now).unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].account_email, "a@example.com");
+        assert_eq!(accounts[0].total_tokens, 450);
+
+        let trend_h = get_account_trend_hourly_with_conn(&conn, 1, None, now).unwrap();
+        assert_eq!(
+            trend_h
+                .iter()
+                .flat_map(|p| p.account_data.values())
+                .sum::<u64>(),
+            550
+        );
+
+        let trend_d = get_account_trend_daily_with_conn(&conn, 1, Some(cutoff), now_local).unwrap();
+        assert_eq!(
+            trend_d
+                .iter()
+                .flat_map(|p| p.account_data.values())
+                .sum::<u64>(),
+            550
+        );
+    }
+
+    #[test]
+    fn hybrid_falls_back_to_raw_when_hourly_table_is_empty() {
+        use chrono::TimeZone;
+        let conn = setup_hybrid_token_stats_db();
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2025, 3, 15, 14, 40, 0)
+            .unwrap();
+        let now = now_local.timestamp();
+
+        insert_usage(&conn, now - 100, "a@example.com", "m1", 200, 100);
+
+        let summary = get_summary_stats_with_conn(&conn, 1, None, now).unwrap();
+        assert_eq!(summary.total_tokens, 300);
+        assert_eq!(summary.total_requests, 1);
+        assert_eq!(summary.unique_accounts, 1);
+
+        let hourly = get_hourly_stats_with_conn(&conn, 0, None, now).unwrap();
+        assert_eq!(hourly.iter().map(|h| h.total_tokens).sum::<u64>(), 300);
     }
 }
