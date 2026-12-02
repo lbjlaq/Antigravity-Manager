@@ -603,10 +603,71 @@ fn is_standalone_agy_cli_process(proc: &sysinfo::Process, self_pid: u32) -> bool
 }
 
 #[cfg(unix)]
+fn poll_pids_released(pids: &[sysinfo::Pid], timeout: Duration) -> Vec<sysinfo::Pid> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        // Construct a fresh System per poll: in sysinfo 0.31 on macOS, update_process()
+        // never updates p.process_status (pbi_status) on cached entries, and
+        // ProcessesToUpdate::Some sets remove_processes=false so exited PIDs stay cached.
+        let mut probe = sysinfo::System::new();
+        probe.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(pids),
+            sysinfo::ProcessRefreshKind::new(),
+        );
+        let remaining: Vec<sysinfo::Pid> = pids
+            .iter()
+            .copied()
+            .filter(|pid| match probe.process(*pid) {
+                None => false,
+                Some(proc) => !matches!(
+                    proc.status(),
+                    sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+                ),
+            })
+            .collect();
+        if remaining.is_empty() || std::time::Instant::now() >= deadline {
+            return remaining;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
+fn terminate_stopped_pids(stopped_pids: &[sysinfo::Pid]) {
+    if stopped_pids.is_empty() {
+        return;
+    }
+
+    // Phase 1: attempt graceful exit via SIGTERM + SIGCONT.
+    for pid in stopped_pids {
+        let raw_pid = pid.as_u32() as libc::pid_t;
+        unsafe {
+            libc::kill(raw_pid, libc::SIGTERM);
+            libc::kill(raw_pid, libc::SIGCONT);
+        }
+    }
+
+    // Phase 2: raw-mode TUIs (e.g. BubbleTea) often re-stop with SIGTTOU when touching
+    // the TTY from a background process group. Escalate to SIGKILL so the kernel
+    // terminates them immediately and closes presence/*.lock + SQLite file descriptors.
+    let remaining = poll_pids_released(stopped_pids, Duration::from_millis(150));
+    if !remaining.is_empty() {
+        for pid in &remaining {
+            let raw_pid = pid.as_u32() as libc::pid_t;
+            unsafe {
+                libc::kill(raw_pid, libc::SIGKILL);
+            }
+        }
+        let _ = poll_pids_released(&remaining, Duration::from_millis(850));
+    }
+}
+
+#[cfg(unix)]
 fn cleanup_suspended_agy_in_current_shell() -> usize {
     let self_pid = std::process::id();
     let shell_pid = sysinfo::Pid::from_u32(unsafe { libc::getppid() as u32 });
-    let mut system = snapshot_cli_processes();
+    let self_sid = unsafe { libc::getsid(0) };
+    let system = snapshot_cli_processes();
 
     let stopped_pids: Vec<sysinfo::Pid> = system
         .processes()
@@ -614,7 +675,9 @@ fn cleanup_suspended_agy_in_current_shell() -> usize {
         .filter(|proc| {
             is_standalone_agy_cli_process(proc, self_pid)
                 && proc.status() == sysinfo::ProcessStatus::Stop
-                && proc.parent() == Some(shell_pid)
+                && (proc.parent() == Some(shell_pid)
+                    || (self_sid > 0
+                        && unsafe { libc::getsid(proc.pid().as_u32() as libc::pid_t) } == self_sid))
         })
         .map(|proc| proc.pid())
         .collect();
@@ -624,37 +687,12 @@ fn cleanup_suspended_agy_in_current_shell() -> usize {
     }
 
     println!(
-        "\x1b[33m[Antigravity CLI]\x1b[0m 检测到当前终端存在 {} 个已挂起 (Ctrl+Z) 的 agy 会话，正在清理以释放会话锁与旧凭据... / Found {} suspended (Ctrl+Z) agy session(s) in this shell; terminating cleanly to release conversation lock and stale credentials...",
+        "\x1b[33m[Antigravity CLI]\x1b[0m 检测到当前终端存在 {} 个已挂起 (Ctrl+Z) 的 agy 会话，正在清理以释放会话锁与旧凭据... / Found {} suspended (Ctrl+Z) agy session(s) in this shell; terminating to release conversation lock and stale credentials...",
         stopped_pids.len(),
         stopped_pids.len()
     );
 
-    for pid in &stopped_pids {
-        let raw_pid = pid.as_u32() as libc::pid_t;
-        unsafe {
-            libc::kill(raw_pid, libc::SIGTERM);
-            libc::kill(raw_pid, libc::SIGCONT);
-        }
-    }
-
-    let deadline = std::time::Instant::now() + Duration::from_millis(1000);
-    while std::time::Instant::now() < deadline {
-        system.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::Some(&stopped_pids),
-            sysinfo::ProcessRefreshKind::new(),
-        );
-        let all_released = stopped_pids.iter().all(|pid| match system.process(*pid) {
-            None => true,
-            Some(proc) => matches!(
-                proc.status(),
-                sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
-            ),
-        });
-        if all_released {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    terminate_stopped_pids(&stopped_pids);
 
     stopped_pids.len()
 }
@@ -683,7 +721,7 @@ fn warn_if_running_agy_sessions() {
 
     if active_count > 0 {
         println!(
-            "\x1b[33m[Antigravity CLI]\x1b[0m 警告: 检测到仍有 {} 个正在运行的独立 agy 会话；旧会话可能继续使用并回写旧账号凭据。建议先退出其他 agy 会话。 / Warning: {} standalone agy session(s) are still running; they may keep using and write back the previous account credentials. Exit other agy sessions before continuing.",
+            "\x1b[33m[Antigravity CLI]\x1b[0m 提示: 另有 {} 个其他终端的 agy 会话正在运行（仍使用切换前凭据）。 / Note: {} active agy session(s) in other terminals remain on their previous credentials.",
             active_count, active_count
         );
     }
@@ -1104,10 +1142,25 @@ fn load_candidates_from_history_jsonl(
 
         let entry = candidates.entry(conv_id.to_string()).or_default();
         if let Some(ws_path) = file_uri_to_path(ws_raw) {
-            entry.workspaces.insert(normalize_path_for_match(&ws_path));
-        }
-        if let Some(ts) = val.get("timestamp").and_then(|v| v.as_i64()) {
-            entry.activity_ms = entry.activity_ms.max(ts);
+            let norm_ws = normalize_path_for_match(&ws_path);
+            if entry.from_db && !entry.workspaces.is_empty() {
+                // Keep conversation_summaries.db workspace_uris authoritative so a prompt
+                // typed while inside another directory cannot hijack unrelated repos.
+                if entry
+                    .workspaces
+                    .iter()
+                    .any(|db_ws| norm_ws == *db_ws || norm_ws.starts_with(db_ws))
+                {
+                    if let Some(ts) = val.get("timestamp").and_then(|v| v.as_i64()) {
+                        entry.activity_ms = entry.activity_ms.max(ts);
+                    }
+                }
+            } else {
+                entry.workspaces.insert(norm_ws);
+                if let Some(ts) = val.get("timestamp").and_then(|v| v.as_i64()) {
+                    entry.activity_ms = entry.activity_ms.max(ts);
+                }
+            }
         }
     }
 }
@@ -2881,5 +2934,120 @@ mod tests {
         );
         let badge_banned = format_cli_account_status_badge(&summary, Some(&acc), now);
         assert!(badge_banned.contains("已封禁") && badge_banned.contains("Banned"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_terminate_stopped_pids_escalates_sigkill_and_releases_flock() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("stopped-session.lock");
+        let c_lock_path =
+            std::ffi::CString::new(lock_path.to_string_lossy().as_bytes().to_vec()).unwrap();
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("trap '' TERM; kill -STOP $$; exec sleep 30");
+        unsafe {
+            cmd.pre_exec(move || {
+                let fd = libc::open(c_lock_path.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().unwrap();
+        let pid = sysinfo::Pid::from_u32(child.id());
+
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut observed_stopped_locked = false;
+        while std::time::Instant::now() < ready_deadline {
+            let mut probe = sysinfo::System::new();
+            probe.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[pid]),
+                sysinfo::ProcessRefreshKind::new(),
+            );
+            let is_stopped = probe
+                .process(pid)
+                .is_some_and(|p| p.status() == sysinfo::ProcessStatus::Stop);
+            if is_stopped && is_presence_lock_held(&lock_path) {
+                observed_stopped_locked = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        if !observed_stopped_locked {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child process did not enter stopped+locked state within 3s");
+        }
+
+        terminate_stopped_pids(&[pid]);
+        assert!(
+            !is_presence_lock_held(&lock_path),
+            "SIGKILL escalation must release flock immediately even before parent wait()"
+        );
+
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn test_history_jsonl_does_not_poison_authoritative_db_workspace_uris() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let project = home.join("projects/repo");
+        let app_data = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+
+        let db_path = app_data.join("conversation_summaries.db");
+        let conn = create_test_summaries_db(&db_path);
+
+        insert_summary_row(
+            &conn,
+            "home-chat",
+            "Home General Chat",
+            &[&home],
+            "",
+            0,
+            0,
+            "2026-12-01 15:02:05+00:00",
+            "2026-12-01 14:35:36+00:00",
+        );
+        insert_summary_row(
+            &conn,
+            "repo-chat",
+            "Repo Task",
+            &[&project],
+            "",
+            0,
+            0,
+            "2026-12-01 13:12:54+00:00",
+            "0001-01-01 00:00:00+00:00",
+        );
+
+        // Simulate a hijacked prompt logged under project CWD while using home-chat.
+        let history_entry = serde_json::json!({
+            "display": "/usage",
+            "timestamp": 1_900_000_000_000_i64,
+            "workspace": project,
+            "conversationId": "home-chat"
+        });
+        std::fs::write(
+            app_data.join("history.jsonl"),
+            format!("{}\n", history_entry),
+        )
+        .unwrap();
+
+        let resolved = resolve_workspace_conversation(&project, &app_data, Some(&home)).unwrap();
+        assert_eq!(resolved.0, "repo-chat");
+        assert_eq!(resolved.1.as_deref(), Some("Repo Task"));
     }
 }
