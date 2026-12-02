@@ -1009,10 +1009,28 @@ mod tests {
         assert!(!consumer_proj_token.is_paygo());
     }
 
+    // Prompt topology is complete only after the terminal phase when rewrite
+    // rules are enabled. Assert the same final bytes as generation/count sends.
+    fn align_and_finalize_prompt_topology(request: &mut serde_json::Value) {
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            request,
+            "gemini-3.8-flash",
+            None,
+        );
+        let sideloaded = InboundThinkingPipeline::finalize_prompt_sideload(request);
+        crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::finalize_prompt_rewrites_after_sideload(
+            request,
+            sideloaded,
+        );
+    }
+
     #[test]
     fn test_sideload_system_instruction_preserves_prefix_cache_and_tools() {
-        use crate::proxy::pipeline::inbound::InboundThinkingPipeline;
         use serde_json::json;
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Auto);
 
         // 构造带有第三方复杂 Agent 系统提示词与首轮 User 的真实请求
         let mut inner_request = json!({
@@ -1045,11 +1063,7 @@ mod tests {
             ]
         });
 
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut inner_request,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut inner_request);
 
         // 1. 验证出站 systemInstruction 被重置为 100% 官方 Antigravity 身份
         let si_text = inner_request["systemInstruction"]["parts"][0]["text"]
@@ -1097,11 +1111,7 @@ mod tests {
             }
         });
 
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut second_turn_request,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut second_turn_request);
 
         // contents[0] 保持原有单一注入，绝不重复插入导致哈希破坏
         let turn2_first_parts = second_turn_request["contents"][0]["parts"]
@@ -1172,11 +1182,7 @@ mod tests {
             ]
         });
 
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut req,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut req);
 
         let first_part = req["contents"][0]["parts"][0]["text"].as_str().unwrap();
         let mandate_line = first_part
@@ -1208,11 +1214,7 @@ mod tests {
             },
             "tools": req["tools"].clone()
         });
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut turn2,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut turn2);
         assert_eq!(turn2["contents"][0], saved_turn1_first);
         assert_eq!(turn2["contents"][2]["parts"][0]["text"], "Continue");
     }
@@ -1244,11 +1246,7 @@ mod tests {
                 req["tools"] = t;
             }
 
-            InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-                &mut req,
-                "gemini-3.8-flash",
-                None,
-            );
+            align_and_finalize_prompt_topology(&mut req);
 
             let first_part = req["contents"][0]["parts"][0]["text"].as_str().unwrap();
             assert!(!first_part.contains(EXPECTED_SINGLE_CHANNEL_TURN_RULE));
@@ -1290,11 +1288,7 @@ mod tests {
             ]
         });
 
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut custom_req,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut custom_req);
         let si_after_1 = custom_req["systemInstruction"]["parts"][0]["text"]
             .as_str()
             .unwrap()
@@ -1308,11 +1302,7 @@ mod tests {
         );
 
         // Idempotent when called again on Turn 2
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut custom_req,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut custom_req);
         let si_after_2 = custom_req["systemInstruction"]["parts"][0]["text"]
             .as_str()
             .unwrap();
@@ -1331,11 +1321,7 @@ mod tests {
             },
             "tools": custom_req["tools"].clone()
         });
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut official_req,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut official_req);
         assert_eq!(
             official_req["systemInstruction"]["parts"][0]["text"],
             crate::proxy::mappers::prompt_sanitizer::OFFICIAL_ANTIGRAVITY_IDENTITY
@@ -1440,11 +1426,7 @@ mod tests {
             ]
         });
 
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut req,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut req);
 
         let desc = req["tools"][0]["functionDeclarations"][0]["description"]
             .as_str()

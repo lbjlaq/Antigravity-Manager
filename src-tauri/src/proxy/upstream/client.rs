@@ -1574,24 +1574,24 @@ impl UpstreamClient {
         account_id: Option<&str>, // [NEW] Account ID
     ) -> Result<UpstreamCallResult, String> {
         // [DEFENSE] 全局终极防御拦截：净化所有发往上游报文中的损坏/空 inlineData 以及触发 Google WAF 拦截的违规计费元数据，并最终统一对齐官方信封与前缀拓扑
-        if let Some(inner) = body.get_mut("request") {
-            crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(inner);
-            crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(
-                inner,
-            );
-            crate::proxy::mappers::common_utils::ensure_gemini_payload_ends_with_user(inner);
-        } else {
-            crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(&mut body);
-            crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(
-                &mut body,
-            );
-            crate::proxy::mappers::common_utils::ensure_gemini_payload_ends_with_user(&mut body);
-        }
-        if method == "countTokens" {
-            crate::proxy::pipeline::InboundThinkingPipeline::align_count_tokens_envelope(&mut body);
-        } else {
-            crate::proxy::pipeline::InboundThinkingPipeline::align_official_envelope(&mut body);
-        }
+        crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::with_rewrite_snapshot(|| {
+            if let Some(inner) = body.get_mut("request") {
+                crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(inner);
+                crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(
+                    inner,
+                );
+                crate::proxy::mappers::common_utils::ensure_gemini_payload_ends_with_user(inner);
+            } else {
+                crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(&mut body);
+                crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(
+                    &mut body,
+                );
+                crate::proxy::mappers::common_utils::ensure_gemini_payload_ends_with_user(
+                    &mut body,
+                );
+            }
+            Self::finalize_request_body(method, &mut body);
+        });
 
         // [Pipeline First] 在**统一的转出报文**（Gemini Canonical IR）上估一次 token：
         // 四条协议适配器最终都汇聚到这里，因此估算口径天然一致，
@@ -2315,6 +2315,25 @@ impl UpstreamClient {
         }
     }
 
+    /// Finish envelope construction on the transport-owned body.
+    fn finalize_request_body(method: &str, body: &mut Value) {
+        use crate::proxy::mappers::prompt_sanitizer::PromptSanitizer;
+        PromptSanitizer::with_rewrite_snapshot(|| {
+            Self::align_request_body(method, body);
+            let sideloaded =
+                crate::proxy::pipeline::InboundThinkingPipeline::finalize_prompt_sideload(body);
+            PromptSanitizer::finalize_prompt_rewrites_after_sideload(body, sideloaded);
+        });
+    }
+
+    fn align_request_body(method: &str, body: &mut Value) {
+        if method == "countTokens" {
+            crate::proxy::pipeline::InboundThinkingPipeline::align_count_tokens_envelope(body);
+        } else {
+            crate::proxy::pipeline::InboundThinkingPipeline::align_official_envelope(body);
+        }
+    }
+
     /// 获取可用模型列表
     ///
     /// 获取远端模型列表，支持多端点自动 Fallback
@@ -2368,11 +2387,7 @@ impl UpstreamClient {
         account_id: Option<&str>,
         timeout_secs: u64,
     ) -> Result<Value, String> {
-        if method == "countTokens" {
-            crate::proxy::pipeline::InboundThinkingPipeline::align_count_tokens_envelope(&mut body);
-        } else {
-            crate::proxy::pipeline::InboundThinkingPipeline::align_official_envelope(&mut body);
-        }
+        Self::finalize_request_body(method, &mut body);
         let (client, _proxy_in_flight_guard) = self.try_acquire_client(account_id).await?;
         let mut last_error = String::new();
 
@@ -2465,6 +2480,10 @@ fn derive_session_uuid(seed: &str) -> String {
         hash[10], hash[11], hash[12], hash[13], hash[14], hash[15]
     )
 }
+
+#[cfg(test)]
+#[path = "prompt_rewrite_tests.rs"]
+mod prompt_rewrite_tests;
 
 #[cfg(test)]
 mod tests {
