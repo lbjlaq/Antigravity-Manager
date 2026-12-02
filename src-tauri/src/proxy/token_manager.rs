@@ -4590,7 +4590,7 @@ impl TokenManager {
                             .as_deref()
                             .map(str::to_uppercase)
                             .as_deref(),
-                        Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
+                        Some("PLUS") | Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
                     )
             });
             // 如果仅在付费账号中出现，或者只有部分账号拥有（灰度特征），均触发精准收敛
@@ -4614,7 +4614,7 @@ impl TokenManager {
             if !accounts_with_capability.is_empty() {
                 tokens_snapshot = accounts_with_capability;
             } else {
-                // 冷启动：先行保留符合基本高级订阅资质的账号 (PRO / ULTRA / ENTERPRISE / PAYGO)
+                // 冷启动：先行保留符合基本高级订阅资质的账号 (PLUS / PRO / ULTRA / ENTERPRISE / PAYGO)
                 tokens_snapshot.retain(|t| {
                     t.is_paygo()
                         || matches!(
@@ -4622,17 +4622,17 @@ impl TokenManager {
                                 .as_deref()
                                 .map(str::to_uppercase)
                                 .as_deref(),
-                            Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
+                            Some("PLUS") | Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
                         )
                 });
                 if tokens_snapshot.is_empty() {
                     if before_tier > 0 {
                         tracing::warn!(
-                            "Model {} requires PRO, ULTRA, ENTERPRISE or PAYGO subscription, but no matching accounts available in pool",
+                            "Model {} requires PLUS, PRO, ULTRA, ENTERPRISE or PAYGO subscription, but no matching accounts available in pool",
                             target_model
                         );
                         return Err(format!(
-                            "Model {} requires PRO, ULTRA, ENTERPRISE or PAYGO subscription, but no eligible accounts are available",
+                            "Model {} requires PLUS, PRO, ULTRA, ENTERPRISE or PAYGO subscription, but no eligible accounts are available",
                             target_model
                         ));
                     }
@@ -10487,6 +10487,103 @@ mod tests {
         assert_eq!(compare_tokens(&advanced, &free), Ordering::Less);
         assert_eq!(compare_tokens(&ultra, &free), Ordering::Less);
         assert_eq!(compare_tokens(&free, &ultra), Ordering::Greater);
+    }
+
+    #[tokio::test]
+    async fn test_plus_tier_cold_start_and_canary_convergence() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let accounts_dir = temp_dir.path().join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let manager = TokenManager::new(temp_dir.path().to_path_buf());
+
+        let write_account = |id: &str, email: &str, tier: &str, with_model: bool| {
+            let now = chrono::Utc::now().timestamp();
+            let account_path = accounts_dir.join(format!("{id}.json"));
+            let models = if with_model {
+                serde_json::json!([{ "name": "claude-opus-4-6-thinking", "percentage": 80 }])
+            } else {
+                serde_json::json!([])
+            };
+            let json = serde_json::json!({
+                "id": id,
+                "email": email,
+                "name": id,
+                "token": {
+                    "access_token": format!("{id}-access"),
+                    "refresh_token": format!("{id}-refresh"),
+                    "expires_in": 3600,
+                    "expiry_timestamp": now + 3600,
+                    "token_type": "Bearer"
+                },
+                "quota": {
+                    "subscription_tier": tier,
+                    "models": models
+                },
+                "disabled": false,
+                "proxy_disabled": false,
+                "created_at": now,
+                "last_used": now
+            });
+            std::fs::write(&account_path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+            account_path
+        };
+
+        let mut plus_token = create_test_token("plus@test.com", Some("PLUS"), 1.0, None, Some(80));
+        plus_token.account_id = "acc_plus_1".to_string();
+        plus_token.account_path = write_account("acc_plus_1", "plus@test.com", "PLUS", false);
+        plus_token.raw_tier = Some("g1-plus-tier".to_string());
+        plus_token
+            .model_quotas
+            .insert("claude-opus-4-6-thinking".to_string(), 80);
+        plus_token.model_quotas.insert("claude".to_string(), 80);
+
+        let mut free_token = create_test_token("free@test.com", Some("FREE"), 1.0, None, Some(100));
+        free_token.account_id = "acc_free_1".to_string();
+        free_token.account_path = write_account("acc_free_1", "free@test.com", "FREE", false);
+        free_token.raw_tier = Some("free-tier".to_string());
+        free_token
+            .model_quotas
+            .insert("claude-opus-4-6-thinking".to_string(), 100);
+        free_token.model_quotas.insert("claude".to_string(), 100);
+
+        manager
+            .tokens
+            .insert(plus_token.account_id.clone(), plus_token.clone());
+        manager
+            .tokens
+            .insert(free_token.account_id.clone(), free_token);
+
+        // Cold start: neither account has populated available_models yet.
+        // PLUS must be retained by the paid-tier cold-start gate and selected over FREE.
+        let res = manager
+            .get_token("claude", false, None, "claude-opus-4-6-thinking")
+            .await;
+        assert!(
+            res.is_ok(),
+            "PLUS tier must be eligible on cold start: {:?}",
+            res
+        );
+        let (_, _, _, account_id, _) = res.unwrap();
+        assert_eq!(account_id, "acc_plus_1");
+
+        // Dynamic capability convergence: when only PLUS lists the advanced model,
+        // only_in_paid_tiers must recognize PLUS as paid even when PLUS is the sole account.
+        manager.tokens.remove("acc_free_1");
+        if let Some(mut entry) = manager.tokens.get_mut("acc_plus_1") {
+            entry
+                .available_models
+                .insert("claude-opus-4-6-thinking".to_string());
+        }
+        let res_canary = manager
+            .get_token("claude", false, None, "claude-opus-4-6-thinking")
+            .await;
+        assert!(
+            res_canary.is_ok(),
+            "PLUS tier must converge in only_in_paid_tiers: {:?}",
+            res_canary
+        );
+        let (_, _, _, account_id_canary, _) = res_canary.unwrap();
+        assert_eq!(account_id_canary, "acc_plus_1");
     }
 
     #[test]
