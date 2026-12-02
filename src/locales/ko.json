@@ -250,6 +250,7 @@
         "low_quota": "할당량 부족",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "비정상",
         "edit_label": "라벨 편집",

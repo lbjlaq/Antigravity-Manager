@@ -376,7 +376,7 @@ async fn fetch_project_id(
                         let project_id = data.project_id.clone();
 
                         // 等级提取优先级：
-                        // 1. 优先取 paid_tier：若有付费信息（g1-pro-tier / g1-ultra-tier），直接作为权威付费等级；
+                        // 1. 优先取 paid_tier：若有付费信息（g1-plus-tier / g1-pro-tier / g1-ultra-tier），直接作为权威付费等级；
                         // 2. 其次取 current_tier：若当前生效档位为 free-tier，则为 FREE；
                         // 3. 再次检查 allowed_tiers：若包含且仅能用 free-tier，则为 FREE；
                         // 4. 若 paid_tier 与 current_tier 均为 null（如地理位置受限、受限账号），则权威判为 FREE，绝不误判为 PRO。

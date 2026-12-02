@@ -1,4 +1,4 @@
-import { checkArgonEligibility, type ModelQuota, type QuotaGroup } from '../types/account';
+import { checkArgonEligibility, type AccountTier, type ModelQuota, type QuotaGroup } from '../types/account';
 import {
     isArgonModel,
     extractGemini4Codename,
@@ -340,12 +340,12 @@ function summarizeSupportedModels(models: ModelQuota[], key: 'gemini' | 'claude'
  * 提取 Gemini Models、Claude & GPT models 以及 Gemini 4 Argon 的聚合配额
  * @param groups 配额组数据 (quota_groups)
  * @param fallbackModels 兜底模型列表 (models)
- * @param tier 账号订阅类型 ('ultra' | 'pro' | 'enterprise' | 'free')
+ * @param tier 账号订阅类型 ('ultra' | 'pro' | 'plus' | 'enterprise' | 'free')
  */
 export function getGroupQuotaSummaries(
     groups: QuotaGroup[] = [],
     fallbackModels: ModelQuota[] = [],
-    tier?: 'ultra' | 'pro' | 'enterprise' | 'free'
+    tier?: AccountTier
 ): GroupQuotaSummary[] {
     const isFreeTier = tier === 'free';
     const isEnterpriseTier = tier === 'enterprise';
@@ -566,7 +566,7 @@ export function getGroupQuotaSummaries(
  */
 export function formatFlagshipBadgeLabel(
     supportedModels: readonly string[],
-    tier?: 'ultra' | 'pro' | 'enterprise' | 'free'
+    tier?: AccountTier
 ): string {
     const codenames = new Set<string>();
     for (const model of supportedModels) {

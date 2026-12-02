@@ -252,9 +252,9 @@ function Dashboard() {
                     effectiveVal = qWeekly;
                 }
 
-                // 套餐权重加权 (ULTRA 2.0, PRO 1.5, FREE 1.0)
+                // 套餐权重加权 (ULTRA 2.0, PRO 1.5, PLUS 1.25, FREE 1.0)
                 const tier = (a.quota?.subscription_tier || '').toUpperCase();
-                const weight = tier.includes('ULTRA') ? 2.0 : tier.includes('PRO') ? 1.5 : 1.0;
+                const weight = tier.includes('ULTRA') ? 2.0 : tier.includes('PRO') ? 1.5 : tier.includes('PLUS') ? 1.25 : 1.0;
                 sumWeighted += effectiveVal * weight;
                 totalWeight += weight;
             }

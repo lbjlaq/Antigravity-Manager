@@ -270,6 +270,7 @@
         "low_quota": "Low Quota",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "Abnormal",
         "forbidden_model_tooltip": "This model is frozen due to 403; other models remain available",

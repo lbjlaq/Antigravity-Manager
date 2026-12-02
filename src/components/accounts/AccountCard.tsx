@@ -316,6 +316,13 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                             PRO
                                         </span>
                                     );
+                                } else if (tier === 'plus') {
+                                    return (
+                                        <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-gradient-to-r from-teal-500 to-cyan-600 text-white text-[9px] font-bold shadow-sm">
+                                            <Diamond className="w-2.5 h-2.5 fill-current" />
+                                            PLUS
+                                        </span>
+                                    );
                                 } else {
                                     return (
                                         <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-white/10 text-gray-500 dark:text-gray-400 text-[9px] font-bold shadow-sm border border-gray-200 dark:border-white/10">
