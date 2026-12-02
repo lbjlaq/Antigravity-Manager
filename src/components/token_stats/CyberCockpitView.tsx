@@ -33,6 +33,7 @@ interface CyberCockpitViewProps {
     modelShareItems: ModelShareItem[];
     accountData: AccountTokenStats[];
     timeRange: 'minute' | 'hourly' | 'daily' | 'weekly' | 'all';
+    statsHours: number;
     totalEstimatedCost: number;
     cacheMetrics: { hitRate: number; savings: number };
     formatNumber: (n: number) => string;
@@ -64,6 +65,7 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
     modelShareItems = [],
     accountData = [],
     timeRange,
+    statsHours,
     totalEstimatedCost,
     cacheMetrics,
     formatNumber,
@@ -85,9 +87,11 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
         const fetchUserRankings = async () => {
             try {
                 setUserTokensLoading(true);
+                // 统一时间口径：与其他模块共用同一 hours 窗口（0 表示全部历史）
                 const res = await invoke<UserTokenRankItem[]>('get_user_tokens_ranking', {
                     timeRange,
                     time_range: timeRange,
+                    hours: statsHours,
                 });
                 if (isMounted && Array.isArray(res)) {
                     setUserTokensRank(res);
@@ -104,7 +108,7 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
         return () => {
             isMounted = false;
         };
-    }, [timeRange, summary]);
+    }, [timeRange, statsHours, summary]);
 
     // 1. 输入输出比例与生成比
     const inOutRatio = useMemo(() => {

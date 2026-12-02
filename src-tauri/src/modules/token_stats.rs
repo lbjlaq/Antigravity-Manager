@@ -1,3 +1,4 @@
+use chrono::Timelike;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -432,13 +433,42 @@ pub fn get_hourly_stats(hours: i64) -> Result<Vec<TokenStatsAggregated>, String>
     Ok(result)
 }
 
+/// 统一时间口径：将 `hours` 小时窗口的截止时间对齐到本地整点（返回秒级时间戳）。
+/// 与 `token_stats_hourly.hour_bucket` 的整点字符串比较保持一致，
+/// 确保 summary / 分账号 / 分模型 / TTFT / 小时趋势等查询覆盖同一时间窗。
+/// `hours <= 0` 表示全部历史，返回 0。
+fn hour_aligned_cutoff(hours: i64) -> i64 {
+    if hours <= 0 {
+        return 0;
+    }
+    let dt = chrono::Local::now() - chrono::Duration::hours(hours);
+    dt.date_naive()
+        .and_hms_opt(dt.hour(), 0, 0)
+        .map(|t| t.timestamp())
+        .unwrap_or_else(|| dt.timestamp())
+}
+
+/// 统一时间口径：返回 `days` 天窗口的起始边界（本地时区 `days-1` 天前的 00:00 时间戳）。
+/// 与 `get_daily_stats` 的按日字符串过滤保持一致，确保按日分组查询覆盖同一批自然日。
+/// `days <= 0` 表示全部历史，返回 0。
+fn day_aligned_cutoff(days: i64) -> i64 {
+    if days <= 0 {
+        return 0;
+    }
+    let d = chrono::Local::now().date_naive() - chrono::Duration::days(days - 1);
+    d.and_hms_opt(0, 0, 0)
+        .map(|t| t.timestamp())
+        .unwrap_or_else(|| chrono::Local::now().timestamp() - days * 24 * 3600)
+}
+
 /// Get daily aggregated stats for a time range
 pub fn get_daily_stats(days: i64) -> Result<Vec<TokenStatsAggregated>, String> {
     let conn = connect_db()?;
     let cutoff_bucket = if days <= 0 {
         String::new()
     } else {
-        let cutoff = chrono::Local::now() - chrono::Duration::days(days);
+        // 统一口径：days=1 表示「今天（本地自然日）」，避免把昨天整天也算进来
+        let cutoff = chrono::Local::now().date_naive() - chrono::Duration::days(days - 1);
         cutoff.format("%Y-%m-%d").to_string()
     };
 
@@ -482,11 +512,11 @@ pub fn get_daily_stats(days: i64) -> Result<Vec<TokenStatsAggregated>, String> {
 /// Get weekly aggregated stats
 pub fn get_weekly_stats(weeks: i64) -> Result<Vec<TokenStatsAggregated>, String> {
     let conn = connect_db()?;
+    // 统一口径：按本地自然日边界取近 weeks*7 天，与按日/按周趋势一致
     let cutoff_timestamp = if weeks <= 0 {
         0
     } else {
-        let cutoff = chrono::Local::now() - chrono::Duration::weeks(weeks);
-        cutoff.timestamp()
+        day_aligned_cutoff(weeks * 7)
     };
 
     let mut stmt = conn
@@ -622,11 +652,8 @@ pub fn get_summary_stats(hours: i64) -> Result<TokenStatsSummary, String> {
         )
         .map_err(|e| e.to_string())?;
 
-    let cutoff_timestamp = if hours <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (hours * 3600)
-    };
+    // 统一口径：与 token_stats_hourly 的整点边界对齐，保证 summary 内部各项统计同窗
+    let cutoff_timestamp = hour_aligned_cutoff(hours);
 
     let avg_ttft_ms: Option<f64> = conn
         .query_row(
@@ -660,11 +687,8 @@ pub fn get_model_stats(
     view_mode: Option<&str>,
 ) -> Result<Vec<ModelTokenStats>, String> {
     let conn = connect_db()?;
-    let cutoff = if hours <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (hours * 3600)
-    };
+    // 统一口径：与 token_stats_hourly 的整点边界对齐，保证总览与分模型合计一致
+    let cutoff = hour_aligned_cutoff(hours);
 
     let model_expr = model_column_expr(view_mode);
     let sql = format!(
@@ -763,11 +787,8 @@ pub fn get_model_trend_hourly(
     view_mode: Option<&str>,
 ) -> Result<Vec<ModelTrendPoint>, String> {
     let conn = connect_db()?;
-    let cutoff = if hours <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (hours * 3600)
-    };
+    // 统一口径：整点对齐，与 token_stats_hourly 同窗
+    let cutoff = hour_aligned_cutoff(hours);
 
     let model_expr = model_column_expr(view_mode);
     let sql = format!(
@@ -812,11 +833,8 @@ pub fn get_model_trend_daily(
     view_mode: Option<&str>,
 ) -> Result<Vec<ModelTrendPoint>, String> {
     let conn = connect_db()?;
-    let cutoff = if days <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (days * 24 * 3600)
-    };
+    // 统一口径：本地自然日边界，与 get_daily_stats 同窗
+    let cutoff = day_aligned_cutoff(days);
 
     let model_expr = model_column_expr(view_mode);
     let sql = format!(
@@ -909,11 +927,8 @@ pub fn get_account_trend_minute(
 
 pub fn get_account_trend_hourly(hours: i64) -> Result<Vec<AccountTrendPoint>, String> {
     let conn = connect_db()?;
-    let cutoff = if hours <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (hours * 3600)
-    };
+    // 统一口径：整点对齐，与 token_stats_hourly 同窗
+    let cutoff = hour_aligned_cutoff(hours);
 
     let mut stmt = conn
         .prepare(
@@ -956,11 +971,8 @@ pub fn get_account_trend_hourly(hours: i64) -> Result<Vec<AccountTrendPoint>, St
 
 pub fn get_account_trend_daily(days: i64) -> Result<Vec<AccountTrendPoint>, String> {
     let conn = connect_db()?;
-    let cutoff = if days <= 0 {
-        0
-    } else {
-        chrono::Local::now().timestamp() - (days * 24 * 3600)
-    };
+    // 统一口径：本地自然日边界，与 get_daily_stats 同窗
+    let cutoff = day_aligned_cutoff(days);
 
     let mut stmt = conn
         .prepare(

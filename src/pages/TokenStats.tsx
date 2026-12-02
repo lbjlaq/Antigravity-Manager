@@ -194,6 +194,8 @@ const TokenStats: React.FC = () => {
         return 'daily';
     });
 
+    // 当前统计窗口（小时），与各模块共享的统一时间口径
+    const [statsHours, setStatsHours] = useState<number>(24);
     const [minuteSpan, setMinuteSpan] = useState<MinuteSpan>(() => {
         try {
             const saved = localStorage.getItem(MINUTE_SPAN_KEY);
@@ -490,6 +492,7 @@ const TokenStats: React.FC = () => {
                     classicDataPromise = invoke<TokenStatsAggregated[]>('get_token_stats_daily', { days: 0 });
                     break;
             }
+            setStatsHours(hours);
 
             // 处理模型趋势数据：按模型家族聚合并提取 Top 5 家族，长尾自动归并到 Other
             const otherModelKey = t('token_stats.other_models', 'Other Models');
@@ -969,6 +972,7 @@ const TokenStats: React.FC = () => {
                             modelShareItems={modelShareItems}
                             accountData={accountData}
                             timeRange={timeRange}
+                            statsHours={statsHours}
                             totalEstimatedCost={totalEstimatedCost}
                             cacheMetrics={cacheMetrics}
                             formatNumber={formatNumber}

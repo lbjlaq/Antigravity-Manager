@@ -896,16 +896,25 @@ pub struct UserTokenRankItem {
 }
 
 /// 查询用户 Token 的消耗排行榜
-pub fn get_user_tokens_ranking(time_range: &str) -> Result<Vec<UserTokenRankItem>, String> {
+pub fn get_user_tokens_ranking(
+    time_range: &str,
+    hours: Option<i64>,
+) -> Result<Vec<UserTokenRankItem>, String> {
     let conn = connect_db()?;
     let now = Utc::now().timestamp();
 
-    let start_time = match time_range {
-        "minute" => now - 3600,
-        "hourly" | "24h" => now - 86400,
-        "daily" | "7d" => now - 7 * 86400,
-        "weekly" | "30d" => now - 30 * 86400,
-        _ => 0,
+    // 统一口径：优先使用与 Token 统计页其他模块相同的 hours 窗口；
+    // 未传入 hours 时保留旧的 time_range 映射（兼容旧调用方）。
+    let start_time = match hours {
+        Some(h) if h > 0 => now - h * 3600,
+        Some(_) => 0,
+        None => match time_range {
+            "minute" => now - 3600,
+            "hourly" | "24h" => now - 86400,
+            "daily" | "7d" => now - 7 * 86400,
+            "weekly" | "30d" => now - 30 * 86400,
+            _ => 0,
+        },
     };
 
     let mut stmt = conn

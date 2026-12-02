@@ -2923,7 +2923,7 @@ async fn admin_get_user_token_stats(
 async fn admin_get_user_tokens_ranking(
     Query(query): Query<TokenStatsQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let list = crate::commands::user_token::get_user_tokens_ranking(query.time_range)
+    let list = crate::commands::user_token::get_user_tokens_ranking(query.time_range, None)
         .await
         .map_err(|e| {
             (
