@@ -657,6 +657,16 @@
             "title": "Настройки прокси"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "Рекомендуемый прокси-партнёр",
+                "title_pre": "",
+                "title_highlight": "Статические резидентские IP",
+                "title_post": " для аккаунтов Antigravity",
+                "subtitle": "Отдельный IP на каждый аккаунт, HTTP / SOCKS5, безлимитный трафик, от $3.90",
+                "discount": "−20%",
+                "copy": "Скопировать промокод",
+                "copied": "Промокод скопирован"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",

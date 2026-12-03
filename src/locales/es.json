@@ -657,6 +657,16 @@
             "title": "Configuración de Proxy"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "Socio de proxies recomendado",
+                "title_pre": "",
+                "title_highlight": "IPs residenciales estáticas",
+                "title_post": " para cuentas de Antigravity",
+                "subtitle": "Una IP dedicada por cuenta, HTTP / SOCKS5, tráfico ilimitado, desde $3.90",
+                "discount": "20% de descuento",
+                "copy": "Copiar código promocional",
+                "copied": "Código promocional copiado"
+            },
             "title": "Grupo de proxies",
             "strategy_priority": "Prioridad",
             "strategy_round_robin": "Round Robin",

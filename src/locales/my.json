@@ -655,6 +655,16 @@
             "title": "Tetapan Proksi"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "အကြံပြုထားသော proxy မိတ်ဖက်",
+                "title_pre": "",
+                "title_highlight": "Static residential IP များ",
+                "title_post": " Antigravity အကောင့်များအတွက်",
+                "subtitle": "အကောင့်တစ်ခုလျှင် သီးသန့် IP တစ်ခု၊ HTTP / SOCKS5၊ traffic အကန့်အသတ်မရှိ၊ $3.90 မှစ",
+                "discount": "20% လျှော့",
+                "copy": "Promo code ကူးယူရန်",
+                "copied": "Promo code ကူးယူပြီးပါပြီ"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",

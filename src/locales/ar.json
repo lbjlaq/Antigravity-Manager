@@ -655,6 +655,16 @@
             "title": "إعدادات الوكيل"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "شريك البروكسي الموصى به",
+                "title_pre": "",
+                "title_highlight": "عناوين IP سكنية ثابتة",
+                "title_post": " لحسابات Antigravity",
+                "subtitle": "عنوان IP مخصص لكل حساب، HTTP / SOCKS5، حركة بيانات غير محدودة، ابتداءً من 3.90$",
+                "discount": "خصم 20%",
+                "copy": "نسخ رمز الخصم",
+                "copied": "تم نسخ رمز الخصم"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",
