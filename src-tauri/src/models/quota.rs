@@ -38,6 +38,17 @@ impl QuotaBucket {
         let start = end.checked_sub(7 * 24 * 60 * 60)?;
         (start <= now && now < end).then_some((start, end))
     }
+
+    /// Returns true when the bucket has a valid RFC3339 `reset_time` that is already in the past.
+    pub fn is_expired(&self, now_ts: i64) -> bool {
+        let trimmed = self.reset_time.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        chrono::DateTime::parse_from_rfc3339(trimmed)
+            .map(|dt| dt.timestamp() <= now_ts)
+            .unwrap_or(false)
+    }
 }
 
 /// 一个模型组 (如 Gemini Models / Claude and GPT models)
@@ -48,6 +59,56 @@ pub struct QuotaGroup {
     pub description: Option<String>,
     #[serde(default)]
     pub buckets: Vec<QuotaBucket>,
+}
+
+impl QuotaGroup {
+    /// Returns true when this group represents the 3P (Claude / GPT) quota pool,
+    /// matching either group display_name or any bucket's bucket_id / display_name.
+    pub fn is_third_party(&self) -> bool {
+        let gname = self.display_name.to_lowercase();
+        if gname.contains("claude") || gname.contains("gpt") || gname.contains("3p") {
+            return true;
+        }
+        self.buckets.iter().any(|b| {
+            let bid = b.bucket_id.to_lowercase();
+            let bname = b.display_name.as_deref().unwrap_or("").to_lowercase();
+            bid.contains("3p")
+                || bid.contains("claude")
+                || bid.contains("gpt")
+                || bname.contains("3p")
+                || bname.contains("claude")
+                || bname.contains("gpt")
+        })
+    }
+
+    /// Extracts the dedicated Gemini 4+ codename (e.g. "argon", "neon", "carbon")
+    /// if this group is a dedicated codename group rather than the shared Gemini pool.
+    pub fn dedicated_g4_codename(&self, known_codenames: &[String]) -> Option<String> {
+        let gname = self.display_name.to_lowercase();
+        if let Some(code) =
+            crate::proxy::common::model_mapping::extract_group_g4_codename_with_known(
+                &gname,
+                "",
+                known_codenames,
+            )
+        {
+            return Some(code);
+        }
+        for b in &self.buckets {
+            let bid = b.bucket_id.to_lowercase();
+            let bname = b.display_name.as_deref().unwrap_or("").to_lowercase();
+            if let Some(code) =
+                crate::proxy::common::model_mapping::extract_group_g4_codename_with_known(
+                    &bname,
+                    &bid,
+                    known_codenames,
+                )
+            {
+                return Some(code);
+            }
+        }
+        None
+    }
 }
 
 /// 模型配额信息
@@ -169,7 +230,7 @@ pub struct QuotaData {
     /// 禁止访问的原因 (403 详细信息)
     #[serde(default)]
     pub forbidden_reason: Option<String>,
-    /// 订阅等级 (FREE/PRO/ULTRA/ENTERPRISE)
+    /// 订阅等级 (FREE/PLUS/PRO/ULTRA/ENTERPRISE)
     #[serde(default)]
     pub subscription_tier: Option<String>,
     /// 原始未归一化的订阅等级代码 (如 "GCP_GE_PAYGO_TIER", "g1-pro-tier")
@@ -201,36 +262,46 @@ impl QuotaData {
         self.models.push(model);
     }
 
-    /// 确保当前配额具备有效的订阅等级 (ULTRA/PRO/FREE)
+    /// 确保当前配额具备有效的订阅等级 (ULTRA/PRO/PLUS/FREE/ENTERPRISE)
     ///
     /// 只做「归一化 + 校验」：已有合法值就保留，无法识别的值置空，
     /// 等待下一次 `loadCodeAssist` 用上游权威值回填。
     /// **绝不使用模型列表做推断**（见 `resolve_subscription_tier` 的说明）。
     pub fn ensure_subscription_tier(&mut self) {
-        self.subscription_tier = match self.subscription_tier.as_deref() {
+        let normalized = match self.subscription_tier.as_deref() {
             Some(raw) => {
-                let normalized = normalize_subscription_tier(raw);
-                if is_known_tier(&normalized) {
-                    Some(normalized)
+                let n = normalize_subscription_tier(raw);
+                if is_known_tier(&n) {
+                    Some(n)
                 } else {
                     None
                 }
             }
             None => None,
         };
+        if matches!(normalized.as_deref(), None | Some("FREE")) {
+            if let Some(raw) = self.raw_tier.as_deref() {
+                if normalize_subscription_tier(raw) == "PLUS" {
+                    self.subscription_tier = Some("PLUS".to_string());
+                    return;
+                }
+            }
+        }
+        self.subscription_tier = normalized;
     }
 }
 
-/// 是否为已知等级之一 (ULTRA | PRO | FREE | ENTERPRISE)
+/// 是否为已知等级之一 (ULTRA | PRO | PLUS | FREE | ENTERPRISE)
 pub fn is_known_tier(tier: &str) -> bool {
-    matches!(tier, "ULTRA" | "PRO" | "FREE" | "ENTERPRISE")
+    matches!(tier, "ULTRA" | "PRO" | "PLUS" | "FREE" | "ENTERPRISE")
 }
 
-/// 订阅等级标准化：统一规范为 "ULTRA" | "PRO" | "FREE"
+/// 订阅等级标准化：统一规范为 "ULTRA" | "PRO" | "PLUS" | "FREE" | "ENTERPRISE"
 ///
 /// 输入应优先是 `loadCodeAssist` 返回的 `UserTier.id`（稳定标识），实测取值：
 ///   - `"free-tier"`     → 免费档（其 `name` 是自由文本 `"Antigravity Starter Quota"`）
 ///   - `"standard-tier"` → 付费基础档（`allowedTiers` 里的非默认项）
+///   - `"g1-plus-tier"`  → Google AI Plus（`name` = "Google AI Plus"）
 ///   - `"g1-pro-tier"`   → Google AI Pro（`name` = "Google AI Pro"）
 ///   - `"g1-ultra-tier"` → Google AI Ultra（`name` = "Google AI Ultra"）
 ///
@@ -260,7 +331,12 @@ pub fn normalize_subscription_tier(tier: &str) -> String {
         return "PRO".to_string();
     }
 
-    // 4) 企业 / GCP 档：standard-tier / "Antigravity" enterprise / GCP_* / business / vertex
+    // 4) Google AI Plus 档：g1-plus-tier / "Google AI Plus"
+    if lower.contains("plus") {
+        return "PLUS".to_string();
+    }
+
+    // 5) 企业 / GCP 档：standard-tier / "Antigravity" enterprise / GCP_* / business / vertex
     if lower.contains("enterprise")
         || lower.contains("standard")
         || lower.contains("business")
@@ -294,7 +370,7 @@ pub fn resolve_subscription_tier(raw_tier: Option<&str>) -> String {
     "FREE".to_string()
 }
 
-/// 轮询调度用的等级优先级：数值越小越优先 (ULTRA=0, PRO=1, FREE=2)。
+/// 轮询调度用的等级优先级：数值越小越优先 (ULTRA=0, PRO/ENTERPRISE=1, PLUS=2, FREE=3)。
 ///
 /// 未知等级按 FREE 处理，避免出现「未识别等级排在 FREE 之后」的隐藏档位 ——
 /// 那会导致同一个账号在 UI 上显示 FREE、在调度器里却比 FREE 更靠后。
@@ -302,7 +378,8 @@ pub fn tier_priority(tier: Option<&str>) -> u8 {
     match normalize_subscription_tier(tier.unwrap_or("")).as_str() {
         "ULTRA" => 0,
         "PRO" | "ENTERPRISE" => 1,
-        _ => 2,
+        "PLUS" => 2,
+        _ => 3,
     }
 }
 
@@ -320,6 +397,7 @@ mod tests {
     fn test_normalize_subscription_tier() {
         // 上游真实 id（loadCodeAssist 返回的权威字段）
         assert_eq!(normalize_subscription_tier("free-tier"), "FREE");
+        assert_eq!(normalize_subscription_tier("g1-plus-tier"), "PLUS");
         assert_eq!(normalize_subscription_tier("g1-pro-tier"), "PRO");
         assert_eq!(normalize_subscription_tier("standard-tier"), "ENTERPRISE");
         assert_eq!(
@@ -339,6 +417,7 @@ mod tests {
             normalize_subscription_tier("Antigravity Starter Quota"),
             "FREE"
         );
+        assert_eq!(normalize_subscription_tier("Google AI Plus"), "PLUS");
         assert_eq!(normalize_subscription_tier("Google AI Pro"), "PRO");
         assert_eq!(normalize_subscription_tier("Google AI Ultra"), "ULTRA");
 
@@ -363,11 +442,14 @@ mod tests {
     #[test]
     fn test_is_known_tier() {
         assert!(is_known_tier("FREE"));
+        assert!(is_known_tier("PLUS"));
         assert!(is_known_tier("PRO"));
         assert!(is_known_tier("ULTRA"));
+        assert!(is_known_tier("ENTERPRISE"));
         assert!(!is_known_tier(""));
         assert!(!is_known_tier("totally-unknown"));
         assert!(!is_known_tier("pro")); // 未归一化的小写形式不算合法值
+        assert!(!is_known_tier("plus"));
     }
 
     #[test]
@@ -379,6 +461,7 @@ mod tests {
 
         // 上游权威 id
         assert_eq!(resolve_subscription_tier(Some("free-tier")), "FREE");
+        assert_eq!(resolve_subscription_tier(Some("g1-plus-tier")), "PLUS");
         assert_eq!(resolve_subscription_tier(Some("g1-pro-tier")), "PRO");
         assert_eq!(resolve_subscription_tier(Some("g1-ultra-tier")), "ULTRA");
 
@@ -387,6 +470,7 @@ mod tests {
             resolve_subscription_tier(Some("Antigravity Starter Quota")),
             "FREE"
         );
+        assert_eq!(resolve_subscription_tier(Some("Google AI Plus")), "PLUS");
         assert_eq!(resolve_subscription_tier(Some("Google AI Pro")), "PRO");
 
         // 未识别 -> FREE（不猜 PRO）
@@ -400,13 +484,15 @@ mod tests {
         assert_eq!(tier_priority(Some("g1-ultra-tier")), 0);
         assert_eq!(tier_priority(Some("PRO")), 1);
         assert_eq!(tier_priority(Some("g1-pro-tier")), 1);
-        assert_eq!(tier_priority(Some("FREE")), 2);
-        assert_eq!(tier_priority(Some("free-tier")), 2);
+        assert_eq!(tier_priority(Some("PLUS")), 2);
+        assert_eq!(tier_priority(Some("g1-plus-tier")), 2);
+        assert_eq!(tier_priority(Some("FREE")), 3);
+        assert_eq!(tier_priority(Some("free-tier")), 3);
 
         // 未知 / 缺失一律按 FREE 处理，不允许出现排在 FREE 之后的隐藏档位
-        assert_eq!(tier_priority(None), 2);
-        assert_eq!(tier_priority(Some("")), 2);
-        assert_eq!(tier_priority(Some("garbage")), 2);
+        assert_eq!(tier_priority(None), 3);
+        assert_eq!(tier_priority(Some("")), 3);
+        assert_eq!(tier_priority(Some("garbage")), 3);
     }
 
     #[test]
@@ -418,9 +504,20 @@ mod tests {
         quota.ensure_subscription_tier();
         assert_eq!(quota.subscription_tier.as_deref(), Some("FREE"));
 
+        quota.subscription_tier = Some("g1-plus-tier".to_string());
+        quota.ensure_subscription_tier();
+        assert_eq!(quota.subscription_tier.as_deref(), Some("PLUS"));
+
         quota.subscription_tier = Some("g1-pro-tier".to_string());
         quota.ensure_subscription_tier();
         assert_eq!(quota.subscription_tier.as_deref(), Some("PRO"));
+
+        // 历史缓存中误标为 FREE 但 raw_tier 为 g1-plus-tier 时自愈升级为 PLUS
+        quota.subscription_tier = Some("FREE".to_string());
+        quota.raw_tier = Some("g1-plus-tier".to_string());
+        quota.ensure_subscription_tier();
+        assert_eq!(quota.subscription_tier.as_deref(), Some("PLUS"));
+        quota.raw_tier = None;
 
         // 无法识别 -> 置空，等上游回填（绝不能落成 PRO）
         quota.subscription_tier = Some("totally-unknown".to_string());

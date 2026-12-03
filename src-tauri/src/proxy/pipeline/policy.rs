@@ -152,6 +152,7 @@ impl UpstreamClassification {
         let lower = body.to_lowercase();
         let is_hard_quota = lower.contains("exceeded your current quota")
             || lower.contains("insufficient_quota")
+            || lower.contains("credits")
             || lower.contains("weekly quota")
             || lower.contains("daily quota")
             || lower.contains("per day")
@@ -195,6 +196,10 @@ impl UpstreamClassification {
                 || reason_lower.contains("weekly_limit")
                 || reason_lower.contains("individual_quota")
                 || reason_lower.contains("quota_exceeded")
+                || reason_lower.contains("insufficient_g1_credits")
+                || reason_lower.contains("insufficient_credits")
+                || reason_lower.contains("credits_balance")
+                || reason_lower.contains("insufficient_quota")
             {
                 has_quota_failure = true;
             }
@@ -304,6 +309,15 @@ impl UpstreamClassification {
                 && lower.contains("forces tool use"))
     }
 
+    /// 是否为上游拒绝 forced tool_choice 错误 (400 "tool_choice: type ... not supported for this model", Ref #4033, PR #4042)
+    pub fn is_unsupported_forced_tool_choice(status: u16, body: &str) -> bool {
+        if status != 400 {
+            return false;
+        }
+        let lower = body.to_lowercase();
+        lower.contains("tool_choice") && lower.contains("not supported for this model")
+    }
+
     /// 是否为账号不支持所请求的思考档位
     /// (400 "Thinking level is unsupported: THINKING_LEVEL_XHIGH")。
     ///
@@ -314,6 +328,15 @@ impl UpstreamClassification {
             && body
                 .to_lowercase()
                 .contains("thinking level is unsupported")
+    }
+
+    /// 是否为上游输入 token 数量超过上下文硬上限的 400 错误
+    /// (例如 "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1050377")。
+    pub fn is_input_token_limit_exceeded(status: u16, body: &str) -> bool {
+        status == 400
+            && body
+                .to_ascii_lowercase()
+                .contains("exceeds the maximum number of tokens")
     }
 }
 
@@ -420,10 +443,35 @@ mod tests {
         assert!(UpstreamClassification::is_thinking_tool_choice_conflict(
             400, err_body
         ));
+        let err_body_opus = r#"{"error":{"code":400,"message":"tool_choice: type \"tool\" and \"any\" are not supported for this model.","status":"INVALID_ARGUMENT"}}"#;
+        assert!(!UpstreamClassification::is_thinking_tool_choice_conflict(
+            400,
+            err_body_opus
+        ));
         assert!(!UpstreamClassification::is_thinking_tool_choice_conflict(
             200, err_body
         ));
         assert!(!UpstreamClassification::is_thinking_tool_choice_conflict(
+            400,
+            "Normal 400 bad request"
+        ));
+    }
+
+    #[test]
+    fn test_is_unsupported_forced_tool_choice_classifier() {
+        let err_plural = r#"{"error":{"code":400,"message":"tool_choice: type \"tool\" and \"any\" are not supported for this model.","status":"INVALID_ARGUMENT"}}"#;
+        let err_singular = r#"{"error":{"code":400,"message":"tool_choice: type \"any\" is not supported for this model.","status":"INVALID_ARGUMENT"}}"#;
+        assert!(UpstreamClassification::is_unsupported_forced_tool_choice(
+            400, err_plural
+        ));
+        assert!(UpstreamClassification::is_unsupported_forced_tool_choice(
+            400,
+            err_singular
+        ));
+        assert!(!UpstreamClassification::is_unsupported_forced_tool_choice(
+            500, err_plural
+        ));
+        assert!(!UpstreamClassification::is_unsupported_forced_tool_choice(
             400,
             "Normal 400 bad request"
         ));
@@ -541,6 +589,13 @@ mod tests {
         assert!(UpstreamClassification::is_request_level_429_without_retry_delay(429, bare, None));
         let hard = "You have exceeded your current quota.";
         assert!(!UpstreamClassification::is_request_level_429_without_retry_delay(429, hard, None));
+
+        let g1_credits = r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE"}]}}"#;
+        assert!(
+            !UpstreamClassification::is_request_level_429_without_retry_delay(
+                429, g1_credits, None
+            )
+        );
     }
 
     #[test]
@@ -573,5 +628,28 @@ mod tests {
         );
         assert!(normal_rotate);
         assert!(normal_marked);
+    }
+
+    #[test]
+    fn test_is_input_token_limit_exceeded() {
+        let with_parens = r#"{"error":{"code":400,"message":"The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1050377.","status":"INVALID_ARGUMENT"}}"#;
+        let without_parens =
+            "The input token count exceeds the maximum number of tokens allowed 1048576";
+        assert!(UpstreamClassification::is_input_token_limit_exceeded(
+            400,
+            with_parens
+        ));
+        assert!(UpstreamClassification::is_input_token_limit_exceeded(
+            400,
+            without_parens
+        ));
+        assert!(!UpstreamClassification::is_input_token_limit_exceeded(
+            500,
+            with_parens
+        ));
+        assert!(!UpstreamClassification::is_input_token_limit_exceeded(
+            400,
+            "Invalid signature in thinking block"
+        ));
     }
 }

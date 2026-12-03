@@ -25,6 +25,7 @@ import { HourlyUsagePoint } from './HourlyTrendBarCard';
 import { ModelShareItem } from './TopModelsShareCard';
 import { DayUsagePoint } from './ActivityHeatmapCard';
 import { AccountTokenStats, TokenStatsAggregated } from '../../pages/TokenStats';
+import { formatTokenStatsAxisTick } from '../../utils/tokenStatsRange';
 
 interface TokenStatsSummary {
     total_input_tokens: number;
@@ -248,12 +249,16 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
         return sorted.slice(0, 5);
     }, [accountData]);
 
-    // 计算输入输出比例 (Apple 环形/条形对比)
+    // 计算输入输出比例 (Apple 环形/条形对比，做历史数据兼容)
     const inOutRatio = useMemo(() => {
         if (!summary || summary.total_tokens === 0) return { inputPct: 50, outputPct: 50 };
-        const total = summary.total_input_tokens + summary.total_output_tokens;
+        const cached = summary.total_cached_tokens || 0;
+        const effectiveInput = (cached > 0 && summary.total_input_tokens < cached)
+            ? summary.total_input_tokens + cached
+            : summary.total_input_tokens;
+        const total = effectiveInput + summary.total_output_tokens;
         if (total === 0) return { inputPct: 50, outputPct: 50 };
-        const inputPct = Math.round((summary.total_input_tokens / total) * 100);
+        const inputPct = Math.round((effectiveInput / total) * 100);
         return { inputPct, outputPct: 100 - inputPct };
     }, [summary]);
 
@@ -1069,24 +1074,7 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                                 <XAxis
                                     dataKey="period"
                                     tick={{ fontSize: 10, fill: '#8e8e93', fontFamily: 'monospace' }}
-                                    tickFormatter={(val) => {
-                                        if (timeRange === 'minute') {
-                                            const parts = val.split(' ');
-                                            return parts.length > 1 ? parts[1] : val;
-                                        }
-                                        if (timeRange === 'hourly') return val.split(' ')[1] || val;
-                                        if (timeRange === 'daily') return val.split('-').slice(1).join('/');
-                                        if (timeRange === 'weekly') {
-                                            const parts = val.split('-W');
-                                            if (parts.length > 1) {
-                                                const weekNum = parseInt(parts[1], 10);
-                                                return t('token_stats.week_number', 'Week {{week}}', { week: weekNum });
-                                            }
-                                            return val;
-                                        }
-                                        if (timeRange === 'all') return val.split('-').slice(1).join('/');
-                                        return val;
-                                    }}
+                                    tickFormatter={(val) => formatTokenStatsAxisTick(val, timeRange)}
                                     axisLine={false}
                                     tickLine={false}
                                 />
@@ -1116,24 +1104,7 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                                 <XAxis
                                     dataKey="period"
                                     tick={{ fontSize: 10, fill: '#8e8e93', fontFamily: 'monospace' }}
-                                    tickFormatter={(val) => {
-                                        if (timeRange === 'minute') {
-                                            const parts = val.split(' ');
-                                            return parts.length > 1 ? parts[1] : val;
-                                        }
-                                        if (timeRange === 'hourly') return val.split(' ')[1] || val;
-                                        if (timeRange === 'daily') return val.split('-').slice(1).join('/');
-                                        if (timeRange === 'weekly') {
-                                            const parts = val.split('-W');
-                                            if (parts.length > 1) {
-                                                const weekNum = parseInt(parts[1], 10);
-                                                return t('token_stats.week_number', 'Week {{week}}', { week: weekNum });
-                                            }
-                                            return val;
-                                        }
-                                        if (timeRange === 'all') return val.split('-').slice(1).join('/');
-                                        return val;
-                                    }}
+                                    tickFormatter={(val) => formatTokenStatsAxisTick(val, timeRange)}
                                     axisLine={false}
                                     tickLine={false}
                                 />

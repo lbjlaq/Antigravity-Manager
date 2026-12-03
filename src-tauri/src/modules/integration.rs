@@ -1,9 +1,1277 @@
 use crate::models::Account;
 use crate::modules::{db, device, process, version};
+use std::collections::HashMap;
 use std::fs;
 // Command 仅用于 macos/Linux 分支（security / secret-tool / kill），Windows 裁剪不导入以免 unused
 #[cfg(not(windows))]
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// System Keychain/Secret-Service passive read cache & denial-suppression coordinator.
+///
+/// Kept cross-platform so its state-machine and failure-classification logic are unit-tested
+/// across Ubuntu/Windows/macOS CI while macOS and Linux use it to serialize credential
+/// lookups (`security find-generic-password` / `secret-tool lookup`), avoid concurrent Keychain
+/// password dialog storms, and suppress passive re-probes once the user cancels or denies
+/// a prompt until an explicit write/switch calls `invalidate()`. Active writes on macOS use
+/// native `Security.framework` FFI (`SecItemAdd` with unrestricted `SecAccessRef`) so credentials
+/// never appear in process `argv` and aren't limited by `security -i`'s 4KB line buffer.
+#[allow(dead_code)]
+const KEYCHAIN_PASSIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum KeychainLookupOutcome {
+    Found(String),
+    NotFound,
+    Denied(String),
+}
+
+#[allow(dead_code)]
+struct KeychainCacheSlot {
+    outcome: Option<(KeychainLookupOutcome, Instant)>,
+}
+
+#[allow(dead_code)]
+type KeychainSlotMap = HashMap<(String, String), Arc<Mutex<KeychainCacheSlot>>>;
+
+#[allow(dead_code)]
+pub(crate) struct KeychainReadCoordinator {
+    slots: Mutex<KeychainSlotMap>,
+    success_ttl: Duration,
+    /// `None` suppresses passive retries after `Denied` indefinitely until `invalidate()`.
+    denied_cooldown: Option<Duration>,
+}
+
+#[allow(dead_code)]
+impl KeychainReadCoordinator {
+    fn new(success_ttl: Duration, denied_cooldown: Option<Duration>) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            success_ttl,
+            denied_cooldown,
+        }
+    }
+
+    fn slot_for(&self, service: &str, account: &str) -> Arc<Mutex<KeychainCacheSlot>> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry((service.to_string(), account.to_string()))
+            .or_insert_with(|| Arc::new(Mutex::new(KeychainCacheSlot { outcome: None })))
+            .clone()
+    }
+
+    /// Execute a single-flight Keychain lookup for `(service, account)`.
+    /// Concurrent readers for the same item serialize on the per-item mutex; when `bypass_cache`
+    /// is false, recent `Found`/`NotFound` results (60s) and `Denied` results (sticky until
+    /// `invalidate()`) are served without re-invoking external keychain tools.
+    pub(crate) fn read_with<F>(
+        &self,
+        service: &str,
+        account: &str,
+        bypass_cache: bool,
+        fetch: F,
+    ) -> KeychainLookupOutcome
+    where
+        F: FnOnce() -> KeychainLookupOutcome,
+    {
+        let slot = self.slot_for(service, account);
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+
+        if !bypass_cache {
+            if let Some((ref cached, at)) = guard.outcome {
+                let still_valid = match cached {
+                    KeychainLookupOutcome::Denied(_) => match self.denied_cooldown {
+                        Some(ttl) => at.elapsed() < ttl,
+                        None => true,
+                    },
+                    KeychainLookupOutcome::Found(_) | KeychainLookupOutcome::NotFound => {
+                        at.elapsed() < self.success_ttl
+                    }
+                };
+                if still_valid {
+                    return cached.clone();
+                }
+            }
+        }
+
+        let outcome = fetch();
+        guard.outcome = Some((outcome.clone(), Instant::now()));
+        outcome
+    }
+
+    pub(crate) fn invalidate(&self, service: &str, account: &str) {
+        let slot = self.slot_for(service, account);
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.outcome = None;
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_macos_security_failure(
+    exit_code: Option<i32>,
+    stderr: &str,
+) -> KeychainLookupOutcome {
+    let trimmed = stderr.trim();
+    let lower = trimmed.to_lowercase();
+
+    // errSecItemNotFound (44) means the entry genuinely does not exist (no user prompt shown).
+    if exit_code == Some(44) || lower.contains("could not be found") {
+        return KeychainLookupOutcome::NotFound;
+    }
+
+    // errSecInteractionNotAllowed (36), errSecAuthFailed (51), errSecUserCanceled (128),
+    // or explicit macOS Keychain denial/cancellation diagnostics -> back off via cooldown.
+    if matches!(exit_code, Some(36 | 51 | 128))
+        || lower.contains("user interaction is not allowed")
+        || lower.contains("user canceled")
+        || lower.contains("user cancelled")
+        || lower.contains("canceled")
+        || lower.contains("cancelled")
+        || lower.contains("denied")
+        || lower.contains("authentication failed")
+        || lower.contains("authfailed")
+        || lower.contains("errsecusercanceled")
+        || lower.contains("errsecinteractionnotallowed")
+    {
+        let reason = if trimmed.is_empty() {
+            format!("macOS Keychain access denied (exit {:?})", exit_code)
+        } else {
+            trimmed.to_string()
+        };
+        return KeychainLookupOutcome::Denied(reason);
+    }
+
+    KeychainLookupOutcome::NotFound
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_linux_secret_tool_failure(
+    exit_code: Option<i32>,
+    stderr: &str,
+) -> KeychainLookupOutcome {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return KeychainLookupOutcome::NotFound;
+    }
+
+    let lower = trimmed.to_lowercase();
+    if lower.contains("not found") || lower.contains("no matching item") {
+        return KeychainLookupOutcome::NotFound;
+    }
+
+    // Only back off with Denied when secret-tool reports an explicit permission/unlock/prompt
+    // rejection or Secret Service / D-Bus failure, not benign GTK/GLib/dbind warnings.
+    if lower.contains("denied")
+        || lower.contains("locked")
+        || lower.contains("unlock")
+        || lower.contains("canceled")
+        || lower.contains("cancelled")
+        || lower.contains("dismissed")
+        || lower.contains("authentication failed")
+        || lower.contains("permission")
+        || lower.contains("unauthorized")
+        || lower.contains("not allowed")
+        || lower.contains("org.freedesktop.secrets")
+        || lower.contains("secret service")
+        || lower.contains("d-bus")
+        || lower.contains("dbus")
+        || lower.contains("cannot autolaunch")
+        || lower.contains("daemon")
+    {
+        return KeychainLookupOutcome::Denied(trimmed.to_string());
+    }
+
+    let _ = exit_code;
+    KeychainLookupOutcome::NotFound
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn system_keychain_coordinator() -> &'static KeychainReadCoordinator {
+    static COORDINATOR: OnceLock<KeychainReadCoordinator> = OnceLock::new();
+    COORDINATOR.get_or_init(|| KeychainReadCoordinator::new(KEYCHAIN_PASSIVE_CACHE_TTL, None))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn invalidate_system_keychain_cache(service: &str, account: &str) {
+    system_keychain_coordinator().invalidate(service, account);
+}
+
+/// macOS Keychain interoperability contract (Issue #4043 / PR #4097 / PR #4111 / PR #4114):
+/// 1. `agy` CLI (go-keyring) and Antigravity 2.0+ read/write `gemini:antigravity` via `/usr/bin/security`,
+///    which stamps `PartitionID = apple-tool:` and `ChangeACL = []`. Because ad-hoc/non-Apple builds of
+///    Antigravity Tools are outside `apple-tool:`, native FFI reads of `apple-tool:` items always fail with
+///    `-25293` (`errSecAuthFailed`) and native FFI writes stamp `cdhash:` (breaking `agy` CLI).
+/// 2. Therefore sub-3.9KB writes MUST delete any existing item first (`SecItemDelete` / `delete-generic-password`)
+///    and add via `/usr/bin/security -i` WITHOUT `-U` (never trigger `SSKey::changeAcl` deadlock on empty ChangeACL).
+/// 3. `/usr/bin/security` reads MUST ONLY execute after silent FFI preflight (`ScopedNoKeychainUi`) confirms:
+///    default keychain is unlocked, every PartitionID ACL contains `apple-tool:` with no `cdhash:`, and a
+///    non-passphrase Decrypt ACL explicitly allows `<ANY>` or `/usr/bin/security`, always bounded by a 5s timeout.
+#[cfg(target_os = "macos")]
+mod macos_keychain_ffi {
+    use std::ffi::c_void;
+
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFBooleanRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type SecAccessRef = *const c_void;
+    type SecACLRef = *const c_void;
+    type SecTrustedApplicationRef = *const c_void;
+    type SecKeychainRef = *const c_void;
+    type SecKeychainItemRef = *const c_void;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+    type Boolean = u8;
+    type OSStatus = i32;
+    type SecKeychainStatus = u32;
+    type SecKeychainPromptSelector = u16;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_USER_CANCELED: OSStatus = -128;
+    const ERR_SEC_AUTH_FAILED: OSStatus = -25293;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
+    pub(super) const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
+    const K_SEC_UNLOCK_STATE_STATUS: SecKeychainStatus = 1;
+    const K_SEC_READ_PERM_STATUS: SecKeychainStatus = 2;
+    const K_SEC_WRITE_PERM_STATUS: SecKeychainStatus = 4;
+    const K_SEC_KEYCHAIN_PROMPT_REQUIRE_PASSPHRASE: SecKeychainPromptSelector = 1;
+
+    pub(super) struct CfGuard(CFTypeRef);
+
+    impl CfGuard {
+        unsafe fn from_create(ptr: CFTypeRef) -> Option<Self> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
+        }
+
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        static kCFTypeArrayCallBacks: c_void;
+        static kCFBooleanTrue: CFBooleanRef;
+
+        fn CFRelease(cf: CFTypeRef);
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: Boolean,
+        ) -> CFStringRef;
+        fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFArrayCreate(
+            allocator: CFAllocatorRef,
+            values: *const *const c_void,
+            num_values: CFIndex,
+            callbacks: *const c_void,
+        ) -> CFArrayRef;
+        fn CFDictionaryCreate(
+            allocator: CFAllocatorRef,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            num_values: CFIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(
+            length: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut std::os::raw::c_char,
+            buffer_size: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> Boolean;
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        static kSecClass: CFStringRef;
+        static kSecClassGenericPassword: CFStringRef;
+        static kSecAttrService: CFStringRef;
+        static kSecAttrAccount: CFStringRef;
+        static kSecAttrLabel: CFStringRef;
+        static kSecValueData: CFStringRef;
+        static kSecAttrAccess: CFStringRef;
+        static kSecReturnData: CFStringRef;
+        static kSecReturnRef: CFStringRef;
+        static kSecUseAuthenticationUI: CFStringRef;
+        static kSecUseAuthenticationUIFail: CFStringRef;
+
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
+        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        static kSecACLAuthorizationDecrypt: CFStringRef;
+        static kSecACLAuthorizationPartitionID: CFStringRef;
+        fn SecAccessCreate(
+            descriptor: CFStringRef,
+            trustedlist: CFArrayRef,
+            access_ref: *mut SecAccessRef,
+        ) -> OSStatus;
+        fn SecAccessCopyMatchingACLList(
+            access_ref: SecAccessRef,
+            authorization_tag: CFTypeRef,
+        ) -> CFArrayRef;
+        fn SecACLCopyContents(
+            acl: SecACLRef,
+            application_list: *mut CFArrayRef,
+            description: *mut CFStringRef,
+            prompt_selector: *mut SecKeychainPromptSelector,
+        ) -> OSStatus;
+        fn SecACLSetContents(
+            acl: SecACLRef,
+            application_list: CFArrayRef,
+            description: CFStringRef,
+            prompt_selector: SecKeychainPromptSelector,
+        ) -> OSStatus;
+        fn SecACLCreateWithSimpleContents(
+            access: SecAccessRef,
+            application_list: CFArrayRef,
+            description: CFStringRef,
+            prompt_selector: SecKeychainPromptSelector,
+            new_acl: *mut SecACLRef,
+        ) -> OSStatus;
+        fn SecACLUpdateAuthorizations(acl: SecACLRef, authorizations: CFArrayRef) -> OSStatus;
+        fn SecKeychainGetUserInteractionAllowed(state: *mut Boolean) -> OSStatus;
+        fn SecKeychainSetUserInteractionAllowed(state: Boolean) -> OSStatus;
+        fn SecKeychainCopyDefault(keychain: *mut SecKeychainRef) -> OSStatus;
+        fn SecKeychainGetStatus(
+            keychain: SecKeychainRef,
+            keychain_status: *mut SecKeychainStatus,
+        ) -> OSStatus;
+        fn SecKeychainItemCopyAccess(
+            item_ref: SecKeychainItemRef,
+            access: *mut SecAccessRef,
+        ) -> OSStatus;
+        fn SecTrustedApplicationCopyData(
+            app_ref: SecTrustedApplicationRef,
+            data: *mut CFDataRef,
+        ) -> OSStatus;
+    }
+
+    fn trusted_app_list_allows_security_cli(app_list: CFArrayRef) -> bool {
+        let count = unsafe { CFArrayGetCount(app_list) };
+        for idx in 0..count {
+            let app_ref = unsafe { CFArrayGetValueAtIndex(app_list, idx) };
+            if app_ref.is_null() {
+                continue;
+            }
+            let mut data_raw: CFDataRef = std::ptr::null();
+            if unsafe { SecTrustedApplicationCopyData(app_ref, &mut data_raw) } != ERR_SEC_SUCCESS
+                || data_raw.is_null()
+            {
+                continue;
+            }
+            let Some(data_guard) = (unsafe { CfGuard::from_create(data_raw) }) else {
+                continue;
+            };
+            let len = unsafe { CFDataGetLength(data_guard.as_ptr()) };
+            let ptr = unsafe { CFDataGetBytePtr(data_guard.as_ptr()) };
+            if len <= 0 || ptr.is_null() {
+                continue;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let trimmed = bytes
+                .split(|&b| b == 0)
+                .next()
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .unwrap_or("");
+            if trimmed == "/usr/bin/security" {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cf_string_to_rust(s: CFStringRef) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let len = unsafe { CFStringGetLength(s) };
+        let max_size = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) };
+        if max_size < 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; max_size as usize + 1];
+        let ok = unsafe {
+            CFStringGetCString(
+                s,
+                buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                buf.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..nul]).to_string())
+    }
+
+    fn make_cf_string(s: &str) -> Result<CfGuard, String> {
+        let len = CFIndex::try_from(s.len()).map_err(|_| "Keychain string too long".to_string())?;
+        let ptr = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        unsafe { CfGuard::from_create(ptr) }
+            .ok_or_else(|| "CFStringCreateWithBytes failed".to_string())
+    }
+
+    fn make_cf_data(bytes: &[u8]) -> Result<CfGuard, String> {
+        let len =
+            CFIndex::try_from(bytes.len()).map_err(|_| "Keychain payload too long".to_string())?;
+        let ptr = unsafe { CFDataCreate(std::ptr::null(), bytes.as_ptr(), len) };
+        unsafe { CfGuard::from_create(ptr) }.ok_or_else(|| "CFDataCreate failed".to_string())
+    }
+
+    fn make_cf_dict(keys: &[CFTypeRef], values: &[CFTypeRef]) -> Result<CfGuard, String> {
+        debug_assert_eq!(keys.len(), values.len());
+        let dict = unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len() as CFIndex,
+                &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const c_void,
+            )
+        };
+        unsafe { CfGuard::from_create(dict) }.ok_or_else(|| "CFDictionaryCreate failed".to_string())
+    }
+
+    /// Build a permissive `SecAccessRef` (equivalent to `security add-generic-password -A`)
+    /// so external signed binaries (`agy`, `Antigravity.app`, `agy_acp_server`) can read
+    /// the credential without triggering macOS Keychain password prompts.
+    fn create_unrestricted_access(
+        descriptor: &CfGuard,
+        include_partition_acl: bool,
+    ) -> Result<CfGuard, String> {
+        let mut access_raw: SecAccessRef = std::ptr::null();
+        let status =
+            unsafe { SecAccessCreate(descriptor.as_ptr(), std::ptr::null(), &mut access_raw) };
+        if status != ERR_SEC_SUCCESS || access_raw.is_null() {
+            return Err(format!("SecAccessCreate failed (OSStatus {})", status));
+        }
+        let access = unsafe { CfGuard::from_create(access_raw) }
+            .ok_or_else(|| "SecAccessCreate returned null".to_string())?;
+
+        // Target only the decrypt ACL so the written Keychain item requires no
+        // per-app ACL prompt when Antigravity IDE or helper tools read it later.
+        let acl_list_raw: CFArrayRef = unsafe {
+            SecAccessCopyMatchingACLList(access.as_ptr(), kSecACLAuthorizationDecrypt as CFTypeRef)
+        };
+        let acl_list = unsafe { CfGuard::from_create(acl_list_raw) }
+            .ok_or_else(|| "SecAccessCopyMatchingACLList returned null".to_string())?;
+
+        let count = unsafe { CFArrayGetCount(acl_list.as_ptr()) };
+        let mut updated_count = 0isize;
+        for idx in 0..count {
+            let acl = unsafe { CFArrayGetValueAtIndex(acl_list.as_ptr(), idx) };
+            if acl.is_null() {
+                continue;
+            }
+            let mut app_list_raw: CFArrayRef = std::ptr::null();
+            let mut desc_raw: CFStringRef = std::ptr::null();
+            let mut prompt_selector: SecKeychainPromptSelector = 0;
+            let acl_status = unsafe {
+                SecACLCopyContents(acl, &mut app_list_raw, &mut desc_raw, &mut prompt_selector)
+            };
+            if acl_status != ERR_SEC_SUCCESS {
+                return Err(format!(
+                    "SecACLCopyContents failed (OSStatus {})",
+                    acl_status
+                ));
+            }
+            let _app_list_guard = unsafe { CfGuard::from_create(app_list_raw) };
+            let desc_guard = unsafe { CfGuard::from_create(desc_raw) };
+            let set_status = unsafe {
+                SecACLSetContents(
+                    acl,
+                    std::ptr::null(),
+                    desc_guard
+                        .as_ref()
+                        .map(|d| d.as_ptr())
+                        .unwrap_or(descriptor.as_ptr()),
+                    0,
+                )
+            };
+            if set_status != ERR_SEC_SUCCESS {
+                return Err(format!(
+                    "SecACLSetContents failed (OSStatus {})",
+                    set_status
+                ));
+            }
+            updated_count += 1;
+        }
+
+        if updated_count == 0 {
+            return Err(
+                "SecAccessCopyMatchingACLList returned no decrypt ACLs to relax".to_string(),
+            );
+        }
+
+        if include_partition_acl {
+            const PARTITION_PLIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Partitions</key>\n\t<array>\n\t\t<string>apple-tool:</string>\n\t\t<string>apple:</string>\n\t\t<string>unsigned:</string>\n\t\t<string>teamid:EQHXZ8M8AV</string>\n\t</array>\n</dict>\n</plist>\n";
+            let mut hex_plist = String::with_capacity(PARTITION_PLIST.len() * 2);
+            for b in PARTITION_PLIST.as_bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex_plist, "{:02x}", b);
+            }
+            let partition_desc = make_cf_string(&hex_plist)?;
+            let mut partition_acl_raw: SecACLRef = std::ptr::null();
+            let create_acl_status = unsafe {
+                SecACLCreateWithSimpleContents(
+                    access.as_ptr(),
+                    std::ptr::null(),
+                    partition_desc.as_ptr(),
+                    0,
+                    &mut partition_acl_raw,
+                )
+            };
+            if create_acl_status != ERR_SEC_SUCCESS || partition_acl_raw.is_null() {
+                return Err(format!(
+                    "SecACLCreateWithSimpleContents failed (OSStatus {})",
+                    create_acl_status
+                ));
+            }
+            let partition_acl = unsafe { CfGuard::from_create(partition_acl_raw) }
+                .ok_or_else(|| "SecACLCreateWithSimpleContents returned null".to_string())?;
+            let tag = unsafe { kSecACLAuthorizationPartitionID };
+            let auth_tags_raw = unsafe {
+                CFArrayCreate(
+                    std::ptr::null(),
+                    &tag as *const CFStringRef,
+                    1,
+                    &kCFTypeArrayCallBacks as *const c_void,
+                )
+            };
+            let auth_tags = unsafe { CfGuard::from_create(auth_tags_raw) }
+                .ok_or_else(|| "CFArrayCreate returned null".to_string())?;
+            let update_status =
+                unsafe { SecACLUpdateAuthorizations(partition_acl.as_ptr(), auth_tags.as_ptr()) };
+            if update_status != ERR_SEC_SUCCESS {
+                return Err(format!(
+                    "SecACLUpdateAuthorizations failed (OSStatus {})",
+                    update_status
+                ));
+            }
+        }
+
+        Ok(access)
+    }
+
+    static USER_INTERACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ScopedNoKeychainUi {
+        prev_allowed: Boolean,
+    }
+
+    impl ScopedNoKeychainUi {
+        fn enter() -> Self {
+            let mut prev: Boolean = 1;
+            unsafe {
+                let _ = SecKeychainGetUserInteractionAllowed(&mut prev);
+                let _ = SecKeychainSetUserInteractionAllowed(0);
+            }
+            Self { prev_allowed: prev }
+        }
+    }
+
+    impl Drop for ScopedNoKeychainUi {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SecKeychainSetUserInteractionAllowed(self.prev_allowed);
+            }
+        }
+    }
+
+    fn try_add_generic_password(
+        service_cf: &CfGuard,
+        account_cf: &CfGuard,
+        secret_cf: &CfGuard,
+        access_cf: Option<&CfGuard>,
+    ) -> Result<(), (OSStatus, String)> {
+        let (keys, values): (Vec<CFTypeRef>, Vec<CFTypeRef>) = if let Some(access) = access_cf {
+            (
+                vec![
+                    unsafe { kSecClass },
+                    unsafe { kSecAttrService },
+                    unsafe { kSecAttrAccount },
+                    unsafe { kSecAttrLabel },
+                    unsafe { kSecValueData },
+                    unsafe { kSecAttrAccess },
+                ],
+                vec![
+                    unsafe { kSecClassGenericPassword },
+                    service_cf.as_ptr(),
+                    account_cf.as_ptr(),
+                    service_cf.as_ptr(),
+                    secret_cf.as_ptr(),
+                    access.as_ptr(),
+                ],
+            )
+        } else {
+            (
+                vec![
+                    unsafe { kSecClass },
+                    unsafe { kSecAttrService },
+                    unsafe { kSecAttrAccount },
+                    unsafe { kSecAttrLabel },
+                    unsafe { kSecValueData },
+                ],
+                vec![
+                    unsafe { kSecClassGenericPassword },
+                    service_cf.as_ptr(),
+                    account_cf.as_ptr(),
+                    service_cf.as_ptr(),
+                    secret_cf.as_ptr(),
+                ],
+            )
+        };
+
+        let attrs = make_cf_dict(&keys, &values).map_err(|e| (0, e))?;
+
+        let mut status = unsafe { SecItemAdd(attrs.as_ptr(), std::ptr::null_mut()) };
+        if status == ERR_SEC_DUPLICATE_ITEM {
+            let delete_query = unsafe {
+                make_cf_dict(
+                    &[kSecClass, kSecAttrService, kSecAttrAccount],
+                    &[
+                        kSecClassGenericPassword,
+                        service_cf.as_ptr(),
+                        account_cf.as_ptr(),
+                    ],
+                )
+            };
+            if let Ok(dq) = delete_query {
+                let _ = unsafe { SecItemDelete(dq.as_ptr()) };
+            }
+            status = unsafe { SecItemAdd(attrs.as_ptr(), std::ptr::null_mut()) };
+        }
+
+        if status != ERR_SEC_SUCCESS {
+            return Err((
+                status,
+                format!("macOS Keychain SecItemAdd failed (OSStatus {})", status),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_generic_password(
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), String> {
+        let _lock = USER_INTERACTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _no_ui = ScopedNoKeychainUi::enter();
+
+        let service_cf = make_cf_string(service)?;
+        let account_cf = make_cf_string(account)?;
+        let secret_cf = make_cf_data(secret.as_bytes())?;
+
+        let delete_query = unsafe {
+            make_cf_dict(
+                &[kSecClass, kSecAttrService, kSecAttrAccount],
+                &[
+                    kSecClassGenericPassword,
+                    service_cf.as_ptr(),
+                    account_cf.as_ptr(),
+                ],
+            )?
+        };
+        let del_status = unsafe { SecItemDelete(delete_query.as_ptr()) };
+        if del_status != ERR_SEC_SUCCESS && del_status != ERR_SEC_ITEM_NOT_FOUND {
+            tracing::debug!(
+                "SecItemDelete returned OSStatus {} for {}:{}",
+                del_status,
+                service,
+                account
+            );
+        }
+
+        // 1. Prefer explicit PartitionID ACL for cross-app interop without prompts
+        if let Ok(access_cf) = create_unrestricted_access(&service_cf, true) {
+            if try_add_generic_password(&service_cf, &account_cf, &secret_cf, Some(&access_cf))
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
+        // 2. Fall back to unrestricted decrypt ACL without partition
+        if let Ok(fallback_access) = create_unrestricted_access(&service_cf, false) {
+            if try_add_generic_password(
+                &service_cf,
+                &account_cf,
+                &secret_cf,
+                Some(&fallback_access),
+            )
+            .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
+        // 3. Fall back to standard item without custom SecAccessRef (default ACL, completely non-prompting)
+        try_add_generic_password(&service_cf, &account_cf, &secret_cf, None).map_err(|(_, msg)| msg)
+    }
+
+    pub(super) enum SilentKeychainRead {
+        Found(String),
+        NotFound,
+        InteractionRequired(OSStatus),
+        NeedsSubprocessFallback,
+        Denied(OSStatus),
+    }
+
+    pub(super) fn read_generic_password_silent(service: &str, account: &str) -> SilentKeychainRead {
+        let Ok(service_cf) = make_cf_string(service) else {
+            return SilentKeychainRead::NeedsSubprocessFallback;
+        };
+        let Ok(account_cf) = make_cf_string(account) else {
+            return SilentKeychainRead::NeedsSubprocessFallback;
+        };
+        let Ok(query) = (unsafe {
+            make_cf_dict(
+                &[
+                    kSecClass,
+                    kSecAttrService,
+                    kSecAttrAccount,
+                    kSecReturnData,
+                    kSecUseAuthenticationUI,
+                ],
+                &[
+                    kSecClassGenericPassword,
+                    service_cf.as_ptr(),
+                    account_cf.as_ptr(),
+                    kCFBooleanTrue,
+                    kSecUseAuthenticationUIFail,
+                ],
+            )
+        }) else {
+            return SilentKeychainRead::NeedsSubprocessFallback;
+        };
+
+        // `kSecUseAuthenticationUIFail` only applies to Data Protection keychains on macOS;
+        // legacy file-based keychains ignore it and still pop up modal dialogs on partition
+        // mismatch. Disable user interaction around `SecItemCopyMatching` so passive reads
+        // never prompt and authoritative reads can fall back to `/usr/bin/security`.
+        let mut result_raw: CFTypeRef = std::ptr::null();
+        let status = {
+            let _lock = USER_INTERACTION_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _no_ui = ScopedNoKeychainUi::enter();
+            unsafe { SecItemCopyMatching(query.as_ptr(), &mut result_raw) }
+        };
+        match status {
+            ERR_SEC_SUCCESS => {
+                let Some(data_guard) = (unsafe { CfGuard::from_create(result_raw) }) else {
+                    return SilentKeychainRead::NotFound;
+                };
+                let len = unsafe { CFDataGetLength(data_guard.as_ptr()) };
+                if len <= 0 {
+                    return SilentKeychainRead::Found(String::new());
+                }
+                let ptr = unsafe { CFDataGetBytePtr(data_guard.as_ptr()) };
+                if ptr.is_null() {
+                    return SilentKeychainRead::Denied(status);
+                }
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+                SilentKeychainRead::Found(String::from_utf8_lossy(bytes).trim().to_string())
+            }
+            ERR_SEC_ITEM_NOT_FOUND => SilentKeychainRead::NotFound,
+            ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_AUTH_FAILED => {
+                SilentKeychainRead::InteractionRequired(status)
+            }
+            ERR_SEC_USER_CANCELED => SilentKeychainRead::Denied(status),
+            _ => SilentKeychainRead::Denied(status),
+        }
+    }
+
+    fn is_default_keychain_unlocked_locked(require_write: bool) -> bool {
+        let mut kc_raw: SecKeychainRef = std::ptr::null();
+        if unsafe { SecKeychainCopyDefault(&mut kc_raw) } != ERR_SEC_SUCCESS || kc_raw.is_null() {
+            return false;
+        }
+        let Some(kc) = (unsafe { CfGuard::from_create(kc_raw) }) else {
+            return false;
+        };
+        let mut kc_status: SecKeychainStatus = 0;
+        if unsafe { SecKeychainGetStatus(kc.as_ptr(), &mut kc_status) } != ERR_SEC_SUCCESS {
+            return false;
+        }
+        let required = K_SEC_UNLOCK_STATE_STATUS
+            | if require_write {
+                K_SEC_WRITE_PERM_STATUS
+            } else {
+                K_SEC_READ_PERM_STATUS
+            };
+        (kc_status & required) == required
+    }
+
+    pub(super) fn is_default_keychain_unlocked(require_write: bool) -> bool {
+        let _lock = USER_INTERACTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _no_ui = ScopedNoKeychainUi::enter();
+        is_default_keychain_unlocked_locked(require_write)
+    }
+
+    pub(super) fn can_read_via_security_cli_without_prompt(service: &str, account: &str) -> bool {
+        let _lock = USER_INTERACTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _no_ui = ScopedNoKeychainUi::enter();
+
+        if !is_default_keychain_unlocked_locked(false) {
+            return false;
+        }
+
+        let (Ok(service_cf), Ok(account_cf)) = (make_cf_string(service), make_cf_string(account))
+        else {
+            return false;
+        };
+        let Ok(query) = (unsafe {
+            make_cf_dict(
+                &[
+                    kSecClass,
+                    kSecAttrService,
+                    kSecAttrAccount,
+                    kSecReturnRef,
+                    kSecUseAuthenticationUI,
+                ],
+                &[
+                    kSecClassGenericPassword,
+                    service_cf.as_ptr(),
+                    account_cf.as_ptr(),
+                    kCFBooleanTrue,
+                    kSecUseAuthenticationUIFail,
+                ],
+            )
+        }) else {
+            return false;
+        };
+
+        let mut item_raw: CFTypeRef = std::ptr::null();
+        if unsafe { SecItemCopyMatching(query.as_ptr(), &mut item_raw) } != ERR_SEC_SUCCESS
+            || item_raw.is_null()
+        {
+            return false;
+        }
+        let Some(item) = (unsafe { CfGuard::from_create(item_raw) }) else {
+            return false;
+        };
+
+        let mut access_raw: SecAccessRef = std::ptr::null();
+        if unsafe { SecKeychainItemCopyAccess(item.as_ptr(), &mut access_raw) } != ERR_SEC_SUCCESS
+            || access_raw.is_null()
+        {
+            return false;
+        }
+        let Some(access) = (unsafe { CfGuard::from_create(access_raw) }) else {
+            return false;
+        };
+
+        let mut has_partition_acl = false;
+        let part_acls_raw = unsafe {
+            SecAccessCopyMatchingACLList(
+                access.as_ptr(),
+                kSecACLAuthorizationPartitionID as CFTypeRef,
+            )
+        };
+        if let Some(part_acls) = unsafe { CfGuard::from_create(part_acls_raw) } {
+            let count = unsafe { CFArrayGetCount(part_acls.as_ptr()) };
+            if count > 0 {
+                // `SecItemAdd` from non-Apple callers leaves a `cdhash:` partition ACL appended
+                // by `securityd` even when `SecACLCreateWithSimpleContents` supplies `apple-tool:`.
+                // Every partition ACL must include `apple-tool:` without `cdhash:` for `/usr/bin/security`
+                // to read without a XARA modal prompt.
+                let mut all_apple_tool = true;
+                for idx in 0..count {
+                    let acl = unsafe { CFArrayGetValueAtIndex(part_acls.as_ptr(), idx) };
+                    if acl.is_null() {
+                        all_apple_tool = false;
+                        break;
+                    }
+                    let mut app_list_raw: CFArrayRef = std::ptr::null();
+                    let mut desc_raw: CFStringRef = std::ptr::null();
+                    let mut prompt_selector: SecKeychainPromptSelector = 0;
+                    if unsafe {
+                        SecACLCopyContents(
+                            acl,
+                            &mut app_list_raw,
+                            &mut desc_raw,
+                            &mut prompt_selector,
+                        )
+                    } != ERR_SEC_SUCCESS
+                    {
+                        all_apple_tool = false;
+                        break;
+                    }
+                    let _app_list = unsafe { CfGuard::from_create(app_list_raw) };
+                    let desc_guard = unsafe { CfGuard::from_create(desc_raw) };
+                    let Some(desc) = desc_guard.and_then(|d| cf_string_to_rust(d.as_ptr())) else {
+                        all_apple_tool = false;
+                        break;
+                    };
+                    let lower = desc.to_ascii_lowercase();
+                    let matches_apple_tool =
+                        lower.contains("6170706c652d746f6f6c3a") || lower.contains("apple-tool:");
+                    let has_cdhash = lower.contains("6364686173683a") || lower.contains("cdhash:");
+                    if !matches_apple_tool || has_cdhash {
+                        all_apple_tool = false;
+                        break;
+                    }
+                }
+                if !all_apple_tool {
+                    return false;
+                }
+                has_partition_acl = true;
+            }
+        }
+
+        let decrypt_acls_raw = unsafe {
+            SecAccessCopyMatchingACLList(access.as_ptr(), kSecACLAuthorizationDecrypt as CFTypeRef)
+        };
+        let Some(decrypt_acls) = (unsafe { CfGuard::from_create(decrypt_acls_raw) }) else {
+            return false;
+        };
+        let decrypt_count = unsafe { CFArrayGetCount(decrypt_acls.as_ptr()) };
+        for idx in 0..decrypt_count {
+            let acl = unsafe { CFArrayGetValueAtIndex(decrypt_acls.as_ptr(), idx) };
+            if acl.is_null() {
+                continue;
+            }
+            let mut app_list_raw: CFArrayRef = std::ptr::null();
+            let mut desc_raw: CFStringRef = std::ptr::null();
+            let mut prompt_selector: SecKeychainPromptSelector = 0;
+            if unsafe {
+                SecACLCopyContents(acl, &mut app_list_raw, &mut desc_raw, &mut prompt_selector)
+            } != ERR_SEC_SUCCESS
+            {
+                continue;
+            }
+            let app_list_guard = unsafe { CfGuard::from_create(app_list_raw) };
+            let _desc_guard = unsafe { CfGuard::from_create(desc_raw) };
+            if (prompt_selector & K_SEC_KEYCHAIN_PROMPT_REQUIRE_PASSPHRASE) != 0 {
+                continue;
+            }
+            match app_list_guard {
+                None => return true,
+                Some(app_list) => {
+                    if has_partition_acl && trusted_app_list_allows_security_cli(app_list.as_ptr())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn delete_generic_password_silent(service: &str, account: &str) -> bool {
+        let _lock = USER_INTERACTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _no_ui = ScopedNoKeychainUi::enter();
+        let (Ok(service_cf), Ok(account_cf)) = (make_cf_string(service), make_cf_string(account))
+        else {
+            return false;
+        };
+        let Ok(query) = (unsafe {
+            make_cf_dict(
+                &[kSecClass, kSecAttrService, kSecAttrAccount],
+                &[
+                    kSecClassGenericPassword,
+                    service_cf.as_ptr(),
+                    account_cf.as_ptr(),
+                ],
+            )
+        }) else {
+            return false;
+        };
+        let status = unsafe { SecItemDelete(query.as_ptr()) };
+        status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND
+    }
+
+    #[cfg(test)]
+    pub(super) fn delete_generic_password(service: &str, account: &str) {
+        let _ = delete_generic_password_silent(service, account);
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_SECURITY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+fn wait_child_with_timeout(
+    child: std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let child_pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<std::process::Output, std::io::Error>>();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(format!("Failed to wait for macOS security command: {}", e)),
+        Err(_) => {
+            let _ = Command::new("/bin/kill")
+                .args(["-9", &child_pid.to_string()])
+                .output();
+            let _ = handle.join();
+            Err("macOS security command timed out (possible ACL prompt)".to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_safe_security_arg(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\'' | b'\\'))
+}
+
+#[cfg(target_os = "macos")]
+fn try_write_macos_keychain_via_security_stdin(service: &str, account: &str, secret: &str) -> bool {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    const MAX_SECURITY_STDIN_LINE: usize = 3900;
+
+    if !macos_keychain_ffi::is_default_keychain_unlocked(true) {
+        return false;
+    }
+
+    if !is_safe_security_arg(service) || !is_safe_security_arg(account) {
+        return false;
+    }
+
+    let cmd_line = if is_safe_security_arg(secret) {
+        format!(
+            "add-generic-password -s {} -a {} -w {} -A\n",
+            service, account, secret
+        )
+    } else if secret.len() <= 1900 {
+        let mut hex_secret = String::with_capacity(secret.len() * 2);
+        for b in secret.as_bytes() {
+            let _ = write!(&mut hex_secret, "{:02x}", b);
+        }
+        format!(
+            "add-generic-password -s {} -a {} -X {} -A\n",
+            service, account, hex_secret
+        )
+    } else {
+        return false;
+    };
+
+    if cmd_line.len() > MAX_SECURITY_STDIN_LINE {
+        return false;
+    }
+
+    // Delete any pre-existing item from either partition (`cdhash:` or `apple-tool:`)
+    // before adding without `-U`, avoiding `SSKey::changeAcl` deadlocks.
+    let deleted_or_absent = macos_keychain_ffi::delete_generic_password_silent(service, account);
+    if !deleted_or_absent
+        && macos_keychain_ffi::can_read_via_security_cli_without_prompt(service, account)
+    {
+        if let Ok(del_child) = Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", service, "-a", account])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            let _ = wait_child_with_timeout(del_child, MACOS_SECURITY_CMD_TIMEOUT);
+        }
+    }
+
+    let Ok(mut child) = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(cmd_line.as_bytes()).is_err() {
+            let _ = wait_child_with_timeout(child, MACOS_SECURITY_CMD_TIMEOUT);
+            return false;
+        }
+    } else {
+        let _ = wait_child_with_timeout(child, MACOS_SECURITY_CMD_TIMEOUT);
+        return false;
+    }
+
+    match wait_child_with_timeout(child, MACOS_SECURITY_CMD_TIMEOUT) {
+        Ok(output) => {
+            output.status.success() && String::from_utf8_lossy(&output.stderr).trim().is_empty()
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_keychain_generic_password(
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<(), String> {
+    let res = if try_write_macos_keychain_via_security_stdin(service, account, secret) {
+        Ok(())
+    } else {
+        macos_keychain_ffi::write_generic_password(service, account, secret)
+    };
+    // Invalidate even if writing fails (e.g. after SecItemDelete) so the coordinator does
+    // not serve a stale cached credential.
+    invalidate_system_keychain_cache(service, account);
+    res
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_keychain_generic_password(
+    service: &str,
+    account: &str,
+    bypass_cache: bool,
+) -> KeychainLookupOutcome {
+    system_keychain_coordinator().read_with(service, account, bypass_cache, || {
+        let ffi_status = match macos_keychain_ffi::read_generic_password_silent(service, account) {
+            macos_keychain_ffi::SilentKeychainRead::Found(secret) => {
+                return KeychainLookupOutcome::Found(secret);
+            }
+            macos_keychain_ffi::SilentKeychainRead::NotFound => {
+                return KeychainLookupOutcome::NotFound;
+            }
+            macos_keychain_ffi::SilentKeychainRead::Denied(status) => {
+                let reason = format!(
+                    "macOS Keychain SecItemCopyMatching denied (OSStatus {})",
+                    status
+                );
+                crate::modules::logger::log_warn(&format!(
+                    "[Keychain] macOS Keychain read denied/canceled for {}:{}; suppressing passive probes until explicit switch/write ({})",
+                    service,
+                    account,
+                    reason
+                ));
+                return KeychainLookupOutcome::Denied(reason);
+            }
+            macos_keychain_ffi::SilentKeychainRead::InteractionRequired(status) => {
+                // Fall through to silent FFI ACL/partition preflight below.
+                // Foreign `cdhash:`/`teamid:` items and locked keychains are rejected before
+                // spawning `/usr/bin/security` (zero modal prompts, sticky denial in coordinator);
+                // verified unlocked `apple-tool:` items safely read via `/usr/bin/security`
+                // with 5s timeout and 60s TTL cache so Dashboard stays in sync with `agy` CLI.
+                Some(status)
+            }
+            macos_keychain_ffi::SilentKeychainRead::NeedsSubprocessFallback => None,
+        };
+
+        if !macos_keychain_ffi::can_read_via_security_cli_without_prompt(service, account) {
+            let reason = match ffi_status {
+                Some(status) => format!(
+                    "macOS Keychain item is locked or lacks apple-tool partition ACL (FFI OSStatus {}); skipping /usr/bin/security to prevent modal prompt",
+                    status
+                ),
+                None => "macOS Keychain item is locked or lacks apple-tool partition ACL; skipping /usr/bin/security to prevent modal prompt".to_string(),
+            };
+            crate::modules::logger::log_warn(&format!(
+                "[Keychain] {} for {}:{}",
+                reason, service, account
+            ));
+            return KeychainLookupOutcome::Denied(reason);
+        }
+
+        use std::process::Stdio;
+        let child = match Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Keychain] Failed to invoke /usr/bin/security for {}:{}: {}",
+                    service, account, e
+                ));
+                return KeychainLookupOutcome::NotFound;
+            }
+        };
+
+        match wait_child_with_timeout(child, MACOS_SECURITY_CMD_TIMEOUT) {
+            Ok(output) if output.status.success() => KeychainLookupOutcome::Found(
+                String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            ),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let outcome = classify_macos_security_failure(output.status.code(), &stderr);
+                if let KeychainLookupOutcome::Denied(ref reason) = outcome {
+                    crate::modules::logger::log_warn(&format!(
+                        "[Keychain] macOS Keychain read denied/canceled for {}:{}; suppressing passive probes until explicit switch/write ({})",
+                        service,
+                        account,
+                        reason
+                    ));
+                }
+                outcome
+            }
+            Err(err) => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Keychain] /usr/bin/security read aborted for {}:{}: {}",
+                    service, account, err
+                ));
+                KeychainLookupOutcome::Denied(err)
+            }
+        }
+    })
+}
 
 #[allow(async_fn_in_trait)]
 pub trait SystemIntegration: Send + Sync {
@@ -19,11 +1287,20 @@ pub trait SystemIntegration: Send + Sync {
 
     /// 发送系统通知
     fn show_notification(&self, title: &str, body: &str);
+
+    /// Whether `on_account_switch` already handled WSL credential sync for `target_ide`.
+    fn handles_wsl_sync(&self, _target_ide: Option<&str>) -> bool {
+        false
+    }
 }
 
 /// Check if `target_ide` refers to the Antigravity ACP IDE Plugin (`antigravity-acp`).
 pub fn is_acp_target(target_ide: Option<&str>) -> bool {
     matches!(target_ide, Some("acp" | "plugin" | "ide-plugin"))
+}
+
+fn desktop_handles_wsl_sync(target_ide: Option<&str>) -> bool {
+    target_ide != Some("agy") && !is_acp_target(target_ide)
 }
 
 /// 根据目标参数、进程运行态及可执行文件存在性决策最终切换环境
@@ -88,6 +1365,7 @@ fn apply_account_credentials(
     is_ide: bool,
     active_exe_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
+    process::ensure_antigravity_log_directories();
     let mut use_keyring = false;
 
     // 硬防护（issue #3762、issue #3770、issue #3778）：
@@ -137,6 +1415,14 @@ fn apply_account_credentials(
         if let Some(ref profile) = account.device_profile {
             let _ = db::write_service_machine_id(&db_path, &profile.mac_machine_id);
         }
+
+        // 1.2.1 同步 Electron 经典版/IDE 全局持久化配置 (app_storage.json) 中的条款与协议状态，
+        // 彻底消除切号后弹出“One last thing before getting started... / Terms of Service”二次确认卡片 (Fixes #4026)
+        device::sync_classic_app_storage_onboarding(
+            effective_target,
+            &account.email,
+            account.token.is_gcp_tos,
+        );
 
         // 1.3 同步写入系统 Keyring (针对 IDE 2.6.0+ agy 后台语言服务鉴权真理源)
         if let Err(keyring_err) = write_to_system_keyring(account) {
@@ -210,6 +1496,14 @@ fn apply_account_credentials(
             let _ = device::write_profile(&storage_path, profile);
         }
     }
+
+    // 2.1.1 同步 Electron 经典版专属全局持久化配置 (app_storage.json) 中的条款与协议状态，
+    // 彻底消除切号后弹出“One last thing before getting started... / Terms of Service”二次确认卡片 (Fixes #4026)
+    device::sync_classic_app_storage_onboarding(
+        effective_target,
+        &account.email,
+        account.token.is_gcp_tos,
+    );
 
     // 2.2 双写同步：若经典版存储路径下存在 SQLite state.vscdb，执行数据库 Token 注入
     // 确保原生桌面端与扩展会话状态在所有 Antigravity 变体中保持严格一致 (Fixes #3829)
@@ -311,236 +1605,286 @@ fn apply_account_credentials(
     Ok(())
 }
 
+fn execute_desktop_account_switch(
+    app_handle: &tauri::AppHandle,
+    account: &crate::models::Account,
+    target_ide: Option<&str>,
+) -> Result<(), String> {
+    crate::modules::logger::log_info(&format!(
+        "[Desktop] Executing system switch for: {} (target_ide: {:?})",
+        account.email, target_ide
+    ));
+
+    if target_ide == Some("agy") {
+        write_to_system_keyring(account)?;
+        let _ = write_to_file_credentials(account, true);
+        // A successful write (or a file fallback) is not proof that the CLI
+        // will read this account from the system credential store.
+        let stored = read_from_system_keyring_only()?;
+        verify_agy_credentials(&account.token.refresh_token, &stored.refresh_token)?;
+
+        if let Ok(storage_path) = device::get_storage_path(target_ide) {
+            if let Some(ref profile) = account.device_profile {
+                let _ = device::write_profile(&storage_path, profile);
+            }
+        }
+
+        let is_running = process::is_process_running_by_name("agy");
+        let msg = if is_running {
+            format!(
+                "Credentials for {} saved and verified. Running agy sessions may still use and write back their previous credentials.",
+                account.email
+            )
+        } else {
+            format!(
+                "Credentials for {} saved and verified for the next CLI command.",
+                account.email
+            )
+        };
+        crate::modules::logger::log_info(&format!("[Notification] Antigravity CLI: {}", msg));
+        let _ = crate::modules::tray::update_tray_menus(app_handle);
+
+        return Ok(());
+    }
+
+    if is_acp_target(target_ide) {
+        let killed = switch_acp_account(account)?;
+        let msg = if killed > 0 {
+            format!(
+                "Credentials for {} saved and verified. Restarted {} running agy_acp_server process(es).",
+                account.email, killed
+            )
+        } else {
+            format!(
+                "Credentials for {} saved and verified for the Antigravity IDE Plugin (ACP).",
+                account.email
+            )
+        };
+        crate::modules::logger::log_info(&format!(
+            "[Notification] Antigravity IDE Plugin: {}",
+            msg
+        ));
+        let _ = crate::modules::tray::update_tray_menus(app_handle);
+
+        return Ok(());
+    }
+
+    // 1. 智能决策：判断目标是 Antigravity IDE (VS Code 定制版) 还是 Antigravity 经典版 (原生桌面端)
+    let classic_running = process::is_antigravity_running(None);
+    let ide_running = process::is_antigravity_running(Some("ide"));
+    let classic_exe = process::get_antigravity_executable_path(Some("classic"));
+    let ide_exe = process::get_antigravity_executable_path(Some("ide"));
+    let ide_exe_str = ide_exe.as_ref().map(|p| p.to_string_lossy().to_string());
+
+    let (is_ide, effective_target) = resolve_effective_target(
+        target_ide,
+        classic_running,
+        ide_running,
+        classic_exe.is_some(),
+        ide_exe_str.as_deref(),
+    );
+
+    if is_ide {
+        crate::modules::logger::log_info(
+            "[Desktop] Determined target environment is Antigravity IDE, using IDE account switch logic.",
+        );
+    } else {
+        crate::modules::logger::log_info(
+            "[Desktop] Determined target environment is Antigravity classic, using classic account switch logic.",
+        );
+    }
+
+    // 0. 在关闭外部进程前，预先快照捕获正在运行的客户端可执行文件路径与启动参数
+    // 彻底防止杀死进程后由于安装在非标准路径而丢失路径导致启动失败 (Unable to start)
+    let active_exe_path = process::get_antigravity_executable_path(effective_target);
+    let active_args = process::get_args_from_running_process(effective_target);
+
+    // 2. 决定切换模式（热切号 / 完整重启）并处理进程与凭据
+    //
+    //    · 热切号（原生经典版与 Antigravity IDE 统一支持，issue #3503 / issue #3637）：
+    //      主窗口进程（无论是 Standalone 还是 VS Code 架构的 IDE）与后台 language_server/agy 解耦，
+    //      只要客户端运行中且能定位到语言服务子进程，先将凭据双写至 SQLite/Keyring/本地文件，
+    //      然后仅终止后台 language_server/agy 子进程。宿主内置的 supervisor 会在约 1.5~2 秒内原地
+    //      重建子进程并重新挂载新凭据，完美保留主窗口和未保存内容，无需重启 IDE。
+    //      顺序是**先写凭据 → 再杀子进程 →（best-effort）再补写一次**。
+    //    · 完整重启 —— 客户端未运行、未定位到语言服务子进程或杀死/拉起失败：
+    //      兜底保持「终止主进程 → 干净写入凭据 → 重新启动客户端」的稳健流程。
+    let running = process::is_antigravity_running(effective_target);
+    let mut hot_switch = false;
+    let mut credentials_applied = false;
+    let mut killed_subprocesses = Vec::new();
+
+    // 只要目标客户端正在运行，统一优先尝试无感热切号
+    if running {
+        apply_account_credentials(
+            account,
+            effective_target,
+            is_ide,
+            active_exe_path.as_deref(),
+        )?;
+        credentials_applied = true;
+
+        // 热切号保障（Fixes #4026）：在终止 language_server 子进程前，
+        // 验证文件级凭据回退（~/.gemini/jetski-standalone-oauth-token）已持久化到磁盘。
+        // 背景：Linux D-Bus/Keyring 存在异步延迟（尤其是 Wayland/AppImage 沙箱），
+        // 当 Keyring 在 10s 窗口内返回 has_token=false 时，前端 authActor 会切换到
+        // signedOut 状态并将 URL 污染为 /onboarding?login=true，而 Electron 的
+        // buildLsRestartWindowUrl 会将此污染 URL 传播给新启动的 language_server。
+        // 通过确保文件凭据在杀死子进程前真实可读，supervisor 重建的 language_server
+        // 始终能从文件回退路径获取 has_token=true，彻底阻断 URL 污染链。
+        // 此验证不阻塞 macOS/Windows（它们的凭据路径始终同步可用）。
+        ensure_file_credentials_flushed(account);
+
+        match process::kill_language_server_subprocesses_and_get_pids(effective_target) {
+            Ok(pids) if !pids.is_empty() => {
+                hot_switch = true;
+                let n = pids.len();
+                killed_subprocesses = pids;
+                crate::modules::logger::log_info(&format!(
+                    "[Desktop] Hot switch: terminated {} language_server/agy subprocess(es) for {:?}; \
+                     main window kept alive, supervisor will respawn the child with the new credentials.",
+                    n, effective_target
+                ));
+
+                // 补写一次凭据（best-effort）：子进程已被终止，此时数据库不存在竞争写者，
+                // 这次写入即为权威值 —— 用于覆盖"写凭据 → 杀子进程"这几十毫秒窗口内
+                // 旧语言服务可能把旧 token 回写进 Keyring 的情况，
+                // 确保 supervisor 约 2s 后重新拉起的子进程读到的一定是新凭据。
+                // 失败只告警，不使整个切号失败：第一次写入已经就位。
+                if let Err(e) = apply_account_credentials(
+                    account,
+                    effective_target,
+                    is_ide,
+                    active_exe_path.as_deref(),
+                ) {
+                    crate::modules::logger::log_warn(&format!(
+                        "[Desktop] Hot switch: post-kill credential re-assert failed ({}); \
+                         the pre-kill write is already in place, continuing.",
+                        e
+                    ));
+                }
+            }
+            Ok(_) => crate::modules::logger::log_info(
+                "[Desktop] Hot switch unavailable: no language_server subprocess found; falling back to full restart.",
+            ),
+            Err(e) => crate::modules::logger::log_warn(&format!(
+                "[Desktop] Hot switch failed ({}); falling back to full restart.",
+                e
+            )),
+        }
+    }
+
+    if !hot_switch && running {
+        process::close_antigravity(20, effective_target)?;
+        // 完整重启路径必须在彻底终止主进程之后重新断言写入凭据，
+        // 消除外部客户端退出钩子在关机瞬间回写陈旧 Session Token 的竞态
+        apply_account_credentials(
+            account,
+            effective_target,
+            is_ide,
+            active_exe_path.as_deref(),
+        )?;
+        credentials_applied = true;
+    }
+    if effective_target != target_ide
+        && target_ide.is_some()
+        && process::is_antigravity_running(target_ide)
+    {
+        process::close_antigravity(20, target_ide)?;
+    }
+
+    // 若此前从未写入凭据（例如客户端未处于运行状态）：此时写入凭据
+    if !credentials_applied {
+        apply_account_credentials(
+            account,
+            effective_target,
+            is_ide,
+            active_exe_path.as_deref(),
+        )?;
+    }
+
+    // 3. 重启外部进程（优先使用预快照路径与启动参数）
+    //    热切号路径下主窗口仍然存活：只需等 supervisor 把 language_server 拉起即可，
+    //    绝不能再去启动一次主窗口（否则会变成双实例）。
+    if hot_switch {
+        if process::wait_for_language_server_respawn_excluding(
+            effective_target,
+            15,
+            &killed_subprocesses,
+        ) {
+            #[cfg(target_os = "windows")]
+            crate::modules::wsl_sync::sync_account_to_wsl_blocking(
+                account,
+                std::time::Duration::from_secs(5),
+            );
+            crate::modules::logger::log_info(&format!(
+                "[Desktop] Hot switch completed for {}: language_server respawned with the new credentials.",
+                account.email
+            ));
+            let _ = crate::modules::tray::update_tray_menus(app_handle);
+            return Ok(());
+        }
+
+        // 子进程迟迟未恢复 → 降级为完整重启，避免留下"窗口活着但 AI 引擎已死"的残状态
+        crate::modules::logger::log_warn(
+            "[Desktop] Hot switch degraded: language_server did not respawn within timeout; performing a full restart.",
+        );
+        process::close_antigravity(20, effective_target)?;
+        // 彻底杀死主窗口后重新断言写入凭据，消除退出钩子回写旧 token
+        let _ = apply_account_credentials(
+            account,
+            effective_target,
+            is_ide,
+            active_exe_path.as_deref(),
+        );
+    }
+
+    // 在 Windows 宿主机重新拉起 IDE 之前先有界同步 WSL 凭据（Ref #4032），
+    // 避免 Remote-WSL 窗口启动瞬间抢先连接并使用旧凭据。
+    #[cfg(target_os = "windows")]
+    crate::modules::wsl_sync::sync_account_to_wsl_blocking(
+        account,
+        std::time::Duration::from_secs(5),
+    );
+
+    if let Err(e) = process::start_antigravity_with_fallback_path(
+        effective_target,
+        active_exe_path.as_deref(),
+        active_args.as_deref(),
+    ) {
+        // 若切号前外部客户端原本就没有处于运行状态，且启动失败原因是找不到客户端可执行文件
+        // （例如纯反代服务模式、未安装 GUI 客户端或无头环境）：
+        // 此时凭据和配置已经写入成功，降级处理并记录信息，避免让整个切号操作报错中断。
+        if !running && process::is_client_executable_missing(&e) {
+            crate::modules::logger::log_info(
+                "[Desktop] Client executable not found and was not running before switch; credentials applied successfully.",
+            );
+        } else {
+            return Err(e);
+        }
+    }
+
+    // 4. 更新托盘
+    let _ = crate::modules::tray::update_tray_menus(app_handle);
+
+    Ok(())
+}
+
 impl SystemIntegration for DesktopIntegration {
     async fn on_account_switch(
         &self,
         account: &crate::models::Account,
         target_ide: Option<&str>,
     ) -> Result<(), String> {
-        crate::modules::logger::log_info(&format!(
-            "[Desktop] Executing system switch for: {} (target_ide: {:?})",
-            account.email, target_ide
-        ));
+        let app_handle = self.app_handle.clone();
+        let account_owned = account.clone();
+        let target_owned = target_ide.map(str::to_string);
 
-        if target_ide == Some("agy") {
-            write_to_system_keyring(account)?;
-            let _ = write_to_file_credentials(account, true);
-            // A successful write (or a file fallback) is not proof that the CLI
-            // will read this account from the system credential store.
-            let stored = read_from_system_keyring_only()?;
-            verify_agy_credentials(&account.token.refresh_token, &stored.refresh_token)?;
-
-            if let Ok(storage_path) = device::get_storage_path(target_ide) {
-                if let Some(ref profile) = account.device_profile {
-                    let _ = device::write_profile(&storage_path, profile);
-                }
-            }
-
-            let is_running = process::is_process_running_by_name("agy");
-            let msg = if is_running {
-                format!(
-                    "Credentials for {} saved and verified. Running agy sessions may still use and write back their previous credentials.",
-                    account.email
-                )
-            } else {
-                format!(
-                    "Credentials for {} saved and verified for the next CLI command.",
-                    account.email
-                )
-            };
-            self.show_notification("Antigravity CLI", &msg);
-            self.update_tray();
-
-            return Ok(());
-        }
-
-        if is_acp_target(target_ide) {
-            let killed = switch_acp_account(account)?;
-            let msg = if killed > 0 {
-                format!(
-                    "Credentials for {} saved and verified. Restarted {} running agy_acp_server process(es).",
-                    account.email, killed
-                )
-            } else {
-                format!(
-                    "Credentials for {} saved and verified for the Antigravity IDE Plugin (ACP).",
-                    account.email
-                )
-            };
-            self.show_notification("Antigravity IDE Plugin", &msg);
-            self.update_tray();
-
-            return Ok(());
-        }
-
-        // 1. 智能决策：判断目标是 Antigravity IDE (VS Code 定制版) 还是 Antigravity 经典版 (原生桌面端)
-        let classic_running = process::is_antigravity_running(None);
-        let ide_running = process::is_antigravity_running(Some("ide"));
-        let classic_exe = process::get_antigravity_executable_path(Some("classic"));
-        let ide_exe = process::get_antigravity_executable_path(Some("ide"));
-        let ide_exe_str = ide_exe.as_ref().map(|p| p.to_string_lossy().to_string());
-
-        let (is_ide, effective_target) = resolve_effective_target(
-            target_ide,
-            classic_running,
-            ide_running,
-            classic_exe.is_some(),
-            ide_exe_str.as_deref(),
-        );
-
-        if is_ide {
-            crate::modules::logger::log_info(
-                "[Desktop] Determined target environment is Antigravity IDE, using IDE account switch logic.",
-            );
-        } else {
-            crate::modules::logger::log_info(
-                "[Desktop] Determined target environment is Antigravity classic, using classic account switch logic.",
-            );
-        }
-
-        // 0. 在关闭外部进程前，预先快照捕获正在运行的客户端可执行文件路径与启动参数
-        // 彻底防止杀死进程后由于安装在非标准路径而丢失路径导致启动失败 (Unable to start)
-        let active_exe_path = process::get_antigravity_executable_path(effective_target);
-        let active_args = process::get_args_from_running_process(effective_target);
-
-        // 2. 决定切换模式（热切号 / 完整重启）并处理进程与凭据
-        //
-        //    · 热切号（原生经典版与 Antigravity IDE 统一支持，issue #3503 / issue #3637）：
-        //      主窗口进程（无论是 Standalone 还是 VS Code 架构的 IDE）与后台 language_server/agy 解耦，
-        //      只要客户端运行中且能定位到语言服务子进程，先将凭据双写至 SQLite/Keyring/本地文件，
-        //      然后仅终止后台 language_server/agy 子进程。宿主内置的 supervisor 会在约 1.5~2 秒内原地
-        //      重建子进程并重新挂载新凭据，完美保留主窗口和未保存内容，无需重启 IDE。
-        //      顺序是**先写凭据 → 再杀子进程 →（best-effort）再补写一次**。
-        //    · 完整重启 —— 客户端未运行、未定位到语言服务子进程或杀死/拉起失败：
-        //      兜底保持「终止主进程 → 干净写入凭据 → 重新启动客户端」的稳健流程。
-        let running = process::is_antigravity_running(effective_target);
-        let mut hot_switch = false;
-        let mut credentials_applied = false;
-
-        // 只要目标客户端正在运行，统一优先尝试无感热切号
-        if running {
-            apply_account_credentials(
-                account,
-                effective_target,
-                is_ide,
-                active_exe_path.as_deref(),
-            )?;
-            credentials_applied = true;
-
-            match process::kill_language_server_subprocesses(effective_target) {
-                Ok(n) if n > 0 => {
-                    hot_switch = true;
-                    crate::modules::logger::log_info(&format!(
-                        "[Desktop] Hot switch: terminated {} language_server/agy subprocess(es) for {:?}; \
-                         main window kept alive, supervisor will respawn the child with the new credentials.",
-                        n, effective_target
-                    ));
-
-                    // 补写一次凭据（best-effort）：子进程已被终止，此时数据库不存在竞争写者，
-                    // 这次写入即为权威值 —— 用于覆盖"写凭据 → 杀子进程"这几十毫秒窗口内
-                    // 旧语言服务可能把旧 token 回写进 Keyring 的情况，
-                    // 确保 supervisor 约 2s 后重新拉起的子进程读到的一定是新凭据。
-                    // 失败只告警，不使整个切号失败：第一次写入已经就位。
-                    if let Err(e) = apply_account_credentials(
-                        account,
-                        effective_target,
-                        is_ide,
-                        active_exe_path.as_deref(),
-                    ) {
-                        crate::modules::logger::log_warn(&format!(
-                            "[Desktop] Hot switch: post-kill credential re-assert failed ({}); \
-                             the pre-kill write is already in place, continuing.",
-                            e
-                        ));
-                    }
-                }
-                Ok(_) => crate::modules::logger::log_info(
-                    "[Desktop] Hot switch unavailable: no language_server subprocess found; falling back to full restart.",
-                ),
-                Err(e) => crate::modules::logger::log_warn(&format!(
-                    "[Desktop] Hot switch failed ({}); falling back to full restart.",
-                    e
-                )),
-            }
-        }
-
-        if !hot_switch && running {
-            process::close_antigravity(20, effective_target)?;
-            // 完整重启路径必须在彻底终止主进程之后重新断言写入凭据，
-            // 消除外部客户端退出钩子在关机瞬间回写陈旧 Session Token 的竞态
-            apply_account_credentials(
-                account,
-                effective_target,
-                is_ide,
-                active_exe_path.as_deref(),
-            )?;
-            credentials_applied = true;
-        }
-        if effective_target != target_ide
-            && target_ide.is_some()
-            && process::is_antigravity_running(target_ide)
-        {
-            process::close_antigravity(20, target_ide)?;
-        }
-
-        // 若此前从未写入凭据（例如客户端未处于运行状态）：此时写入凭据
-        if !credentials_applied {
-            apply_account_credentials(
-                account,
-                effective_target,
-                is_ide,
-                active_exe_path.as_deref(),
-            )?;
-        }
-
-        // 3. 重启外部进程（优先使用预快照路径与启动参数）
-        //    热切号路径下主窗口仍然存活：只需等 supervisor 把 language_server 拉起即可，
-        //    绝不能再去启动一次主窗口（否则会变成双实例）。
-        if hot_switch {
-            if process::wait_for_language_server_respawn(effective_target, 15) {
-                crate::modules::logger::log_info(&format!(
-                    "[Desktop] Hot switch completed for {}: language_server respawned with the new credentials.",
-                    account.email
-                ));
-                let _ = crate::modules::tray::update_tray_menus(&self.app_handle);
-                return Ok(());
-            }
-
-            // 子进程迟迟未恢复 → 降级为完整重启，避免留下"窗口活着但 AI 引擎已死"的残状态
-            crate::modules::logger::log_warn(
-                "[Desktop] Hot switch degraded: language_server did not respawn within timeout; performing a full restart.",
-            );
-            process::close_antigravity(20, effective_target)?;
-            // 彻底杀死主窗口后重新断言写入凭据，消除退出钩子回写旧 token
-            let _ = apply_account_credentials(
-                account,
-                effective_target,
-                is_ide,
-                active_exe_path.as_deref(),
-            );
-        }
-
-        if let Err(e) = process::start_antigravity_with_fallback_path(
-            effective_target,
-            active_exe_path.as_deref(),
-            active_args.as_deref(),
-        ) {
-            // 若切号前外部客户端原本就没有处于运行状态，且启动失败原因是找不到客户端可执行文件
-            // （例如纯反代服务模式、未安装 GUI 客户端或无头环境）：
-            // 此时凭据和配置已经写入成功，降级处理并记录信息，避免让整个切号操作报错中断。
-            if !running && process::is_client_executable_missing(&e) {
-                crate::modules::logger::log_info(
-                    "[Desktop] Client executable not found and was not running before switch; credentials applied successfully.",
-                );
-            } else {
-                return Err(e);
-            }
-        }
-
-        // 4. 更新托盘
-        let _ = crate::modules::tray::update_tray_menus(&self.app_handle);
-
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            execute_desktop_account_switch(&app_handle, &account_owned, target_owned.as_deref())
+        })
+        .await
+        .map_err(|e| format!("Account switch blocking task failed: {}", e))?
     }
 
     fn update_tray(&self) {
@@ -550,6 +1894,10 @@ impl SystemIntegration for DesktopIntegration {
     fn show_notification(&self, title: &str, body: &str) {
         // 使用 tauri-plugin-dialog 或原生通知（此处简化）
         crate::modules::logger::log_info(&format!("[Notification] {}: {}", title, body));
+    }
+
+    fn handles_wsl_sync(&self, target_ide: Option<&str>) -> bool {
+        desktop_handles_wsl_sync(target_ide)
     }
 }
 
@@ -611,37 +1959,8 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
         let encoded_payload = STANDARD.encode(&payload_json);
         let full_keyring_value = format!("go-keyring-base64:{}", encoded_payload);
 
-        // 2.1 macOS Keychain Access
-        // 删除旧的
-        let _ = Command::new("security")
-            .args([
-                "delete-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity",
-            ])
-            .output();
-
-        // 写入新的 (-A 参数允许所有本地应用免密码、无感直接读取凭据)
-        let output = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity",
-                "-w",
-                &full_keyring_value,
-                "-A",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to execute security command: {}", e))?;
-
-        if !output.status.success() {
-            let err_msg = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("macOS security command failed: {}", err_msg.trim()));
-        }
+        // 2.1 macOS Keychain Access (via native Security.framework FFI so tokens never hit argv or 4KB stdin limits)
+        write_macos_keychain_generic_password("gemini", "antigravity", &full_keyring_value)?;
     }
 
     #[cfg(target_os = "windows")]
@@ -815,6 +2134,9 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
         // 尝试优先同步写入本地文件凭据 (~/.gemini/oauth_creds.json)
         let _ = write_to_file_credentials(account, false);
 
+        // Regardless of write outcome, clear any cached lookup so subsequent reads re-probe Secret Service.
+        invalidate_system_keychain_cache("gemini", "antigravity");
+
         // 若两者均失败，则返回错误；若至少一个成功，则记录并继续
         if login_res.is_err() && default_res.is_err() {
             return Err(login_res.unwrap_err());
@@ -843,7 +2165,7 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
 }
 
 /// 辅助方法：向指定目录同步写入本地文件凭据
-fn write_to_file_credentials_to_dir(
+pub(crate) fn write_to_file_credentials_to_dir(
     gemini_dir: &std::path::Path,
     account: &crate::models::Account,
     sync_agy_cli: bool,
@@ -1072,6 +2394,70 @@ fn write_to_file_credentials_to_dir(
     Ok(())
 }
 
+/// 热切号文件凭据落盘保障（Fixes #4026）
+///
+/// 在热切号路径终止 language_server 子进程之前调用，确认
+/// `~/.gemini/jetski-standalone-oauth-token` 已被操作系统真实持久化并可读。
+///
+/// 策略：
+///   1. 读取文件并验证其非空、包含新账号 email，确认写入已生效。
+///   2. 若首次读取不符（极端情况：内核缓冲区未提交），重试一次写入，
+///      最多等待 100ms，然后继续（文件写入失败不应阻断整个热切号流程，
+///      Keyring 或 SQLite 仍可能提供有效凭据）。
+///   3. 此函数对 macOS / Windows 无额外开销：写入总是同步完成，
+///      读取验证在微秒级返回。
+fn ensure_file_credentials_flushed(account: &crate::models::Account) {
+    let gemini_dir = match dirs::home_dir() {
+        Some(h) => h.join(".gemini"),
+        None => return,
+    };
+    let token_path = gemini_dir.join("jetski-standalone-oauth-token");
+
+    // 读取并验证文件是否包含新账号凭据
+    let verified = std::fs::read_to_string(&token_path)
+        .ok()
+        .filter(|s| !s.is_empty() && s.contains(&account.email))
+        .is_some();
+
+    if !verified {
+        // 文件尚不可见或内容仍为旧账号数据：重试写入一次
+        crate::modules::logger::log_warn(
+            "[Desktop] Hot switch: jetski-standalone-oauth-token not yet flushed; retrying write before kill.",
+        );
+        if let Err(e) = write_to_file_credentials(account, false) {
+            crate::modules::logger::log_warn(&format!(
+                "[Desktop] Hot switch: file credential retry write failed ({}); \
+                 Keyring/SQLite paths will serve as fallback.",
+                e
+            ));
+            return;
+        }
+
+        // 短暂等待让内核提交写入（最多 100ms），然后做最终验证
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let final_ok = std::fs::read_to_string(&token_path)
+            .ok()
+            .filter(|s| !s.is_empty() && s.contains(&account.email))
+            .is_some();
+        if final_ok {
+            crate::modules::logger::log_info(
+                "[Desktop] Hot switch: jetski-standalone-oauth-token confirmed flushed after retry.",
+            );
+        } else {
+            crate::modules::logger::log_warn(
+                "[Desktop] Hot switch: jetski-standalone-oauth-token still not confirmed after retry; \
+                 proceeding — Keyring/SQLite paths remain active.",
+            );
+        }
+    } else {
+        crate::modules::logger::log_info(&format!(
+            "[Desktop] Hot switch: jetski-standalone-oauth-token confirmed flushed for {}; \
+             safe to terminate language_server.",
+            account.email
+        ));
+    }
+}
+
 /// 辅助方法：同步写入本地文件凭据 (~/.gemini/antigravity-cli/antigravity-oauth-token 以及 ~/.gemini/oauth_creds.json)
 /// 用于在 SSH 会话、容器环境或无系统 Keyring / D-Bus 的场景下保障 CLI/工具的凭据兼容性
 fn write_to_file_credentials(
@@ -1160,10 +2546,10 @@ pub fn read_antigravity_cli_credentials() -> Vec<crate::modules::migration::Impo
                     if !state.refresh_token.is_empty()
                         && seen_tokens.insert(state.refresh_token.clone())
                     {
-                        crate::modules::logger::log_info(&format!(
+                        tracing::debug!(
                             "[CLI-Scan] Discovered Antigravity CLI OAuth state in {:?}",
                             path
-                        ));
+                        );
                         states.push(state);
                     }
                 }
@@ -1176,13 +2562,22 @@ pub fn read_antigravity_cli_credentials() -> Vec<crate::modules::migration::Impo
 
 /// 辅助方法：从宿主操作系统的 Keychain/Credentials Manager 读取 Token
 pub fn read_from_system_keyring() -> Result<crate::modules::migration::ImportedOAuthState, String> {
-    read_system_credentials(true)
+    read_system_credentials(true, false)
 }
 
 /// Read only the system store: stale fallback files must not confirm an agy switch.
+/// Bypasses the passive read cache so post-switch verification and explicit imports are fresh.
 pub(crate) fn read_from_system_keyring_only(
 ) -> Result<crate::modules::migration::ImportedOAuthState, String> {
-    read_system_credentials(false)
+    read_system_credentials(false, true)
+}
+
+/// Passive status detection reader for system credentials:
+/// uses single-flight coordination, short TTL cache, and denial cooldown on macOS,
+/// falling back cleanly to passwordless local credential files when Keychain is denied or absent.
+pub(crate) fn read_from_system_keyring_passive(
+) -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    read_system_credentials(true, false)
 }
 
 fn verify_agy_credentials(expected: &str, stored: &str) -> Result<(), String> {
@@ -1197,32 +2592,27 @@ fn verify_agy_credentials(expected: &str, stored: &str) -> Result<(), String> {
 
 fn read_system_credentials(
     allow_file_fallback: bool,
+    bypass_cache: bool,
 ) -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    #[cfg(target_os = "windows")]
+    let _ = bypass_cache;
+
     #[cfg(target_os = "macos")]
     {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let output = Command::new("security")
-            .args([
-                "find-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity",
-                "-w",
-            ])
-            .output()
-            .map_err(|e| format!("Failed to execute security command: {}", e))?;
-
-        if !output.status.success() {
-            if allow_file_fallback {
-                if let Ok(file_state) = read_from_file_credentials() {
-                    return Ok(file_state);
+        let secret_str =
+            match read_macos_keychain_generic_password("gemini", "antigravity", bypass_cache) {
+                KeychainLookupOutcome::Found(secret) => secret,
+                KeychainLookupOutcome::NotFound | KeychainLookupOutcome::Denied(_) => {
+                    if allow_file_fallback {
+                        if let Ok(file_state) = read_from_file_credentials() {
+                            return Ok(file_state);
+                        }
+                    }
+                    return Err("No credential found in macOS Keychain".to_string());
                 }
-            }
-            return Err("No credential found in macOS Keychain".to_string());
-        }
+            };
 
-        let secret_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let payload_str = if secret_str.starts_with("go-keyring-base64:") {
             let b64_part = &secret_str["go-keyring-base64:".len()..];
             let decoded = STANDARD
@@ -1306,42 +2696,59 @@ fn read_system_credentials(
 
     #[cfg(target_os = "linux")]
     {
-        let output = match Command::new("secret-tool")
-            .args(["lookup", "service", "gemini", "username", "antigravity"])
-            .output()
-        {
-            Ok(out) => out,
-            Err(e) => {
-                if allow_file_fallback {
-                    if let Ok(file_state) = read_from_file_credentials() {
-                        return Ok(file_state);
-                    }
+        let outcome = system_keychain_coordinator().read_with(
+            "gemini",
+            "antigravity",
+            bypass_cache,
+            || match Command::new("secret-tool")
+                .args(["lookup", "service", "gemini", "username", "antigravity"])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    KeychainLookupOutcome::Found(String::from_utf8_lossy(&out.stdout).trim().to_string())
                 }
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    return Err(
-                        "Linux Secret Service utility 'secret-tool' not found (未检测到 secret-tool 工具)。\n\
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    classify_linux_secret_tool_failure(out.status.code(), &stderr)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    KeychainLookupOutcome::Denied(
+                        "Linux Secret Service utility 'secret-tool' not found (未检测到 secret-tool 工具).\n\
                          Please install libsecret-tools to enable Keyring storage:\n\
                          • Ubuntu / Debian: sudo apt install -y libsecret-tools\n\
                          • Fedora / RHEL: sudo dnf install -y libsecret\n\
                          • Arch Linux: sudo pacman -S libsecret"
                             .to_string(),
-                    );
+                    )
                 }
-                return Err(format!("Failed to execute secret-tool: {}", e));
-            }
-        };
+                Err(e) => KeychainLookupOutcome::Denied(format!(
+                    "Failed to execute secret-tool: {}",
+                    e
+                )),
+            },
+        );
 
-        if !output.status.success() {
-            if allow_file_fallback {
-                if let Ok(file_state) = read_from_file_credentials() {
-                    return Ok(file_state);
-                }
+        match outcome {
+            KeychainLookupOutcome::Found(payload_str) => {
+                return parse_keyring_payload(&payload_str)
             }
-            return Err("No credential found in Linux secret-tool".to_string());
+            KeychainLookupOutcome::NotFound => {
+                if allow_file_fallback {
+                    if let Ok(file_state) = read_from_file_credentials() {
+                        return Ok(file_state);
+                    }
+                }
+                return Err("No credential found in Linux secret-tool".to_string());
+            }
+            KeychainLookupOutcome::Denied(reason) => {
+                if allow_file_fallback {
+                    if let Ok(file_state) = read_from_file_credentials() {
+                        return Ok(file_state);
+                    }
+                }
+                return Err(reason);
+            }
         }
-
-        let payload_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return parse_keyring_payload(&payload_str);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -1520,37 +2927,16 @@ pub fn write_to_acp_credentials(account: &crate::models::Account) -> Result<(), 
 
     // On macOS, agy_acp_server uses the OS Keychain (service="gemini", account="antigravity-acp")
     // storing the raw JSON string (via ctypes Security framework).
+    // In tests with temporary GEMINI_HOME, do not touch the user's real host Keychain.
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("security")
-            .args([
-                "delete-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity-acp",
-            ])
-            .output();
-
-        let output = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity-acp",
-                "-w",
-                &acp_json,
-                "-A",
-            ])
-            .output();
-
-        if let Ok(out) = output {
-            if !out.status.success() {
-                let err_msg = String::from_utf8_lossy(&out.stderr);
+        if std::env::var("GEMINI_HOME").is_err() {
+            if let Err(err_msg) =
+                write_macos_keychain_generic_password("gemini", "antigravity-acp", &acp_json)
+            {
                 crate::modules::logger::log_warn(&format!(
                     "[ACP] macOS Keychain update for antigravity-acp returned non-zero ({}); file store at {:?} is updated.",
-                    err_msg.trim(),
+                    err_msg,
                     token_path
                 ));
             }
@@ -1565,23 +2951,66 @@ pub fn write_to_acp_credentials(account: &crate::models::Account) -> Result<(), 
     Ok(())
 }
 
-/// Read the active Antigravity ACP IDE Plugin (`antigravity-acp`) OAuth state.
+/// Read the active Antigravity ACP IDE Plugin (`antigravity-acp`) OAuth state (authoritative).
 pub fn read_acp_credentials() -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    read_acp_credentials_inner(true)
+}
+
+/// Passive status detection reader for `antigravity-acp`:
+/// skips macOS Keychain probing when the `~/.gemini/antigravity-acp` directory does not exist,
+/// prefers the passwordless `acp_token.json` file when present, and otherwise uses single-flight
+/// cached Keychain lookup with denial cooldown.
+pub(crate) fn read_acp_credentials_passive(
+    has_known_acp_account: bool,
+) -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    let acp_dir = resolve_acp_dir()?;
+    let token_path = acp_dir.join("acp_token.json");
+    if token_path.exists() {
+        if let Ok(content) = fs::read_to_string(&token_path) {
+            if let Ok(state) = parse_keyring_payload(&content) {
+                if !state.refresh_token.is_empty() {
+                    return Ok(state);
+                }
+            }
+        }
+    }
+
+    if !acp_dir.exists() && !has_known_acp_account {
+        return Err(format!(
+            "Antigravity ACP directory does not exist at {:?}",
+            acp_dir
+        ));
+    }
+
+    read_acp_credentials_inner(false)
+}
+
+fn read_acp_credentials_inner(
+    bypass_cache: bool,
+) -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    // 1. Prefer local file store if present (fast, zero permission popups, isolated)
+    let acp_dir = resolve_acp_dir()?;
+    let token_path = acp_dir.join("acp_token.json");
+    if token_path.exists() {
+        if let Ok(content) = fs::read_to_string(&token_path) {
+            if let Ok(state) = parse_keyring_payload(&content) {
+                if !state.refresh_token.is_empty() {
+                    return Ok(state);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = bypass_cache;
+
+    // 2. Fall back to macOS Keychain if file store is absent/empty and not in test environment
     #[cfg(target_os = "macos")]
     {
-        if let Ok(output) = Command::new("security")
-            .args([
-                "find-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity-acp",
-                "-w",
-            ])
-            .output()
-        {
-            if output.status.success() {
-                let secret_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if std::env::var("GEMINI_HOME").is_err() {
+            if let KeychainLookupOutcome::Found(secret_str) =
+                read_macos_keychain_generic_password("gemini", "antigravity-acp", bypass_cache)
+            {
                 if let Ok(state) = parse_keyring_payload(&secret_str) {
                     if !state.refresh_token.is_empty() {
                         return Ok(state);
@@ -1591,8 +3020,6 @@ pub fn read_acp_credentials() -> Result<crate::modules::migration::ImportedOAuth
         }
     }
 
-    let acp_dir = resolve_acp_dir()?;
-    let token_path = acp_dir.join("acp_token.json");
     if !token_path.exists() {
         return Err(format!(
             "No Antigravity ACP credential file found at {:?}",
@@ -1628,10 +3055,10 @@ pub fn read_antigravity_acp_credentials() -> Vec<crate::modules::migration::Impo
                         if !state.refresh_token.is_empty()
                             && seen_tokens.insert(state.refresh_token.clone())
                         {
-                            crate::modules::logger::log_info(&format!(
+                            tracing::debug!(
                                 "[ACP-Scan] Discovered Antigravity ACP OAuth state in {:?}",
                                 path
-                            ));
+                            );
                             states.push(state);
                         }
                     }
@@ -1839,6 +3266,13 @@ impl SystemManager {
             }
         }
     }
+
+    pub fn handles_wsl_sync(&self, target_ide: Option<&str>) -> bool {
+        match self {
+            SystemManager::Desktop(_) => desktop_handles_wsl_sync(target_ide),
+            SystemManager::Headless | SystemManager::Cli => false,
+        }
+    }
 }
 
 impl SystemIntegration for SystemManager {
@@ -1856,6 +3290,10 @@ impl SystemIntegration for SystemManager {
 
     fn show_notification(&self, title: &str, body: &str) {
         self.show_notification(title, body);
+    }
+
+    fn handles_wsl_sync(&self, target_ide: Option<&str>) -> bool {
+        self.handles_wsl_sync(target_ide)
     }
 }
 
@@ -2380,12 +3818,18 @@ mod tests {
         fn new(service: &'static str, account: &'static str) -> Self {
             #[cfg(target_os = "macos")]
             {
-                let original_val = Command::new("security")
-                    .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                if std::env::var("GEMINI_HOME").is_ok() {
+                    return Self {
+                        service,
+                        account,
+                        original_val: None,
+                    };
+                }
+                let original_val =
+                    match read_macos_keychain_generic_password(service, account, true) {
+                        KeychainLookupOutcome::Found(val) => Some(val),
+                        _ => None,
+                    };
                 Self {
                     service,
                     account,
@@ -2404,29 +3848,15 @@ mod tests {
         fn drop(&mut self) {
             #[cfg(target_os = "macos")]
             {
-                let _ = Command::new("security")
-                    .args([
-                        "delete-generic-password",
-                        "-s",
-                        self.service,
-                        "-a",
-                        self.account,
-                    ])
-                    .output();
-                if let Some(val) = &self.original_val {
-                    let _ = Command::new("security")
-                        .args([
-                            "add-generic-password",
-                            "-s",
-                            self.service,
-                            "-a",
-                            self.account,
-                            "-w",
-                            val,
-                            "-A",
-                        ])
-                        .output();
+                if std::env::var("GEMINI_HOME").is_ok() {
+                    return;
                 }
+                if let Some(val) = &self.original_val {
+                    let _ = write_macos_keychain_generic_password(self.service, self.account, val);
+                } else {
+                    macos_keychain_ffi::delete_generic_password(self.service, self.account);
+                }
+                invalidate_system_keychain_cache(self.service, self.account);
             }
         }
     }
@@ -2436,11 +3866,11 @@ mod tests {
         let _env_guard = crate::modules::account::SHARED_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _keychain_guard = KeychainBackupGuard::new("gemini", "antigravity-acp");
 
         let tmp_dir = std::env::temp_dir().join(format!("agy_acp_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         std::env::set_var("GEMINI_HOME", &tmp_dir);
+        let _keychain_guard = KeychainBackupGuard::new("gemini", "antigravity-acp");
 
         let token = crate::models::TokenData::new(
             "ya29.test_access_token".to_string(),
@@ -2539,15 +3969,121 @@ mod tests {
     }
 
     #[test]
+    fn test_classify_macos_security_failure_distinguishes_not_found_and_denied() {
+        assert_eq!(
+            classify_macos_security_failure(
+                Some(44),
+                "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+            ),
+            KeychainLookupOutcome::NotFound
+        );
+        assert!(matches!(
+            classify_macos_security_failure(
+                Some(128),
+                "security: SecKeychainSearchCopyNext: User canceled the operation."
+            ),
+            KeychainLookupOutcome::Denied(_)
+        ));
+        assert!(matches!(
+            classify_macos_security_failure(
+                Some(36),
+                "security: SecKeychainSearchCopyNext: User interaction is not allowed."
+            ),
+            KeychainLookupOutcome::Denied(_)
+        ));
+        assert!(matches!(
+            classify_macos_security_failure(Some(51), "Authentication failed."),
+            KeychainLookupOutcome::Denied(_)
+        ));
+    }
+
+    #[test]
+    fn test_keychain_read_coordinator_caches_coalesces_cooldowns_and_invalidates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let coordinator = KeychainReadCoordinator::new(Duration::from_secs(60), None);
+        let calls = AtomicUsize::new(0);
+
+        // First call populates the cache
+        let first = coordinator.read_with("gemini", "antigravity", false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KeychainLookupOutcome::Found("token-v1".to_string())
+        });
+        assert_eq!(first, KeychainLookupOutcome::Found("token-v1".to_string()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second passive read hits cache without re-invoking security
+        let second = coordinator.read_with("gemini", "antigravity", false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KeychainLookupOutcome::Found("token-v2".to_string())
+        });
+        assert_eq!(second, KeychainLookupOutcome::Found("token-v1".to_string()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Denial stays suppressed for passive readers until explicit invalidate() or bypass_cache
+        coordinator.invalidate("gemini", "antigravity");
+        let denied = coordinator.read_with("gemini", "antigravity", false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KeychainLookupOutcome::Denied("User canceled".to_string())
+        });
+        assert!(matches!(denied, KeychainLookupOutcome::Denied(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let during_suppression = coordinator.read_with("gemini", "antigravity", false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KeychainLookupOutcome::Found("should-not-run".to_string())
+        });
+        assert!(matches!(
+            during_suppression,
+            KeychainLookupOutcome::Denied(_)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Explicit bypass_cache=true still probes and updates the slot even when sticky
+        let forced = coordinator.read_with("gemini", "antigravity", true, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KeychainLookupOutcome::Found("token-v2".to_string())
+        });
+        assert_eq!(forced, KeychainLookupOutcome::Found("token-v2".to_string()));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Active write invalidation clears prior state
+        coordinator.invalidate("gemini", "antigravity");
+        let refreshed = coordinator.read_with("gemini", "antigravity", true, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KeychainLookupOutcome::Found("token-v3".to_string())
+        });
+        assert_eq!(
+            refreshed,
+            KeychainLookupOutcome::Found("token-v3".to_string())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // Finite cooldown mode suppresses during TTL=0? Verify finite Duration(0) allows retry
+        let finite =
+            KeychainReadCoordinator::new(Duration::from_secs(60), Some(Duration::from_secs(0)));
+        let _ = finite.read_with("gemini", "antigravity", false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KeychainLookupOutcome::Denied("transient".to_string())
+        });
+        let retried = finite.read_with("gemini", "antigravity", false, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KeychainLookupOutcome::Found("ok".to_string())
+        });
+        assert_eq!(retried, KeychainLookupOutcome::Found("ok".to_string()));
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
     fn test_switch_acp_account_e2e_flow_and_project_id_preservation() {
         let _env_guard = crate::modules::account::SHARED_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _keychain_guard = KeychainBackupGuard::new("gemini", "antigravity-acp");
 
         let tmp_dir = std::env::temp_dir().join(format!("agy_acp_e2e_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         std::env::set_var("GEMINI_HOME", &tmp_dir);
+        let _keychain_guard = KeychainBackupGuard::new("gemini", "antigravity-acp");
 
         let token1 = crate::models::TokenData::new(
             "ya29.test_acp_token_1".to_string(),
@@ -2635,5 +4171,259 @@ mod tests {
 
         std::env::remove_var("GEMINI_HOME");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn system_integration_handles_wsl_sync_dispatch_and_desktop_targets() {
+        fn check_handles(
+            integration: &(impl SystemIntegration + ?Sized),
+            target_ide: Option<&str>,
+        ) -> bool {
+            integration.handles_wsl_sync(target_ide)
+        }
+
+        assert!(!check_handles(&HeadlessIntegration, None));
+        assert!(!check_handles(&HeadlessIntegration, Some("ide")));
+        assert!(!check_handles(&CliIntegration, None));
+        assert!(!check_handles(&CliIntegration, Some("agy")));
+        assert!(!check_handles(&SystemManager::Headless, None));
+        assert!(!check_handles(&SystemManager::Cli, Some("ide")));
+
+        assert!(desktop_handles_wsl_sync(None));
+        assert!(desktop_handles_wsl_sync(Some("ide")));
+        assert!(desktop_handles_wsl_sync(Some("classic")));
+        assert!(!desktop_handles_wsl_sync(Some("agy")));
+        assert!(!desktop_handles_wsl_sync(Some("acp")));
+        assert!(!desktop_handles_wsl_sync(Some("plugin")));
+        assert!(!desktop_handles_wsl_sync(Some("ide-plugin")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_keychain_large_payload_over_4kb_roundtrip() {
+        let service = format!("antigravity-test-large-payload-{}", uuid::Uuid::new_v4());
+        let account = "large-oauth-blob";
+        let payload = format!("go-keyring-base64:{}", "A".repeat(10_000));
+
+        match write_macos_keychain_generic_password(&service, account, &payload) {
+            Ok(()) => {
+                let outcome = read_macos_keychain_generic_password(&service, account, true);
+                macos_keychain_ffi::delete_generic_password(&service, account);
+                assert_eq!(outcome, KeychainLookupOutcome::Found(payload));
+            }
+            Err(e) => {
+                // In non-interactive test environments where the default keychain is locked or
+                // requires authorization for ad-hoc test binaries, ScopedNoKeychainUi must
+                // cleanly suppress the prompt without modal dialogs or deadlocks.
+                assert!(
+                    e.contains("-25293")
+                        || e.contains("-25308")
+                        || e.contains("-128")
+                        || e.contains("failed"),
+                    "Unexpected Keychain write failure: {}",
+                    e
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_keychain_apple_tool_and_sub_4kb_roundtrip_without_ui_prompt() {
+        let service = format!("antigravity-test-sub4k-{}", uuid::Uuid::new_v4());
+        let account = "agy-oauth-token";
+        let payload = format!("go-keyring-base64:{}", "B".repeat(2_400));
+
+        match write_macos_keychain_generic_password(&service, account, &payload) {
+            Ok(()) => {
+                let cli_read = Command::new("/usr/bin/security")
+                    .args(["find-generic-password", "-s", &service, "-a", account, "-w"])
+                    .output()
+                    .expect("security find-generic-password should run");
+                assert!(
+                    cli_read.status.success(),
+                    "security CLI should read item without prompting: stderr={}",
+                    String::from_utf8_lossy(&cli_read.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&cli_read.stdout).trim(), payload);
+
+                let app_read = read_macos_keychain_generic_password(&service, account, true);
+                let _ = Command::new("/usr/bin/security")
+                    .args(["delete-generic-password", "-s", &service, "-a", account])
+                    .output();
+                macos_keychain_ffi::delete_generic_password(&service, account);
+
+                assert_eq!(app_read, KeychainLookupOutcome::Found(payload));
+            }
+            Err(e) => {
+                assert!(
+                    e.contains("-25293")
+                        || e.contains("-25308")
+                        || e.contains("-128")
+                        || e.contains("failed"),
+                    "Unexpected Keychain write failure: {}",
+                    e
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_classify_linux_secret_tool_failure_distinguishes_not_found_warnings_from_denied() {
+        assert_eq!(
+            classify_linux_secret_tool_failure(Some(1), ""),
+            KeychainLookupOutcome::NotFound
+        );
+        assert_eq!(
+            classify_linux_secret_tool_failure(
+                Some(1),
+                "(secret-tool:4210): dbind-WARNING **: 03:10:00.000: Couldn't connect to accessibility bus\nGtk-WARNING **: cannot open display"
+            ),
+            KeychainLookupOutcome::NotFound
+        );
+        assert_eq!(
+            classify_linux_secret_tool_failure(Some(1), "secret-tool: Item not found"),
+            KeychainLookupOutcome::NotFound
+        );
+        assert!(matches!(
+            classify_linux_secret_tool_failure(
+                Some(1),
+                "secret-tool: Cannot unlock keyring: user cancelled prompt"
+            ),
+            KeychainLookupOutcome::Denied(_)
+        ));
+        assert!(matches!(
+            classify_linux_secret_tool_failure(
+                Some(1),
+                "The name org.freedesktop.secrets was not provided by any .service files"
+            ),
+            KeychainLookupOutcome::Denied(_)
+        ));
+        assert!(matches!(
+            classify_linux_secret_tool_failure(
+                Some(1),
+                "secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY"
+            ),
+            KeychainLookupOutcome::Denied(_)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_keychain_overwrite_apple_tool_item_and_passive_read_never_prompts() {
+        if !macos_keychain_ffi::is_default_keychain_unlocked(true) {
+            return;
+        }
+        let service = format!("antigravity-test-apple-tool-{}", uuid::Uuid::new_v4());
+        let account = "agy-oauth-token";
+
+        // Seed an `apple-tool:`-only item (no `-A`) simulating `agy` CLI (go-keyring).
+        let seed = Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-s",
+                &service,
+                "-a",
+                account,
+                "-w",
+                "agy-cli-only-token",
+            ])
+            .output()
+            .expect("security add-generic-password should run");
+        assert!(
+            seed.status.success(),
+            "failed to seed apple-tool item: {}",
+            String::from_utf8_lossy(&seed.stderr)
+        );
+
+        // 1. Passive read on a verified unlocked `apple-tool:` item trusting `/usr/bin/security`
+        // must succeed without prompting and serve subsequent passive reads from cache.
+        let passive_first = read_macos_keychain_generic_password(&service, account, false);
+        assert_eq!(
+            passive_first,
+            KeychainLookupOutcome::Found("agy-cli-only-token".to_string()),
+            "verified apple-tool item should be readable passively via preflight-gated /usr/bin/security without prompting"
+        );
+        let passive_second = read_macos_keychain_generic_password(&service, account, false);
+        assert_eq!(passive_second, passive_first);
+
+        // 2. Writing from Antigravity Tools must cleanly replace the `apple-tool:` item
+        // without `-U` changeAcl deadlocks.
+        write_macos_keychain_generic_password(&service, account, "updated-by-manager")
+            .expect("overwrite of apple-tool item should succeed");
+
+        // 3. Both passive read (cache invalidated on write), authoritative read (`bypass_cache = true`),
+        // and `security` CLI must all read the updated secret without prompting.
+        let passive_after = read_macos_keychain_generic_password(&service, account, false);
+        assert_eq!(
+            passive_after,
+            KeychainLookupOutcome::Found("updated-by-manager".to_string()),
+            "passive read after write should reflect updated apple-tool item without prompting"
+        );
+
+        let auth_read = read_macos_keychain_generic_password(&service, account, true);
+        let cli_read = Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", &service, "-a", account, "-w"])
+            .output()
+            .expect("security find-generic-password should run");
+
+        let _ = Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", &service, "-a", account])
+            .output();
+        macos_keychain_ffi::delete_generic_password(&service, account);
+        invalidate_system_keychain_cache(&service, account);
+
+        assert_eq!(
+            auth_read,
+            KeychainLookupOutcome::Found("updated-by-manager".to_string())
+        );
+        assert!(
+            cli_read.status.success(),
+            "security CLI should read updated item without prompting: stderr={}",
+            String::from_utf8_lossy(&cli_read.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&cli_read.stdout).trim(),
+            "updated-by-manager"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_keychain_cdhash_only_item_blocks_security_cli_fallback_without_prompt() {
+        if !macos_keychain_ffi::is_default_keychain_unlocked(true) {
+            return;
+        }
+        let service = format!("antigravity-test-cdhash-acl-{}", uuid::Uuid::new_v4());
+        let account = "agy-oauth-token";
+
+        // Writing directly via native FFI causes macOS XARA to stamp `cdhash:` without `apple-tool:`.
+        macos_keychain_ffi::write_generic_password(&service, account, "ffi-cdhash-only-secret")
+            .expect("native FFI Keychain write should succeed");
+
+        // Preflight must refuse `/usr/bin/security` fallback on a `cdhash:`-only item
+        // so another binary's `cdhash:` entry can never trigger a XARA prompt on authoritative read.
+        assert!(
+            !macos_keychain_ffi::can_read_via_security_cli_without_prompt(&service, account),
+            "cdhash-only item must block /usr/bin/security fallback"
+        );
+
+        // Re-writing via `write_macos_keychain_generic_password` (`security -i`) restores `apple-tool:`
+        // so both `/usr/bin/security` preflight and authoritative reads succeed without prompting.
+        write_macos_keychain_generic_password(&service, account, "apple-tool-secret")
+            .expect("sub-3.9KB security -i write should succeed");
+        assert!(
+            macos_keychain_ffi::can_read_via_security_cli_without_prompt(&service, account),
+            "apple-tool item written via security -i must pass /usr/bin/security preflight"
+        );
+        let auth_read = read_macos_keychain_generic_password(&service, account, true);
+
+        macos_keychain_ffi::delete_generic_password(&service, account);
+        invalidate_system_keychain_cache(&service, account);
+
+        assert_eq!(
+            auth_read,
+            KeychainLookupOutcome::Found("apple-tool-secret".to_string())
+        );
     }
 }

@@ -27,9 +27,11 @@ const DEFAULT_STREAM: Required<StreamTimeoutConfig> = {
     initial_ttft_secs: 180,
     transition_secs: 180,
     streaming_sliding_secs: 120,
+    gateway_request_budget_secs: 270,
+    allow_extended_ttft_budget: false,
 };
 
-type DefaultUpload = Omit<Required<UploadTimeoutConfig>, "header_wait_secs">;
+type DefaultUpload = Omit<Required<UploadTimeoutConfig>, "header_wait_secs" | "http2_keepalive_enabled">;
 
 const DEFAULT_UPLOAD: DefaultUpload = {
     connect_secs: 10,
@@ -59,7 +61,11 @@ type UploadField =
     | "large_body_threshold_mb"
     | "large_body_endpoint_attempts";
 
-type StreamField = "initial_ttft_secs" | "transition_secs" | "streaming_sliding_secs";
+type StreamField =
+    | "initial_ttft_secs"
+    | "transition_secs"
+    | "streaming_sliding_secs"
+    | "gateway_request_budget_secs";
 
 export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
     streamConfig,
@@ -85,6 +91,9 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
         initial_ttft_secs: String(streamConfig?.initial_ttft_secs ?? DEFAULT_STREAM.initial_ttft_secs),
         transition_secs: String(streamConfig?.transition_secs ?? DEFAULT_STREAM.transition_secs),
         streaming_sliding_secs: String(streamConfig?.streaming_sliding_secs ?? DEFAULT_STREAM.streaming_sliding_secs),
+        gateway_request_budget_secs: String(
+            streamConfig?.gateway_request_budget_secs ?? DEFAULT_STREAM.gateway_request_budget_secs,
+        ),
     }));
 
     useEffect(() => {
@@ -110,8 +119,16 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
             initial_ttft_secs: String(streamConfig?.initial_ttft_secs ?? DEFAULT_STREAM.initial_ttft_secs),
             transition_secs: String(streamConfig?.transition_secs ?? DEFAULT_STREAM.transition_secs),
             streaming_sliding_secs: String(streamConfig?.streaming_sliding_secs ?? DEFAULT_STREAM.streaming_sliding_secs),
+            gateway_request_budget_secs: String(
+                streamConfig?.gateway_request_budget_secs ?? DEFAULT_STREAM.gateway_request_budget_secs,
+            ),
         });
-    }, [streamConfig?.initial_ttft_secs, streamConfig?.transition_secs, streamConfig?.streaming_sliding_secs]);
+    }, [
+        streamConfig?.initial_ttft_secs,
+        streamConfig?.transition_secs,
+        streamConfig?.streaming_sliding_secs,
+        streamConfig?.gateway_request_budget_secs,
+    ]);
 
     const parseUpload = (field: UploadField): number => {
         const raw = uploadRaw[field];
@@ -127,6 +144,10 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
         return isNaN(val) ? DEFAULT_STREAM[field] : val;
     };
 
+    const http2KeepaliveEnabled = uploadConfig?.http2_keepalive_enabled ?? true;
+    const allowExtendedTtftBudget =
+        streamConfig?.allow_extended_ttft_budget ?? DEFAULT_STREAM.allow_extended_ttft_budget;
+
     const mergedUpload = (overrides: Partial<UploadTimeoutConfig> = {}): UploadTimeoutConfig => ({
         connect_secs: parseUpload("connect_secs"),
         min_upload_mbps: parseUpload("min_upload_mbps"),
@@ -134,6 +155,7 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
         stall_secs: parseUpload("stall_secs"),
         large_body_threshold_mb: parseUpload("large_body_threshold_mb"),
         large_body_endpoint_attempts: parseUpload("large_body_endpoint_attempts"),
+        http2_keepalive_enabled: http2KeepaliveEnabled,
         // 已废弃字段不展示，但保存时必须原样回传，避免 UI round-trip 把它重置为 0。
         header_wait_secs: uploadConfig?.header_wait_secs ?? 0,
         ...overrides,
@@ -143,6 +165,8 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
         initial_ttft_secs: parseStream("initial_ttft_secs"),
         transition_secs: parseStream("transition_secs"),
         streaming_sliding_secs: parseStream("streaming_sliding_secs"),
+        gateway_request_budget_secs: parseStream("gateway_request_budget_secs"),
+        allow_extended_ttft_budget: allowExtendedTtftBudget,
         ...overrides,
     });
 
@@ -169,7 +193,11 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
         return () => {
             cancelled = true;
         };
-    }, [streamConfig?.initial_ttft_secs]);
+    }, [
+        streamConfig?.initial_ttft_secs,
+        streamConfig?.gateway_request_budget_secs,
+        streamConfig?.allow_extended_ttft_budget,
+    ]);
 
     type EffectiveTimeoutSample = {
         label: string;
@@ -208,9 +236,12 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
         uploadConfig?.stall_secs,
         uploadConfig?.large_body_threshold_mb,
         uploadConfig?.large_body_endpoint_attempts,
+        uploadConfig?.http2_keepalive_enabled,
         streamConfig?.initial_ttft_secs,
         streamConfig?.transition_secs,
         streamConfig?.streaming_sliding_secs,
+        streamConfig?.gateway_request_budget_secs,
+        streamConfig?.allow_extended_ttft_budget,
     ]);
 
     const handleUploadInput = (field: UploadField, text: string) => {
@@ -258,9 +289,16 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
     };
 
     const handleStreamBlur = (field: StreamField) => {
-        if (streamRaw[field] === "" || parseInt(streamRaw[field], 10) <= 0) {
+        const parsed = parseInt(streamRaw[field], 10);
+        if (streamRaw[field] === "" || Number.isNaN(parsed) || parsed <= 0) {
             setStreamRaw((prev) => ({ ...prev, [field]: String(DEFAULT_STREAM[field]) }));
             onStreamChange(mergedStream({ [field]: DEFAULT_STREAM[field] } as Partial<StreamTimeoutConfig>));
+            return;
+        }
+        if (field === "gateway_request_budget_secs") {
+            const clamped = Math.min(Math.max(parsed, 60), 3600);
+            setStreamRaw((prev) => ({ ...prev, [field]: String(clamped) }));
+            onStreamChange(mergedStream({ gateway_request_budget_secs: clamped }));
         }
     };
 
@@ -293,8 +331,9 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
             initial_ttft_secs: String(DEFAULT_STREAM.initial_ttft_secs),
             transition_secs: String(DEFAULT_STREAM.transition_secs),
             streaming_sliding_secs: String(DEFAULT_STREAM.streaming_sliding_secs),
+            gateway_request_budget_secs: String(DEFAULT_STREAM.gateway_request_budget_secs),
         });
-        onUploadChange({ ...DEFAULT_UPLOAD });
+        onUploadChange({ ...DEFAULT_UPLOAD, http2_keepalive_enabled: true });
         onStreamChange({ ...DEFAULT_STREAM });
         showToast(t("proxy.upload_timeouts.toast_reset", { defaultValue: "已恢复超时默认值" }), "info");
     };
@@ -392,6 +431,48 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
                         )}
                         <p className="text-[10px] text-amber-600 dark:text-amber-400 leading-normal">
                             {t("proxy.timeouts.connect_restart")}
+                        </p>
+                    </>,
+                )}
+                {fieldCard(
+                    <RadioTower size={14} className="text-emerald-500" />,
+                    t("proxy.timeouts.http2_keepalive_label", { defaultValue: "HTTP/2 保活 (PING)" }),
+                    t("proxy.timeouts.http2_keepalive_desc", {
+                        defaultValue: "每 15 秒发送保活探测且不主动强断活跃流，防止长思考静默期被代理掐断。",
+                    }),
+                    <>
+                        <div className="flex items-center justify-between gap-2">
+                            <button
+                                type="button"
+                                role="switch"
+                                aria-checked={http2KeepaliveEnabled}
+                                onClick={() =>
+                                    onUploadChange(
+                                        mergedUpload({ http2_keepalive_enabled: !http2KeepaliveEnabled }),
+                                    )
+                                }
+                                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer border ${
+                                    http2KeepaliveEnabled
+                                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20"
+                                        : "bg-gray-200/70 dark:bg-base-300/60 text-gray-600 dark:text-gray-400 border-gray-300/70 dark:border-base-300 hover:bg-gray-200 dark:hover:bg-base-300"
+                                }`}
+                            >
+                                <span
+                                    className={`w-2 h-2 rounded-full ${
+                                        http2KeepaliveEnabled
+                                            ? "bg-emerald-500"
+                                            : "bg-gray-400 dark:bg-gray-500"
+                                    }`}
+                                />
+                                {http2KeepaliveEnabled
+                                    ? t("proxy.timeouts.http2_keepalive_on", { defaultValue: "已开启 (自适应无自杀)" })
+                                    : t("proxy.timeouts.http2_keepalive_off", { defaultValue: "已关闭" })}
+                            </button>
+                        </div>
+                        <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-normal">
+                            {t("proxy.timeouts.http2_keepalive_hint", {
+                                defaultValue: "保存后立即热更新；环境变量 ABV_HTTP2_KEEPALIVE=0 可强制关闭。",
+                            })}
                         </p>
                     </>,
                 )}
@@ -560,6 +641,88 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
                 )}
             </div>
 
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                {fieldCard(
+                    <Timer size={14} className="text-amber-500" />,
+                    t("proxy.stream_timeouts.gateway_budget_title", {
+                        defaultValue: "全局请求总预算",
+                    }),
+                    t("proxy.stream_timeouts.gateway_budget_desc", {
+                        defaultValue:
+                            "单条客户端请求在网关内的最大端到端预算（默认 270 秒，抢在 300 秒客户端看门狗前返回结构化 504；范围 60–3600 秒）。",
+                    }),
+                    <>
+                        {numberField(
+                            streamRaw.gateway_request_budget_secs,
+                            DEFAULT_STREAM.gateway_request_budget_secs,
+                            seconds,
+                            (text) => handleStreamInput("gateway_request_budget_secs", text),
+                            () => handleStreamBlur("gateway_request_budget_secs"),
+                        )}
+                        {parseStream("gateway_request_budget_secs") > 270 && !allowExtendedTtftBudget && (
+                            <p className="text-[10px] text-amber-600 dark:text-amber-400 leading-normal">
+                                {t("proxy.stream_timeouts.gateway_budget_capped_hint", {
+                                    defaultValue:
+                                        "超过 270 秒的预算需开启右侧“放开 180s/270s 安全上限”开关才会对运行时与首字等待生效。",
+                                })}
+                            </p>
+                        )}
+                    </>,
+                )}
+                {fieldCard(
+                    <Sparkles size={14} className="text-indigo-500" />,
+                    t("proxy.stream_timeouts.extended_ceiling_title", {
+                        defaultValue: "允许突破 180s/270s 首字安全上限",
+                    }),
+                    t("proxy.stream_timeouts.extended_ceiling_desc", {
+                        defaultValue:
+                            "默认关闭以保护普通 IDE/CLI 客户端免于 180s/300s 看门狗静默断连；仅建议在自建 SSE 保活反代或超长工具调用网关环境下开启。",
+                    }),
+                    <>
+                        <div className="flex items-center justify-between gap-2">
+                            <button
+                                type="button"
+                                role="switch"
+                                aria-checked={allowExtendedTtftBudget}
+                                onClick={() =>
+                                    onStreamChange(
+                                        mergedStream({
+                                            allow_extended_ttft_budget: !allowExtendedTtftBudget,
+                                        }),
+                                    )
+                                }
+                                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer border ${
+                                    allowExtendedTtftBudget
+                                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20"
+                                        : "bg-gray-200/70 dark:bg-base-300/60 text-gray-600 dark:text-gray-400 border-gray-300/70 dark:border-base-300 hover:bg-gray-200 dark:hover:bg-base-300"
+                                }`}
+                            >
+                                <span
+                                    className={`w-2 h-2 rounded-full ${
+                                        allowExtendedTtftBudget
+                                            ? "bg-amber-500"
+                                            : "bg-gray-400 dark:bg-gray-500"
+                                    }`}
+                                />
+                                {allowExtendedTtftBudget
+                                    ? t("proxy.stream_timeouts.extended_ceiling_on", {
+                                          defaultValue: "已放宽（随全局预算生效）",
+                                      })
+                                    : t("proxy.stream_timeouts.extended_ceiling_off", {
+                                          defaultValue: "已关闭（默认 180s/270s 安全线）",
+                                      })}
+                            </button>
+                        </div>
+                        <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-normal">
+                            {t("proxy.stream_timeouts.extended_ceiling_hint", {
+                                defaultValue:
+                                    "保存后立即生效；也可通过 ANTIGRAVITY_GATEWAY_REQUEST_BUDGET_SECS 环境变量覆盖。",
+                            })}
+                        </p>
+                    </>,
+                )}
+            </div>
+
             {/* 统一首字延迟：媒体类型增量（由 TTFT 派生，不再硬编码独立超时表） */}
             <div className="p-3 bg-purple-50/70 dark:bg-purple-950/20 rounded-lg text-[11px] text-purple-900 dark:text-purple-300 space-y-1">
                 <div className="font-semibold">{t("proxy.timeouts.header_primary_title")}</div>
@@ -598,6 +761,7 @@ export const TimeoutSettings: React.FC<TimeoutSettingsProps> = ({
                         <span>stall_secs: {effectiveTimeouts.upload.stall_secs}</span>
                         <span>large_body_threshold_mb: {effectiveTimeouts.upload.large_body_threshold_mb}</span>
                         <span>large_body_endpoint_attempts: {effectiveTimeouts.upload.large_body_endpoint_attempts}</span>
+                        <span>http2_keepalive: {String(effectiveTimeouts.upload.http2_keepalive_enabled ?? true)}</span>
                         <span>global_budget_secs: {effectiveTimeouts.global_budget_secs}</span>
                         <span>replay_guard_threshold_mb: {effectiveTimeouts.replay_guard_threshold_mb}</span>
                     </div>

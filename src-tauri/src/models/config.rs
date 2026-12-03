@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 /// Application configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// Compare-and-swap token for full snapshots. Read configuration before saving.
+    #[serde(default)]
+    pub config_revision: u64,
     pub language: String,
     pub theme: String,
     pub auto_refresh: bool,
@@ -60,6 +63,15 @@ pub struct AppConfig {
     pub classic_auto_switch: ClassicAutoSwitchConfig, // [NEW] 经典款配额自动热切换配置
     #[serde(default = "default_tray_click_action")]
     pub tray_click_action: String, // [NEW] 托盘左键点击行为: "mini" | "main"
+    /// 同步更新 WSL 远程环境账号登录状态
+    #[serde(default)]
+    pub wsl_sync_enabled: bool,
+    /// 自定义 WSL 用户主目录路径（例如 \\wsl.localhost\Ubuntu\home\myuser）
+    #[serde(default)]
+    pub wsl_custom_home: Option<String>,
+    /// 静默常驻模式：暂停所有后台自动联网探测与轮询，仅保留手动切号与手动刷新
+    #[serde(default)]
+    pub silent_mode: bool,
 }
 
 fn default_tray_click_action() -> String {
@@ -267,6 +279,7 @@ impl Default for CircuitBreakerConfig {
 impl AppConfig {
     pub fn new() -> Self {
         Self {
+            config_revision: 0,
             language: crate::modules::i18n::default_language(),
             theme: "system".to_string(),
             auto_refresh: true,
@@ -297,6 +310,9 @@ impl AppConfig {
             auto_switch_classic_depleted: false,
             classic_auto_switch: ClassicAutoSwitchConfig::default(),
             tray_click_action: default_tray_click_action(),
+            wsl_sync_enabled: false,
+            wsl_custom_home: None,
+            silent_mode: false,
         }
     }
 }
@@ -381,5 +397,21 @@ mod tests {
         let saved = serde_json::to_string(&config).unwrap();
         let restored: AppConfig = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored.tray_click_action, "main");
+    }
+
+    #[test]
+    fn silent_mode_defaults_to_false_and_roundtrips() {
+        let mut config = AppConfig::new();
+        assert!(!config.silent_mode);
+        config.silent_mode = true;
+
+        let mut value = serde_json::to_value(&config).unwrap();
+        value.as_object_mut().unwrap().remove("silent_mode");
+        let restored_missing: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(!restored_missing.silent_mode);
+
+        let saved = serde_json::to_string(&config).unwrap();
+        let restored: AppConfig = serde_json::from_str(&saved).unwrap();
+        assert!(restored.silent_mode);
     }
 }

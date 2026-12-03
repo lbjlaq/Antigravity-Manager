@@ -8,14 +8,13 @@ pub mod cloudflared;
 pub mod config;
 pub mod db;
 pub mod device;
-#[allow(dead_code)]
-pub mod http_api;
 pub mod hub_version;
 pub mod i18n;
 pub mod integration;
 pub mod lightweight;
 pub mod log_bridge;
 pub mod logger;
+pub mod memory_stats;
 pub mod migration;
 pub mod oauth;
 pub mod oauth_server;
@@ -32,6 +31,7 @@ pub mod tray;
 pub mod update_checker;
 pub mod user_token_db;
 pub mod version;
+pub mod wsl_sync;
 
 use crate::models;
 

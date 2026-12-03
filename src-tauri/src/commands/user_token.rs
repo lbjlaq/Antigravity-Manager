@@ -1,3 +1,4 @@
+use crate::models::account::ModelAccessRule;
 use crate::modules::user_token_db::{
     self, TokenIpBinding, UserToken, UserTokenDetailedStats, UserTokenRankItem,
 };
@@ -12,6 +13,34 @@ pub struct CreateTokenRequest {
     pub curfew_start: Option<String>,
     pub curfew_end: Option<String>,
     pub custom_expires_at: Option<i64>, // 自定义过期时间戳 (秒)
+    #[serde(default)]
+    pub allowed_account_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub model_access: Option<ModelAccessRule>,
+}
+
+fn deserialize_double_option_accounts<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Vec<String>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Vec<String>>::deserialize(deserializer)?;
+    Ok(Some(
+        crate::modules::user_token_db::normalize_allowed_account_ids(opt),
+    ))
+}
+
+fn deserialize_double_option_model_access<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<ModelAccessRule>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<ModelAccessRule>::deserialize(deserializer)?;
+    Ok(Some(crate::modules::user_token_db::normalize_model_access(
+        opt,
+    )))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -22,6 +51,10 @@ pub struct UpdateTokenRequest {
     pub max_ips: Option<i32>,
     pub curfew_start: Option<Option<String>>,
     pub curfew_end: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_accounts")]
+    pub allowed_account_ids: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_model_access")]
+    pub model_access: Option<Option<ModelAccessRule>>,
 }
 
 // 命令实现
@@ -43,6 +76,8 @@ pub async fn create_user_token(request: CreateTokenRequest) -> Result<UserToken,
         request.curfew_start,
         request.curfew_end,
         request.custom_expires_at,
+        request.allowed_account_ids,
+        request.model_access,
     )
 }
 
@@ -57,6 +92,8 @@ pub async fn update_user_token(id: String, request: UpdateTokenRequest) -> Resul
         request.max_ips,
         request.curfew_start,
         request.curfew_end,
+        request.allowed_account_ids,
+        request.model_access,
     )
 }
 
@@ -98,14 +135,13 @@ pub async fn get_user_token_summary() -> Result<UserTokenStats, String> {
         users.insert(t.username.clone());
     }
 
-    // 这里简单返回一些数据，请求数最好从数据库聚合查询
-    // 目前仅作为演示，请求数暂不精确统计今日的
+    let today_requests = user_token_db::count_today_requests()?;
 
     Ok(UserTokenStats {
         total_tokens: tokens.len(),
         active_tokens,
         total_users: users.len(),
-        today_requests: 0, // TODO: Implement daily stats query
+        today_requests,
     })
 }
 
@@ -123,7 +159,70 @@ pub async fn get_user_token_stats(
 #[tauri::command]
 pub async fn get_user_tokens_ranking(
     time_range: Option<String>,
+    start_ts: Option<i64>,
 ) -> Result<Vec<UserTokenRankItem>, String> {
     let range = time_range.unwrap_or_else(|| "all".to_string());
-    user_token_db::get_user_tokens_ranking(&range)
+    user_token_db::get_user_tokens_ranking(&range, start_ts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_update_token_request_allowed_account_ids_deserialization() {
+        // 1. Omitted JSON key => None (no change)
+        let req_omitted: UpdateTokenRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(req_omitted.allowed_account_ids, None);
+
+        // 2. JSON null => Some(None) (clear restriction)
+        let req_null: UpdateTokenRequest =
+            serde_json::from_str(r#"{"allowed_account_ids": null}"#).unwrap();
+        assert_eq!(req_null.allowed_account_ids, Some(None));
+
+        // 3. JSON [] => Some(None) (clear restriction)
+        let req_empty: UpdateTokenRequest =
+            serde_json::from_str(r#"{"allowed_account_ids": []}"#).unwrap();
+        assert_eq!(req_empty.allowed_account_ids, Some(None));
+
+        // 4. JSON ["acc-1"] => Some(Some(vec!["acc-1"]))
+        let req_values: UpdateTokenRequest =
+            serde_json::from_str(r#"{"allowed_account_ids": ["acc-1", " acc-2 ", "acc-1", ""]}"#)
+                .unwrap();
+        assert_eq!(
+            req_values.allowed_account_ids,
+            Some(Some(vec!["acc-1".to_string(), "acc-2".to_string()]))
+        );
+    }
+
+    #[test]
+    fn test_update_token_request_model_access_deserialization() {
+        use crate::models::account::ModelAccessMode;
+
+        // 1. Omitted JSON key => None (no change)
+        let req_omitted: UpdateTokenRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(req_omitted.model_access, None);
+
+        // 2. JSON null => Some(None) (clear back to all models)
+        let req_null: UpdateTokenRequest =
+            serde_json::from_str(r#"{"model_access": null}"#).unwrap();
+        assert_eq!(req_null.model_access, Some(None));
+
+        // 3. JSON mode="all" => Some(None)
+        let req_all: UpdateTokenRequest =
+            serde_json::from_str(r#"{"model_access": {"mode": "all", "patterns": ["*"]}}"#)
+                .unwrap();
+        assert_eq!(req_all.model_access, Some(None));
+
+        // 4. JSON allowlist => trimmed & deduplicated case-insensitively
+        let req_allow: UpdateTokenRequest = serde_json::from_str(
+            r#"{"model_access": {"mode": "allow", "patterns": [" gemini-* ", "GEMINI-*", "", "claude-sonnet-*"]}}"#,
+        )
+        .unwrap();
+        let expected = Some(Some(ModelAccessRule {
+            mode: ModelAccessMode::Allow,
+            patterns: vec!["gemini-*".to_string(), "claude-sonnet-*".to_string()],
+        }));
+        assert_eq!(req_allow.model_access, expected);
+    }
 }

@@ -24,8 +24,6 @@ static CLAUDE_TO_GEMINI: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|
     m.insert("claude-sonnet-4-6-thinking", "claude-sonnet-4-6");
     m.insert("claude-opus-4-6", "claude-opus-4-6-thinking");
     m.insert("gpt-oss-120b", "gpt-oss-120b-medium");
-    // 网关内部摘要虚拟任务路由至官方轻量模型
-    m.insert("internal-background-task", "gemini-3.1-flash-lite");
 
     m
 });
@@ -217,8 +215,7 @@ pub fn is_model_compliant_with_baseline(model: &str) -> bool {
 
     // 特许放行的官方轻量级与图像专用模型，以及新一代 Gemini 4 Argon / Orchestrator 旗舰模型
     if m.contains("argon")
-        || m == "gemini-pro-orchestrator-g1-pro"
-        || m == "gemini-3.1-flash-lite"
+        || m.starts_with("gemini-pro-orchestrator")
         || m == "gemini-3.5-flash-lite"
         || m == "gemini-3.1-flash-image"
         || m == "gemini-3-pro-image"
@@ -814,15 +811,37 @@ pub fn resolve_custom_model_route(
         return Some(forwarded.value().clone());
     }
 
+    // 4. 网关内部后台任务别名（未在 custom_mapping 中显式覆写时统一收敛到 auto:background）
+    if original_model
+        .trim()
+        .eq_ignore_ascii_case(INTERNAL_BACKGROUND_TASK)
+    {
+        return Some(AUTO_BACKGROUND_TARGET.to_string());
+    }
+
     None
 }
 
-/// 解析号池自适应暗路由目标 (auto:*)
+/// 后台任务虚拟别名键（与前端「后台任务模型」配置项同源）
+pub const INTERNAL_BACKGROUND_TASK: &str = "internal-background-task";
+/// 中性后台任务自适应目标（`auto:gemini-flash-low` 作为旧名保留兼容）
+pub const AUTO_BACKGROUND_TARGET: &str = "auto:background";
+pub const LEGACY_AUTO_BACKGROUND_TARGET: &str = "auto:gemini-flash-low";
+
+fn manual_background_override(
+    custom_mapping: Option<&std::collections::HashMap<String, String>>,
+) -> Option<String> {
+    let trimmed = custom_mapping?.get(INTERNAL_BACKGROUND_TASK)?.trim();
+    (!trimmed.is_empty() && !trimmed.starts_with("auto:")).then(|| trimmed.to_string())
+}
+
+/// 解析号池自适应暗路由目标 (auto:*)，支持读取用户手动设置的后台模型覆盖。
 ///
 /// 规则：
-/// 1. `auto:gemini-flash-low`:
-///    优先复用 `pick_background_model_from_pool` 动态挑选非 Pro 账号共享桶中最新 `gemini-<x.x>-flash-low`；
-///    未同步或未找到时兜底返回最新官方基准轻量模型 `gemini-3.8-flash-low`。
+/// 1. `auto:background`（`auto:gemini-flash-low` 为向后兼容旧名）：
+///    优先遵从用户手动配置的 `custom_mapping["internal-background-task"]`；
+///    未手动设置时按官方目录 `tieredModelIds`（`flashLite` -> `flash`）推导确定性候选链，
+///    并结合号池真实可用性以缓存优先原则锁定首个有正配额（其次有支持账号）的候选模型，避免在模型间横跳。
 /// 2. `auto:claude-opus`:
 ///    若号池拥有正配额的 `claude-opus-5-5`（或其档位变体），返回 `claude-opus-5-5`；
 ///    否则若号池拥有正配额的 `claude-opus-4-6` / `claude-opus-4-6-thinking`，返回 `claude-opus-4-6-thinking`；
@@ -835,31 +854,79 @@ pub fn resolve_custom_model_route(
 pub fn resolve_adaptive_target(
     target: &str,
     requested_model: &str,
-    _effort: Option<&str>,
+    effort: Option<&str>,
+    custom_mapping: Option<&std::collections::HashMap<String, String>>,
     token_manager: Option<&crate::proxy::token_manager::TokenManager>,
+) -> String {
+    resolve_adaptive_target_scoped(
+        target,
+        requested_model,
+        effort,
+        custom_mapping,
+        token_manager,
+        None,
+    )
+}
+
+pub fn resolve_adaptive_target_scoped(
+    target: &str,
+    requested_model: &str,
+    _effort: Option<&str>,
+    custom_mapping: Option<&std::collections::HashMap<String, String>>,
+    token_manager: Option<&crate::proxy::token_manager::TokenManager>,
+    allowed_accounts: Option<&std::collections::HashSet<String>>,
 ) -> String {
     if !target.starts_with("auto:") {
         return target.to_string();
     }
 
     match target {
-        "auto:gemini-flash-low" => {
-            if let Some(tm) = token_manager {
-                if let Some(bg) =
-                    crate::proxy::common::model_gate::pick_background_model_from_pool(tm)
-                {
-                    crate::modules::logger::log_info(&format!(
-                        "[AdaptiveRoute] auto:gemini-flash-low (requested: {}) 动态挑选轻量模型: {}",
-                        requested_model, bg
-                    ));
-                    return bg;
-                }
+        AUTO_BACKGROUND_TARGET | LEGACY_AUTO_BACKGROUND_TARGET => {
+            if let Some(manual) = manual_background_override(custom_mapping) {
+                crate::modules::logger::log_info(&format!(
+                    "[AdaptiveRoute] {} (requested: {}) 使用用户手动设置的后台模型: {}",
+                    target, requested_model, manual
+                ));
+                return manual;
             }
-            "gemini-3.8-flash-low".to_string()
+            let candidates = crate::models::OfficialModelCatalog::background_model_candidates();
+            if !candidates.is_empty() {
+                if let Some(tm) = token_manager {
+                    if !tm.get_all_collected_models().is_empty() {
+                        if let Some(bg) = candidates.iter().find(|c| {
+                            tm.has_available_model_scoped(c, allowed_accounts)
+                                && tm.accounts_with_positive_quota_scoped(c, allowed_accounts) > 0
+                        }) {
+                            crate::modules::logger::log_info(&format!(
+                                "[AdaptiveRoute] {} (requested: {}) 使用官方轻量分层模型: {}",
+                                target, requested_model, bg
+                            ));
+                            return bg.clone();
+                        }
+                        if let Some(bg) = candidates.iter().find(|c| {
+                            tm.has_available_model_scoped(c, allowed_accounts)
+                                && tm.has_any_capable_account_in_pool_scoped(c, allowed_accounts)
+                        }) {
+                            crate::modules::logger::log_info(&format!(
+                                "[AdaptiveRoute] {} (requested: {}) 命中号池支持的官方轻量模型: {}",
+                                target, requested_model, bg
+                            ));
+                            return bg.clone();
+                        }
+                    }
+                }
+                let primary = candidates[0].clone();
+                crate::modules::logger::log_info(&format!(
+                    "[AdaptiveRoute] {} (requested: {}) 使用官方轻量分层模型: {}",
+                    target, requested_model, primary
+                ));
+                return primary;
+            }
+            requested_model.to_string()
         }
         "auto:claude-opus" => {
             if let Some(tm) = token_manager {
-                let positive_models = tm.models_with_positive_quota();
+                let positive_models = tm.models_with_positive_quota_scoped(allowed_accounts);
                 // 1. 优先 5.5
                 if positive_models
                     .iter()
@@ -890,7 +957,7 @@ pub fn resolve_adaptive_target(
         }
         "auto:claude-opus-4-7" => {
             if let Some(tm) = token_manager {
-                let positive_models = tm.models_with_positive_quota();
+                let positive_models = tm.models_with_positive_quota_scoped(allowed_accounts);
                 // 1. 原生 4-7 支持时直连
                 if positive_models
                     .iter()
@@ -935,11 +1002,21 @@ pub fn resolve_model_route_with_effort_and_pool(
     client_effort: Option<&str>,
     token_manager: Option<&crate::proxy::token_manager::TokenManager>,
 ) -> String {
+    let override_suffixed = crate::proxy::config::get_thinking_budget_config()
+        .mode_mapping
+        .override_suffixed_models;
+
     // 0 & 1 & 2. 优先匹配淘汰重定向与自定义映射（精确、大小写、规范化、通配符）
     if let Some(custom) = resolve_custom_model_route(original_model, custom_mapping) {
         // 自适应暗路由解析 (auto:*)
         let target = if custom.starts_with("auto:") {
-            resolve_adaptive_target(&custom, original_model, client_effort, token_manager)
+            resolve_adaptive_target(
+                &custom,
+                original_model,
+                client_effort,
+                Some(custom_mapping),
+                token_manager,
+            )
         } else {
             custom
         };
@@ -952,7 +1029,11 @@ pub fn resolve_model_route_with_effort_and_pool(
             .is_some();
         if has_explicit_effort {
             if let Some(routed) =
-                crate::proxy::model_specs::resolve_bare_tiered_model_route(&target, client_effort)
+                crate::proxy::model_specs::resolve_bare_tiered_model_route_with_override(
+                    &target,
+                    client_effort,
+                    override_suffixed,
+                )
             {
                 crate::modules::logger::log_info(&format!(
                     "[Router] 自定义映射目标依据显式思考档位路由: {} (target={}, effort={:?}) -> {}",
@@ -977,7 +1058,23 @@ pub fn resolve_model_route_with_effort_and_pool(
     }
 
     // 3. 系统默认映射
-    // Variant 已经写出的上游真实 id 在此停住，避免公开名反向覆盖（Issue #3551）。
+    // Variant 已经写出的上游真实 id 在此停住，避免公开名反向覆盖（Issue #3551）；
+    // 仅当用户显式开启 override_suffixed_models 且传入有效思考强度时，先尝试对多档位模型重新分档。
+    if override_suffixed {
+        if let Some(routed) =
+            crate::proxy::model_specs::resolve_bare_tiered_model_route_with_override(
+                original_model,
+                client_effort,
+                true,
+            )
+        {
+            crate::modules::logger::log_info(&format!(
+                "[Router] 覆盖具名档位并依据思考强度重路由: {} (effort={:?}) -> {}",
+                original_model, client_effort, routed
+            ));
+            return map_claude_model_to_gemini(&routed);
+        }
+    }
     if crate::proxy::common::variant_mapping::is_physical_upstream_id(original_model) {
         // The physical-ID check also accepts tier suffixes on public aliases.
         // Normalize those aliases without selecting a different effort tier.
@@ -994,9 +1091,11 @@ pub fn resolve_model_route_with_effort_and_pool(
         original_model
     };
 
-    if let Some(routed) =
-        crate::proxy::model_specs::resolve_bare_tiered_model_route(target_ref, client_effort)
-    {
+    if let Some(routed) = crate::proxy::model_specs::resolve_bare_tiered_model_route_with_override(
+        target_ref,
+        client_effort,
+        override_suffixed,
+    ) {
         crate::modules::logger::log_info(&format!(
             "[Router] 裸模型依据思考档位通用路由: {} (target={}, effort={:?}) -> {}",
             original_model, target_ref, client_effort, routed
@@ -1020,6 +1119,43 @@ pub fn resolve_model_route_with_effort(
     client_effort: Option<&str>,
 ) -> String {
     resolve_model_route_with_effort_and_pool(original_model, custom_mapping, client_effort, None)
+}
+
+/// 协议层复用 `ModelGate` 解析结果时的最终路由收口：
+/// - 若经过自定义映射/后台暗路由（`from_custom_route == true`），保持「未显式指定思考等级时不改写用户目标裸模型」契约；
+/// - 若未命中自定义映射（`from_custom_route == false`），按标准裸模型与思考档位规则路由。
+pub fn finalize_gated_model_route(
+    gated_model: &str,
+    from_custom_route: bool,
+    client_effort: Option<&str>,
+) -> String {
+    let override_suffixed = crate::proxy::config::get_thinking_budget_config()
+        .mode_mapping
+        .override_suffixed_models;
+    if from_custom_route {
+        let has_explicit_effort = client_effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .is_some();
+        if has_explicit_effort {
+            if let Some(routed) =
+                crate::proxy::model_specs::resolve_bare_tiered_model_route_with_override(
+                    gated_model,
+                    client_effort,
+                    override_suffixed,
+                )
+            {
+                return map_claude_model_to_gemini(&routed);
+            }
+        }
+        return map_claude_model_to_gemini(gated_model);
+    }
+
+    resolve_model_route_with_effort(
+        gated_model,
+        &std::collections::HashMap::new(),
+        client_effort,
+    )
 }
 
 /// Normalize any physical model name to one of the 3 standard protection IDs.
@@ -1066,6 +1202,10 @@ fn is_high_tier_flash(lower: &str) -> bool {
 /// - `some-model@default`         → `some-model`
 pub fn strip_tier_suffix(model: &str) -> String {
     const TIER_SUFFIXES: &[&str] = &[
+        "-tiered-xhigh",
+        "-tiered-high",
+        "-tiered-medium",
+        "-tiered-low",
         "-extra-low",
         "-xhigh",
         "-high",
@@ -1073,6 +1213,7 @@ pub fn strip_tier_suffix(model: &str) -> String {
         "-low",
         "-thinking",
         "-tiered",
+        "-sonar",
         "@default",
     ];
     let lower = model.trim().to_lowercase();
@@ -1142,7 +1283,16 @@ fn extract_gemini_codename_with_version(model_name: &str) -> Option<(String, Str
             }
         }
     }
-    if lower.contains("argon") || stripped == "gemini-pro-orchestrator-g1-pro" {
+    if stripped == "gemini-pro-orchestrator-neon" {
+        return Some(("4".to_string(), "neon".to_string()));
+    }
+    if stripped == "gemini-pro-orchestrator" {
+        return Some(("4".to_string(), "carbon".to_string()));
+    }
+    if lower.contains("argon")
+        || stripped == "gemini-pro-orchestrator-g1-pro"
+        || stripped == "gemini-pro-orchestrator-argon"
+    {
         return Some(("4".to_string(), "argon".to_string()));
     }
     None
@@ -1305,7 +1455,7 @@ mod tests {
         );
         assert_eq!(
             map_claude_model_to_gemini("internal-background-task"),
-            "gemini-3.1-flash-lite"
+            "internal-background-task"
         );
         assert_eq!(map_claude_model_to_gemini("unknown-model"), "unknown-model");
     }
@@ -1363,13 +1513,13 @@ mod tests {
         );
 
         // 1. 内置模型匹配
-        let found = find_dynamic_model(&custom_mapping, None, false, "gemini-3.1-flash-lite").await;
-        assert_eq!(found, Some("gemini-3.1-flash-lite".to_string()));
+        let found = find_dynamic_model(&custom_mapping, None, false, "gemini-3.5-flash-lite").await;
+        assert_eq!(found, Some("gemini-3.5-flash-lite".to_string()));
 
         // 2. 带 models/ 前缀匹配
         let found_prefix =
-            find_dynamic_model(&custom_mapping, None, false, "models/gemini-3.1-flash-lite").await;
-        assert_eq!(found_prefix, Some("gemini-3.1-flash-lite".to_string()));
+            find_dynamic_model(&custom_mapping, None, false, "models/gemini-3.5-flash-lite").await;
+        assert_eq!(found_prefix, Some("gemini-3.5-flash-lite".to_string()));
 
         // 3. 自定义模型匹配
         let found_custom = find_dynamic_model(&custom_mapping, None, false, "custom-gpt4").await;
@@ -1377,8 +1527,8 @@ mod tests {
 
         // 4. 大小写宽容匹配
         let found_case =
-            find_dynamic_model(&custom_mapping, None, false, "GEMINI-3.1-FLASH-LITE").await;
-        assert_eq!(found_case, Some("gemini-3.1-flash-lite".to_string()));
+            find_dynamic_model(&custom_mapping, None, false, "GEMINI-3.5-FLASH-LITE").await;
+        assert_eq!(found_case, Some("gemini-3.5-flash-lite".to_string()));
 
         // 5. 不存在的模型
         let not_found =
@@ -1406,7 +1556,7 @@ mod tests {
         );
         assert_eq!(
             map_claude_model_to_gemini("internal-background-task"),
-            "gemini-3.1-flash-lite"
+            "internal-background-task"
         );
         let empty = HashMap::new();
         assert_eq!(
@@ -1663,7 +1813,7 @@ mod tests {
         assert!(is_model_compliant_with_baseline("gemini-3.8-flash-high"));
         assert!(is_model_compliant_with_baseline("gemini-3.8-flash"));
         assert!(is_model_compliant_with_baseline("gemini-3.10-flash-high"));
-        assert!(is_model_compliant_with_baseline("gemini-3.1-flash-lite"));
+        assert!(!is_model_compliant_with_baseline("gemini-3.1-flash-lite"));
         assert!(is_model_compliant_with_baseline("gemini-3.5-flash-lite"));
         assert!(!is_model_compliant_with_baseline("gemini-3.7-flash-medium"));
         assert!(!is_model_compliant_with_baseline("gemini-3.6-flash-low"));
@@ -1777,6 +1927,46 @@ mod tests {
             "gemini-pro-orchestrator-g1-pro"
         );
         assert_eq!(
+            resolve_model_route_with_effort("gemini-pro-orchestrator-neon", &empty, None),
+            "gemini-pro-orchestrator-neon"
+        );
+        assert_eq!(
+            resolve_model_route_with_effort("gemini-pro-orchestrator", &empty, None),
+            "gemini-pro-orchestrator"
+        );
+        assert_eq!(
+            resolve_model_route_with_effort("gemini-pro-orchestrator-argon", &empty, None),
+            "gemini-pro-orchestrator-argon"
+        );
+        assert_eq!(
+            resolve_model_route_with_effort("gemini-4-neon", &empty, Some("xhigh")),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            resolve_model_route_with_effort("gemini-4-hydrogen-sonar", &empty, None),
+            "gemini-4-hydrogen-sonar"
+        );
+        assert_eq!(
+            extract_gemini4_codename("gemini-pro-orchestrator-neon").as_deref(),
+            Some("neon")
+        );
+        assert_eq!(
+            extract_gemini4_codename("gemini-pro-orchestrator").as_deref(),
+            Some("carbon")
+        );
+        assert_eq!(
+            extract_gemini4_codename("gemini-pro-orchestrator-argon").as_deref(),
+            Some("argon")
+        );
+        assert_eq!(
+            extract_gemini4_codename("gemini-4-hydrogen-tiered-xhigh").as_deref(),
+            Some("hydrogen")
+        );
+        assert_eq!(
+            extract_gemini4_codename("gemini-4-hydrogen-sonar").as_deref(),
+            Some("hydrogen")
+        );
+        assert_eq!(
             resolve_model_route_with_effort("claude-opus-4-6", &empty, None),
             "claude-opus-4-6-thinking"
         );
@@ -1812,15 +2002,15 @@ mod tests {
         );
         assert_eq!(
             resolve_model_route_with_effort("claude-haiku-4-5", &default_custom, None),
-            "gemini-3.8-flash-low"
+            "gemini-3.5-flash-lite"
         );
         assert_eq!(
             resolve_model_route_with_effort("claude-haiku-4-5-20251001", &default_custom, None),
-            "gemini-3.8-flash-low"
+            "gemini-3.5-flash-lite"
         );
         assert_eq!(
             resolve_model_route_with_effort("claude-haiku-5-5", &default_custom, None),
-            "gemini-3.8-flash-low"
+            "gemini-3.5-flash-lite"
         );
         assert_eq!(
             resolve_model_route_with_effort("claude-opus-4-7", &default_custom, None),
@@ -1831,16 +2021,80 @@ mod tests {
     #[test]
     fn test_resolve_adaptive_target() {
         assert_eq!(
-            resolve_adaptive_target("auto:gemini-flash-low", "claude-haiku-4-5", None, None),
-            "gemini-3.8-flash-low"
+            resolve_adaptive_target(
+                "auto:background",
+                "internal-background-task",
+                None,
+                None,
+                None
+            ),
+            "gemini-3.5-flash-lite"
         );
         assert_eq!(
-            resolve_adaptive_target("auto:claude-opus", "claude-fable-5", None, None),
+            resolve_adaptive_target(
+                "auto:gemini-flash-low",
+                "claude-haiku-4-5",
+                None,
+                None,
+                None
+            ),
+            "gemini-3.5-flash-lite"
+        );
+        // Manual background model override takes precedence over tiered-derived model
+        let manual = HashMap::from([
+            (
+                "internal-background-task".to_string(),
+                "gemini-4-hydrogen-low".to_string(),
+            ),
+            (
+                "gemini-3.1-flash-lite-preview".to_string(),
+                "auto:background".to_string(),
+            ),
+            (
+                "claude-haiku-*".to_string(),
+                "auto:gemini-flash-low".to_string(),
+            ),
+        ]);
+        for req in [
+            "internal-background-task",
+            "gemini-3.1-flash-lite-preview",
+            "claude-haiku-4-5",
+        ] {
+            assert_eq!(
+                resolve_model_route_with_effort(req, &manual, None),
+                "gemini-4-hydrogen-low"
+            );
+        }
+        assert_eq!(
+            resolve_adaptive_target("auto:claude-opus", "claude-fable-5", None, None, None),
             "claude-opus-5-5"
         );
         assert_eq!(
-            resolve_adaptive_target("auto:claude-opus-4-7", "claude-opus-4-7", None, None),
+            resolve_adaptive_target("auto:claude-opus-4-7", "claude-opus-4-7", None, None, None),
             "claude-opus-4-6-thinking"
+        );
+    }
+
+    #[test]
+    fn test_finalize_gated_model_route_preserves_bare_custom_target() {
+        // Custom mapping pointing to a bare model must NOT be overwritten to a default tier when effort is unset
+        assert_eq!(
+            finalize_gated_model_route("gemini-4-hydrogen", true, None),
+            "gemini-4-hydrogen"
+        );
+        assert_eq!(
+            finalize_gated_model_route("gemini-4-hydrogen", true, Some("default")),
+            "gemini-4-hydrogen"
+        );
+        // Explicit effort on a custom bare model still selects the requested tier
+        assert_eq!(
+            finalize_gated_model_route("gemini-4-hydrogen", true, Some("low")),
+            "gemini-4-hydrogen-low"
+        );
+        // Unmapped bare model routes to default tier normally
+        assert_ne!(
+            finalize_gated_model_route("gemini-4-hydrogen", false, None),
+            "gemini-4-hydrogen"
         );
     }
 
@@ -2053,6 +2307,8 @@ mod tests {
     fn test_get_supported_models_excludes_retired_and_exposes_active_recommended() {
         let supported = get_supported_models();
         for expected in [
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-xhigh",
             "gemini-4-hydrogen-high",
             "gemini-4-hydrogen-xhigh",
             "gemini-4-argon-high",
@@ -2080,7 +2336,6 @@ mod tests {
             "tab_jump_flash_lite_preview",
             "claude-sonnet-4-6",
             "gemini-3.1-pro-high",
-            "gemini-4-carbon-high",
         ] {
             assert!(
                 !supported.iter().any(|id| id == retired),
@@ -2126,6 +2381,7 @@ mod tests {
             model_quota_windows: std::collections::HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         });
 
         let custom = tokio::sync::RwLock::new(std::collections::HashMap::new());
@@ -2144,5 +2400,40 @@ mod tests {
         assert!(!raw_only.contains(&"gemini-4-hydrogen-high".to_string()));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_override_suffixed_models_respects_config_and_guardrails() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK.lock().unwrap();
+        let prev = crate::proxy::config::get_thinking_budget_config();
+        struct ResetGuard(crate::proxy::config::ThinkingBudgetConfig);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::proxy::config::update_thinking_budget_config(self.0.clone());
+            }
+        }
+        let _guard = ResetGuard(prev.clone());
+
+        let mut cfg = prev;
+        cfg.mode_mapping.override_suffixed_models = true;
+        crate::proxy::config::update_thinking_budget_config(cfg);
+
+        let empty = HashMap::new();
+        assert_eq!(
+            resolve_model_route_with_effort("gemini-4-hydrogen-high", &empty, Some("xhigh")),
+            "gemini-4-hydrogen-xhigh"
+        );
+        assert_eq!(
+            resolve_model_route_with_effort("gemini-4-hydrogen-high", &empty, None),
+            "gemini-4-hydrogen-high"
+        );
+        assert_eq!(
+            resolve_model_route_with_effort("gpt-oss-120b-medium", &empty, Some("high")),
+            "gpt-oss-120b-medium"
+        );
+        assert_eq!(
+            finalize_gated_model_route("gemini-4-hydrogen-high", true, Some("low")),
+            "gemini-4-hydrogen-low"
+        );
     }
 }

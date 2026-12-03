@@ -5,7 +5,8 @@
         "desc": "تم إيقاف التحكم المباشر من العميل ومستويات الرموز المخصصة: النماذج التي توفر thinkingLevel تأخذ المستوى من فئتها (low / medium / high)، أما البقية فتتبع القيمة الافتراضية الرسمية thinkingBudget. جهد التفكير المرسل من العميل يُطبّق فقط على النماذج بدون لاحقة لاختيار طراز الفئة المحدد."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — تجاهل ذلك إذا كانت الطلبات تعمل بشكل طبيعي"
+        "available": "antigravity hub latest: {{version}} — تجاهل ذلك إذا كانت الطلبات تعمل بشكل طبيعي",
+        "dont_show_again": "عدم الإظهار مجدداً"
     },
     "common": {
         "loading": "جاري التحميل...",
@@ -113,7 +114,8 @@
         "mini_view": "Mini View"
     },
     "dashboard": {
-        "hello": "مرحبًا، المستخدم 👋",
+        "hello": "مرحبًا",
+        "hello_named": "مرحبًا، {{name}}",
         "refresh_quota": "تحديث الحصة",
         "refreshing": "جاري التحديث...",
         "total_accounts": "إجمالي الحسابات",
@@ -247,6 +249,7 @@
         "low_quota": "حصة منخفضة",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "غير طبيعي",
         "edit_label": "تعديل التصنيف",
@@ -540,7 +543,11 @@
         "warmup_success": "نجح فحص الحساب! تم استعادته إلى المجموعة النشطة.",
         "warmup_failed_warning": "تمت إزالة القفل، لكن الفحص لم يكتمل بنجاح. يرجى التحقق من الخادم الوكيل.",
         "warmup_failed_warning_with_reason": "تمت إزالة القفل، لكن إعادة الفحص فشلت: {{reason}}",
-        "clear_forbidden_failed": "فشل مسح حالة 403"
+        "clear_forbidden_failed": "فشل مسح حالة 403",
+        "selected_count": "تم تحديد {{count}}",
+        "clear_selection": "مسح التحديد",
+        "select_all": "تحديد جميع الحسابات",
+        "select_account": "تحديد {{email}}"
     },
     "settings": {
         "save": "حفظ الإعدادات",
@@ -591,6 +598,9 @@
         },
         "account": {
             "title": "إعدادات الحساب",
+            "silent_mode": "الوضع الصامت",
+            "silent_mode_desc": "إيقاف التحديث عند بدء التشغيل والاستطلاع الدوري في الخلفية والإحماء المجدول وفحوصات الرموز/QoS التلقائية وفحص التحديثات التلقائي، مع الإبقاء على التبديل اليدوي والتحديث اليدوي.",
+            "silent_mode_active_hint": "الوضع الصامت مفعل: تم إيقاف الفحوصات الشبكية التلقائية في الخلفية مؤقتا، وتبقى الإجراءات اليدوية متاحة.",
             "auto_refresh": "تحديث تلقائي في الخلفية",
             "auto_refresh_desc": "تحديث جميع حصص الحسابات في الخلفية تلقائيًا. هذا مطلوب لحماية الحصة والتنشيط الذكي.",
             "auto_refresh_locked_hint": "حماية الحصة مفعّلة؛ يظل التحديث التلقائي في الخلفية نشطاً دائماً",
@@ -615,7 +625,11 @@
             "auto_switch_gemini": "مجموعة Gemini",
             "auto_switch_gemini_desc": "يشمل Pro / Flash / توليد الصور",
             "auto_switch_third_party": "نماذج الطرف الثالث",
-            "auto_switch_third_party_desc": "يشمل Claude 3.7 / 3.5 / GPT"
+            "auto_switch_third_party_desc": "يشمل Claude 3.7 / 3.5 / GPT",
+            "wsl_sync_enabled": "مزامنة حساب بيئة WSL البعيدة",
+            "wsl_sync_enabled_desc": "مزامنة رموز OAuth المميزة تلقائيًا مع WSL2 عبر مسارات UNC المشتركة المحلية عند تبديل الحسابات على مضيف Windows، مما يمنع عدم تطابق الحساب أثناء التطوير المزدوج باستخدام Remote-WSL.",
+            "wsl_custom_home": "دليل الصفحة الرئيسية لمستخدم WSL (اختياري)",
+            "wsl_custom_home_desc": "اتركه فارغًا لاكتشاف توزيعات WSL قيد التشغيل تلقائيًا. أو أدخل مسار UNC، على سبيل المثال: \\\\wsl.localhost\\Ubuntu\\home\\username"
         },
         "warmup": {
             "title": "تنشيط ذكي",
@@ -641,6 +655,16 @@
             "title": "إعدادات الوكيل"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "شريك البروكسي الموصى به",
+                "title_pre": "",
+                "title_highlight": "عناوين IP سكنية ثابتة",
+                "title_post": " لحسابات Antigravity",
+                "subtitle": "عنوان IP مخصص لكل حساب، HTTP / SOCKS5، حركة بيانات غير محدودة، ابتداءً من 3.90$",
+                "discount": "خصم 20%",
+                "copy": "نسخ رمز الخصم",
+                "copied": "تم نسخ رمز الخصم"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",
@@ -1226,7 +1250,42 @@
                 "clear_confirm_btn": "تأكيد المسح",
                 "clear_success": "تم مسح مخزن كتل التفكير بنجاح (تم تنظيف {{count}} سجل)",
                 "clear_error": "فشل مسح كتل التفكير: {{error}}",
-                "gemini_soft_budget_note": "⚠️ سلوك ميزانية التفكير: يعتبر Google Gemini ميزانية التفكير thinkingBudget هدفاً مرناً (Soft Target). في المهام المعقدة أو التوجيهات الطويلة، قد يوسع النموذج سلسلة التفكير تلقائياً ويتجاوز القيمة المحددة؛ اضبطه على 0 لتعطيل التفكير تماماً."
+                "gemini_soft_budget_note": "⚠️ سلوك ميزانية التفكير: يعتبر Google Gemini ميزانية التفكير thinkingBudget هدفاً مرناً (Soft Target). في المهام المعقدة أو التوجيهات الطويلة، قد يوسع النموذج سلسلة التفكير تلقائياً ويتجاوز القيمة المحددة؛ اضبطه على 0 لتعطيل التفكير تماماً.",
+                "mode_mapping_title": "Cross-Protocol Thinking Mode Mapping",
+                "mode_mapping_active": "Single-Pass Active",
+                "mode_mapping_disabled": "Bypassed",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "Presets:",
+                "mode_preset_default": "Official (Max→XHigh)",
+                "mode_preset_force_xhigh": "Always Max (Default→XHigh)",
+                "mode_preset_low_cost": "Eco (-1 Tier)",
+                "mode_reset_btn": "Reset",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "Follow Model Default (Auto)",
+                "mode_target_off": "Disable Thinking (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "Allow mapping/effort to override suffixed models",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "إعدادات المهل الزمنية"
@@ -1320,7 +1379,11 @@
                 "detect_success": "تم اكتشاف ومزامنة Hub بنجاح: v{{version}} (CL: {{cl}})",
                 "detect_failed": "فشل الاكتشاف: {{error}}",
                 "version_label": "إصدار Hub",
-                "cl_label": "رقم بناء Piper (CL)"
+                "cl_label": "رقم بناء Piper (CL)",
+                "detect_success_newer_available_web": "يتوفر الإصدار الرسمي Hub v{{latest}} (لا يمكن لوضع Web/Docker استخراج CL تلقائياً، لذا يتم الإبقاء بأمان على v{{version}}؛ أدخل Version و CL معاً بالأسفل واحفظ للتجاوز، أو انتظر تحديث الصورة القادمة).",
+                "banner_newer_available_web": "💡 تم اكتشاف إصدار رسمي جديد من Hub هو v{{latest}}. لا يمكن لوضع Web/Docker استخراج CL من العميل المحلي تلقائياً؛ أدخل Version و CL المطابق له بالأعلى واحفظ، أو انتظر تحديث القاعدة المدمجة في الصورة القادمة.",
+                "fill_latest_version": "تعبئة v{{latest}}",
+                "pair_required_error": "يجب تعبئة إصدار Hub ورقم بناء Piper (CL) معاً كزوج، أو تركهما فارغين معاً لاستعادة القاعدة التلقائية/المستقرة."
             }
         },
         "stream_timeouts": {
@@ -1373,7 +1436,12 @@
             "first_byte_effective": "المطبق حاليًا: نص/كود {{text}} ث　صورة {{image}} ث　فيديو {{video}} ث　مساعد {{aux}} ث",
             "section_stream": "③ أول رمز والإخراج المستمر",
             "stream_desc": "تم دمج انتظار الترويسات وأول رمز في زمن تأخير واحد لأول بايت: يُسمح بتبديل نقطة النهاية قبل HTTP 200، وبعدها يتم الإنهاء الآمن فقط.",
-            "auto_summary": "مثال: أقصى انتظار = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} ثانية;"
+            "auto_summary": "مثال: أقصى انتظار = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} ثانية;",
+            "http2_keepalive_label": "إبقاء اتصال HTTP/2 نشطاً (PING)",
+            "http2_keepalive_desc": "يرسل فحوصات PING كل 15 ثانية دون إنهاء التدفقات النشطة عند غياب ACK، لمنع انقطاع الوكيل أثناء التفكير الطويل.",
+            "http2_keepalive_hint": "يُحدّث فوراً عند الحفظ؛ اضبط ABV_HTTP2_KEEPALIVE=0 للتعطيل القسري.",
+            "http2_keepalive_on": "مُفعّل (آمن)",
+            "http2_keepalive_off": "معطّل"
         },
         "cloudflared": {
             "title": "الوصول العام (Cloudflared)",
@@ -1481,7 +1549,7 @@
             "subtitle": "توجيه النماذج حسب السلسلة أو إضافة تعيينات دقيقة مخصصة.\nملاحظة: نماذج Claude الأصلية الممرة (مثل claude-opus-4-6-thinking) تتخطى مجموعات السلسلة افتراضيًا. استخدم \"توجيه مخصص خبير\" للتجاوز.",
             "subtitle_simple": "تخصيص توجيه النماذج باستخدام أحرف البدل أو التعيينات الدقيقة",
             "background_task_title": "نموذج المهام الخلفية",
-            "background_task_desc": "النموذج المستخدم لمهام الخلفية لـ Claude CLI مثل توليد العناوين، والملخص، وما إلى ذلك. (الافتراضي: gemini-3.1-flash-lite)",
+            "background_task_desc": "النموذج المستخدم لمهام الخلفية والمساعدة (توليد العناوين، الملخصات، إلخ). يُستخدم تلقائياً النموذج الخفيف المتدرج الرسمي عند عدم التحديد.",
             "use_default": "استخدم الافتراضي للنظام",
             "current_model": "النموذج الحالي",
             "apply_presets": "تطبيق الإعدادات المسبقة",
@@ -1982,9 +2050,17 @@
     },
     "token_stats": {
         "title": "إحصائيات استهلاك التوكن",
-        "hourly": "ساعة",
-        "daily": "يوم",
-        "weekly": "أسبوع",
+        "minute": "دقيقة",
+        "minute_1h": "1 ساعة (1د)",
+        "minute_24h": "24 ساعة (5د)",
+        "minute_tip": "تفصيل بالدقائق (آخر ساعة / 24 ساعة)",
+        "hourly": "24 ساعة",
+        "hourly_tip": "آخر 24 ساعة (كل ساعة)",
+        "daily": "اليوم",
+        "daily_tip": "اليوم منذ 00:00 (كل ساعة)",
+        "weekly": "7 أيام",
+        "weekly_tip": "آخر 7 أيام شاملة اليوم (يومي)",
+        "all_time_tip": "السجل الكامل (يومي)",
         "total_tokens": "إجمالي التوكنز",
         "input_tokens": "توكنز الإدخال",
         "output_tokens": "توكنز الإخراج",
@@ -2017,7 +2093,7 @@
         "metric_tokens": "الرموز",
         "metric_cost": "التكلفة",
         "mode_insights": "رؤى تفصيلية",
-        "empty_range_hint": "لا توجد طلبات في النطاق الحالي. انتقل إلى أسبوعي أو السجل الكامل.",
+        "empty_range_hint": "لا توجد طلبات في النطاق الحالي. انتقل إلى 7 أيام أو السجل الكامل.",
         "mode_classic": "تقليدي",
         "activity": "النشاط",
         "weeks_count": "{{count}} أسابيع",
@@ -2309,7 +2385,20 @@
         "calls_unit": "استدعاءات",
         "records_unit": "سجلات",
         "no_trend_data": "لا توجد بيانات اتجاه في هذه الفترة",
-        "no_model_data": "لا توجد بيانات للنماذج"
+        "no_model_data": "لا توجد بيانات للنماذج",
+        "account_scope": "نطاق الحسابات",
+        "all_accounts": "جميع الحسابات",
+        "all_accounts_unlimited": "جميع الحسابات (غير محدود)",
+        "specific_accounts": "حسابات محددة",
+        "bound_accounts_count": "{{count}} حسابات",
+        "hint_account_scope": "اتركه على جميع الحسابات للسماح بالتوجيه عبر أي حساب متاح.",
+        "search_accounts_placeholder": "البحث بالبريد الإلكتروني أو الاسم أو التصنيف...",
+        "no_accounts_found": "لم يتم العثور على حسابات مطابقة",
+        "account_missing": "مفقود / محذوف",
+        "account_disabled": "معطّل",
+        "account_proxy_disabled": "البروكسي معطّل",
+        "missing_accounts_warning": "بعض الحسابات المرتبطة لم تعد موجودة. يمكنك إزالتها أدناه.",
+        "all_accounts_hint": "يمكن لهذا الرمز الوصول إلى جميع الحسابات المتاحة في المجموعة."
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN Hub",

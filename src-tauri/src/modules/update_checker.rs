@@ -596,8 +596,9 @@ pub fn compare_versions(latest: &str, current: &str) -> bool {
 }
 
 /// Check if enough time has passed since last check
-pub fn should_check_for_updates(settings: &UpdateSettings) -> bool {
-    if !settings.auto_check {
+/// Pure decision helper for automatic update checks with explicit silent-mode flag.
+pub fn should_check_for_updates_with_silent(settings: &UpdateSettings, silent_mode: bool) -> bool {
+    if silent_mode || !settings.auto_check {
         return false;
     }
 
@@ -613,6 +614,10 @@ pub fn should_check_for_updates(settings: &UpdateSettings) -> bool {
         DEFAULT_CHECK_INTERVAL_HOURS
     };
     elapsed_hours >= interval
+}
+
+pub fn should_check_for_updates(settings: &UpdateSettings) -> bool {
+    should_check_for_updates_with_silent(settings, crate::modules::config::is_silent_mode_enabled())
 }
 
 /// Load update settings from config file
@@ -714,6 +719,11 @@ pub fn is_appimage_running() -> bool {
     }
 }
 
+/// Homebrew Cask 仅跟踪稳定版，Beta 通道不允许走 `brew upgrade --cask`
+pub fn can_use_brew_upgrade(channel: UpdateChannel) -> bool {
+    channel != UpdateChannel::Beta
+}
+
 /// Execute `brew upgrade --cask antigravity-tools` with timeout (macOS only)
 #[cfg(not(target_os = "macos"))]
 pub async fn brew_upgrade_cask() -> Result<String, String> {
@@ -722,6 +732,14 @@ pub async fn brew_upgrade_cask() -> Result<String, String> {
 
 #[cfg(target_os = "macos")]
 pub async fn brew_upgrade_cask() -> Result<String, String> {
+    let channel = load_update_settings().unwrap_or_default().update_channel;
+    if !can_use_brew_upgrade(channel) {
+        logger::log_warn(
+            "Rejected Homebrew Cask upgrade while update_channel is Beta (Cask only tracks stable releases)",
+        );
+        return Err("brew_beta_not_supported".to_string());
+    }
+
     logger::log_info("Starting Homebrew Cask upgrade for antigravity-tools...");
 
     // Find brew binary
@@ -839,15 +857,22 @@ mod tests {
     #[test]
     fn test_should_check_for_updates() {
         let mut settings = UpdateSettings::default();
-        assert!(should_check_for_updates(&settings));
+        assert!(should_check_for_updates_with_silent(&settings, false));
+        assert!(!should_check_for_updates_with_silent(&settings, true));
 
         settings.last_check_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        assert!(!should_check_for_updates(&settings));
+        assert!(!should_check_for_updates_with_silent(&settings, false));
 
         settings.auto_check = false;
-        assert!(!should_check_for_updates(&settings));
+        assert!(!should_check_for_updates_with_silent(&settings, false));
+    }
+
+    #[test]
+    fn test_can_use_brew_upgrade_rejects_beta() {
+        assert!(can_use_brew_upgrade(UpdateChannel::Stable));
+        assert!(!can_use_brew_upgrade(UpdateChannel::Beta));
     }
 }

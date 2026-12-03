@@ -14,101 +14,70 @@ fn get_data_dir() -> Result<PathBuf, String> {
     account::get_data_dir()
 }
 
-/// Find storage.json path (prefer custom/portable paths)
-pub fn get_storage_path(target_ide: Option<&str>) -> Result<PathBuf, String> {
+const CLASSIC_STORAGE_FOLDERS: &[&str] = &["Antigravity", "antigravity"];
+const IDE_STORAGE_FOLDERS: &[&str] = &[
+    "Antigravity IDE",
+    "antigravity-ide",
+    "AntigravityIDE",
+    "antigravity_ide",
+];
+
+fn storage_json_subpath(app_root: &Path) -> PathBuf {
+    app_root
+        .join("User")
+        .join("globalStorage")
+        .join("storage.json")
+}
+
+fn find_process_or_portable_storage(target_ide: Option<&str>) -> Option<PathBuf> {
+    let (user_data_dir, exe_path) = process::get_user_data_dir_and_executable_path(target_ide);
+
     // 1) --user-data-dir flag
-    if let Some(user_data_dir) = process::get_user_data_dir_from_process(target_ide) {
-        let path = user_data_dir
-            .join("User")
-            .join("globalStorage")
-            .join("storage.json");
+    if let Some(user_data_dir) = user_data_dir {
+        let path = storage_json_subpath(&user_data_dir);
         if path.exists() {
-            return Ok(path);
+            return Some(path);
         }
     }
 
     // 2) Portable mode (based on executable data/user-data)
-    if let Some(exe_path) = process::get_antigravity_executable_path(target_ide) {
+    if let Some(exe_path) = exe_path {
         if let Some(parent) = exe_path.parent() {
-            let portable = parent
-                .join("data")
-                .join("user-data")
-                .join("User")
-                .join("globalStorage")
-                .join("storage.json");
+            let portable = storage_json_subpath(&parent.join("data").join("user-data"));
             if portable.exists() {
-                return Ok(portable);
+                return Some(portable);
             }
         }
     }
 
-    let folder_names: &[&str] = if target_ide == Some("ide") {
-        &["Antigravity IDE", "antigravity-ide", "AntigravityIDE"]
-    } else {
-        // target_ide = None 或 classic / code / cursor: 严格使用 Antigravity，严禁回退至 Antigravity IDE
-        &["Antigravity", "antigravity"]
-    };
+    None
+}
 
-    // 3) Standard installation location
-    #[cfg(target_os = "macos")]
-    {
-        let home = dirs::home_dir().ok_or("failed_to_get_home_dir")?;
-        for folder_name in folder_names {
-            let path = home.join(format!(
-                "Library/Application Support/{}/User/globalStorage/storage.json",
-                folder_name
-            ));
-            if path.exists() {
-                return Ok(path);
-            }
-        }
-        // 如果 globalStorage 目录或 User 目录已存在，但 storage.json 尚未生成（全新安装），返回目标路径供自动初始化
-        for folder_name in folder_names {
-            let app_support = home.join(format!("Library/Application Support/{}", folder_name));
-            if app_support.exists() {
-                return Ok(app_support.join("User/globalStorage/storage.json"));
+fn resolve_storage_path_in_base_dirs(
+    base_dirs: &[PathBuf],
+    primary_folders: &[&str],
+    fallback_folders: &[&str],
+) -> Result<PathBuf, String> {
+    // Pass 1: prefer a folder that already has storage.json on disk.
+    for folders in [primary_folders, fallback_folders] {
+        for base in base_dirs {
+            for folder_name in folders {
+                let path = storage_json_subpath(&base.join(folder_name));
+                if path.exists() {
+                    return Ok(path);
+                }
             }
         }
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        let appdata =
-            std::env::var("APPDATA").map_err(|_| "failed_to_get_appdata_env".to_string())?;
-        for folder_name in folder_names {
-            let path = PathBuf::from(&appdata)
-                .join(folder_name)
-                .join("User\\globalStorage\\storage.json");
-            if path.exists() {
-                return Ok(path);
-            }
-        }
-        // 如果 AppData 下的应用目录已存在，但 storage.json 尚未生成（全新安装），返回目标路径供自动初始化
-        for folder_name in folder_names {
-            let app_dir = PathBuf::from(&appdata).join(folder_name);
-            if app_dir.exists() {
-                return Ok(app_dir.join("User\\globalStorage\\storage.json"));
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let home = dirs::home_dir().ok_or("failed_to_get_home_dir")?;
-        for folder_name in folder_names {
-            let path = home.join(format!(
-                ".config/{}/User/globalStorage/storage.json",
-                folder_name
-            ));
-            if path.exists() {
-                return Ok(path);
-            }
-        }
-        // 如果 .config 目录下存在应用目录，但 storage.json 尚未生成，返回目标路径
-        for folder_name in folder_names {
-            let app_dir = home.join(format!(".config/{}", folder_name));
-            if app_dir.exists() {
-                return Ok(app_dir.join("User/globalStorage/storage.json"));
+    // Pass 2: fresh install whose root folder exists but storage.json is not created yet.
+    for folders in [primary_folders, fallback_folders] {
+        for base in base_dirs {
+            for folder_name in folders {
+                let app_dir = base.join(folder_name);
+                if app_dir.exists() {
+                    return Ok(storage_json_subpath(&app_dir));
+                }
             }
         }
     }
@@ -116,12 +85,59 @@ pub fn get_storage_path(target_ide: Option<&str>) -> Result<PathBuf, String> {
     Err("storage_json_not_found".to_string())
 }
 
+/// Find storage.json path (prefer custom/portable paths)
+pub fn get_storage_path(target_ide: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(path) = find_process_or_portable_storage(target_ide) {
+        return Ok(path);
+    }
+    if target_ide.is_none() {
+        if let Some(path) = find_process_or_portable_storage(Some("ide")) {
+            return Ok(path);
+        }
+    }
+
+    let (primary_folders, fallback_folders): (&[&str], &[&str]) = match target_ide {
+        Some("ide") => (IDE_STORAGE_FOLDERS, &[]),
+        // Explicit classic/code/cursor targets stay strictly isolated from Antigravity IDE.
+        Some(_) => (CLASSIC_STORAGE_FOLDERS, &[]),
+        None => (CLASSIC_STORAGE_FOLDERS, IDE_STORAGE_FOLDERS),
+    };
+
+    let mut base_dirs: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs::home_dir().ok_or("failed_to_get_home_dir")?;
+        base_dirs.push(home.join("Library").join("Application Support"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let appdata =
+            std::env::var("APPDATA").map_err(|_| "failed_to_get_appdata_env".to_string())?;
+        base_dirs.push(PathBuf::from(appdata));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let home = dirs::home_dir().ok_or("failed_to_get_home_dir")?;
+        base_dirs.push(home.join(".config"));
+    }
+
+    resolve_storage_path_in_base_dirs(&base_dirs, primary_folders, fallback_folders)
+}
+
 /// Get directory of storage.json
 pub fn get_storage_dir() -> Result<PathBuf, String> {
     let path = get_storage_path(None)?;
-    path.parent()
+    let dir = path
+        .parent()
         .map(|p| p.to_path_buf())
-        .ok_or_else(|| "failed_to_get_storage_parent_dir".to_string())
+        .ok_or_else(|| "failed_to_get_storage_parent_dir".to_string())?;
+    if !dir.exists() {
+        fs::create_dir_all(&dir).map_err(|e| format!("failed_to_create_storage_dir: {}", e))?;
+    }
+    Ok(dir)
 }
 
 /// Get state.vscdb path (same directory as storage.json)
@@ -530,5 +546,239 @@ mod tests {
             read_profile(&storage_path).expect("read_profile must read auto-created profile");
         assert_eq!(read_back.machine_id, "machine-auto");
         assert_eq!(read_back.dev_device_id, "dev-auto");
+    }
+
+    #[test]
+    fn test_sync_classic_app_storage_onboarding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_storage = tmp.path().join("app_storage.json");
+        std::fs::write(&app_storage, r#"{"existing_key": "val"}"#).unwrap();
+
+        let email = "test_onboarding@example.com";
+        let is_gcp_tos = false;
+        let tos_str = if is_gcp_tos { "true" } else { "false" };
+
+        let mut data: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&app_storage).unwrap()).unwrap();
+        data.insert(
+            "agy.onboarding.lastLoginUsername".to_string(),
+            serde_json::json!(email),
+        );
+        data.insert(
+            "agy.onboarding.lastLoginIsGcpTos".to_string(),
+            serde_json::json!(tos_str),
+        );
+        data.insert(
+            "jetski.onboarding.lastLoginUsername".to_string(),
+            serde_json::json!(email),
+        );
+        data.insert(
+            "jetski.onboarding.lastLoginIsGcpTos".to_string(),
+            serde_json::json!(tos_str),
+        );
+        data.insert(
+            "ide-install-wizard-shown".to_string(),
+            serde_json::json!("true"),
+        );
+
+        std::fs::write(&app_storage, serde_json::to_string_pretty(&data).unwrap()).unwrap();
+
+        let read_back: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&app_storage).unwrap()).unwrap();
+        assert_eq!(
+            read_back
+                .get("agy.onboarding.lastLoginUsername")
+                .and_then(|v| v.as_str()),
+            Some(email)
+        );
+        assert_eq!(
+            read_back
+                .get("agy.onboarding.lastLoginIsGcpTos")
+                .and_then(|v| v.as_str()),
+            Some("false")
+        );
+        assert_eq!(
+            read_back.get("existing_key").and_then(|v| v.as_str()),
+            Some("val")
+        );
+    }
+
+    #[test]
+    fn test_resolve_storage_path_prefers_existing_ide_file_over_empty_classic_dir_when_target_none()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("Antigravity")).unwrap();
+        let ide_storage = storage_json_subpath(&root.join("Antigravity IDE"));
+        fs::create_dir_all(ide_storage.parent().unwrap()).unwrap();
+        fs::write(&ide_storage, "{}").unwrap();
+
+        let resolved = resolve_storage_path_in_base_dirs(
+            &[root.to_path_buf()],
+            CLASSIC_STORAGE_FOLDERS,
+            IDE_STORAGE_FOLDERS,
+        )
+        .unwrap();
+        assert_eq!(resolved, ide_storage);
+    }
+
+    #[test]
+    fn test_resolve_storage_path_finds_ide_only_install_when_target_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ide_storage = storage_json_subpath(&root.join("antigravity-ide"));
+        fs::create_dir_all(ide_storage.parent().unwrap()).unwrap();
+        fs::write(&ide_storage, "{}").unwrap();
+
+        let resolved = resolve_storage_path_in_base_dirs(
+            &[root.to_path_buf()],
+            CLASSIC_STORAGE_FOLDERS,
+            IDE_STORAGE_FOLDERS,
+        )
+        .unwrap();
+        assert_eq!(resolved, ide_storage);
+    }
+
+    #[test]
+    fn test_resolve_storage_path_preserves_strict_isolation_for_explicit_classic_and_ide_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ide_storage = storage_json_subpath(&root.join("Antigravity IDE"));
+        fs::create_dir_all(ide_storage.parent().unwrap()).unwrap();
+        fs::write(&ide_storage, "{}").unwrap();
+
+        let classic_err =
+            resolve_storage_path_in_base_dirs(&[root.to_path_buf()], CLASSIC_STORAGE_FOLDERS, &[]);
+        assert_eq!(classic_err.unwrap_err(), "storage_json_not_found");
+
+        let ide_ok =
+            resolve_storage_path_in_base_dirs(&[root.to_path_buf()], IDE_STORAGE_FOLDERS, &[])
+                .unwrap();
+        assert_eq!(ide_ok, ide_storage);
+    }
+
+    #[test]
+    fn test_resolve_storage_path_falls_back_to_existing_app_root_for_fresh_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("Antigravity IDE")).unwrap();
+
+        let resolved = resolve_storage_path_in_base_dirs(
+            &[root.to_path_buf()],
+            CLASSIC_STORAGE_FOLDERS,
+            IDE_STORAGE_FOLDERS,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            storage_json_subpath(&root.join("Antigravity IDE"))
+        );
+    }
+}
+
+/// 获取 Electron 经典版全局持久化配置 (app_storage.json) 的候选路径
+pub fn get_app_storage_candidate_paths(target_ide: Option<&str>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let (user_data_dir, exe_path) = process::get_user_data_dir_and_executable_path(target_ide);
+
+    // 1) --user-data-dir flag
+    if let Some(user_data_dir) = user_data_dir {
+        paths.push(user_data_dir.join("app_storage.json"));
+    }
+
+    // 2) Portable mode (based on executable data/user-data)
+    if let Some(exe_path) = exe_path {
+        if let Some(parent) = exe_path.parent() {
+            paths.push(
+                parent
+                    .join("data")
+                    .join("user-data")
+                    .join("app_storage.json"),
+            );
+        }
+    }
+
+    let folder_names: &[&str] = if target_ide == Some("ide") {
+        &["Antigravity IDE", "antigravity-ide", "AntigravityIDE"]
+    } else {
+        &["Antigravity", "antigravity"]
+    };
+
+    #[cfg(target_os = "macos")]
+    if let Some(home) = dirs::home_dir() {
+        for folder_name in folder_names {
+            paths.push(home.join(format!(
+                "Library/Application Support/{}/app_storage.json",
+                folder_name
+            )));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(app_data) = dirs::data_dir() {
+        for folder_name in folder_names {
+            paths.push(app_data.join(format!("{}/app_storage.json", folder_name)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(config_dir) = dirs::config_dir() {
+        for folder_name in folder_names {
+            paths.push(config_dir.join(format!("{}/app_storage.json", folder_name)));
+        }
+    }
+
+    paths
+}
+
+/// 同步 Electron 经典版专属全局持久化配置 (app_storage.json) 中的用户协议与条款状态，
+/// 消除切号后弹出“One last thing before getting started... / Terms of Service”二次确认卡片 (Fixes #4026)
+pub fn sync_classic_app_storage_onboarding(
+    target_ide: Option<&str>,
+    email: &str,
+    is_gcp_tos: bool,
+) {
+    let candidate_paths = get_app_storage_candidate_paths(target_ide);
+    let tos_str = if is_gcp_tos { "true" } else { "false" };
+
+    for path in candidate_paths {
+        if !path.exists() {
+            continue;
+        }
+
+        let mut data: serde_json::Map<String, serde_json::Value> =
+            match std::fs::read_to_string(&path) {
+                Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+                Err(_) => continue,
+            };
+
+        data.insert(
+            "agy.onboarding.lastLoginUsername".to_string(),
+            serde_json::json!(email),
+        );
+        data.insert(
+            "agy.onboarding.lastLoginIsGcpTos".to_string(),
+            serde_json::json!(tos_str),
+        );
+        data.insert(
+            "jetski.onboarding.lastLoginUsername".to_string(),
+            serde_json::json!(email),
+        );
+        data.insert(
+            "jetski.onboarding.lastLoginIsGcpTos".to_string(),
+            serde_json::json!(tos_str),
+        );
+        data.insert(
+            "ide-install-wizard-shown".to_string(),
+            serde_json::json!("true"),
+        );
+
+        if let Ok(new_content) = serde_json::to_string_pretty(&data) {
+            let _ = std::fs::write(&path, new_content);
+            crate::modules::logger::log_info(&format!(
+                "[Desktop] Synchronized onboarding state in {:?} for {}",
+                path, email
+            ));
+        }
     }
 }

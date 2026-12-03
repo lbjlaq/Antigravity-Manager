@@ -211,11 +211,21 @@ export default function MiniView() {
 
     const groupSummaries: GroupQuotaSummary[] = useMemo(() => {
         if (!displayedAccount) return [];
+        let hideClaude = false;
+        try {
+            hideClaude = localStorage.getItem('accounts_hide_claude_gpt_quota') === 'true';
+        } catch {
+            hideClaude = false;
+        }
         return getGroupQuotaSummaries(
             displayedAccount.quota?.quota_groups,
             displayedAccount.quota?.models,
             tier
-        );
+        ).filter((s) => {
+            if (s.key !== 'claude') return true;
+            if (hideClaude) return false;
+            return s.fiveHour != null || s.weekly != null;
+        });
     }, [displayedAccount, tier]);
 
     const isGroupProtected = (key: 'gemini' | 'claude' | 'argon') => {
@@ -225,8 +235,9 @@ export default function MiniView() {
             return displayedAccount.protected_models.some(isArgonModel);
         }
         if (key === 'gemini') {
+            const hasDedicatedArgon = groupSummaries.some((s) => s.key === 'argon');
             return displayedAccount.protected_models.some(
-                (m: string) => m.toLowerCase().includes('gemini') && !isArgonModel(m)
+                (m: string) => m.toLowerCase().includes('gemini') && (!hasDedicatedArgon || !isArgonModel(m))
             );
         }
         return displayedAccount.protected_models.some(
@@ -453,7 +464,7 @@ export default function MiniView() {
                     effectiveVal = qWeekly;
                 }
 
-                const weight = tier === 'ultra' ? 2.0 : tier === 'pro' ? 1.5 : 1.0;
+                const weight = tier === 'ultra' ? 2.0 : tier === 'pro' ? 1.5 : tier === 'plus' ? 1.25 : 1.0;
                 sumWeighted += effectiveVal * weight;
                 totalWeight += weight;
 
@@ -639,7 +650,7 @@ export default function MiniView() {
             >
                 {/* 3 应用客户端 Tab + 全池胶囊 */}
                 <div
-                    className="flex items-center bg-black/[0.04] dark:bg-white/[0.07] p-0.5 rounded-xl gap-0.5"
+                    className="flex min-w-0 items-center bg-black/[0.04] dark:bg-white/[0.07] p-0.5 rounded-xl gap-0.5"
                     data-tauri-drag-region="false"
                     onMouseDown={(e) => e.stopPropagation()}
                 >
@@ -660,14 +671,14 @@ export default function MiniView() {
                                 }}
                                 title={tab.tooltip}
                                 className={clsx(
-                                    "relative flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] whitespace-nowrap shrink-0 transition-all cursor-pointer outline-none focus:outline-none focus:ring-0 focus-visible:ring-0 select-none",
+                                    "relative flex min-w-0 items-center gap-0.5 px-0.5 py-0.5 rounded-lg text-[11px] transition-all cursor-pointer outline-none focus:outline-none focus:ring-0 focus-visible:ring-0 select-none",
                                     isActive
                                         ? "bg-white dark:bg-zinc-800 text-blue-600 dark:text-blue-400 font-bold shadow-xs border border-black/[0.06] dark:border-white/[0.1]"
                                         : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white font-medium hover:bg-black/[0.02] dark:hover:bg-white/[0.03]"
                                 )}
                             >
                                 <Icon className="w-3.5 h-3.5 shrink-0" />
-                                <span className="shrink-0">{tab.label}</span>
+                                <span className="truncate">{tab.label}</span>
                                 {status && (
                                     <span
                                         className={clsx(
@@ -877,6 +888,11 @@ export default function MiniView() {
                                                     PRO
                                                 </span>
                                             )}
+                                            {accTier === 'plus' && (
+                                                <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-teal-100 dark:bg-teal-900/40 text-teal-600 dark:text-teal-400">
+                                                    PLUS
+                                                </span>
+                                            )}
                                             {accTier === 'free' && (
                                                 <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-gray-100 dark:bg-zinc-800 text-gray-500">
                                                     FREE
@@ -950,6 +966,12 @@ export default function MiniView() {
                                             PRO
                                         </span>
                                     )}
+                                    {tier === 'plus' && (
+                                        <span className="flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-gradient-to-r from-teal-500 to-cyan-600 text-white text-[9px] font-bold shadow-xs">
+                                            <Diamond className="w-2.5 h-2.5 fill-current" />
+                                            PLUS
+                                        </span>
+                                    )}
                                     {tier === 'free' && (
                                         <span className="flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-gray-100 dark:bg-white/10 text-gray-500 dark:text-gray-400 text-[9px] font-bold border border-gray-200 dark:border-white/10">
                                             <Circle className="w-2 h-2" />
@@ -1016,7 +1038,12 @@ export default function MiniView() {
                                     <GroupQuotaCard
                                         summary={argon}
                                         isProtected={isGroupProtected('argon')}
-                                        liveLimit={getLiveLimitForModel(displayedAccount, 'gemini-4-argon')}
+                                        liveLimit={
+                                            getLiveLimitForModel(displayedAccount, 'gemini-4-neon') ||
+                                            getLiveLimitForModel(displayedAccount, 'gemini-4-carbon') ||
+                                            getLiveLimitForModel(displayedAccount, 'gemini-4-argon') ||
+                                            getLiveLimitForModel(displayedAccount, 'gemini-pro-orchestrator')
+                                        }
                                         fullWidth
                                     />
                                 );

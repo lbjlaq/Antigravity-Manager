@@ -1184,6 +1184,46 @@ mod tests {
     }
 
     #[test]
+    fn balance_and_performance_multi_account_rotate_immediately_on_429_without_grace_retry() {
+        let cls = UpstreamClassification::classify(429, "rate limit exceeded", Some("1"));
+        for mode in [SchedulingMode::Balance, SchedulingMode::PerformanceFirst] {
+            let mut state = RequestRetryState::default();
+            let allow_grace = scheduling_allows_grace(mode, 3);
+            assert!(
+                !allow_grace,
+                "{:?} with multi-account pool must disable GraceRetry",
+                mode
+            );
+            let plan = state.plan_http_retry(
+                "acc-1",
+                429,
+                "rate limit exceeded",
+                Some("1"),
+                false,
+                0,
+                3,
+                mode,
+                true,
+                180,
+                allow_grace,
+                &cls,
+            );
+            assert_eq!(
+                plan.next,
+                TerminalNextStep::Rotate,
+                "{:?} should rotate on 429 instead of GraceRetry",
+                mode
+            );
+            assert!(
+                !matches!(plan.strategy, RetryStrategy::GraceRetry(_)),
+                "{:?} must not pause in-place with GraceRetry on 429, got {:?}",
+                mode,
+                plan.strategy
+            );
+        }
+    }
+
+    #[test]
     fn cache_first_429_waits_in_place_within_max_wait_and_rotates_on_hard_quota_or_excess_delay() {
         let mut state = RequestRetryState::default();
         let soft_body = r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"4s"}]}}"#;

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { request } from '../../utils/request';
 import { showToast } from '../common/ToastContainer';
@@ -8,6 +8,7 @@ import ProxyList from './proxy/ProxyList';
 import ProxyEditModal from './proxy/ProxyEditModal';
 import BatchImportModal from './proxy/BatchImportModal';
 import ProxyBindingManager from './proxy/ProxyBindingManager';
+import ProxyLaneSponsorBanner from './proxy/ProxyLaneSponsorBanner';
 import { useAccountStore } from '../../stores/useAccountStore';
 
 interface ProxyPoolSettingsProps {
@@ -24,6 +25,10 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
     const [isTesting, setIsTesting] = useState(false);
     const [accountBindings, setAccountBindings] = useState<Record<string, string>>({});
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+    const configRef = useRef(config);
+    configRef.current = config;
+    const onChangeRef = useRef(onChange);
+    onChangeRef.current = onChange;
 
     // Fetch bindings and accounts on mount
     useEffect(() => {
@@ -39,43 +44,47 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
     }, [isBindingManagerOpen]);
 
     // [FIX] Polling for proxy pool status
-    // Now only updates volatile status (is_healthy, latency) to avoid race condition regressions
+    // Only updates volatile status (is_healthy, latency) from latest configRef to avoid clobbering concurrent edits
     useEffect(() => {
-        let interval: any;
-        if (config.enabled) { // Only poll if proxy pool is enabled
-            interval = setInterval(async () => {
-                try {
-                    const liveConfig = await request<ProxyPoolConfig>('get_proxy_pool_config');
-                    if (liveConfig && liveConfig.proxies) {
-                        // Create a map for quick lookups
-                        const liveMap = new Map(liveConfig.proxies.map(p => [p.id, p]));
+        if (!config.enabled) return;
+        let cancelled = false;
 
-                        // Check if any status actually changed
-                        let hasChanges = false;
-                        const updatedProxies = config.proxies.map(p => {
-                            const live = liveMap.get(p.id);
-                            if (live && (live.is_healthy !== p.is_healthy || live.latency !== p.latency || live.last_check_time !== p.last_check_time)) {
-                                hasChanges = true;
-                                return { ...p, is_healthy: live.is_healthy, latency: live.latency, last_check_time: live.last_check_time };
-                            }
-                            return p;
-                        });
+        const pollStatus = async () => {
+            if (cancelled || document.visibilityState === 'hidden') return;
+            try {
+                const liveConfig = await request<ProxyPoolConfig>('get_proxy_pool_config');
+                if (cancelled) return;
+                if (liveConfig && liveConfig.proxies) {
+                    const latestConfig = configRef.current;
+                    const liveMap = new Map(liveConfig.proxies.map(p => [p.id, p]));
 
-                        if (hasChanges) {
-                            // Only update volatile status, DO NOT trigger heavy onChange which saves to disk
-                            // This internal change will eventually be captured by next manual save or 
-                            // simply keep the UI fresh without risking rolling back user's structural changes (add/delete)
-                            onChange({ ...config, proxies: updatedProxies }, true); // Pass 'true' as silent flag if onChange supports it, or use a separate state
+                    let hasChanges = false;
+                    const updatedProxies = latestConfig.proxies.map(p => {
+                        const live = liveMap.get(p.id);
+                        if (live && (live.is_healthy !== p.is_healthy || live.latency !== p.latency || live.last_check_time !== p.last_check_time)) {
+                            hasChanges = true;
+                            return { ...p, is_healthy: live.is_healthy, latency: live.latency, last_check_time: live.last_check_time };
                         }
+                        return p;
+                    });
+
+                    if (hasChanges) {
+                        onChangeRef.current({ ...latestConfig, proxies: updatedProxies }, true);
                     }
-                } catch (e) {
-                    // Ignore if service not running or other errors
+                }
+            } catch (e) {
+                if (!cancelled) {
                     console.error('Failed to poll proxy pool config:', e);
                 }
-            }, 5000); // Poll every 5s
-        }
-        return () => clearInterval(interval);
-    }, [config.enabled, config.proxies]); // Depend on config.enabled and config.proxies to re-evaluate polling
+            }
+        };
+
+        const interval = setInterval(pollStatus, 5000);
+        return () => {
+            cancelled = true;
+            clearInterval(interval);
+        };
+    }, [config.enabled]);
 
     const fetchBindings = async () => {
         try {
@@ -92,6 +101,7 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
         health_check_interval: config?.health_check_interval ?? 300,
         auto_failover: config?.auto_failover ?? true,
         strategy: config?.strategy ?? 'priority',
+        strict_mode: config?.strict_mode ?? false,
         account_bindings: config?.account_bindings ?? {},
     };
 
@@ -171,6 +181,9 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
 
     return (
         <div className="space-y-3">
+            {/* Sponsor: recommended proxy partner */}
+            <ProxyLaneSponsorBanner />
+
             {/* Consolidated Header & Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-4 p-1.5 bg-gray-100/30 dark:bg-gray-800/20 border border-gray-200 dark:border-gray-800/70 rounded-2xl">
                 {/* Left: Component Identity & Feature Toggle */}
@@ -226,6 +239,28 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                                 />
                                 <span className="text-[9px] text-gray-400 font-black uppercase tracking-tighter">{t('settings.proxy_pool.seconds', 'Sec')}</span>
                             </div>
+                        </div>
+
+                        <div className="flex items-center border-l border-gray-100 dark:border-gray-800 pl-4">
+                            <button
+                                type="button"
+                                role="switch"
+                                aria-checked={Boolean(safeConfig.strict_mode)}
+                                onClick={() => onChange({ ...safeConfig, strict_mode: !safeConfig.strict_mode })}
+                                title={t('settings.proxy_pool.strict_mode_desc', 'When enabled, unavailable or unbound proxies fail explicitly instead of falling back to direct connection (env: ABV_PROXY_POOL_STRICT_MODE).')}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold transition-all cursor-pointer border ${
+                                    safeConfig.strict_mode
+                                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20'
+                                        : 'bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400 border-gray-200 dark:border-gray-700 hover:bg-gray-200/70 dark:hover:bg-gray-700'
+                                }`}
+                            >
+                                <span
+                                    className={`w-1.5 h-1.5 rounded-full ${
+                                        safeConfig.strict_mode ? 'bg-amber-500' : 'bg-gray-400 dark:bg-gray-500'
+                                    }`}
+                                />
+                                {t('settings.proxy_pool.strict_mode', 'Strict Mode')}
+                            </button>
                         </div>
                     </div>
                 </div>

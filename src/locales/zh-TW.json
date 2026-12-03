@@ -5,7 +5,8 @@
         "desc": "客戶端直控模式與自訂 Token 檔位已下線：具備 thinkingLevel 的模型由模型檔位直接決定等級（low / medium / high），其餘模型沿用官方 thinkingBudget 預設值。客戶端傳入的思考檔位僅在無後綴（裸）模型上生效，用於選擇具體檔位模型。"
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}}，如果請求正常請忽略"
+        "available": "antigravity hub latest: {{version}}，如果請求正常請忽略",
+        "dont_show_again": "不再提示"
     },
     "common": {
         "empty": "空",
@@ -114,7 +115,8 @@
         "mini_view": "迷你懸浮窗"
     },
     "dashboard": {
-        "hello": "你好, 使用者 👋",
+        "hello": "你好",
+        "hello_named": "你好，{{name}}",
         "refresh_quota": "重新整理配額",
         "refreshing": "重新整理中...",
         "total_accounts": "總帳號數",
@@ -251,6 +253,7 @@
         "low_quota": "低配額",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "異常",
         "edit_label": "編輯標籤",
@@ -541,7 +544,11 @@
         "warmup_success": "帳號重新測活成功！已恢復正常",
         "warmup_failed_warning": "鎖定已清除，但測活仍未完全通過，請檢查代理節點",
         "warmup_failed_warning_with_reason": "鎖定已清除，但重新測活未通過：{{reason}}",
-        "clear_forbidden_failed": "解除 403 狀態失敗"
+        "clear_forbidden_failed": "解除 403 狀態失敗",
+        "selected_count": "已選 {{count}} 項",
+        "clear_selection": "取消選取",
+        "select_all": "全選帳號",
+        "select_account": "選取 {{email}}"
     },
     "settings": {
         "save": "儲存設定",
@@ -592,6 +599,9 @@
         },
         "account": {
             "title": "帳號設定",
+            "silent_mode": "靜默常駐模式",
+            "silent_mode_desc": "暫停啟動重新整理、背景定時輪詢、智慧預熱、背景 Token/QoS 探測與自動更新檢查，僅保留手動切換帳號與手動重新整理配額。",
+            "silent_mode_active_hint": "靜默常駐已開啟：背景自動連線探測已暫停，手動操作與代理轉發不受影響。",
             "auto_refresh": "于背景自動重新整理",
             "auto_refresh_desc": "于背景自動重新整理所有帳號的配額資訊，這是額度保護和智慧預熱的基礎。",
             "auto_refresh_locked_hint": "配額保護已開啟，後台自動重新整理強制保持常駐",
@@ -616,7 +626,11 @@
             "auto_switch_gemini": "Gemini 算力池",
             "auto_switch_gemini_desc": "包含 Pro / Flash / 繪圖",
             "auto_switch_third_party": "第三方模型池",
-            "auto_switch_third_party_desc": "包含 Claude 3.7 / 3.5 / GPT"
+            "auto_switch_third_party_desc": "包含 Claude 3.7 / 3.5 / GPT",
+            "wsl_sync_enabled": "同步更新 WSL 遠端環境帳號",
+            "wsl_sync_enabled_desc": "在 Windows 宿主機切換帳號時，透過本地 UNC 共用路徑自動將 Token 同步至 WSL2 環境，解決 Remote-WSL 雙開時遠端視窗帳號脫節問題。",
+            "wsl_custom_home": "WSL 使用者主目錄路徑（可選）",
+            "wsl_custom_home_desc": "留空則自動探測執行中的 WSL 發行版。如需指定特定使用者，請輸入 UNC 路徑，例如：\\\\wsl.localhost\\Ubuntu\\home\\username"
         },
         "warmup": {
             "title": "智慧預熱",
@@ -642,6 +656,16 @@
             "title": "代理設定"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "推薦代理合作夥伴",
+                "title_pre": "Antigravity 帳號專用",
+                "title_highlight": "靜態住宅 IP",
+                "title_post": "",
+                "subtitle": "一個帳號綁定一個獨享 IP，HTTP / SOCKS5，不限流量，$3.90 起",
+                "discount": "8 折",
+                "copy": "複製優惠碼",
+                "copied": "優惠碼已複製"
+            },
             "title": "代理池",
             "strategy_priority": "按權重隨機",
             "strategy_round_robin": "順序循環",
@@ -1274,7 +1298,42 @@
                 "clear_confirm_btn": "確認清空",
                 "clear_success": "已成功清空思考區塊儲存 (共清理 {{count}} 條歷史記錄)",
                 "clear_error": "清空思考區塊失敗: {{error}}",
-                "gemini_soft_budget_note": "⚠️ 思考預算特性說明：Google Gemini 上游將 thinkingBudget 視為啟發式偏好（Soft Target）。面對超長 Prompt、複雜程式碼推演或 Agent 任務時，上游推理引擎會自動深入展開思考鏈，可能突破所設數值；設定為 0 則徹底關閉思考。"
+                "gemini_soft_budget_note": "⚠️ 思考預算特性說明：Google Gemini 上游將 thinkingBudget 視為啟發式偏好（Soft Target）。面對超長 Prompt、複雜程式碼推演或 Agent 任務時，上游推理引擎會自動深入展開思考鏈，可能突破所設數值；設定為 0 則徹底關閉思考。",
+                "mode_mapping_title": "跨協定思考模式映射 (Thinking Mode Mapping)",
+                "mode_mapping_active": "單次映射生效中",
+                "mode_mapping_disabled": "已旁路透傳",
+                "mode_mapping_desc": "統一接管 Claude / OpenAI / Responses / Gemini 傳入的思考開關與強度（如 output_config.effort、reasoning_effort、thinkingLevel），在模型分檔與 thinkingConfig 注入前執行單次映射，不再硬編碼將 Max 壓回 HIGH。",
+                "mode_presets_label": "快捷預設:",
+                "mode_preset_default": "官方對齊 (Max→XHigh)",
+                "mode_preset_force_xhigh": "預設拉滿 (缺省→XHigh)",
+                "mode_preset_low_cost": "輕量省額 (降一檔)",
+                "mode_reset_btn": "恢復預設",
+                "mode_source_default": "缺省 / Auto",
+                "mode_source_default_hint": "未傳或 default / adaptive",
+                "mode_source_off": "關閉 / Off",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "跟隨模型預設 (Auto)",
+                "mode_target_off": "關閉思考 (Off)",
+                "mode_target_minimal": "極低 (MINIMAL)",
+                "mode_target_low": "低 (LOW)",
+                "mode_target_medium": "中 (MEDIUM)",
+                "mode_target_high": "高 (HIGH)",
+                "mode_target_xhigh": "極高 (XHIGH / 100)",
+                "override_suffixed_title": "允許映射/用戶端強度覆寫具名檔位後綴",
+                "override_suffixed_desc": "預設關閉：僅裸模型按思考強度選檔，具名模型鎖定後綴檔位。開啟後，當請求或映射給出顯式強度時，將對多檔位模型族重新分檔，同時自動保護 gpt-oss-120b-medium、claude-opus-4-6-thinking 等單名模型。",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "逾時設定"
@@ -1363,7 +1422,15 @@
                 "detect_success": "已成功探測並同步官方最新 Hub: v{{version}} (CL: {{cl}})",
                 "detect_failed": "探測失敗: {{error}}",
                 "version_label": "Hub 版本號 (Version)",
-                "cl_label": "Piper 構建編號 (CL)"
+                "cl_label": "Piper 構建編號 (CL)",
+                "platform_label": "用戶端 User-Agent 平台",
+                "platform_windows": "Windows x64（預設，已校準）",
+                "platform_linux": "Linux x64（可選）",
+                "platform_linux_warning": "Linux 從自己的更新清單檢查最新版本；實際 User-Agent 的版本與 CL 仍按現有自訂/本地探測規則管理，不會拼接尚未匹配的最新版本。",
+                "detect_success_newer_available_web": "官方已發布新版 v{{latest}}（Web/Docker 模式無法自動擷取 CL，目前出站安全沿用 v{{version}}；可在下方成對填寫 Version + CL 儲存覆寫，或等待新版映像檔更新基準）",
+                "banner_newer_available_web": "💡 偵測到官方 Hub 已發布新版本 v{{latest}}。Web/Docker 模式無法從本機用戶端自動擷取 CL；可在上方成對填寫 Version 與對應的 CL 並儲存，或等待後續映像檔更新內建基準。",
+                "fill_latest_version": "填入 v{{latest}}",
+                "pair_required_error": "Hub 版本號 (Version) 與 Piper 建置編號 (CL) 必須成對填寫，或同時留空以恢復自動/穩態基準。"
             }
         },
         "stream_timeouts": {
@@ -1416,7 +1483,12 @@
             "first_byte_effective": "目前生效（基準上限 {{cap}}s）：常規 {{text}}s　圖片 {{image}}s　影片 {{video}}s　輔助 {{aux}}s",
             "section_stream": "③ 首字與連續輸出",
             "stream_desc": "首回應標頭與首個輸出 token 已合併為統一首字延遲：未收到 200 前可切換端點；收到 200 後僅安全收尾，不再切換。",
-            "auto_summary": "例：最大等待時間= 47MB ÷ {{mbps}}Mbps ×{{factor}} ≈ {{big}} 秒；"
+            "auto_summary": "例：最大等待時間= 47MB ÷ {{mbps}}Mbps ×{{factor}} ≈ {{big}} 秒；",
+            "http2_keepalive_label": "HTTP/2 保活 (PING)",
+            "http2_keepalive_desc": "每 15 秒發送保活探測且不主動強斷活躍串流，防止長思考靜默期被代理切斷。",
+            "http2_keepalive_hint": "儲存後立即熱更新；環境變數 ABV_HTTP2_KEEPALIVE=0 可強制關閉。",
+            "http2_keepalive_on": "已開啟 (自適應無自殺)",
+            "http2_keepalive_off": "已關閉"
         },
         "example": {
             "title": "使用示例",
@@ -1477,7 +1549,7 @@
             "subtitle": "按“規格家族”統一路由 OpenAI/Claude 模型，或新增最高優先順序的“精確對映”。\n注意：Claude 原生直通模型（claude-opus-4-6-thinking 等 3 個）預設直通，需在“專家精確對映”中新增規則才能修改。",
             "subtitle_simple": "透過萬用字元或精確對映自定義模型路由規則",
             "background_task_title": "後台任務模型",
-            "background_task_desc": "用於 Claude CLI 後台任務的模型,如標題生成、總結等。(預設: gemini-3.1-flash-lite)",
+            "background_task_desc": "用於 CLI 標題生成、摘要等後台與輔助任務的模型。未指定時自動使用官方輕量分層模型。",
             "use_default": "使用系統預設",
             "current_model": "目前模型",
             "apply_presets": "應用預設對映",
@@ -2121,9 +2193,17 @@
     },
     "token_stats": {
         "title": "Token 消費統計",
-        "hourly": "每小時",
-        "daily": "每日",
-        "weekly": "每週",
+        "minute": "分鐘",
+        "minute_1h": "1小時 (1m)",
+        "minute_24h": "24小時 (5m)",
+        "minute_tip": "按分鐘粒度查看近 1 小時 / 24 小時",
+        "hourly": "24小時",
+        "hourly_tip": "近 24 小時滾動統計 (按小時彙總)",
+        "daily": "今日",
+        "daily_tip": "今日 00:00 至今 (按小時彙總)",
+        "weekly": "近7天",
+        "weekly_tip": "近 7 天含今日 (按日彙總)",
+        "all_time_tip": "全部歷史記錄 (按日彙總)",
         "total_tokens": "總 Token",
         "input_tokens": "輸入 Token",
         "output_tokens": "輸出 Token",
@@ -2161,7 +2241,7 @@
         "metric_tokens": "Token",
         "metric_cost": "金額",
         "mode_insights": "深度洞察",
-        "empty_range_hint": "當前時段無呼叫，可切換至「週」或「全部歷史」",
+        "empty_range_hint": "當前時段無呼叫，可切換至「近7天」或「全部歷史」",
         "mode_classic": "經典看板",
         "activity": "活躍度",
         "weeks_count": "{{count}} 週",
@@ -2444,7 +2524,20 @@
         "calls_unit": "次調用",
         "records_unit": "個記錄",
         "no_trend_data": "該時段內暫無走勢數據",
-        "no_model_data": "暫無模型數據"
+        "no_model_data": "暫無模型數據",
+        "account_scope": "帳號範圍",
+        "all_accounts": "全部帳號",
+        "all_accounts_unlimited": "全部帳號（不限）",
+        "specific_accounts": "指定帳號",
+        "bound_accounts_count": "限定 {{count}} 個帳號",
+        "hint_account_scope": "保持為全部帳號則允許使用任意可用帳號。",
+        "search_accounts_placeholder": "搜尋電子郵件、名稱或標籤...",
+        "no_accounts_found": "找不到符合的帳號",
+        "account_missing": "已失效 / 已刪除",
+        "account_disabled": "已停用",
+        "account_proxy_disabled": "已停用代理",
+        "missing_accounts_warning": "部分綁定的帳號已不存在，可在下方移除。",
+        "all_accounts_hint": "此 Token 可存取帳號池中的所有可用帳號。"
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN 中轉站",

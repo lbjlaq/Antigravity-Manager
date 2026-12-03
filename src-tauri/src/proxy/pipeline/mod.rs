@@ -29,9 +29,11 @@ pub use auto_heal::{
     ThinkingAutoHealContext,
 };
 pub use budget::{
-    clamp_budget_secs, clamp_secs, current, current_deadline, deadline_now, estimated_tokens,
-    exhausted, gateway_request_budget_secs, register_upstream_call, remaining_secs, scope_optional,
-    set_estimated_tokens, RequestContext, DEFAULT_GATEWAY_REQUEST_BUDGET_SECS,
+    clamp_budget_secs, clamp_secs, current, current_deadline, deadline_now,
+    effective_first_byte_caps_for, effective_gateway_budget_secs_for,
+    env_gateway_request_budget_secs, estimated_tokens, exhausted, gateway_request_budget_secs,
+    register_upstream_call, remaining_secs, scope_optional, set_estimated_tokens, RequestContext,
+    DEFAULT_GATEWAY_REQUEST_BUDGET_SECS, MAX_EXTENDED_GATEWAY_REQUEST_BUDGET_SECS,
     MAX_LARGE_BODY_UPSTREAM_CALLS, REPLAY_GUARD_BODY_BYTES,
 };
 pub use estimator::{estimate_tokens, PipelineTokenEstimator};
@@ -41,8 +43,10 @@ pub use image::{
     value_has_nonempty_image_data_url, ImageDiagnostic,
 };
 pub use inbound::{
-    extract_client_thinking_switch, extract_thinking_level_str, routing_effort,
-    InboundThinkingPipeline,
+    extract_client_thinking_switch, extract_gemini_thinking_fields, extract_gemini_thinking_intent,
+    extract_thinking_level_str, normalize_gemini_snake_case_thinking_config,
+    resolve_thinking_intent, resolve_thinking_intent_with_config, routing_effort,
+    ClientThinkingSwitch, GeminiThinkingFields, InboundThinkingPipeline, ResolvedThinkingIntent,
 };
 pub use policy::UpstreamClassification;
 pub use qos::{wrap_gemini_stream_with_qos_usage, QosAttemptTracker};

@@ -284,6 +284,15 @@ pub fn merge_consecutive_messages(messages: &mut Vec<Message>) {
     if let Some(mut current) = messages_iter.next() {
         for next in messages_iter {
             if current.role == next.role {
+                if next
+                    .output_config
+                    .as_ref()
+                    .and_then(|c| c.effort.as_deref())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    current.output_config = next.output_config;
+                }
                 // 合并内容
                 match (&mut current.content, next.content) {
                     (MessageContent::Array(current_blocks), MessageContent::Array(next_blocks)) => {
@@ -406,6 +415,16 @@ pub fn transform_claude_request_in_timed(
     // 原封不动发回导致的 "Extra inputs are not permitted" 错误
     let mut cleaned_req = claude_req.clone();
 
+    // 在剔除/转换中途 `role == "system"` 消息前，先提取 `mid-conversation-output-config-2026-07-01`
+    // 协议中最后一条 `system` 控制消息的 `output_config.effort` 覆盖顶层固定值（如 Pi 顶层固定 `"low"`），
+    // 确保直接调用 `transform_claude_request_in` 的路径也能正确感知客户端真实思考强度。
+    if let Some(mid_effort) = cleaned_req.mid_conversation_effort().map(str::to_string) {
+        cleaned_req
+            .output_config
+            .get_or_insert(crate::proxy::mappers::claude::models::OutputConfig { effort: None })
+            .effort = Some(mid_effort);
+    }
+
     // [JEIKCODE FROZEN SYSTEM PRINCIPLE]
     // 仅收集最开头的连续 role == "system" 消息进入 extra_system_messages。
     // 一旦对话开始（遇到首个非 system 轮次），后续中途出现的任何 system 消息绝对严禁提升至 systemInstruction，
@@ -452,6 +471,7 @@ pub fn transform_claude_request_in_timed(
                     filtered_messages.push(Message {
                         role: "user".to_string(),
                         content: MessageContent::String(wrapped_reminder),
+                        output_config: None,
                     });
                 }
             }
@@ -832,6 +852,12 @@ fn model_supports_thinking(mapped_model: &str) -> bool {
     // [保底防御] Gemini < 3 的普通非思考模型（如 gemini-2.5-flash）不支持 thinkingConfig，严禁注入
     if crate::proxy::model_specs::is_gemini_under_v3(mapped_model) {
         return false;
+    }
+    if crate::models::OfficialModelCatalog::get(mapped_model).is_some_and(|info| {
+        info.supports_thinking != Some(false)
+            && (info.thinking_level.is_some() || info.thinking_budget.is_some())
+    }) {
+        return true;
     }
     mapped_model.contains("-thinking") || mapped_model.starts_with("claude-")
 }
@@ -1721,22 +1747,14 @@ fn build_generation_config(
     let mut config = json!({});
 
     // Thinking 配置
+    let client_effort = claude_req.effective_effort();
     let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
         claude_req.thinking.as_ref().map(|t| t.type_.as_str()),
         claude_req
             .thinking
             .as_ref()
             .and_then(|t| t.budget_tokens.map(|b| b as u64)),
-        claude_req
-            .output_config
-            .as_ref()
-            .and_then(|c| c.effort.as_deref())
-            .or_else(|| {
-                claude_req
-                    .thinking
-                    .as_ref()
-                    .and_then(|t| t.effort.as_deref())
-            }),
+        client_effort,
     );
 
     // 客户端 max_tokens → maxOutputTokens：必须在流水线之前写入。
@@ -1745,13 +1763,6 @@ fn build_generation_config(
         config["maxOutputTokens"] = json!(max_tokens as i64);
     }
 
-    let effort = claude_req
-        .output_config
-        .as_ref()
-        .and_then(|c| c.effort.as_ref())
-        .or_else(|| claude_req.thinking.as_ref().and_then(|t| t.effort.as_ref()));
-
-    let client_effort = effort.map(|s| s.as_str());
     let client_budget = claude_req
         .thinking
         .as_ref()
@@ -1994,6 +2005,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello".to_string()),
+                output_config: None,
             }],
             system: None,
             tools: None,
@@ -2071,6 +2083,7 @@ mod tests {
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("Run command".to_string()),
+                    output_config: None,
                 },
                 Message {
                     role: "assistant".to_string(),
@@ -2081,6 +2094,7 @@ mod tests {
                         signature: None,
                         cache_control: None,
                     }]),
+                    output_config: None,
                 },
                 Message {
                     role: "user".to_string(),
@@ -2092,6 +2106,7 @@ mod tests {
                         ]),
                         is_error: Some(false),
                     }]),
+                    output_config: None,
                 },
             ],
             system: None,
@@ -2140,6 +2155,7 @@ mod tests {
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("Hello".to_string()),
+                    output_config: None,
                 },
                 Message {
                     role: "assistant".to_string(),
@@ -2153,6 +2169,7 @@ mod tests {
                             text: "Here is my response".to_string(),
                         },
                     ]),
+                    output_config: None,
                 },
                 Message {
                     role: "user".to_string(),
@@ -2164,6 +2181,7 @@ mod tests {
                         },
                         cache_control: Some(json!({"type": "ephemeral"})), // 这个也应该被清理
                     }]),
+                    output_config: None,
                 },
             ],
             system: None,
@@ -2204,6 +2222,7 @@ mod tests {
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("Check files".to_string()),
+                    output_config: None,
                 },
                 // Assistant 使用工具，但在非 Thinking 模式下
                 Message {
@@ -2220,6 +2239,7 @@ mod tests {
                             signature: None,
                         },
                     ]),
+                    output_config: None,
                 },
                 // 用户返回工具结果
                 Message {
@@ -2229,6 +2249,7 @@ mod tests {
                         content: serde_json::Value::String("file1.txt\nfile2.txt".to_string()),
                         is_error: Some(false),
                     }]),
+                    output_config: None,
                 },
             ],
             system: None,
@@ -2294,12 +2315,14 @@ mod tests {
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("Hello".to_string()),
+                    output_config: None,
                 },
                 Message {
                     role: "assistant".to_string(),
                     content: MessageContent::Array(vec![ContentBlock::Text {
                         text: "Response".to_string(),
                     }]),
+                    output_config: None,
                 },
             ],
             system: None,
@@ -2361,6 +2384,7 @@ mod tests {
                         text: "Hi".to_string(),
                     },
                 ]),
+                output_config: None,
             }],
             system: None,
             tools: None,
@@ -2417,6 +2441,7 @@ mod tests {
                         text: "Hi".to_string(),
                     },
                 ]),
+                output_config: None,
             }],
             system: None,
             tools: None,
@@ -2478,6 +2503,7 @@ mod tests {
                     text: "More text".to_string(),
                 },
             ]),
+            output_config: None,
         }];
 
         // Apply the fix
@@ -2523,6 +2549,7 @@ mod tests {
                     text: "Some text".to_string(),
                 },
             ]),
+            output_config: None,
         }];
 
         // Apply the fix (should be no-op)
@@ -2547,16 +2574,19 @@ mod tests {
             Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello".to_string()),
+                output_config: None,
             },
             Message {
                 role: "user".to_string(),
                 content: MessageContent::Array(vec![ContentBlock::Text {
                     text: "World".to_string(),
                 }]),
+                output_config: None,
             },
             Message {
                 role: "assistant".to_string(),
                 content: MessageContent::String("Hi".to_string()),
+                output_config: None,
             },
             Message {
                 role: "user".to_string(),
@@ -2565,12 +2595,14 @@ mod tests {
                     content: serde_json::json!("result"),
                     is_error: None,
                 }]),
+                output_config: None,
             },
             Message {
                 role: "user".to_string(),
                 content: MessageContent::Array(vec![ContentBlock::Text {
                     text: "System Reminder".to_string(),
                 }]),
+                output_config: None,
             },
         ];
 
@@ -2619,6 +2651,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello".to_string()),
+                output_config: None,
             }],
             system: None,
             tools: None,
@@ -2653,6 +2686,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello".to_string()),
+                output_config: None,
             }],
             thinking: Some(ThinkingConfig {
                 type_: "enabled".to_string(),
@@ -2704,6 +2738,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello".to_string()),
+                output_config: None,
             }],
             thinking: None, // No thinking config provided by client
             max_tokens: None,
@@ -2753,6 +2788,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Draw a cat".to_string()),
+                output_config: None,
             }],
             thinking: None,
             max_tokens: None,
@@ -2815,6 +2851,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("test".to_string()),
+                output_config: None,
             }],
             thinking: None, // No client thinking config
             stream: false,
@@ -2860,6 +2897,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Help me search and use tools".to_string()),
+                output_config: None,
             }],
             system: None,
             tools: Some(vec![Tool {
@@ -2919,6 +2957,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Help me search and use tools".to_string()),
+                output_config: None,
             }],
             system: None,
             tools: Some(vec![Tool {
@@ -3058,6 +3097,7 @@ mod tests {
             Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello".to_string()),
+                output_config: None,
             },
             Message {
                 role: "assistant".to_string(),
@@ -3071,10 +3111,12 @@ mod tests {
                         text: "Here is my answer".to_string(),
                     },
                 ]),
+                output_config: None,
             },
             Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Next question".to_string()),
+                output_config: None,
             },
         ];
 
@@ -3133,6 +3175,7 @@ mod tests {
             Message {
                 role: "user".to_string(),
                 content: MessageContent::String("List directory".to_string()),
+                output_config: None,
             },
             Message {
                 role: "assistant".to_string(),
@@ -3150,6 +3193,7 @@ mod tests {
                         cache_control: None,
                     },
                 ]),
+                output_config: None,
             },
             Message {
                 role: "user".to_string(),
@@ -3158,6 +3202,7 @@ mod tests {
                     content: serde_json::json!("file1.txt\nfile2.txt"),
                     is_error: None,
                 }]),
+                output_config: None,
             },
         ];
 
@@ -3226,6 +3271,7 @@ mod tests {
             Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Run tool".to_string()),
+                output_config: None,
             },
             Message {
                 role: "assistant".to_string(),
@@ -3243,6 +3289,7 @@ mod tests {
                         cache_control: None,
                     },
                 ]),
+                output_config: None,
             },
             Message {
                 role: "user".to_string(),
@@ -3251,6 +3298,7 @@ mod tests {
                     content: serde_json::json!("ok"),
                     is_error: None,
                 }]),
+                output_config: None,
             },
         ];
 
@@ -3357,6 +3405,7 @@ mod tests {
                         cache_control: None,
                     },
                 ]),
+                output_config: None,
             }],
             system: None,
             tools: None,
@@ -3402,6 +3451,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello 123".to_string()),
+                output_config: None,
             }],
             thinking: None,
             max_tokens: Some(1024),
@@ -3437,6 +3487,7 @@ mod tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello".to_string()),
+                output_config: None,
             }],
             thinking: Some(ThinkingConfig {
                 type_: "enabled".to_string(),
@@ -3668,6 +3719,104 @@ mod tests {
                 }
             }),
             "Raw tool_use_id must never leak as functionResponse name"
+        );
+    }
+
+    #[test]
+    fn test_mid_conversation_system_output_config_effort_overrides_top_level_low() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let req: ClaudeRequest = serde_json::from_value(json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 16000,
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": "low"},
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "system", "content": [], "output_config": {"effort": "medium"}},
+                {"role": "assistant", "content": [{"type": "text", "text": "reply 1"}]},
+                {"role": "user", "content": "turn 2"},
+                {"role": "system", "content": [], "output_config": {"effort": "high"}}
+            ]
+        }))
+        .expect("ClaudeRequest should deserialize");
+
+        let body =
+            transform_claude_request_in(&req, "test-project", false, None, "test-session", None)
+                .expect("Request should transform");
+        let thinking = &body["request"]["generationConfig"]["thinkingConfig"];
+        assert_eq!(thinking["includeThoughts"], true);
+        assert_eq!(thinking["thinkingLevel"], "HIGH");
+
+        // Empty mid-conversation system control messages must not leave stray empty user turns
+        let contents = body["request"]["contents"]
+            .as_array()
+            .expect("contents array");
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[2]["role"], "user");
+    }
+
+    #[test]
+    fn test_mid_conversation_system_message_preserves_text_and_effort() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let req: ClaudeRequest = serde_json::from_value(json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 16000,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+            "messages": [
+                {"role": "user", "content": "check this"},
+                {"role": "system", "content": "Keep the control text.", "output_config": {"effort": "high"}}
+            ]
+        }))
+        .expect("ClaudeRequest should deserialize");
+
+        let body =
+            transform_claude_request_in(&req, "test-project", false, None, "test-session", None)
+                .expect("Request should transform");
+        let thinking = &body["request"]["generationConfig"]["thinkingConfig"];
+        assert_eq!(thinking["thinkingLevel"], "HIGH");
+
+        let contents = body["request"]["contents"]
+            .as_array()
+            .expect("contents array");
+        let joined_text: String = contents
+            .iter()
+            .filter_map(|c| c.get("parts")?.as_array())
+            .flatten()
+            .filter_map(|p| p.get("text")?.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_text.contains("Keep the control text."),
+            "text content on mid-conversation system control message must be preserved"
+        );
+    }
+
+    #[test]
+    fn test_merge_consecutive_system_messages_keeps_latest_output_config_effort() {
+        let mut messages: Vec<Message> = serde_json::from_value(json!([
+            {"role": "user", "content": "hello"},
+            {"role": "system", "content": "note", "output_config": {"effort": "medium"}},
+            {"role": "system", "content": [], "output_config": {"effort": "high"}},
+            {"role": "system", "content": []}
+        ]))
+        .expect("messages should deserialize");
+
+        merge_consecutive_messages(&mut messages);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].role, "system");
+        assert_eq!(
+            messages[1]
+                .output_config
+                .as_ref()
+                .and_then(|c| c.effort.as_deref()),
+            Some("high")
         );
     }
 }

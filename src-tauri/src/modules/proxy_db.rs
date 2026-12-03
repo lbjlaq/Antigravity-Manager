@@ -18,7 +18,16 @@ struct ToolSignatureWriteDb {
     last_prune_ms: i64,
 }
 
+struct ProxyLogWriteDb {
+    path: PathBuf,
+    conn: Connection,
+    writes_since_shrink: usize,
+}
+
+const PROXY_LOG_SHRINK_WRITE_INTERVAL: usize = 256;
+
 static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static PROXY_LOG_WRITE_DB: OnceLock<Mutex<Option<ProxyLogWriteDb>>> = OnceLock::new();
 struct ToolSigReadPool {
     path: PathBuf,
     conns: Vec<Arc<Mutex<Connection>>>,
@@ -136,11 +145,66 @@ fn apply_fast_pragmas(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn apply_log_pragmas(conn: &Connection) -> Result<(), String> {
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| e.to_string())?;
+    // Keep proxy_logs.db page cache modest (8 MB) to avoid glibc C-heap bloat (Issue #4054).
+    let _ = conn.pragma_update(None, "cache_size", -8000);
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "mmap_size", 67108864);
+    Ok(())
+}
+
 fn connect_db() -> Result<Connection, String> {
     let db_path = get_proxy_db_path()?;
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
-    apply_fast_pragmas(&conn)?;
+    apply_log_pragmas(&conn)?;
     Ok(conn)
+}
+
+/// Lightweight read-only SQLite liveness probe for deep health checks.
+/// Avoids creating/modifying the DB file or applying heavy write pragmas, while
+/// reading `sqlite_master` so SQLite actually opens page 1, acquires a shared
+/// read lock, and enforces `busy_timeout`.
+pub fn ping() -> Result<(), String> {
+    let db_path = get_proxy_db_path()?;
+    ping_path(&db_path)
+}
+
+fn ping_path(db_path: &std::path::Path) -> Result<(), String> {
+    use rusqlite::OptionalExtension;
+
+    if !db_path.exists() {
+        let dir_ok = db_path.parent().map(|p| p.is_dir()).unwrap_or(false);
+        return if dir_ok {
+            Ok(())
+        } else {
+            Err("proxy_db data directory missing".to_string())
+        };
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 500)
+        .map_err(|e| e.to_string())?;
+    conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+        .optional()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn reset_proxy_log_write_db() {
+    if let Some(slot) = PROXY_LOG_WRITE_DB.get() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
 }
 
 pub fn is_synthetic_tool_id(id: &str) -> bool {
@@ -2187,8 +2251,38 @@ pub fn save_log(log: ProxyRequestLog) -> Result<(), String> {
     let policy = crate::modules::config::load_app_config()?
         .proxy
         .log_retention;
-    let conn = connect_db()?;
-    save_log_with_connection(&conn, log, &policy)
+    let db_path = get_proxy_db_path()?;
+    let slot = PROXY_LOG_WRITE_DB.get_or_init(|| Mutex::new(None));
+    let mut pooled = slot.lock().map_err(|e| e.to_string())?;
+    let need_open = match pooled.as_ref() {
+        Some(existing) => existing.path != db_path,
+        None => true,
+    };
+    if need_open {
+        let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+        apply_log_pragmas(&conn)?;
+        *pooled = Some(ProxyLogWriteDb {
+            path: db_path,
+            conn,
+            writes_since_shrink: 0,
+        });
+    }
+
+    let writer = pooled
+        .as_mut()
+        .ok_or_else(|| "proxy log write connection unavailable".to_string())?;
+    let res = save_log_with_connection(&writer.conn, log, &policy);
+    if res.is_ok() {
+        writer.writes_since_shrink += 1;
+        if writer.writes_since_shrink >= PROXY_LOG_SHRINK_WRITE_INTERVAL {
+            writer.writes_since_shrink = 0;
+            let _ = writer.conn.execute_batch("PRAGMA shrink_memory;");
+        }
+    } else {
+        // Drop potentially broken/stale handle so next write opens cleanly.
+        *pooled = None;
+    }
+    res
 }
 
 fn save_log_with_connection(
@@ -2326,8 +2420,8 @@ pub fn get_stats() -> Result<crate::proxy::monitor::ProxyStats, String> {
         .query_row(
             "SELECT
             COUNT(*) as total,
-            COALESCE(SUM(CASE WHEN status >= 200 AND status < 400 THEN 1 ELSE 0 END), 0) as success,
-            COALESCE(SUM(CASE WHEN status < 200 OR status >= 400 THEN 1 ELSE 0 END), 0) as error
+            COALESCE(SUM(CASE WHEN status = 101 OR (status >= 200 AND status < 400) THEN 1 ELSE 0 END), 0) as success,
+            COALESCE(SUM(CASE WHEN status != 101 AND (status < 200 OR status >= 400) THEN 1 ELSE 0 END), 0) as error
          FROM request_logs",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -3302,6 +3396,8 @@ pub fn cleanup_old_logs(days: i64) -> Result<usize, String> {
 
     // Only execute VACUUM when substantial rows were deleted to avoid saturating disk I/O on startup
     if deleted >= 500 {
+        let _guard = LOG_WRITE_LOCK.lock().ok();
+        reset_proxy_log_write_db();
         if let Err(e) = conn.execute("VACUUM", []) {
             tracing::warn!("VACUUM failed after log cleanup: {}", e);
         }
@@ -3326,6 +3422,8 @@ pub fn limit_max_logs(max_count: usize) -> Result<usize, String> {
 
     // Only execute VACUUM when substantial rows were deleted
     if deleted >= 500 {
+        let _guard = LOG_WRITE_LOCK.lock().ok();
+        reset_proxy_log_write_db();
         if let Err(e) = conn.execute("VACUUM", []) {
             tracing::warn!("VACUUM failed after limit_max_logs: {}", e);
         }
@@ -3336,6 +3434,7 @@ pub fn limit_max_logs(max_count: usize) -> Result<usize, String> {
 
 pub fn clear_logs() -> Result<(), String> {
     let _guard = LOG_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
+    reset_proxy_log_write_db();
     let conn = connect_db()?;
     conn.execute("DELETE FROM request_logs", [])
         .map_err(|e| e.to_string())?;
@@ -3358,14 +3457,14 @@ pub fn get_logs_count() -> Result<u64, String> {
 
 /// Get count of logs matching search filter
 /// filter: search text to match in url, method, model, or status
-/// errors_only: if true, only count logs with status < 200 or >= 400
+/// errors_only: if true, only count logs with error status (excluding 101 Switching Protocols and 2xx/3xx)
 pub fn get_logs_count_filtered(filter: &str, errors_only: bool) -> Result<u64, String> {
     let conn = connect_db()?;
 
     let filter_pattern = format!("%{}%", filter);
 
     let sql = if errors_only {
-        "SELECT COUNT(*) FROM request_logs WHERE (status < 200 OR status >= 400)"
+        "SELECT COUNT(*) FROM request_logs WHERE status != 101 AND (status < 200 OR status >= 400)"
     } else if filter.is_empty() {
         "SELECT COUNT(*) FROM request_logs"
     } else {
@@ -3387,7 +3486,7 @@ pub fn get_logs_count_filtered(filter: &str, errors_only: bool) -> Result<u64, S
 
 /// Get logs with search filter and pagination
 /// filter: search text to match in url, method, model, or status
-/// errors_only: if true, only return logs with status < 200 or >= 400
+/// errors_only: if true, only return logs with error status (excluding 101 Switching Protocols and 2xx/3xx)
 pub fn get_logs_filtered(
     filter: &str,
     errors_only: bool,
@@ -3405,7 +3504,7 @@ pub fn get_logs_filtered(
                 NULL as request_headers, NULL as upstream_request_headers, response_headers,
                 session_id, upstream_model
          FROM request_logs
-         WHERE (status < 200 OR status >= 400)
+         WHERE status != 101 AND (status < 200 OR status >= 400)
          ORDER BY timestamp DESC
          LIMIT ?1 OFFSET ?2"
     } else if filter.is_empty() {
@@ -3553,4 +3652,130 @@ pub fn get_token_usage_by_ip(limit: usize, hours: i64) -> Result<Vec<IpTokenStat
     }
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod ping_tests {
+    use super::*;
+
+    struct TempEnvGuard {
+        prev: Option<String>,
+        dir: PathBuf,
+    }
+
+    impl Drop for TempEnvGuard {
+        fn drop(&mut self) {
+            if let Some(ref prev) = self.prev {
+                std::env::set_var("ABV_DATA_DIR", prev);
+            } else {
+                std::env::remove_var("ABV_DATA_DIR");
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn ping_covers_missing_initialized_corrupt_and_locked_db() {
+        let _config_lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_lock = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("ABV_DATA_DIR").ok();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ag_proxy_db_ping_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let _restore = TempEnvGuard {
+            prev,
+            dir: temp_dir.clone(),
+        };
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        // 1. Missing DB file inside an existing data dir is OK (first-boot pre-init)
+        assert!(ping().is_ok());
+
+        // 2. Missing/unusable parent dir fails without mutating process-global ABV_DATA_DIR
+        let missing_db = temp_dir.join("nonexistent_subdir").join("proxy_logs.db");
+        assert!(ping_path(&missing_db).is_err());
+        let blocker_file = temp_dir.join("not_a_dir");
+        std::fs::write(&blocker_file, b"file").unwrap();
+        assert!(ping_path(&blocker_file.join("proxy_logs.db")).is_err());
+
+        // 3. Initialized WAL DB succeeds
+        init_db().expect("init proxy_db");
+        assert!(ping().is_ok());
+
+        // 4. Exclusively locked DB (journal_mode=DELETE + BEGIN EXCLUSIVE) blocks readers and fails once busy_timeout expires
+        let db_path = get_proxy_db_path().unwrap();
+        let locker = Connection::open(&db_path).expect("open locker connection");
+        locker
+            .execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
+            .expect("acquire exclusive lock");
+        let locked_res = ping();
+        let _ = locker.execute_batch("ROLLBACK;");
+        drop(locker);
+        assert!(
+            locked_res.is_err(),
+            "ping must fail when SQLite is exclusively locked"
+        );
+
+        // 5. Corrupted DB file fails page-1 schema read
+        std::fs::write(&db_path, b"not-a-valid-sqlite-header-payload").unwrap();
+        assert!(
+            ping().is_err(),
+            "ping must fail when SQLite file is corrupted"
+        );
+    }
+
+    #[test]
+    fn test_proxy_db_101_treated_as_success_not_error() {
+        let _config_lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_lock = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("ABV_DATA_DIR").ok();
+        let temp_dir =
+            std::env::temp_dir().join(format!("ag_proxy_db_101_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let _restore = TempEnvGuard {
+            prev,
+            dir: temp_dir,
+        };
+        std::env::set_var("ABV_DATA_DIR", &_restore.dir);
+
+        init_db().expect("init proxy_db");
+
+        let make_log = |id: &str, method: &str, status: u16| -> ProxyRequestLog {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "timestamp": chrono::Utc::now().timestamp_millis(),
+                "method": method,
+                "url": "/v1/responses",
+                "status": status,
+                "duration": 15
+            }))
+            .unwrap()
+        };
+
+        save_log(make_log("log-101", "GET", 101)).expect("save 101");
+        save_log(make_log("log-200", "POST", 200)).expect("save 200");
+        save_log(make_log("log-500", "POST", 500)).expect("save 500");
+
+        let stats = get_stats().expect("get_stats");
+        assert_eq!(stats.total_requests, 3);
+        assert_eq!(stats.success_count, 2);
+        assert_eq!(stats.error_count, 1);
+
+        let err_count = get_logs_count_filtered("", true).expect("get_logs_count_filtered");
+        assert_eq!(err_count, 1);
+
+        let err_logs = get_logs_filtered("", true, 10, 0).expect("get_logs_filtered");
+        assert_eq!(err_logs.len(), 1);
+        assert_eq!(err_logs[0].id, "log-500");
+    }
 }

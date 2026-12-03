@@ -1,5 +1,40 @@
-import { checkArgonEligibility, type ModelQuota, type QuotaGroup } from '../types/account';
-import { isArgonModel, extractGemini4Codename, isDedicatedG4Group } from './modelCategory';
+import { checkArgonEligibility, type AccountTier, type ModelQuota, type QuotaGroup } from '../types/account';
+import {
+    isArgonModel,
+    extractGemini4Codename,
+    extractDedicatedG4GroupCodename,
+    isDedicatedG4Group,
+    isThirdPartyQuotaGroup,
+} from './modelCategory';
+
+function matchBucketsForModel(modelId: string, groups: QuotaGroup[] = []) {
+    const name = modelId.toLowerCase();
+    const isArgon = isArgonModel(name);
+    const modelCodename = extractGemini4Codename(name);
+    const knownCodenames = modelCodename ? [modelCodename] : [];
+    const thirdParty = !isArgon && (name.startsWith('claude') || name.startsWith('gpt'));
+
+    if (modelCodename) {
+        // Dedicated G4 codename (e.g. neon/carbon/argon/hydrogen) ONLY binds to a dedicated group
+        // with that exact codename — never cross-binds Neon/Carbon to a zombie Gemini 4 Argon group (Fixes #4048).
+        const exactDedicated = (groups || [])
+            .filter(group => extractDedicatedG4GroupCodename(group, knownCodenames) === modelCodename)
+            .flatMap(group => group?.buckets || []);
+        if (exactDedicated.length > 0 || isArgon) {
+            return exactDedicated;
+        }
+        // Non-flagship G4 model (e.g. gemini-4-hydrogen) without dedicated group shares general Gemini Models.
+        return (groups || [])
+            .filter(group => !isDedicatedG4Group(group, knownCodenames) && !isThirdPartyQuotaGroup(group))
+            .flatMap(group => group?.buckets || []);
+    }
+
+    return (groups || []).filter(group => {
+        if (isDedicatedG4Group(group)) return false;
+        const isThirdParty = isThirdPartyQuotaGroup(group);
+        return thirdParty ? isThirdParty : name.startsWith('gemini') && !isThirdParty;
+    }).flatMap(group => group?.buckets || []);
+}
 
 export type DashboardQuotaView = 'weighted' | '5h' | 'weekly';
 
@@ -30,18 +65,7 @@ export interface ConstrainedQuotaResult {
 export function getModelQuotaDisplay(modelId: string, model: ModelQuota | undefined, groups: QuotaGroup[] = []) {
     const name = modelId.toLowerCase();
     const isArgon = isArgonModel(name);
-    const thirdParty = !isArgon && (name.startsWith('claude') || name.startsWith('gpt'));
-    const buckets = (groups || []).filter(group => {
-        const groupName = (group?.display_name || '').toLowerCase();
-        const hasArgonBucket = (group?.buckets || []).some(bucket => bucket?.bucket_id?.toLowerCase().includes('argon'));
-        const groupIsArgon = groupName.includes('argon') || hasArgonBucket;
-        if (isArgon) return groupIsArgon;
-        if (groupIsArgon) return false;
-
-        const isThirdParty = /claude|gpt|3p/.test(groupName)
-            || (group?.buckets || []).some(bucket => bucket?.bucket_id?.toLowerCase().includes('3p'));
-        return thirdParty ? isThirdParty : name.startsWith('gemini') && !isThirdParty;
-    }).flatMap(group => group?.buckets || []);
+    const buckets = matchBucketsForModel(name, groups);
     const hasGroups = (groups || []).length > 0;
     if (isArgon && hasGroups && buckets.length === 0) {
         if (model && model.percentage > 0) {
@@ -85,18 +109,7 @@ export function getModelConstrainedQuota(
 ): ConstrainedQuotaResult {
     const name = modelId.toLowerCase();
     const isArgon = isArgonModel(name);
-    const thirdParty = !isArgon && (name.startsWith('claude') || name.startsWith('gpt'));
-
-    const buckets = (groups || []).filter(group => {
-        const groupIsArgon = isDedicatedG4Group(group) || /neon|argon/i.test(group?.display_name || '');
-        if (isArgon) return groupIsArgon;
-        if (groupIsArgon) return false;
-
-        const groupName = (group?.display_name || '').toLowerCase();
-        const isThirdParty = /claude|gpt|3p/.test(groupName)
-            || (group?.buckets || []).some(bucket => bucket?.bucket_id?.toLowerCase().includes('3p'));
-        return thirdParty ? isThirdParty : name.startsWith('gemini') && !isThirdParty;
-    }).flatMap(group => group?.buckets || []);
+    const buckets = matchBucketsForModel(name, groups);
 
     const hasGroups = (groups || []).length > 0;
     if (isArgon && hasGroups && buckets.length === 0) {
@@ -252,8 +265,8 @@ function summarizeSupportedModels(models: ModelQuota[], key: 'gemini' | 'claude'
     if (active.length === 0) {
         if (key === 'argon') {
             return {
-                dynamicLabel: 'Gemini 4 Neon',
-                supportedModels: ['gemini-4-neon', 'gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-neon-low', 'gemini-pro-orchestrator-g1-pro'],
+                dynamicLabel: 'Gemini 4 Carbon',
+                supportedModels: ['gemini-4-carbon', 'gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low', 'gemini-4-carbon-xhigh'],
             };
         }
         return { supportedModels: [] };
@@ -270,7 +283,7 @@ function summarizeSupportedModels(models: ModelQuota[], key: 'gemini' | 'claude'
         const codenameList = Array.from(codenames);
         const dynamicLabel = codenameList.length > 0
             ? `Gemini 4 ${codenameList.join(' / ')}`
-            : 'Gemini 4 Neon';
+            : 'Gemini 4 Carbon';
 
         return {
             dynamicLabel,
@@ -327,41 +340,49 @@ function summarizeSupportedModels(models: ModelQuota[], key: 'gemini' | 'claude'
  * 提取 Gemini Models、Claude & GPT models 以及 Gemini 4 Argon 的聚合配额
  * @param groups 配额组数据 (quota_groups)
  * @param fallbackModels 兜底模型列表 (models)
- * @param tier 账号订阅类型 ('ultra' | 'pro' | 'enterprise' | 'free')
+ * @param tier 账号订阅类型 ('ultra' | 'pro' | 'plus' | 'enterprise' | 'free')
  */
 export function getGroupQuotaSummaries(
     groups: QuotaGroup[] = [],
     fallbackModels: ModelQuota[] = [],
-    tier?: 'ultra' | 'pro' | 'enterprise' | 'free'
+    tier?: AccountTier
 ): GroupQuotaSummary[] {
     const isFreeTier = tier === 'free';
-    const isUltraTier = tier === 'ultra';
     const isEnterpriseTier = tier === 'enterprise';
+
+    const activeFlagshipCodenames = new Set<string>(
+        (fallbackModels || [])
+            .filter(m => {
+                const n = (m?.name || '').toLowerCase();
+                return isSupportedDisplayModel(n) && !(m as any)?.disabled && isArgonModel(n);
+            })
+            .map(m => extractGemini4Codename(m.name))
+            .filter((c): c is string => Boolean(c))
+    );
+    const knownFlagshipCodenames = Array.from(activeFlagshipCodenames);
 
     const findGroupBuckets = (target: 'gemini' | 'claude' | 'argon') => {
         const directBuckets = (groups || []).filter(group => {
-            const groupName = (group?.display_name || '').toLowerCase();
-            const isFlagship = isDedicatedG4Group(group) || /neon|argon/i.test(groupName);
-            if (target === 'argon') return isFlagship;
+            const groupCodename = extractDedicatedG4GroupCodename(group, knownFlagshipCodenames);
+            const isFlagship = groupCodename !== null;
+            if (target === 'argon') {
+                if (!isFlagship) return false;
+                // Only bind to dedicated groups matching active flagship codenames when active models are known,
+                // preventing stale retired Gemini 4 Argon (0%) from shadowing active Neon/Carbon models (Fixes #4048).
+                return activeFlagshipCodenames.size === 0 || activeFlagshipCodenames.has(groupCodename);
+            }
             if (isFlagship) return false;
 
-            const isThirdParty = /claude|gpt|3p/.test(groupName)
-                || (group?.buckets || []).some(bucket => bucket?.bucket_id?.toLowerCase().includes('3p'));
+            const isThirdParty = isThirdPartyQuotaGroup(group);
             return target === 'claude' ? isThirdParty : !isThirdParty;
         }).flatMap(group => group?.buckets || []);
 
-        // Ultra 账号在官方架构下未拆分专属旗舰分组，其旗舰额度共享 Gemini 通用配额池
-        if (target === 'argon' && directBuckets.length === 0 && isUltraTier) {
-            return (groups || []).filter(group => {
-                const groupName = (group?.display_name || '').toLowerCase();
-                const isThirdParty = /claude|gpt|3p/.test(groupName)
-                    || (group?.buckets || []).some(bucket => bucket?.bucket_id?.toLowerCase().includes('3p'));
-                return !isThirdParty;
-            }).flatMap(group => group?.buckets || []);
-        }
-
         return directBuckets;
     };
+
+    // 只有当上游真实下发了与当前活跃旗舰模型匹配的独立第 3 组配额桶时，才渲染第 3 组卡片；
+    // 当官方将 Neon/Carbon 等合并进通用 Gemini Models（仅 2 组）时，绝不克隆第 1 组伪造重复卡片。
+    const hasDedicatedArgonGroup = findGroupBuckets('argon').length > 0;
 
     const buildGroup = (key: 'gemini' | 'claude' | 'argon'): GroupQuotaSummary => {
         const buckets = findGroupBuckets(key);
@@ -384,7 +405,7 @@ export function getGroupQuotaSummaries(
                 if (!isSupportedDisplayModel(n) || (m as any)?.disabled) return false;
                 const isArgon = isArgonModel(n);
                 if (key === 'argon') return isArgon;
-                if (isArgon) return false;
+                if (isArgon && hasDedicatedArgonGroup) return false;
                 return key === 'claude' ? (n.startsWith('claude') || n.startsWith('gpt')) : n.startsWith('gemini');
             });
 
@@ -460,7 +481,7 @@ export function getGroupQuotaSummaries(
             ? 'accounts.quota_group_argon'
             : (key === 'claude' ? 'accounts.quota_group_claude' : 'accounts.quota_group_gemini');
         const defaultLabel = key === 'argon'
-            ? 'Gemini 4 Neon'
+            ? 'Gemini 4 Carbon'
             : (key === 'claude' ? 'Claude & GPT Models' : 'Gemini Models');
 
         const matchedForSummary = fallbackModels.filter(m => {
@@ -468,7 +489,7 @@ export function getGroupQuotaSummaries(
             if (!isSupportedDisplayModel(n) || (m as any)?.disabled) return false;
             const isArgon = isArgonModel(n);
             if (key === 'argon') return isArgon;
-            if (isArgon) return false;
+            if (isArgon && hasDedicatedArgonGroup) return false;
             return key === 'claude' ? (n.startsWith('claude') || n.startsWith('gpt')) : n.startsWith('gemini');
         });
         const { dynamicLabel, supportedModels } = summarizeSupportedModels(matchedForSummary, key);
@@ -524,8 +545,8 @@ export function getGroupQuotaSummaries(
         };
     };
 
-    // 使用统一收敛判据：综合校验 Ultra 旗舰套餐、Pro 独立分组套餐与 Free 隔离防呆
-    const hasArgon = checkArgonEligibility(groups, fallbackModels, tier);
+    // 使用统一收敛判据：仅在账号具备旗舰资格且上游真实下发了独立第 3 组配额桶时才追加第 3 组卡片
+    const hasArgon = checkArgonEligibility(groups, fallbackModels, tier) && hasDedicatedArgonGroup;
 
     const summaries: GroupQuotaSummary[] = [
         buildGroup('gemini'),
@@ -537,5 +558,41 @@ export function getGroupQuotaSummaries(
     }
 
     return summaries;
+}
+
+/**
+ * 仅从旗舰模型（排除 Hydrogen 等全档位共享模型）中提取账号能力徽标文案，
+ * 例如同时支持 Neon 与 Carbon 时返回 `Neon / Carbon`。
+ */
+export function formatFlagshipBadgeLabel(
+    supportedModels: readonly string[],
+    tier?: AccountTier
+): string {
+    const codenames = new Set<string>();
+    for (const model of supportedModels) {
+        if (!isArgonModel(model)) continue;
+        const code = extractGemini4Codename(model);
+        if (code) {
+            codenames.add(code.toLowerCase());
+        }
+    }
+
+    if (codenames.size === 0) {
+        return tier === 'pro' ? 'Carbon' : 'Neon';
+    }
+
+    const priorityOrder = ['neon', 'carbon', 'argon'];
+    const sorted = Array.from(codenames).sort((a, b) => {
+        const ia = priorityOrder.indexOf(a);
+        const ib = priorityOrder.indexOf(b);
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        return a.localeCompare(b);
+    });
+
+    return sorted
+        .map(code => code.charAt(0).toUpperCase() + code.slice(1))
+        .join(' / ');
 }
 

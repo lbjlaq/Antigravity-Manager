@@ -5,7 +5,8 @@
         "desc": "O controle direto do cliente e os níveis de tokens personalizados foram descontinuados: modelos com thinkingLevel usam o nível do próprio escalão (low / medium / high) e os demais seguem o thinkingBudget oficial padrão. O esforço enviado pelo cliente só se aplica a modelos sem sufixo para escolher o modelo de escalão concreto."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — ignore se as solicitações estiverem funcionando normalmente"
+        "available": "antigravity hub latest: {{version}} — ignore se as solicitações estiverem funcionando normalmente",
+        "dont_show_again": "Não mostrar novamente"
     },
     "common": {
         "loading": "Carregando...",
@@ -115,7 +116,8 @@
         "mini_view": "Mini View"
     },
     "dashboard": {
-        "hello": "Olá, Usuário 👋",
+        "hello": "Olá",
+        "hello_named": "Olá, {{name}}",
         "refresh_quota": "Atualizar Cota",
         "refreshing": "Atualizando...",
         "total_accounts": "Total de Contas",
@@ -249,6 +251,7 @@
         "low_quota": "Cota Baixa",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "GRÁTIS",
         "filter_abnormal": "Anormal",
         "edit_label": "Editar rótulo",
@@ -546,7 +549,11 @@
         "warmup_success": "Teste de conta bem-sucedido! Restaurada ao pool ativo.",
         "warmup_failed_warning": "Bloqueio removido, mas o teste não passou totalmente. Verifique seu proxy.",
         "warmup_failed_warning_with_reason": "Bloqueio removido, mas o novo teste falhou: {{reason}}",
-        "clear_forbidden_failed": "Falha ao limpar status 403"
+        "clear_forbidden_failed": "Falha ao limpar status 403",
+        "selected_count": "{{count}} selecionados",
+        "clear_selection": "Limpar",
+        "select_all": "Selecionar todas as contas",
+        "select_account": "Selecionar {{email}}"
     },
     "settings": {
         "save": "Salvar Configurações",
@@ -597,6 +604,9 @@
         },
         "account": {
             "title": "Configurações de Conta",
+            "silent_mode": "Modo silencioso",
+            "silent_mode_desc": "Pausa a atualização ao iniciar, a consulta periódica em segundo plano, o aquecimento programado, as sondas de token/QoS e a verificação automática de atualizações, mantendo a troca e a atualização manuais.",
+            "silent_mode_active_hint": "O modo silencioso está ativo: as sondas automáticas em segundo plano estão pausadas, mas as ações manuais continuam disponíveis.",
             "auto_refresh": "Atualização Automática em Segundo Plano",
             "auto_refresh_desc": "Atualizar automaticamente todas as cotas de conta em segundo plano. Isso é necessário para proteção de cota e aquecimento inteligente.",
             "auto_refresh_locked_hint": "A proteção de cota está ativada; a atualização automática em segundo plano é mantida permanentemente ativa",
@@ -622,6 +632,10 @@
             "auto_switch_gemini_desc": "Inclui Pro / Flash / Geração de imagens",
             "auto_switch_third_party": "Modelos de Terceiros",
             "auto_switch_third_party_desc": "Inclui Claude 3.7 / 3.5 / GPT",
+            "wsl_sync_enabled": "Sincronizar conta do ambiente remoto WSL",
+            "wsl_sync_enabled_desc": "Sincroniza automaticamente os tokens OAuth com o WSL2 por meio de caminhos compartilhados UNC locais ao alternar de conta no host Windows, evitando a dessincronização de contas no desenvolvimento com Remote-WSL.",
+            "wsl_custom_home": "Diretório inicial do usuário WSL (Opcional)",
+            "wsl_custom_home_desc": "Deixe em branco para detectar automaticamente as distribuições WSL em execução. Ou insira um caminho UNC, ex.: \\\\wsl.localhost\\Ubuntu\\home\\username",
             "email": "E-mail",
             "no_accounts": "Nenhuma conta encontrada"
         },
@@ -652,6 +666,16 @@
             "title": "Configurações do Proxy"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "Parceiro de proxy recomendado",
+                "title_pre": "",
+                "title_highlight": "IPs residenciais estáticos",
+                "title_post": " para contas Antigravity",
+                "subtitle": "Um IP dedicado por conta, HTTP / SOCKS5, tráfego ilimitado, a partir de $3.90",
+                "discount": "20% de desconto",
+                "copy": "Copiar código promocional",
+                "copied": "Código promocional copiado"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",
@@ -1302,7 +1326,42 @@
                 "clear_confirm_btn": "Confirmar limpeza",
                 "clear_success": "Armazenamento de pensamentos limpo com sucesso ({{count}} registros excluídos)",
                 "clear_error": "Falha ao limpar blocos de pensamento: {{error}}",
-                "gemini_soft_budget_note": "⚠️ Comportamento do orçamento de pensamento: O Google Gemini trata o thinkingBudget como uma meta flexível (soft target). Em prompts longos ou raciocínios complexos de código, o modelo pode expandir sua cadeia de pensamento e superar o valor configurado; defina 0 para desativar completamente."
+                "gemini_soft_budget_note": "⚠️ Comportamento do orçamento de pensamento: O Google Gemini trata o thinkingBudget como uma meta flexível (soft target). Em prompts longos ou raciocínios complexos de código, o modelo pode expandir sua cadeia de pensamento e superar o valor configurado; defina 0 para desativar completamente.",
+                "mode_mapping_title": "Cross-Protocol Thinking Mode Mapping",
+                "mode_mapping_active": "Single-Pass Active",
+                "mode_mapping_disabled": "Bypassed",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "Presets:",
+                "mode_preset_default": "Official (Max→XHigh)",
+                "mode_preset_force_xhigh": "Always Max (Default→XHigh)",
+                "mode_preset_low_cost": "Eco (-1 Tier)",
+                "mode_reset_btn": "Reset",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "Follow Model Default (Auto)",
+                "mode_target_off": "Disable Thinking (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "Allow mapping/effort to override suffixed models",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "Configurações de tempo limite"
@@ -1333,7 +1392,11 @@
                 "detect_success": "Hub oficial detectado e sincronizado: v{{version}} (CL: {{cl}})",
                 "detect_failed": "Falha na detecção: {{error}}",
                 "version_label": "Versão do Hub",
-                "cl_label": "Número de build Piper (CL)"
+                "cl_label": "Número de build Piper (CL)",
+                "detect_success_newer_available_web": "A versão oficial Hub v{{latest}} está disponível (o modo Web/Docker não pode extrair o CL automaticamente; mantendo v{{version}} com segurança. Preencha Version e CL em par abaixo e salve, ou aguarde a atualização da imagem).",
+                "banner_newer_available_web": "💡 Nova versão oficial do Hub v{{latest}} detectada. O modo Web/Docker não consegue extrair o CL de um cliente local; preencha Version e o CL correspondente acima e salve, ou aguarde a atualização da base da imagem.",
+                "fill_latest_version": "Preencher v{{latest}}",
+                "pair_required_error": "A versão do Hub e o número de build Piper (CL) devem ser preenchidos em par, ou deixados ambos em branco para restaurar a base automática."
             }
         },
         "stream_timeouts": {
@@ -1386,7 +1449,12 @@
             "first_byte_effective": "Em vigor agora: texto/código {{text}}s　imagem {{image}}s　vídeo {{video}}s　auxiliar {{aux}}s",
             "section_stream": "③ Primeiro token e saída contínua",
             "stream_desc": "A espera de cabeçalhos e o primeiro token foram unificados em uma única latência do primeiro byte: a troca de endpoint é permitida antes de HTTP 200 e, depois disso, apenas finalização segura.",
-            "auto_summary": "Ex.: espera máxima = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} s;"
+            "auto_summary": "Ex.: espera máxima = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} s;",
+            "http2_keepalive_label": "Keep-Alive HTTP/2 (PING)",
+            "http2_keepalive_desc": "Envia sondas PING a cada 15s sem encerrar fluxos ativos na falta de ACK, evitando quedas do proxy em raciocínio longo.",
+            "http2_keepalive_hint": "Recarrega na hora ao salvar; defina ABV_HTTP2_KEEPALIVE=0 para forçar desativação.",
+            "http2_keepalive_on": "Ativado (Seguro)",
+            "http2_keepalive_off": "Desativado"
         },
         "cloudflared": {
             "title": "Túnel Cloudflare (Cloudflared)",
@@ -1505,7 +1573,7 @@
             "only_raw_quota_models": "Apenas Modelos com Cota Bruta",
             "only_raw_quota_models_tooltip": "Filtra e exibe somente modelos que reportam cotas brutas diretas da API",
             "background_task_title": "Modelo de Tarefa em Segundo Plano",
-            "background_task_desc": "Modelo usado para tarefas em segundo plano do Claude CLI, como geração de título, resumo, etc. (Padrão: gemini-3.1-flash-lite)",
+            "background_task_desc": "Modelo usado para tarefas em segundo plano e auxiliares de CLI, como geração de títulos e resumos. Quando não definido, usa automaticamente o modelo leve em camadas oficial.",
             "use_default": "Usar Padrão do Sistema",
             "current_model": "Modelo Atual",
             "apply_presets": "Aplicar Predefinições",
@@ -2043,9 +2111,17 @@
     },
     "token_stats": {
         "title": "Estatísticas de Consumo de Tokens",
-        "hourly": "Hora",
-        "daily": "Dia",
-        "weekly": "Semana",
+        "minute": "Minuto",
+        "minute_1h": "1h (1m)",
+        "minute_24h": "24h (5m)",
+        "minute_tip": "Detalhamento por minuto (última 1h / 24h)",
+        "hourly": "24h",
+        "hourly_tip": "Últimas 24 horas (por hora)",
+        "daily": "Hoje",
+        "daily_tip": "Hoje desde 00:00 (por hora)",
+        "weekly": "7d",
+        "weekly_tip": "Últimos 7 dias incl. hoje (por dia)",
+        "all_time_tip": "Todo o histórico (por dia)",
         "total_tokens": "Total de Tokens",
         "input_tokens": "Tokens de Entrada",
         "output_tokens": "Tokens de Saída",
@@ -2078,7 +2154,7 @@
         "metric_tokens": "Tokens",
         "metric_cost": "Custo",
         "mode_insights": "Visão Avançada",
-        "empty_range_hint": "Sem requisições no período atual. Alterne para Semanal ou Todo o Histórico.",
+        "empty_range_hint": "Sem requisições no período atual. Alterne para 7d ou Todo o Histórico.",
         "mode_classic": "Clássico",
         "activity": "Atividade",
         "weeks_count": "{{count}} semanas",
@@ -2370,7 +2446,20 @@
         "calls_unit": "chamadas",
         "records_unit": "registros",
         "no_trend_data": "Sem dados de tendência neste período",
-        "no_model_data": "Sem dados de modelos disponíveis"
+        "no_model_data": "Sem dados de modelos disponíveis",
+        "account_scope": "Escopo de contas",
+        "all_accounts": "Todas as contas",
+        "all_accounts_unlimited": "Todas as contas (Ilimitado)",
+        "specific_accounts": "Contas específicas",
+        "bound_accounts_count": "{{count}} contas",
+        "hint_account_scope": "Deixe em Todas as contas para permitir o roteamento por qualquer conta disponível.",
+        "search_accounts_placeholder": "Pesquisar por e-mail, nome ou rótulo...",
+        "no_accounts_found": "Nenhuma conta correspondente encontrada",
+        "account_missing": "Ausente / Excluída",
+        "account_disabled": "Desativada",
+        "account_proxy_disabled": "Proxy desativado",
+        "missing_accounts_warning": "Algumas contas vinculadas não existem mais. Você pode removê-las abaixo.",
+        "all_accounts_hint": "Este token pode acessar todas as contas disponíveis no pool."
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN Hub",

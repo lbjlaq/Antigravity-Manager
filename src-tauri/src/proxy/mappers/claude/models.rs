@@ -44,17 +44,29 @@ pub struct ClaudeRequest {
     pub tool_choice: Option<serde_json::Value>,
 }
 
+fn de_claude_budget_tokens<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<i64> = Option::deserialize(deserializer)?;
+    Ok(match val {
+        Some(b) if b >= 0 => u32::try_from(b).ok(),
+        _ => None,
+    })
+}
+
 /// Thinking 配置
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ThinkingConfig {
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
     pub type_: String, // "enabled" or "adaptive"
     #[serde(
         default,
         rename = "budget_tokens",
         alias = "budgetTokens",
         alias = "max_tokens",
-        alias = "maxTokens"
+        alias = "maxTokens",
+        deserialize_with = "de_claude_budget_tokens"
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_tokens: Option<u32>,
@@ -79,11 +91,59 @@ pub struct SystemBlock {
     pub text: String,
 }
 
+fn default_empty_message_content() -> MessageContent {
+    MessageContent::Array(Vec::new())
+}
+
 /// Message
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
+    #[serde(default = "default_empty_message_content")]
     pub content: MessageContent,
+    /// Mid-conversation output_config override on `role: "system"` control messages
+    /// (`mid-conversation-output-config-2026-07-01` beta).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_config: Option<OutputConfig>,
+}
+
+impl ClaudeRequest {
+    /// Extract the active mid-conversation `output_config.effort` from the last
+    /// `role == "system"` control message in `messages` (Anthropic
+    /// `mid-conversation-output-config-2026-07-01` protocol).
+    pub fn mid_conversation_effort(&self) -> Option<&str> {
+        self.messages.iter().rev().find_map(|msg| {
+            if !msg.role.eq_ignore_ascii_case("system") {
+                return None;
+            }
+            msg.output_config
+                .as_ref()
+                .and_then(|cfg| cfg.effort.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    }
+
+    /// Resolve the effective client effort for this request:
+    /// mid-conversation `system` message `output_config.effort` > top-level `output_config.effort`
+    /// > `thinking.effort`.
+    pub fn effective_effort(&self) -> Option<&str> {
+        self.mid_conversation_effort()
+            .or_else(|| {
+                self.output_config
+                    .as_ref()
+                    .and_then(|cfg| cfg.effort.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.thinking
+                    .as_ref()
+                    .and_then(|t| t.effort.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

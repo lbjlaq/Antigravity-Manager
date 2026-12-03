@@ -1,6 +1,10 @@
 
 
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  BookCopy,
   Download,
   LayoutGrid,
   List,
@@ -23,9 +27,20 @@ import Pagination from "../components/common/Pagination";
 import AccountErrorDialog from "../components/accounts/AccountErrorDialog";
 import { showToast } from "../components/common/ToastContainer";
 import { exportAccounts } from "../services/accountService";
+import { copyToClipboard } from "../utils/clipboard";
 import { useAccountStore } from "../stores/useAccountStore";
 import { useConfigStore } from "../stores/useConfigStore";
 import { Account, getAccountTier, ImportAccountEntry } from "../types/account";
+import { parseTags } from "../utils/tagUtils";
+import {
+  hasAnyDedicatedArgonQuota,
+  isValidQuotaSortMetric,
+  nextSortStateOnMetricChange,
+  nextSortStateOnToggle,
+  sortAccounts,
+  type AccountSortState,
+  type QuotaSortMetric,
+} from "../utils/accountSort";
 import { isAccountAbnormal } from "../utils/accountStatus";
 import { cn } from "../utils/cn";
 import { isTauri } from "../utils/env";
@@ -34,7 +49,7 @@ import { useTranslation } from "react-i18next";
 import { motion } from "framer-motion";
 import { useLocation } from "react-router-dom";
 
-type FilterType = "all" | "pro" | "ultra" | "enterprise" | "free" | "abnormal";
+type FilterType = "all" | "pro" | "plus" | "ultra" | "enterprise" | "free" | "abnormal";
 type ViewMode = "list" | "grid";
 
 
@@ -60,6 +75,7 @@ function Accounts() {
     warmUpAccount,
     updateAccountLabel,
     updateAccountPriority,
+    updateAccountModelAccess,
     updateAccountProjectId,
     autoFetchAccountProjectId,
   } = useAccountStore();
@@ -77,21 +93,20 @@ function Accounts() {
 
   // [NEW #3726] 监听后端批量导入流式进度事件
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    if (isTauri()) {
-      import('@tauri-apps/api/event').then(({ listen }) => {
-        listen<{ current: number; total: number; success: number; failed: number; current_email?: string }>(
-          'accounts://import-progress',
-          (event) => {
-            setImportProgress(event.payload);
-          }
-        ).then((unsub) => {
-          unlisten = unsub;
-        });
-      });
-    }
+    if (!isTauri()) return;
+    let disposed = false;
+    const unlistenPromise = import('@tauri-apps/api/event').then(({ listen }) =>
+      listen<{ current: number; total: number; success: number; failed: number; current_email?: string }>(
+        'accounts://import-progress',
+        (event) => {
+          if (disposed) return;
+          setImportProgress(event.payload);
+        }
+      )
+    );
     return () => {
-      if (unlisten) unlisten();
+      disposed = true;
+      void unlistenPromise.then((fn) => fn()).catch(() => {});
     };
   }, []);
   const [isSearchExpanded, setIsSearchExpanded] = useState(false);
@@ -106,11 +121,34 @@ function Accounts() {
     localStorage.setItem('accounts_view_mode', viewMode);
   }, [viewMode]);
 
+  const [sortState, setSortState] = useState<AccountSortState>(() => {
+    const savedMetric = localStorage.getItem('accounts_quota_sort_metric');
+    return {
+      key: null,
+      direction: null,
+      quotaMetric: isValidQuotaSortMetric(savedMetric) ? savedMetric : 'gemini_5h',
+    };
+  });
+
+  useEffect(() => {
+    localStorage.setItem('accounts_quota_sort_metric', sortState.quotaMetric);
+  }, [sortState.quotaMetric]);
+
+  const handleSortToggle = (key: 'quota' | 'last_used') => {
+    setSortState((prev) => nextSortStateOnToggle(prev, key));
+    setCurrentPage(1);
+  };
+
+  const handleQuotaMetricChange = (metric: QuotaSortMetric) => {
+    setSortState((prev) => nextSortStateOnMetricChange(prev, metric));
+    setCurrentPage(1);
+  };
+
   const location = useLocation();
   useEffect(() => {
     if (location.state && (location.state as any).filter) {
       const targetFilter = (location.state as any).filter as FilterType;
-      if (['all', 'pro', 'ultra', 'enterprise', 'free', 'abnormal'].includes(targetFilter)) {
+      if (['all', 'pro', 'plus', 'ultra', 'enterprise', 'free', 'abnormal'].includes(targetFilter)) {
         setFilter(targetFilter);
       }
     }
@@ -304,11 +342,19 @@ function Accounts() {
     setCurrentPage(1);
   }, [viewMode]);
 
-  // 搜索过滤逻辑
+  // 搜索过滤逻辑 (支持邮箱、账号名称和自定义标签/别名)
   const searchedAccounts = useMemo(() => {
-    if (!searchQuery) return accounts;
-    const lowQuery = searchQuery.toLowerCase();
-    return accounts.filter((a) => a.email.toLowerCase().includes(lowQuery));
+    const lowQuery = searchQuery.trim().toLowerCase();
+    if (!lowQuery) return accounts;
+    return accounts.filter(
+      (a) =>
+        a.email.toLowerCase().includes(lowQuery) ||
+        (a.name || "").toLowerCase().includes(lowQuery) ||
+        (a.custom_label || "").toLowerCase().includes(lowQuery) ||
+        parseTags(a.custom_label).some((tag) =>
+          tag.toLowerCase().includes(lowQuery)
+        )
+    );
   }, [accounts, searchQuery]);
 
   // 计算各筛选状态下的数量 (基于搜索结果)
@@ -316,6 +362,7 @@ function Accounts() {
     return {
       all: searchedAccounts.length,
       pro: searchedAccounts.filter((a) => getAccountTier(a) === "pro").length,
+      plus: searchedAccounts.filter((a) => getAccountTier(a) === "plus").length,
       ultra: searchedAccounts.filter((a) => getAccountTier(a) === "ultra").length,
       enterprise: searchedAccounts.filter((a) => getAccountTier(a) === "enterprise").length,
       free: searchedAccounts.filter((a) => getAccountTier(a) === "free").length,
@@ -330,11 +377,21 @@ function Accounts() {
     return searchedAccounts.filter((a) => getAccountTier(a) === filter);
   }, [searchedAccounts, filter]);
 
-  // Pagination Logic
+  const hasDedicatedArgonGroup = useMemo(
+    () => hasAnyDedicatedArgonQuota(filteredAccounts),
+    [filteredAccounts],
+  );
+
+  const sortedAccounts = useMemo(
+    () => sortAccounts(filteredAccounts, sortState),
+    [filteredAccounts, sortState],
+  );
+
+  // Pagination Logic (applied after global sort across all filtered accounts)
   const paginatedAccounts = useMemo(() => {
     const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
-    return filteredAccounts.slice(startIndex, startIndex + ITEMS_PER_PAGE);
-  }, [filteredAccounts, currentPage, ITEMS_PER_PAGE]);
+    return sortedAccounts.slice(startIndex, startIndex + ITEMS_PER_PAGE);
+  }, [sortedAccounts, currentPage, ITEMS_PER_PAGE]);
 
   const handlePageChange = (page: number) => {
     setCurrentPage(page);
@@ -370,8 +427,12 @@ function Accounts() {
     setSelectedIds(newSet);
   };
 
-  const handleAddAccount = async (email: string, refreshToken: string) => {
-    await addAccount(email, refreshToken);
+  const handleAddAccount = async (
+    email: string,
+    refreshToken: string,
+    proxyOptions?: { proxyId?: string; strictProxy?: boolean }
+  ) => {
+    await addAccount(email, refreshToken, proxyOptions);
   };
 
   const [switchingAccountId, setSwitchingAccountId] = useState<string | null>(
@@ -659,6 +720,37 @@ function Accounts() {
     }
   };
 
+  const [isCopyingSelected, setIsCopyingSelected] = useState(false);
+  const handleCopySelectedCredentials = async () => {
+    if (selectedIds.size === 0 || isCopyingSelected) return;
+    try {
+      setIsCopyingSelected(true);
+      const response = await exportAccounts(Array.from(selectedIds));
+      if (response.accounts && response.accounts.length > 0) {
+        const content = JSON.stringify(response.accounts, null, 2);
+        const ok = await copyToClipboard(content);
+        if (ok) {
+          showToast(
+            t("accounts.selected_credentials_copied", {
+              count: response.accounts.length,
+              defaultValue: `Copied ${response.accounts.length} account credentials to clipboard`,
+            }),
+            "success",
+          );
+        }
+      } else {
+        showToast(
+          t("accounts.no_credentials_found", "No account credentials found"),
+          "warning",
+        );
+      }
+    } catch (error) {
+      showToast(`${t("common.error")}: ${error}`, "error");
+    } finally {
+      setIsCopyingSelected(false);
+    }
+  };
+
   const parseImportEntries = (content: string): ImportAccountEntry[] => {
     let raw: any;
     try {
@@ -826,9 +918,9 @@ function Accounts() {
       />
 
       {/* 顶部工具栏:搜索、过滤和操作按钮 */}
-      <div className="flex-none flex items-center gap-2">
+      <div className="flex-none flex flex-wrap items-center gap-2">
         {/* 搜索框 - 响应式:大屏显示输入框,小屏显示图标 */}
-        <div className="hidden lg:block flex-none w-40 relative transition-all focus-within:w-48">
+        <div className="hidden lg:block flex-none w-36 xl:w-44 relative transition-all focus-within:w-48">
           <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
           <input
             type="text"
@@ -898,12 +990,55 @@ function Accounts() {
           </button>
         </div>
 
+        {viewMode === "grid" && (
+          <div className="flex items-center gap-1 shrink-0">
+            <select
+              aria-label={t("accounts.table.quota_sort_target", "Quota sort target")}
+              value={sortState.quotaMetric}
+              onChange={(e) => handleQuotaMetricChange(e.target.value as QuotaSortMetric)}
+              className="cursor-pointer min-h-[28px] px-2 py-1 rounded-lg text-[11px] font-medium border border-gray-500 dark:border-gray-500 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-200 [color-scheme:light] dark:[color-scheme:dark] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              <option value="gemini_5h">{t("accounts.table.sort_metric_gemini_5h", "Gemini · 5H")}</option>
+              <option value="gemini_weekly">{t("accounts.table.sort_metric_gemini_weekly", "Gemini · Weekly")}</option>
+              <option value="claude_5h">{t("accounts.table.sort_metric_claude_5h", "Claude/GPT · 5H")}</option>
+              <option value="claude_weekly">{t("accounts.table.sort_metric_claude_weekly", "Claude/GPT · Weekly")}</option>
+              {(hasDedicatedArgonGroup || sortState.quotaMetric === "argon_weekly") && (
+                <option value="argon_weekly">{t("accounts.table.sort_metric_argon_weekly", "Gemini 4 · Weekly")}</option>
+              )}
+              <option value="reset_time">{t("accounts.table.sort_metric_reset_time", "Earliest Reset")}</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => handleSortToggle("quota")}
+              aria-pressed={sortState.key === "quota"}
+              aria-label={t("accounts.table.quota", "Model Quota")}
+              className={cn(
+                "cursor-pointer min-h-[28px] px-2 py-1 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500",
+                sortState.key === "quota"
+                  ? "border-blue-500 dark:border-blue-400 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300"
+                  : "border-gray-500 dark:border-gray-500 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-200 hover:border-blue-500",
+              )}
+              title={t("accounts.table.quota", "Model Quota")}
+            >
+              {sortState.key === "quota" ? (
+                sortState.direction === "asc" ? (
+                  <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                )
+              ) : (
+                <ArrowUpDown className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        )}
+
         {/* 过滤按钮组 - 图标化响应式 */}
         <div className="flex gap-0.5 bg-gray-100/80 dark:bg-base-200 p-1 rounded-xl border border-gray-200/50 dark:border-white/5 shrink-0">
           {/* 全部 */}
           <button
             className={cn(
-              "px-2 md:px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 md:gap-1.5 whitespace-nowrap shrink-0",
+              "px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'all'
                 ? "bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm ring-1 ring-black/5"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -925,7 +1060,7 @@ function Accounts() {
           {/* PRO */}
           <button
             className={cn(
-              "px-2 md:px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 md:gap-1.5 whitespace-nowrap shrink-0",
+              "px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'pro'
                 ? "bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm ring-1 ring-black/5"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -944,10 +1079,35 @@ function Accounts() {
             </span>
           </button>
 
-          {/* ULTRA */}
+          {/* PLUS */}
+          {(filterCounts.plus > 0 || filter === 'plus') && (
           <button
             className={cn(
-              "flex px-2 lg:px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 lg:gap-1.5 whitespace-nowrap shrink-0",
+              "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
+              filter === 'plus'
+                ? "bg-white dark:bg-base-100 text-teal-600 dark:text-teal-400 shadow-sm ring-1 ring-black/5"
+                : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
+            )}
+            onClick={() => setFilter('plus')}
+            title={`${t('accounts.plus', 'PLUS')} (${filterCounts.plus})`}
+          >
+            <span className="hidden md:inline">{t('accounts.plus', 'PLUS')}</span>
+            <span className={cn(
+              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              filter === 'plus'
+                ? "bg-teal-100 dark:bg-teal-500/20 text-teal-600 dark:text-teal-400"
+                : "bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400"
+            )}>
+              {filterCounts.plus}
+            </span>
+          </button>
+          )}
+
+          {/* ULTRA */}
+          {(filterCounts.ultra > 0 || filter === 'ultra') && (
+          <button
+            className={cn(
+              "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'ultra'
                 ? "bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm ring-1 ring-black/5"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -965,11 +1125,13 @@ function Accounts() {
               {filterCounts.ultra}
             </span>
           </button>
+          )}
 
           {/* ENTERPRISE */}
+          {(filterCounts.enterprise > 0 || filter === 'enterprise') && (
           <button
             className={cn(
-              "flex px-2 lg:px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 lg:gap-1.5 whitespace-nowrap shrink-0",
+              "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'enterprise'
                 ? "bg-white dark:bg-base-100 text-emerald-600 dark:text-emerald-400 shadow-sm ring-1 ring-black/5"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -987,11 +1149,12 @@ function Accounts() {
               {filterCounts.enterprise}
             </span>
           </button>
+          )}
 
           {/* FREE */}
           <button
             className={cn(
-              "flex px-2 lg:px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 lg:gap-1.5 whitespace-nowrap shrink-0",
+              "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'free'
                 ? "bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm ring-1 ring-black/5"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
@@ -1013,7 +1176,7 @@ function Accounts() {
           {/* 异常 / 封禁 */}
           <button
             className={cn(
-              "flex px-2 lg:px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 lg:gap-1.5 whitespace-nowrap shrink-0",
+              "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
               filter === 'abnormal'
                 ? "bg-white dark:bg-base-100 text-rose-600 dark:text-rose-400 shadow-sm ring-1 ring-rose-500/20"
                 : filterCounts.abnormal > 0
@@ -1043,51 +1206,6 @@ function Accounts() {
         <div className="flex items-center gap-1.5 shrink-0">
           <AddAccountDialog onAdd={handleAddAccount} showText={false} />
 
-          {selectedIds.size > 0 && (
-            <>
-              <button
-                className="px-2.5 py-2 bg-red-500 text-white text-xs font-medium rounded-lg hover:bg-red-600 transition-colors flex items-center gap-1.5 shadow-sm"
-                onClick={handleBatchDelete}
-                title={t("accounts.delete_selected", {
-                  count: selectedIds.size,
-                })}
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span className="hidden xl:inline">
-                  {t("accounts.delete_selected", { count: selectedIds.size })}
-                </span>
-              </button>
-              <button
-                className="px-2.5 py-2 bg-orange-500 text-white text-xs font-medium rounded-lg hover:bg-orange-600 transition-colors flex items-center gap-1.5 shadow-sm"
-                onClick={() => handleBatchToggleProxy(false)}
-                title={t("accounts.disable_proxy_selected", {
-                  count: selectedIds.size,
-                })}
-              >
-                <ToggleLeft className="w-3.5 h-3.5" />
-                <span className="hidden xl:inline">
-                  {t("accounts.disable_proxy_selected", {
-                    count: selectedIds.size,
-                  })}
-                </span>
-              </button>
-              <button
-                className="px-2.5 py-2 bg-green-500 text-white text-xs font-medium rounded-lg hover:bg-green-600 transition-colors flex items-center gap-1.5 shadow-sm"
-                onClick={() => handleBatchToggleProxy(true)}
-                title={t("accounts.enable_proxy_selected", {
-                  count: selectedIds.size,
-                })}
-              >
-                <ToggleRight className="w-3.5 h-3.5" />
-                <span className="hidden xl:inline">
-                  {t("accounts.enable_proxy_selected", {
-                    count: selectedIds.size,
-                  })}
-                </span>
-              </button>
-            </>
-          )}
-
           <RefreshMenuControl
             onRefresh={handleRefreshClick}
             isRefreshing={isRefreshing}
@@ -1095,7 +1213,10 @@ function Accounts() {
           />
 
           <button
-            className={`px-2.5 py-2 bg-orange-500 text-white text-xs font-medium rounded-lg hover:bg-orange-600 transition-colors flex items-center gap-1.5 shadow-sm ${isWarmuping ? "opacity-70 cursor-not-allowed" : ""}`}
+            className={cn(
+              "px-2.5 py-2 bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-200 text-xs font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-1.5 shadow-2xs",
+              isWarmuping && "opacity-60 cursor-not-allowed",
+            )}
             onClick={() => {
               setWarmupTargetAccountId(null);
               setIsWarmupConfirmOpen(true);
@@ -1108,7 +1229,10 @@ function Accounts() {
             }
           >
             <Sparkles
-              className={`w-3.5 h-3.5 ${isWarmuping ? "animate-pulse" : ""}`}
+              className={cn(
+                "w-3.5 h-3.5 text-amber-500",
+                isWarmuping && "animate-pulse",
+              )}
             />
             <span className="hidden xl:inline">
               {isWarmuping
@@ -1119,10 +1243,10 @@ function Accounts() {
             </span>
           </button>
 
-          <div className="w-px h-4 bg-gray-200 dark:bg-gray-700 self-center mx-1 shrink-0"></div>
+          <div className="w-px h-4 bg-gray-200 dark:bg-gray-700 self-center mx-0.5 shrink-0"></div>
 
           <button
-            className="px-2.5 py-2 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 text-xs font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-1.5"
+            className="px-2.5 py-2 bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-200 text-xs font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-1.5 shadow-2xs"
             onClick={handleImportJson}
             title={t("accounts.import_json")}
           >
@@ -1133,7 +1257,7 @@ function Accounts() {
           </button>
 
           <button
-            className="px-2.5 py-2 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 text-xs font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-1.5"
+            className="px-2.5 py-2 bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-200 text-xs font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-1.5 shadow-2xs"
             onClick={handleExport}
             title={
               selectedIds.size > 0
@@ -1150,6 +1274,141 @@ function Accounts() {
           </button>
         </div>
       </div>
+
+      {/* 批量选择上下文操作栏 */}
+      {selectedIds.size > 0 && (
+        <div
+          role="region"
+          aria-label={t("accounts.selected_count", {
+            count: selectedIds.size,
+            defaultValue: "{{count}} selected",
+          })}
+          className="flex-none flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border border-blue-200/70 dark:border-blue-500/20 bg-blue-50/60 dark:bg-blue-950/25"
+        >
+          <div className="flex items-center gap-2">
+            <span className="px-2 py-0.5 rounded-md bg-blue-100 dark:bg-blue-500/20 text-xs font-semibold text-blue-700 dark:text-blue-300">
+              {t("accounts.selected_count", {
+                count: selectedIds.size,
+                defaultValue: "{{count}} selected",
+              })}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="px-2 py-1 rounded-md text-xs font-medium text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+            >
+              {t("accounts.clear_selection", "Clear")}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => handleBatchToggleProxy(true)}
+              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 hover:border-emerald-300 dark:hover:border-emerald-700/60 hover:bg-emerald-50/50 dark:hover:bg-emerald-950/30 text-gray-700 dark:text-gray-200 text-xs font-medium transition-colors flex items-center gap-1.5 shadow-2xs"
+              title={t("accounts.enable_proxy_selected", {
+                count: selectedIds.size,
+              })}
+            >
+              <ToggleRight className="w-3.5 h-3.5 text-emerald-500" />
+              <span>
+                {t("accounts.enable_proxy_selected", {
+                  count: selectedIds.size,
+                })}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleBatchToggleProxy(false)}
+              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 hover:border-amber-300 dark:hover:border-amber-700/60 hover:bg-amber-50/50 dark:hover:bg-amber-950/30 text-gray-700 dark:text-gray-200 text-xs font-medium transition-colors flex items-center gap-1.5 shadow-2xs"
+              title={t("accounts.disable_proxy_selected", {
+                count: selectedIds.size,
+              })}
+            >
+              <ToggleLeft className="w-3.5 h-3.5 text-amber-500" />
+              <span>
+                {t("accounts.disable_proxy_selected", {
+                  count: selectedIds.size,
+                })}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setWarmupTargetAccountId(null);
+                setIsWarmupConfirmOpen(true);
+              }}
+              disabled={isWarmuping}
+              className={cn(
+                "px-2.5 py-1.5 rounded-lg bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 hover:bg-gray-50 dark:hover:bg-base-200 text-gray-700 dark:text-gray-200 text-xs font-medium transition-colors flex items-center gap-1.5 shadow-2xs",
+                isWarmuping && "opacity-60 cursor-not-allowed",
+              )}
+              title={t("accounts.warmup_selected", { count: selectedIds.size })}
+            >
+              <Sparkles
+                className={cn(
+                  "w-3.5 h-3.5 text-amber-500",
+                  isWarmuping && "animate-pulse",
+                )}
+              />
+              <span>
+                {t("accounts.warmup_selected", { count: selectedIds.size })}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopySelectedCredentials}
+              disabled={isCopyingSelected}
+              className={cn(
+                "px-2.5 py-1.5 rounded-lg bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 hover:border-blue-300 dark:hover:border-blue-700/60 hover:bg-blue-50/50 dark:hover:bg-blue-950/30 text-gray-700 dark:text-gray-200 text-xs font-medium transition-colors flex items-center gap-1.5 shadow-2xs",
+                isCopyingSelected && "opacity-60 cursor-not-allowed",
+              )}
+              title={t(
+                "accounts.copy_selected_credentials_tooltip",
+                "Copy all selected account credentials (JSON)",
+              )}
+            >
+              <BookCopy className="w-3.5 h-3.5 text-blue-500" />
+              <span>
+                {t("accounts.copy_selected_credentials", "Copy All Credentials")}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExport}
+              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 hover:bg-gray-50 dark:hover:bg-base-200 text-gray-700 dark:text-gray-200 text-xs font-medium transition-colors flex items-center gap-1.5 shadow-2xs"
+              title={t("accounts.export_selected", {
+                count: selectedIds.size,
+              })}
+            >
+              <Download className="w-3.5 h-3.5 text-gray-500 dark:text-gray-400" />
+              <span>
+                {t("accounts.export_selected", { count: selectedIds.size })}
+              </span>
+            </button>
+
+            <div className="w-px h-4 bg-gray-200 dark:bg-white/10 mx-0.5" />
+
+            <button
+              type="button"
+              onClick={handleBatchDelete}
+              className="px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200/80 dark:border-rose-800/50 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-xs font-medium transition-colors flex items-center gap-1.5 shadow-2xs"
+              title={t("accounts.delete_selected", {
+                count: selectedIds.size,
+              })}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>
+                {t("accounts.delete_selected", { count: selectedIds.size })}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 账号列表内容区域 */}
       <div className="flex-1 min-h-0 relative" ref={containerRef}>
@@ -1181,6 +1440,11 @@ function Accounts() {
                 onWarmup={handleWarmup}
                 onUpdateLabel={handleUpdateLabel}
                 onViewError={(id: string) => setErrorAccountId(id)}
+                sortState={sortState}
+                hasArgonQuotaGroup={hasDedicatedArgonGroup}
+                onSortToggle={handleSortToggle}
+                onQuotaMetricChange={handleQuotaMetricChange}
+                totalSortedCount={sortedAccounts.length}
               />
             </div>
           </div>
@@ -1236,6 +1500,7 @@ function Accounts() {
         account={accounts.find(a => a.id === detailsAccount?.id) || null}
         onClose={() => setDetailsAccount(null)}
         onUpdatePriority={updateAccountPriority}
+        onUpdateModelAccess={updateAccountModelAccess}
         onUpdateProjectId={updateAccountProjectId}
         onAutoFetchProjectId={autoFetchAccountProjectId}
       />

@@ -20,7 +20,7 @@ static ACCOUNT_FILE_LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn get_account_lock(account_id: &str) -> Arc<Mutex<()>> {
-    let mut locks = ACCOUNT_FILE_LOCKS.lock().unwrap();
+    let mut locks = ACCOUNT_FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     locks
         .entry(account_id.to_string())
         .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -190,6 +190,126 @@ mod tests {
         index_at_beta.current_agy_account_id = Some("id-beta-222".to_string());
         let acc6 = resolve_account_summary_in_index(&index_at_beta, None, Some("agy")).unwrap();
         assert_eq!(acc6.id, "id-alpha-111");
+    }
+
+    #[test]
+    fn test_select_round_robin_candidate_skips_validation_banned_forbidden_and_prefers_non_depleted(
+    ) {
+        let make_summary = |id: &str, email: &str, disabled: bool, proxy_disabled: bool| {
+            crate::models::AccountSummary {
+                id: id.to_string(),
+                email: email.to_string(),
+                name: None,
+                disabled,
+                proxy_disabled,
+                protected_models: HashSet::new(),
+                created_at: 1,
+                last_used: 1,
+            }
+        };
+        let make_account = |id: &str, email: &str| {
+            Account::new(
+                id.to_string(),
+                email.to_string(),
+                TokenData::new(
+                    "tok".to_string(),
+                    "ref".to_string(),
+                    3600,
+                    Some(email.to_string()),
+                    None,
+                    None,
+                    false,
+                    None,
+                ),
+            )
+        };
+
+        let now = 1_700_000_000i64;
+        let summaries = vec![
+            make_summary("id-val", "val@test.com", false, false),
+            make_summary("id-ban", "ban@test.com", false, false),
+            make_summary("id-forb", "forb@test.com", false, false),
+            make_summary("id-zero", "zero@test.com", false, false),
+            make_summary("id-good", "good@test.com", false, false),
+        ];
+
+        let mut map = HashMap::new();
+
+        let mut acc_val = make_account("id-val", "val@test.com");
+        acc_val.validation_blocked = true;
+        acc_val.validation_blocked_until = Some(now + 600);
+        map.insert("id-val".to_string(), acc_val);
+
+        let mut acc_ban = make_account("id-ban", "ban@test.com");
+        acc_ban.banned = true;
+        map.insert("id-ban".to_string(), acc_ban);
+
+        let mut acc_forb = make_account("id-forb", "forb@test.com");
+        let mut q_forb = QuotaData::new();
+        q_forb.is_forbidden = true;
+        acc_forb.quota = Some(q_forb);
+        map.insert("id-forb".to_string(), acc_forb);
+
+        let make_quota = |percentage: i32| {
+            let mut q = QuotaData::new();
+            q.add_model(crate::models::quota::ModelQuota {
+                name: "gemini-3.8-flash-high".to_string(),
+                percentage,
+                reset_time: String::new(),
+                display_name: None,
+                supports_images: None,
+                supports_thinking: None,
+                thinking_budget: None,
+                recommended: None,
+                max_tokens: None,
+                max_output_tokens: None,
+                model: None,
+                supported_mime_types: None,
+            });
+            q
+        };
+
+        let mut acc_zero = make_account("id-zero", "zero@test.com");
+        acc_zero.quota = Some(make_quota(0));
+        map.insert("id-zero".to_string(), acc_zero);
+
+        let mut acc_good = make_account("id-good", "good@test.com");
+        acc_good.quota = Some(make_quota(80));
+        map.insert("id-good".to_string(), acc_good);
+
+        // Must skip validation_blocked, banned, forbidden, and 0%-depleted accounts.
+        let chosen = select_round_robin_candidate_with_accounts(&summaries, &map, now).unwrap();
+        assert_eq!(chosen.id, "id-good");
+
+        // When only the 0%-depleted account is left, it must still be chosen over blocked ones.
+        let mut only_blocked_and_zero = summaries.clone();
+        only_blocked_and_zero.pop();
+        let fallback_zero =
+            select_round_robin_candidate_with_accounts(&only_blocked_and_zero, &map, now).unwrap();
+        assert_eq!(fallback_zero.id, "id-zero");
+
+        // When every account is blocked/banned/forbidden, return an explicit error.
+        let all_blocked = summaries[..3].to_vec();
+        let err = select_round_robin_candidate_with_accounts(&all_blocked, &map, now)
+            .expect_err("all blocked accounts must fail instead of selecting blocked #1");
+        assert!(err.contains("没有可用的健康账号"));
+        assert!(err.contains("No eligible healthy account"));
+
+        // Index ordering prefers live active email over stale current_agy_account_id.
+        let index = crate::models::AccountIndex {
+            version: "2.0".to_string(),
+            accounts: summaries.clone(),
+            current_account_id: Some("id-val".to_string()),
+            current_target_ide: Some("agy".to_string()),
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: Some("id-val".to_string()),
+            current_acp_account_id: None,
+        };
+        let ordered =
+            ordered_round_robin_candidates_in_index(&index, Some("agy"), Some("zero@test.com"));
+        assert_eq!(ordered[0].id, "id-good");
+        assert_eq!(ordered.last().unwrap().id, "id-zero");
     }
 
     #[test]
@@ -1630,14 +1750,43 @@ mod tests {
         let path_buf = dir.path().clone();
         create_account_file(&path_buf, acc_id, "account-scope-403@example.com");
 
-        let outcome =
-            mark_account_forbidden(acc_id, "Forbidden (403): Location not supported").unwrap();
+        let outcome = mark_account_forbidden(acc_id, "Forbidden (403): Access denied").unwrap();
         assert_eq!(outcome, ForbiddenApplyResult::AccountLocked);
 
         let reloaded = load_account(acc_id).unwrap();
         assert!(!reloaded.banned);
         assert!(reloaded.proxy_disabled);
         assert!(reloaded.quota.as_ref().unwrap().is_forbidden);
+        assert!(reloaded.forbidden_models.is_empty());
+
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[test]
+    fn test_mark_account_forbidden_skips_location_unsupported() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let acc_id = "test-location-403-acc";
+        let path_buf = dir.path().clone();
+        create_account_file(&path_buf, acc_id, "location-403@example.com");
+
+        let outcome = mark_account_forbidden_with_models(
+            acc_id,
+            "Forbidden (403): Location not supported",
+            Some("gemini-3.8-flash"),
+            Some("gemini-3.8-flash-high"),
+        )
+        .unwrap();
+        assert_eq!(outcome, ForbiddenApplyResult::Skipped);
+
+        let reloaded = load_account(acc_id).unwrap();
+        assert!(!reloaded.banned);
+        assert!(!reloaded.proxy_disabled);
+        assert!(!reloaded.quota.as_ref().is_some_and(|q| q.is_forbidden));
         assert!(reloaded.forbidden_models.is_empty());
 
         std::env::remove_var("ABV_DATA_DIR");
@@ -2384,6 +2533,91 @@ mod tests {
 
         std::env::remove_var("ABV_DATA_DIR");
     }
+
+    #[test]
+    fn test_should_run_recovered_warmup_respects_silent_mode_and_env_override() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_env = std::env::var("ANTIGRAVITY_SILENT_MODE").ok();
+        std::env::remove_var("ANTIGRAVITY_SILENT_MODE");
+
+        let mut cfg = crate::models::AppConfig::new();
+        cfg.scheduled_warmup.enabled = true;
+        cfg.silent_mode = false;
+        assert!(super::should_run_recovered_warmup(&cfg));
+
+        cfg.silent_mode = true;
+        assert!(!super::should_run_recovered_warmup(&cfg));
+
+        cfg.silent_mode = false;
+        std::env::set_var("ANTIGRAVITY_SILENT_MODE", "1");
+        assert!(!super::should_run_recovered_warmup(&cfg));
+
+        match prev_env {
+            Some(v) => std::env::set_var("ANTIGRAVITY_SILENT_MODE", v),
+            None => std::env::remove_var("ANTIGRAVITY_SILENT_MODE"),
+        }
+    }
+
+    #[test]
+    fn test_compute_refresh_slot_delays_staggers_batches_without_penalizing_single_account() {
+        assert_eq!(
+            super::compute_refresh_slot_delays_ms(0, 5, 1, 0.2, 999),
+            (0, 0)
+        );
+        assert_eq!(
+            super::compute_refresh_slot_delays_ms(0, 5, 0, 0.2, 999),
+            (0, 0)
+        );
+
+        let (init0, post0) = super::compute_refresh_slot_delays_ms(0, 5, 8, 0.2, 1600);
+        let (init1, _) = super::compute_refresh_slot_delays_ms(1, 5, 8, 0.2, 0);
+        let (init2, _) = super::compute_refresh_slot_delays_ms(2, 5, 8, 0.2, 0);
+        let (init4, _) = super::compute_refresh_slot_delays_ms(4, 5, 8, 0.2, 0);
+        let (init5, _) = super::compute_refresh_slot_delays_ms(5, 5, 8, 0.2, 0);
+
+        assert_eq!(init0, 0);
+        assert!(init1 >= 250 && init1 < init2 && init2 < init4);
+        assert_eq!(init5, 0);
+        assert!((200..550).contains(&post0));
+    }
+
+    #[test]
+    fn test_refresh_accounts_quotas_by_ids_empty_or_unknown_is_noop() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let temp_dir =
+            std::env::temp_dir().join(format!("abv_scoped_refresh_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let empty_stats = super::refresh_accounts_quotas_by_ids(&[]).await.unwrap();
+            assert_eq!(empty_stats.total, 0);
+            assert_eq!(empty_stats.success, 0);
+            assert_eq!(empty_stats.failed, 0);
+
+            let missing_stats = super::refresh_accounts_quotas_by_ids(&["missing-id".to_string()])
+                .await
+                .unwrap();
+            assert_eq!(missing_stats.total, 0);
+            assert_eq!(missing_stats.success, 0);
+            assert_eq!(missing_stats.failed, 0);
+        });
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
 
 /// Global account write lock to prevent corruption during concurrent operations
@@ -2456,9 +2690,22 @@ fn default_data_dir() -> Result<PathBuf, String> {
     }
 }
 
+fn set_private_dir_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 fn ensure_dir(path: &Path) -> Result<(), String> {
     if !path.exists() {
         fs::create_dir_all(path).map_err(|e| format!("failed_to_create_data_dir: {}", e))?;
+        set_private_dir_permissions(path);
     }
     Ok(())
 }
@@ -2736,6 +2983,7 @@ pub fn get_accounts_dir() -> Result<PathBuf, String> {
     if !accounts_dir.exists() {
         fs::create_dir_all(&accounts_dir)
             .map_err(|e| format!("failed_to_create_accounts_dir: {}", e))?;
+        set_private_dir_permissions(&accounts_dir);
     }
 
     Ok(accounts_dir)
@@ -3213,7 +3461,7 @@ pub fn update_account_priority(account_id: &str, priority: u8) -> Result<(), Str
     update_account_priority_with_models(account_id, priority, None).map(|_| ())
 }
 
-/// Save proxy selection priority and optional per-model-family overrides ("gemini" / "claude").
+/// Save proxy selection priority and optional per-model / per-model-family overrides.
 pub fn update_account_priority_with_models(
     account_id: &str,
     priority: u8,
@@ -3650,6 +3898,15 @@ pub async fn switch_account(
 
     account.update_last_used();
     save_account(&account)?;
+
+    // 5. 跨环境凭据同步：Desktop IDE/经典版路径已在重启前有界同步；此处兜底 Headless/CLI 及 agy/ACP 路径
+    let wsl_synced_by_integration = integration.handles_wsl_sync(target_ide);
+    #[cfg(target_os = "windows")]
+    if !wsl_synced_by_integration {
+        crate::modules::wsl_sync::sync_account_to_wsl(&account);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = wsl_synced_by_integration;
 
     crate::modules::logger::log_info(&format!(
         "Account switch core logic completed: {}",
@@ -4285,11 +4542,6 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
     }
 
     // 2. 读取底层凭据
-    // 系统钥匙串（Keyring / Secret Service）：Antigravity 2.0+ 原生经典款与 CLI 共享的核心凭据
-    let keyring_acc = crate::modules::integration::read_from_system_keyring_only()
-        .ok()
-        .and_then(|st| find_by_rt(&st.refresh_token));
-
     // CLI 专属独立文件凭据 (~/.gemini/antigravity-cli/antigravity-oauth-token)
     let cli_file_acc = crate::modules::integration::read_antigravity_cli_credentials()
         .first()
@@ -4310,6 +4562,17 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
                     != std::cmp::Ordering::Less
             })
             .unwrap_or(true);
+
+    // 系统钥匙串（Keyring / Secret Service）：Antigravity 2.0+ 原生经典款与 CLI 共享的核心凭据
+    // 被动状态探测使用单飞 + 短 TTL 缓存 + 拒绝冷却 + 本地文件回退，避免 macOS 并发/循环弹出钥匙串授权框；
+    // 若经典款为旧版 SQLite 且 CLI 文件凭据已命中，则无需触碰系统钥匙串。
+    let keyring_acc = if is_classic_v2 || cli_file_acc.is_none() {
+        crate::modules::integration::read_from_system_keyring_passive()
+            .ok()
+            .and_then(|st| find_by_rt(&st.refresh_token))
+    } else {
+        None
+    };
 
     // 3. 确定经典款当前账号
     if is_classic_v2 {
@@ -4371,9 +4634,11 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
     }
 
     // 5. Determine active account for IDE Plugin (antigravity-acp)
-    let acp_acc = crate::modules::integration::read_acp_credentials()
-        .ok()
-        .and_then(|st| find_by_rt(&st.refresh_token));
+    let acp_acc = crate::modules::integration::read_acp_credentials_passive(
+        index.current_acp_account_id.is_some(),
+    )
+    .ok()
+    .and_then(|st| find_by_rt(&st.refresh_token));
     if let Some((a_id, a_email)) = acp_acc {
         status.acp_account_id = Some(a_id);
         status.acp_email = Some(a_email);
@@ -4412,13 +4677,299 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
     Ok(status)
 }
 
-/// 智能解析目标账号：支持 UUID、邮箱（完整或前缀）、账号名称、1-based 序号，或 None 时顺延下一个未禁用账号
+/// Resolve the active email for a target IDE from live client state.
+pub fn active_email_for_target_ide(
+    status: &crate::models::ActiveClientsStatus,
+    target_ide: Option<&str>,
+) -> Option<String> {
+    match target_ide {
+        Some("agy") => status.agy_email.clone(),
+        Some("acp" | "plugin" | "ide-plugin") => status.acp_email.clone(),
+        Some("ide") => status.ide_email.clone(),
+        Some("classic") => status.classic_email.clone(),
+        _ => status
+            .agy_email
+            .clone()
+            .or_else(|| status.classic_email.clone()),
+    }
+}
+
+/// Return true if an account is hard-blocked (disabled, banned, active validation challenge, or 403 forbidden).
+pub fn is_account_hard_blocked(account: &Account, now: i64) -> bool {
+    account.disabled
+        || account.banned
+        || account.is_validation_block_active(now)
+        || account.quota.as_ref().is_some_and(|q| q.is_forbidden)
+}
+
+/// Return true if an account is eligible for automatic CLI round-robin selection.
+pub fn is_account_cli_switch_eligible(account: &Account, now: i64, allow_depleted: bool) -> bool {
+    if is_account_hard_blocked(account, now) || account.proxy_disabled {
+        return false;
+    }
+    if !allow_depleted && crate::modules::auto_switch::is_account_depleted(account, 0, &[]) {
+        return false;
+    }
+    true
+}
+
+/// Build the round-robin candidate list starting right after the active account.
+pub fn ordered_round_robin_candidates_in_index(
+    index: &crate::models::AccountIndex,
+    target_ide: Option<&str>,
+    active_email_override: Option<&str>,
+) -> Vec<crate::models::AccountSummary> {
+    let total = index.accounts.len();
+    if total == 0 {
+        return Vec::new();
+    }
+
+    let current_id = match target_ide {
+        Some("agy") => index
+            .current_agy_account_id
+            .as_deref()
+            .or(index.current_account_id.as_deref()),
+        Some("acp" | "plugin" | "ide-plugin") => index
+            .current_acp_account_id
+            .as_deref()
+            .or(index.current_account_id.as_deref()),
+        Some("ide") => index
+            .current_ide_account_id
+            .as_deref()
+            .or(index.current_account_id.as_deref()),
+        Some("classic") => index
+            .current_classic_account_id
+            .as_deref()
+            .or(index.current_account_id.as_deref()),
+        _ => index.current_account_id.as_deref(),
+    };
+
+    let active_pos = active_email_override
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .and_then(|email| {
+            index
+                .accounts
+                .iter()
+                .position(|a| a.email.eq_ignore_ascii_case(email))
+        })
+        .or_else(|| current_id.and_then(|id| index.accounts.iter().position(|a| a.id == id)));
+
+    match active_pos {
+        Some(pos) => (1..=total)
+            .map(|offset| index.accounts[(pos + offset) % total].clone())
+            .collect(),
+        None => index.accounts.clone(),
+    }
+}
+
+/// Pick the best CLI round-robin candidate from pre-ordered summaries and loaded full account records.
+pub fn select_round_robin_candidate_with_accounts(
+    candidates: &[crate::models::AccountSummary],
+    full_accounts: &HashMap<String, Account>,
+    now: i64,
+) -> Result<crate::models::AccountSummary, String> {
+    if candidates.is_empty() {
+        return Err("当前无可用账号 / No accounts available".to_string());
+    }
+
+    // Pass 1: healthy, non-proxy-disabled, and non-depleted accounts
+    if let Some(chosen) = candidates.iter().find(|c| {
+        full_accounts.get(&c.id).map_or_else(
+            || !c.disabled && !c.proxy_disabled,
+            |acc| is_account_cli_switch_eligible(acc, now, false),
+        )
+    }) {
+        return Ok(chosen.clone());
+    }
+
+    // Pass 2: non-blocked fallback even if quota is at 0%
+    if let Some(chosen) = candidates.iter().find(|c| {
+        full_accounts.get(&c.id).map_or_else(
+            || !c.disabled && !c.proxy_disabled,
+            |acc| is_account_cli_switch_eligible(acc, now, true),
+        )
+    }) {
+        return Ok(chosen.clone());
+    }
+
+    // Pass 3: proxy_disabled fallback as long as account is not disabled, banned, validation-blocked, or 403 forbidden
+    if let Some(chosen) = candidates.iter().find(|c| {
+        full_accounts
+            .get(&c.id)
+            .map_or_else(|| !c.disabled, |acc| !is_account_hard_blocked(acc, now))
+    }) {
+        return Ok(chosen.clone());
+    }
+
+    Err("当前没有可用的健康账号（所有账号均已禁用、需验证、403 受限或已封禁），请运行 `antigravity-tools list` 查看详情 / No eligible healthy account available (all accounts are disabled, require verification, 403-restricted, or banned); run `antigravity-tools list` for details".to_string())
+}
+
+/// Live-probe a single account's quota and eligibility before CLI auto-switch.
+///
+/// Uses a fast 8s path (`ensure_fresh_token` + `fetch_quota_with_cache`, with one 401 refresh retry),
+/// intentionally skipping `probe_account_ban` (`generateContent`) so CLI round-robin preflight
+/// remains bounded even on large pools. Persists any `invalid_grant`, `VALIDATION_REQUIRED`,
+/// or `403` state and returns `Ok(account)` so callers can skip newly blocked accounts; transient
+/// offline/network/timeout errors return `Err(...)` to allow offline fallback.
+pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Account, String> {
+    use crate::error::AppError;
+    use crate::modules::oauth;
+
+    let mut account = load_account(account_id)?;
+
+    let probe = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let token = match oauth::ensure_fresh_token(&account.token, Some(&account.id)).await {
+            Ok(t) => t,
+            Err(e) => {
+                if e.contains("invalid_grant") {
+                    account.disabled = true;
+                    account.disabled_at = Some(chrono::Utc::now().timestamp());
+                    account.disabled_reason = Some(format!("invalid_grant: {}", e));
+                    let _ = save_account(&account);
+                    crate::proxy::server::trigger_account_reload(&account.id);
+                }
+                return Err(AppError::OAuth(e));
+            }
+        };
+
+        if token.access_token != account.token.access_token {
+            account.token = token.clone();
+            let _ = upsert_account(account.email.clone(), account.name.clone(), token);
+        }
+
+        let mut res = modules::fetch_quota_with_cache(
+            &account.token.access_token,
+            &account.email,
+            account.token.project_id.as_deref(),
+            Some(&account.id),
+        )
+        .await;
+
+        if matches!(res, Err(AppError::Network(_, Some(401)))) {
+            let refreshed = oauth::refresh_access_token_with_client(
+                &account.token.refresh_token,
+                Some(&account.id),
+                account.token.oauth_client_key.as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                if e.contains("invalid_grant") {
+                    account.disabled = true;
+                    account.disabled_at = Some(chrono::Utc::now().timestamp());
+                    account.disabled_reason = Some(format!("invalid_grant: {}", e));
+                    let _ = save_account(&account);
+                    crate::proxy::server::trigger_account_reload(&account.id);
+                }
+                AppError::OAuth(e)
+            })?;
+
+            let is_gcp_tos = oauth::is_gcp_enterprise_client(
+                refreshed
+                    .oauth_client_key
+                    .as_deref()
+                    .or(account.token.oauth_client_key.as_deref()),
+            ) || account.token.is_gcp_tos;
+
+            let new_token = TokenData::new(
+                refreshed.access_token,
+                account.token.refresh_token.clone(),
+                refreshed.expires_in,
+                account.token.email.clone(),
+                account.token.project_id.clone(),
+                None,
+                is_gcp_tos,
+                refreshed.id_token,
+            )
+            .with_oauth_client_key(
+                refreshed
+                    .oauth_client_key
+                    .or_else(|| account.token.oauth_client_key.clone()),
+            );
+
+            account.token = new_token.clone();
+            let _ = upsert_account(account.email.clone(), account.name.clone(), new_token);
+
+            res = modules::fetch_quota_with_cache(
+                &account.token.access_token,
+                &account.email,
+                account.token.project_id.as_deref(),
+                Some(&account.id),
+            )
+            .await;
+        }
+
+        match res {
+            Ok((q, project_id)) => {
+                if project_id.is_some() && project_id != account.token.project_id {
+                    account.token.project_id = project_id;
+                    let _ = upsert_account(
+                        account.email.clone(),
+                        account.name.clone(),
+                        account.token.clone(),
+                    );
+                }
+                let q = demote_model_scoped_quota(&mut account, q);
+                Ok(q)
+            }
+            Err(e) => {
+                if is_validation_required_error(&e) {
+                    mark_validation_blocked(&mut account, &e.to_string());
+                }
+                Err(e)
+            }
+        }
+    })
+    .await;
+
+    match probe {
+        Ok(Ok(quota)) => update_account_quota_internal(account_id, quota, true),
+        Ok(Err(e)) => {
+            if let Ok(reloaded) = load_account(account_id) {
+                if is_account_hard_blocked(&reloaded, chrono::Utc::now().timestamp()) {
+                    return Ok(reloaded);
+                }
+            }
+            Err(e.to_string())
+        }
+        Err(_) => {
+            if let Ok(reloaded) = load_account(account_id) {
+                if is_account_hard_blocked(&reloaded, chrono::Utc::now().timestamp()) {
+                    return Ok(reloaded);
+                }
+            }
+            Err("配额预检超时 / Quota preflight timed out".to_string())
+        }
+    }
+}
+
+/// 智能解析目标账号：支持 UUID、邮箱（完整或前缀）、账号名称、1-based 序号，或 None 时顺延下一个健康可用账号
 pub fn resolve_account_summary(
     query: Option<&str>,
     target_ide: Option<&str>,
 ) -> Result<crate::models::AccountSummary, String> {
     let index = load_account_index()?;
-    resolve_account_summary_in_index(&index, query, target_ide)
+    if query.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        return resolve_account_summary_in_index(&index, query, target_ide);
+    }
+
+    let active_email = detect_active_clients_status()
+        .ok()
+        .and_then(|s| active_email_for_target_ide(&s, target_ide));
+    let candidates =
+        ordered_round_robin_candidates_in_index(&index, target_ide, active_email.as_deref());
+    let mut full_accounts = HashMap::new();
+    for c in &candidates {
+        if let Ok(acc) = load_account(&c.id) {
+            full_accounts.insert(c.id.clone(), acc);
+        }
+    }
+
+    select_round_robin_candidate_with_accounts(
+        &candidates,
+        &full_accounts,
+        chrono::Utc::now().timestamp(),
+    )
 }
 
 /// 基于传入的 AccountIndex 内部解析目标账号（纯函数，便于单元测试）
@@ -4428,7 +4979,7 @@ pub fn resolve_account_summary_in_index(
     target_ide: Option<&str>,
 ) -> Result<crate::models::AccountSummary, String> {
     if index.accounts.is_empty() {
-        return Err("当前无可用账号".to_string());
+        return Err("当前无可用账号 / No accounts available".to_string());
     }
 
     let trimmed = query.map(str::trim).filter(|s| !s.is_empty());
@@ -4480,7 +5031,10 @@ pub fn resolve_account_summary_in_index(
             return Ok(acc.clone());
         }
 
-        return Err(format!("未找到匹配的账号: '{}'", q));
+        return Err(format!(
+            "未找到匹配的账号 / No matching account found: '{}'",
+            q
+        ));
     }
 
     // 无参时：环形顺延轮换（Round-Robin）
@@ -4955,6 +5509,8 @@ pub enum ForbiddenApplyResult {
     AccountLocked,
     /// 模型级 403：保留账号，只冻结对应模型。
     ModelLocked(String),
+    /// 非账号/模型封禁（如出口 IP 地区不支持）：跳过封禁与模型冻结，保留会话与账号池状态。
+    Skipped,
 }
 
 pub fn mark_account_forbidden(
@@ -4984,7 +5540,7 @@ pub fn mark_account_forbidden_with_models(
             "🌐 [Location] Account {} encountered location-unsupported 403; skipping account lock: {}",
             account_id, reason
         ));
-        return Ok(ForbiddenApplyResult::ModelLocked(String::new()));
+        return Ok(ForbiddenApplyResult::Skipped);
     }
 
     let _lock = ACCOUNT_INDEX_LOCK
@@ -6245,10 +6801,69 @@ pub struct RefreshStats {
     pub details: Vec<String>,
 }
 
+pub(crate) fn should_run_recovered_warmup(app_config: &crate::models::AppConfig) -> bool {
+    app_config.scheduled_warmup.enabled
+        && !crate::modules::config::is_silent_mode_effective(app_config)
+}
+
+pub(crate) fn compute_refresh_slot_delays_ms(
+    slot_index: usize,
+    max_concurrent: usize,
+    total: usize,
+    base_slide_secs: f64,
+    jitter_seed_ms: u64,
+) -> (u64, u64) {
+    if total <= 1 {
+        return (0, 0);
+    }
+
+    let max_conc = max_concurrent.max(1);
+    let initial_ms = if slot_index > 0 && slot_index < max_conc {
+        (slot_index as u64)
+            .saturating_mul(250)
+            .saturating_add(jitter_seed_ms % 250)
+    } else {
+        0
+    };
+
+    let base_ms = (base_slide_secs.clamp(0.0, 10.0) * 1000.0).round() as u64;
+    let post_ms = base_ms.saturating_add((jitter_seed_ms / 16) % 350);
+    (initial_ms, post_ms)
+}
+
 /// Core logic to batch refresh all account quotas (decoupled from Tauri status)
 pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
+    refresh_quotas_internal(None).await
+}
+
+/// Refresh quota only for the explicitly specified account IDs (never touches other pool accounts)
+pub async fn refresh_accounts_quotas_by_ids(
+    account_ids: &[String],
+) -> Result<RefreshStats, String> {
+    refresh_quotas_internal(Some(account_ids)).await
+}
+
+async fn refresh_quotas_internal(target_ids: Option<&[String]>) -> Result<RefreshStats, String> {
     use futures::stream::{self, StreamExt};
     let start = std::time::Instant::now();
+
+    let scoped_ids: Option<std::collections::HashSet<String>> = target_ids.map(|ids| {
+        ids.iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect()
+    });
+    if scoped_ids
+        .as_ref()
+        .is_some_and(std::collections::HashSet::is_empty)
+    {
+        return Ok(RefreshStats {
+            total: 0,
+            success: 0,
+            failed: 0,
+            details: Vec::new(),
+        });
+    }
 
     let app_cfg = crate::modules::config::load_app_config().ok();
     let max_concurrent = app_cfg
@@ -6266,17 +6881,24 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
     } else {
         0.2
     };
-    let slide_delay = std::time::Duration::from_secs_f64(slide_delay_secs);
 
     crate::modules::logger::log_info(&format!(
-        "Starting batch refresh of all account quotas (sliding window: max {} concurrent, slot handoff delay {:.2}s)",
-        max_concurrent, slide_delay_secs
+        "Starting {} quota refresh (sliding window: max {} concurrent, base slot delay {:.2}s + jitter)",
+        if scoped_ids.is_some() { "scoped" } else { "batch" },
+        max_concurrent,
+        slide_delay_secs
     ));
     let accounts = list_accounts()?;
 
     let filtered_accounts: Vec<_> = accounts
         .into_iter()
         .filter(|account| {
+            if let Some(ref target_set) = scoped_ids {
+                if !target_set.contains(&account.id) {
+                    return false;
+                }
+            }
+
             // [MOD] Now we allow refreshing disabled and proxy_disabled accounts
             // to support forced re-sync from UI.
             //
@@ -6306,16 +6928,39 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
         .collect();
 
     let total = filtered_accounts.len();
+    if total == 0 {
+        return Ok(RefreshStats {
+            total: 0,
+            success: 0,
+            failed: 0,
+            details: Vec::new(),
+        });
+    }
 
     let mut success = 0;
     let mut failed = 0;
     let mut details = Vec::new();
     let mut updated_accounts = Vec::new();
 
-    // 滑动窗口：任一账号完成后等待配置的滑动延迟，再释放槽位给下一个账号；
-    // 不等待同批其他账号完成，也不会让任何账号等待整批屏障。
-    let mut stream = stream::iter(filtered_accounts)
-        .map(|mut account| async move {
+    // 滑动窗口：任一账号完成后等待带抖动的滑动延迟再释放槽位；
+    // 首批并发槽位错峰起步，避免同 IP 毫秒级同步突刺触发上游风控。
+    let mut stream = stream::iter(filtered_accounts.into_iter().enumerate())
+        .map(|(idx, mut account)| async move {
+            let jitter_seed = {
+                use rand::Rng;
+                rand::thread_rng().gen_range(0u64..10_000)
+            };
+            let (initial_delay_ms, post_delay_ms) = compute_refresh_slot_delays_ms(
+                idx,
+                max_concurrent,
+                total,
+                slide_delay_secs,
+                jitter_seed,
+            );
+            if initial_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(initial_delay_ms)).await;
+            }
+
             let email = account.email.clone();
             let account_id = account.id.clone();
             crate::modules::logger::log_info(&format!("  - Processing {}", email));
@@ -6345,9 +6990,9 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
             // 实时通知前端流式更新该账号状态（前端采用静默防抖更新，不闪烁、不弹窗、不全屏转圈）
             crate::modules::log_bridge::emit_accounts_refreshed();
 
-            // 滑动窗口：账号完成后等待配置的延迟，再把并发槽位让给下一个账号。
-            if !slide_delay.is_zero() {
-                tokio::time::sleep(slide_delay).await;
+            // 滑动窗口：账号完成后等待配置的延迟 + 随机抖动，再把并发槽位让给下一个账号。
+            if post_delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(post_delay_ms)).await;
             }
             result
         })
@@ -6368,6 +7013,7 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
 
     // [FIX #3726] 批量刷新全部执行完毕后，统一一次性更新 accounts.json 大索引！(I/O 骤减 99.8%)
     if !updated_accounts.is_empty() {
+        let _lock = lock_account_file_updates()?;
         if let Ok(mut index) = load_account_index() {
             let mut dirty = false;
             for acc in updated_accounts {
@@ -6386,15 +7032,15 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
 
     let elapsed = start.elapsed();
     crate::modules::logger::log_info(&format!(
-        "Batch refresh completed: {} success, {} failed, took: {}ms",
+        "Quota refresh completed: {} success, {} failed, took: {}ms",
         success,
         failed,
         elapsed.as_millis()
     ));
 
-    // After quota refresh, immediately check and trigger warmup for weekly recovered models
-    tokio::spawn(async {
-        check_and_trigger_warmup_for_recovered_models().await;
+    // After quota refresh, check recovered models only for the refreshed scope (never bypasses silent mode)
+    tokio::spawn(async move {
+        check_and_trigger_warmup_for_accounts(scoped_ids).await;
     });
 
     Ok(RefreshStats {
@@ -6408,33 +7054,49 @@ pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
 /// Check and trigger warmup for models that have recovered to 100%
 /// Called automatically after quota refresh to enable immediate warmup
 pub async fn check_and_trigger_warmup_for_recovered_models() {
-    let accounts = match list_accounts() {
-        Ok(acc) => acc,
-        Err(_) => return,
-    };
+    check_and_trigger_warmup_for_accounts(None).await;
+}
 
-    // Load config to check if scheduled warmup is enabled
+async fn check_and_trigger_warmup_for_accounts(
+    target_ids: Option<std::collections::HashSet<String>>,
+) {
+    // Load config first to check silent mode before reading account files
     let app_config = match crate::modules::config::load_app_config() {
         Ok(cfg) => cfg,
         Err(_) => return,
     };
 
-    if !app_config.scheduled_warmup.enabled {
+    if !should_run_recovered_warmup(&app_config) {
+        return;
+    }
+
+    let accounts = match list_accounts() {
+        Ok(acc) => acc,
+        Err(_) => return,
+    };
+
+    let candidate_accounts: Vec<crate::models::Account> = accounts
+        .into_iter()
+        .filter(|account| {
+            target_ids
+                .as_ref()
+                .is_none_or(|set| set.contains(&account.id))
+                && !account.disabled
+                && !account.proxy_disabled
+                && !account.banned
+        })
+        .collect();
+
+    if candidate_accounts.is_empty() {
         return;
     }
 
     crate::modules::logger::log_info(&format!(
-        "[Warmup] Checking {} accounts for recovered models after quota refresh...",
-        accounts.len()
+        "[Warmup] Checking {} account(s) for recovered models after quota refresh...",
+        candidate_accounts.len()
     ));
 
-    for account in accounts {
-        // Skip disabled accounts
-        if account.disabled || account.proxy_disabled || account.banned {
-            continue;
-        }
-
-        // Trigger warmup check for this account
+    for account in candidate_accounts {
         crate::modules::scheduler::trigger_warmup_for_account(&account).await;
     }
 }

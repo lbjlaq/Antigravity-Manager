@@ -5,7 +5,8 @@
         "desc": "클라이언트 직접 제어와 사용자 지정 토큰 단계는 종료되었습니다. thinkingLevel 을 제공하는 모델은 모델 단계(low / medium / high)로 레벨이 결정되며, 나머지 모델은 공식 thinkingBudget 기본값을 따릅니다. 클라이언트가 보낸 사고 강도는 접미사 없는(베이스) 모델에서 구체적 단계 모델을 고를 때만 사용됩니다."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — 요청이 정상이라면 무시하세요"
+        "available": "antigravity hub latest: {{version}} — 요청이 정상이라면 무시하세요",
+        "dont_show_again": "다시 표시 안 함"
     },
     "common": {
         "loading": "로딩 중...",
@@ -115,7 +116,8 @@
         "mini_view": "미니 뷰"
     },
     "dashboard": {
-        "hello": "안녕하세요, 사용자님 👋",
+        "hello": "안녕하세요",
+        "hello_named": "안녕하세요, {{name}}님",
         "refresh_quota": "할당량 새로고침",
         "refreshing": "새로고침 중...",
         "total_accounts": "총 계정 수",
@@ -249,6 +251,7 @@
         "low_quota": "할당량 부족",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "비정상",
         "edit_label": "라벨 편집",
@@ -542,7 +545,11 @@
         "warmup_success": "계정 재검증 성공! 정상적으로 복원되었습니다.",
         "warmup_failed_warning": "잠금은 해제되었으나 검증이 완료되지 않았습니다. 프록시 노드를 확인하세요.",
         "warmup_failed_warning_with_reason": "잠금은 해제되었으나 재검증에 실패했습니다: {{reason}}",
-        "clear_forbidden_failed": "403 상태 해제 실패"
+        "clear_forbidden_failed": "403 상태 해제 실패",
+        "selected_count": "{{count}}개 선택됨",
+        "clear_selection": "선택 해제",
+        "select_all": "모든 계정 선택",
+        "select_account": "{{email}} 선택"
     },
     "settings": {
         "save": "설정 저장",
@@ -593,6 +600,9 @@
         },
         "account": {
             "title": "계정 설정",
+            "silent_mode": "무음 상주 모드",
+            "silent_mode_desc": "시작 시 할당량 새로고침, 백그라운드 주기적 폴링, 스마트 워밍업, 백그라운드 토큰/QoS 프로브 및 자동 업데이트 확인을 일시 중지하고 수동 계정 전환과 수동 새로고침만 유지합니다.",
+            "silent_mode_active_hint": "무음 상주 모드가 활성화되었습니다: 자동 백그라운드 네트워크 탐지가 중지되며 수동 작업은 정상 동작합니다.",
             "auto_refresh": "백그라운드 자동 새로고침",
             "auto_refresh_desc": "백그라운드에서 모든 계정 할당량을 자동으로 새로 고칩니다. 할당량 보호 및 스마트 웜업에 필요합니다.",
             "auto_refresh_locked_hint": "할당량 보호가 켜져 있어 백그라운드 자동 새로 고침이 상시 활성 상태로 유지됩니다",
@@ -617,7 +627,11 @@
             "auto_switch_gemini": "Gemini 연산 풀",
             "auto_switch_gemini_desc": "Pro / Flash / 이미지 생성 포함",
             "auto_switch_third_party": "타사 모델 풀",
-            "auto_switch_third_party_desc": "Claude 3.7 / 3.5 / GPT 포함"
+            "auto_switch_third_party_desc": "Claude 3.7 / 3.5 / GPT 포함",
+            "wsl_sync_enabled": "WSL 원격 환경 계정 동기화",
+            "wsl_sync_enabled_desc": "Windows 호스트에서 계정 전환 시 로컬 UNC 공유 경로를 통해 OAuth 토큰을 WSL2 환경으로 자동 동기화하여 Remote-WSL 동시 사용 시의 계정 불일치 문제를 방지합니다。",
+            "wsl_custom_home": "WSL 사용자 홈 디렉터리 (선택 사항)",
+            "wsl_custom_home_desc": "비워 두면 실행 중인 WSL 배포판을 자동으로 검색합니다. 특정 사용자를 지정하려면 UNC 경로를 입력하세요 (예: \\\\wsl.localhost\\Ubuntu\\home\\username)"
         },
         "warmup": {
             "title": "스마트 웜업",
@@ -643,6 +657,16 @@
             "title": "프록시 설정"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "추천 프록시 파트너",
+                "title_pre": "Antigravity 계정 전용 ",
+                "title_highlight": "고정 주거용 IP",
+                "title_post": "",
+                "subtitle": "계정마다 전용 IP 1개, HTTP / SOCKS5, 트래픽 무제한, $3.90부터",
+                "discount": "20% 할인",
+                "copy": "프로모 코드 복사",
+                "copied": "프로모 코드가 복사되었습니다"
+            },
             "title": "프록시 풀",
             "strategy_priority": "우선순위",
             "strategy_round_robin": "라운드 로빈",
@@ -1289,7 +1313,42 @@
                 "clear_confirm_btn": "비우기 확인",
                 "clear_success": "생각 블록 저장소를 성공적으로 비웠습니다 (총 {{count}}개 기록 정리)",
                 "clear_error": "생각 블록 비우기 실패: {{error}}",
-                "gemini_soft_budget_note": "⚠️ 사고 예산 동작 안내: Google Gemini 업스트림은 thinkingBudget을 소프트 타깃(권장치)으로 처리합니다. 긴 프롬프트나 복잡한 코드 추론, 에이전트 작업에서는 모델이 추론을 자율적으로 확장하여 설정값을 초과할 수 있습니다. 0으로 설정하면 사고를 완전히 비활성화합니다."
+                "gemini_soft_budget_note": "⚠️ 사고 예산 동작 안내: Google Gemini 업스트림은 thinkingBudget을 소프트 타깃(권장치)으로 처리합니다. 긴 프롬프트나 복잡한 코드 추론, 에이전트 작업에서는 모델이 추론을 자율적으로 확장하여 설정값을 초과할 수 있습니다. 0으로 설정하면 사고를 완전히 비활성화합니다.",
+                "mode_mapping_title": "크로스 프로토콜 사고 모드 매핑",
+                "mode_mapping_active": "단일 패스 활성",
+                "mode_mapping_disabled": "바이패스됨",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "프리셋:",
+                "mode_preset_default": "공식 정렬 (Max→XHigh)",
+                "mode_preset_force_xhigh": "항상 최대 (Default→XHigh)",
+                "mode_preset_low_cost": "절약 (-1 단계)",
+                "mode_reset_btn": "초기화",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "모델 기본값 따름 (Auto)",
+                "mode_target_off": "사고 끄기 (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "접미사 모델에 대한 매핑 강도 덮어쓰기 허용",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "타임아웃 설정"
@@ -1320,7 +1379,11 @@
                 "detect_success": "공식 최신 Hub 감지 및 동기화 성공: v{{version}} (CL: {{cl}})",
                 "detect_failed": "감지 실패: {{error}}",
                 "version_label": "Hub 버전 (Version)",
-                "cl_label": "Piper 빌드 번호 (CL)"
+                "cl_label": "Piper 빌드 번호 (CL)",
+                "detect_success_newer_available_web": "공식 Hub v{{latest}} 버전이 출시되었습니다(Web/Docker 모드에서는 CL을 자동으로 추출할 수 없어 현재 v{{version}}을 안전하게 유지합니다. 아래에 Version과 CL을 짝지어 입력 후 저장하거나 새 이미지 업데이트를 기다려 주세요).",
+                "banner_newer_available_web": "💡 공식 Hub 새 버전 v{{latest}}이 감지되었습니다. Web/Docker 모드에서는 로컬 클라이언트에서 CL을 자동 추출할 수 없으므로 위 입력란에 Version과 일치하는 CL을 함께 입력해 저장하거나 다음 이미지 기준 업데이트를 기다려 주세요.",
+                "fill_latest_version": "v{{latest}} 입력",
+                "pair_required_error": "Hub 버전(Version)과 Piper 빌드 번호(CL)는 반드시 쌍으로 함께 입력하거나 모두 비워 자동/기본 기준으로 복원해야 합니다."
             }
         },
         "stream_timeouts": {
@@ -1373,7 +1436,12 @@
             "first_byte_effective": "현재 적용: 일반 {{text}}s　이미지 {{image}}s　동영상 {{video}}s　보조 {{aux}}s",
             "section_stream": "③ 첫 글자와 연속 출력",
             "stream_desc": "응답 헤더 대기와 첫 토큰이 하나의 첫 바이트 지연으로 통합되었습니다. HTTP 200 이전에는 엔드포인트 전환이 가능하고, 이후에는 안전하게 마무리만 합니다.",
-            "auto_summary": "예: 최대 대기 = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}}초;"
+            "auto_summary": "예: 최대 대기 = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}}초;",
+            "http2_keepalive_label": "HTTP/2 연결 유지 (PING)",
+            "http2_keepalive_desc": "15초마다 PING을 전송하며 ACK가 없어도 활성 스트림을 강제 종료하지 않아 긴 추론 중 프록시 끊김을 방지합니다.",
+            "http2_keepalive_hint": "저장 시 즉시 핫 리로드됩니다. ABV_HTTP2_KEEPALIVE=0 환경 변수로 강제 비활성화할 수 있습니다.",
+            "http2_keepalive_on": "사용 중 (비강제)",
+            "http2_keepalive_off": "비활성화"
         },
         "cloudflared": {
             "title": "공개 액세스 (Cloudflared)",
@@ -1492,7 +1560,7 @@
             "only_raw_quota_models": "할당량 모델만 노출",
             "only_raw_quota_models_tooltip": "활성화하면 /v1/models는 연결된 계정에서 가져온 활성 할당량 모델만 나열하고, 기본 별칭 모델(예: gpt-4o) 및 이미지 비율 변형을 숨깁니다.",
             "background_task_title": "백그라운드 작업 모델",
-            "background_task_desc": "제목 생성, 요약 등 Claude CLI 백그라운드 작업에 사용되는 모델 (기본값: gemini-3.1-flash-lite)",
+            "background_task_desc": "제목 생성, 요약 등 CLI 백그라운드 및 보조 작업용 모델입니다. 미지정 시 공식 경량 계층 모델을 자동으로 사용합니다.",
             "use_default": "시스템 기본값 사용",
             "current_model": "현재 모델",
             "apply_presets": "프리셋 적용",
@@ -2007,9 +2075,17 @@
     },
     "token_stats": {
         "title": "토큰 사용 통계",
-        "hourly": "시간",
-        "daily": "일",
-        "weekly": "주",
+        "minute": "분",
+        "minute_1h": "1시간 (1m)",
+        "minute_24h": "24시간 (5m)",
+        "minute_tip": "분 단위 통계 (최근 1시간 / 24시간)",
+        "hourly": "24시간",
+        "hourly_tip": "최근 24시간 (시간별)",
+        "daily": "오늘",
+        "daily_tip": "오늘 00:00부터 현재까지 (시간별)",
+        "weekly": "7일",
+        "weekly_tip": "최근 7일(오늘 포함, 일별)",
+        "all_time_tip": "전체 기록 (일별)",
         "total_tokens": "총 토큰",
         "input_tokens": "입력 토큰",
         "output_tokens": "출력 토큰",
@@ -2042,7 +2118,7 @@
         "metric_tokens": "토큰",
         "metric_cost": "비용",
         "mode_insights": "인사이트",
-        "empty_range_hint": "현재 범위에 요청이 없습니다. 주간 또는 전체 기록으로 전환하세요.",
+        "empty_range_hint": "현재 범위에 요청이 없습니다. 7일 또는 전체 기록으로 전환하세요.",
         "mode_classic": "클래식 대시보드",
         "activity": "활동량",
         "weeks_count": "{{count}}주",
@@ -2334,7 +2410,20 @@
         "calls_unit": "회 호출",
         "records_unit": "개 기록",
         "no_trend_data": "해당 기간의 추세 데이터가 없습니다",
-        "no_model_data": "모델 데이터가 없습니다"
+        "no_model_data": "모델 데이터가 없습니다",
+        "account_scope": "계정 범위",
+        "all_accounts": "전체 계정",
+        "all_accounts_unlimited": "전체 계정 (제한 없음)",
+        "specific_accounts": "특정 계정",
+        "bound_accounts_count": "{{count}}개 계정",
+        "hint_account_scope": "전체 계정으로 두면 사용 가능한 모든 계정으로 라우팅할 수 있습니다.",
+        "search_accounts_placeholder": "이메일, 이름 또는 라벨로 검색...",
+        "no_accounts_found": "일치하는 계정이 없습니다",
+        "account_missing": "누락 / 삭제됨",
+        "account_disabled": "비활성화됨",
+        "account_proxy_disabled": "프록시 비활성화",
+        "missing_accounts_warning": "연결된 일부 계정이 더 이상 존재하지 않습니다. 아래에서 제거할 수 있습니다.",
+        "all_accounts_hint": "이 토큰은 풀의 사용 가능한 모든 계정에 액세스할 수 있습니다."
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN 허브",

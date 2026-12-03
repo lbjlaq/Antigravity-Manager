@@ -376,7 +376,7 @@ async fn fetch_project_id(
                         let project_id = data.project_id.clone();
 
                         // 等级提取优先级：
-                        // 1. 优先取 paid_tier：若有付费信息（g1-pro-tier / g1-ultra-tier），直接作为权威付费等级；
+                        // 1. 优先取 paid_tier：若有付费信息（g1-plus-tier / g1-pro-tier / g1-ultra-tier），直接作为权威付费等级；
                         // 2. 其次取 current_tier：若当前生效档位为 free-tier，则为 FREE；
                         // 3. 再次检查 allowed_tiers：若包含且仅能用 free-tier，则为 FREE；
                         // 4. 若 paid_tier 与 current_tier 均为 null（如地理位置受限、受限账号），则权威判为 FREE，绝不误判为 PRO。
@@ -561,37 +561,18 @@ pub async fn fetch_quota_with_cache(
                             "Account unauthorized (403 Forbidden): {}",
                             text
                         ));
-                        let mut q = QuotaData::new();
-                        q.is_forbidden = true;
-                        q.forbidden_reason = Some(text.clone());
-                        // 保留本次 loadCodeAssist 拿到的等级；拿不到才回退到已存值
-                        q.subscription_tier = subscription_tier.clone();
-                        q.raw_tier = raw_tier.clone();
-
-                        // 智能识别上游返回信息并分类处理
-                        if let Some(id) = account_id {
-                            let text_lower = text.to_lowercase();
-                            let is_validation = text_lower.contains("validation_required")
-                                || text_lower.contains("verify your account")
-                                || text_lower.contains("validation_url");
-
-                            if is_validation {
-                                let block_minutes = 10i64;
-                                let block_until =
-                                    chrono::Utc::now().timestamp() + (block_minutes * 60);
-                                let _ = crate::modules::account::mark_account_validation_blocked(
-                                    id,
-                                    block_until,
-                                    &text,
-                                );
-                            } else {
-                                let _ = crate::modules::account::mark_account_forbidden(
-                                    id,
-                                    &format!("Forbidden (403): {}", text),
-                                );
-                            }
-                        }
-
+                        // 封禁优先于验证锁，且地区不支持 403 不应走临时验证锁定 (#3995)
+                        let is_validation =
+                            crate::models::AccountBanInfo::classify_upstream(403, &text).is_none()
+                                && !crate::models::account::is_location_unsupported_error(&text)
+                                && is_validation_challenge_body(&text);
+                        let q = record_quota_403_forbidden(
+                            account_id,
+                            &text,
+                            is_validation,
+                            subscription_tier.clone(),
+                            raw_tier.clone(),
+                        );
                         return Ok((q, project_id.clone()));
                     }
 
@@ -660,11 +641,25 @@ pub async fn fetch_quota_with_cache(
                 // [2026-10-29] 不再向官方可用集合里注入任何“字典存在但未开通”的模型（如 gemini-3.1-flash-lite），
                 // 对外模型列表严格等于 fetchAvailableModels 的可用集合。
 
-                // 使用在线官方推荐结构同步动态目录（替换静态快照推荐列表并刷新模型规格）
+                // Parse deprecated model routing rules before moving into sync_live_catalog
+                let deprecated_redirects: std::collections::HashMap<String, String> =
+                    quota_response
+                        .deprecated_model_ids
+                        .as_ref()
+                        .map(|dep| {
+                            dep.iter()
+                                .map(|(old_id, info)| (old_id.clone(), info.new_model_id.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                // 使用在线官方推荐结构同步动态目录（替换静态快照推荐列表、分层元数据并刷新模型规格）
                 crate::models::OfficialModelCatalog::sync_live_catalog(
                     Some(email),
                     quota_response.models.clone(),
                     &official_supported_ids,
+                    quota_response.tiered_model_ids.as_ref(),
+                    (!deprecated_redirects.is_empty()).then_some(&deprecated_redirects),
                 );
 
                 // Parse deprecated model routing rules
@@ -686,11 +681,32 @@ pub async fn fetch_quota_with_cache(
                 let is_ultra = final_tier == "ULTRA";
 
                 // Best-effort: 先行获取分组配额摘要 (weekly + 5h windows)。
-                // 这样在解析模型列表时，对于上游不再返回 quotaInfo 的 Gemini/Argon 系模型，
-                // 可以直接提取并绑定其所属分组的真实配额，杜绝模型被误丢弃导致调度器 503 (Issue #3737)。
-                let mut quota_groups =
-                    fetch_quota_summary(access_token, email, project_id.as_deref(), account_id)
-                        .await;
+                // 若 retrieveUserQuotaSummary 返回明确的人机验证或封禁 403，直接中止配额构建并标记账号受限，
+                // 防止静态目录 fetchAvailableModels 200 OK 被误判为 100% 健康账号。
+                let mut quota_groups = match fetch_quota_summary(
+                    access_token,
+                    email,
+                    project_id.as_deref(),
+                    account_id,
+                )
+                .await
+                {
+                    QuotaSummaryOutcome::Groups(groups) => Some(groups),
+                    QuotaSummaryOutcome::AccountBlocked {
+                        body,
+                        is_validation,
+                    } => {
+                        let q = record_quota_403_forbidden(
+                            account_id,
+                            &body,
+                            is_validation,
+                            Some(final_tier),
+                            raw_tier.clone(),
+                        );
+                        return Ok((q, project_id.clone()));
+                    }
+                    QuotaSummaryOutcome::Unavailable => None,
+                };
 
                 // Pre-collect any active Gemini 4+ codenames returned by fetchAvailableModels
                 // so future dedicated groups (even with short names like "Helium") are isolated
@@ -942,18 +958,20 @@ pub async fn fetch_quota_with_cache(
                             "gemini-4-argon-medium",
                             "gemini-4-argon-low",
                             "gemini-pro-orchestrator-g1-pro",
+                            "gemini-pro-orchestrator-argon",
                         ] {
                             let label = match argon_name {
                                 "gemini-4-argon-high" => "Gemini 4 Argon (High)",
                                 "gemini-4-argon-medium" => "Gemini 4 Argon (Medium)",
                                 "gemini-4-argon-low" => "Gemini 4 Argon (Low)",
-                                "gemini-pro-orchestrator-g1-pro" => "Orchestrator (Argon)",
+                                "gemini-pro-orchestrator-g1-pro"
+                                | "gemini-pro-orchestrator-argon" => "Orchestrator (Argon)",
                                 _ => "Gemini 4 Argon",
                             };
-                            let placeholder = if argon_name == "gemini-pro-orchestrator-g1-pro" {
-                                "MODEL_PLACEHOLDER_M668"
-                            } else {
-                                "MODEL_PLACEHOLDER_M421"
+                            let placeholder = match argon_name {
+                                "gemini-pro-orchestrator-g1-pro" => "MODEL_PLACEHOLDER_M668",
+                                "gemini-pro-orchestrator-argon" => "MODEL_PLACEHOLDER_M681",
+                                _ => "MODEL_PLACEHOLDER_M421",
                             };
                             let catalog_max_output =
                                 crate::models::OfficialModelCatalog::get(argon_name)
@@ -963,6 +981,100 @@ pub async fn fetch_quota_with_cache(
                                     .unwrap_or(65536);
                             quota_data.add_model(crate::models::quota::ModelQuota {
                                 name: argon_name.to_string(),
+                                percentage: pct,
+                                reset_time: reset.clone(),
+                                display_name: Some(label.to_string()),
+                                supports_images: Some(true),
+                                supports_thinking: Some(true),
+                                thinking_budget: Some(-1),
+                                recommended: Some(true),
+                                max_tokens: Some(1048576),
+                                max_output_tokens: Some(catalog_max_output),
+                                model: Some(placeholder.to_string()),
+                                supported_mime_types: None,
+                            });
+                        }
+                    }
+
+                    // 检查 quota_groups 是否包含 carbon 分组（Pro/Ultra 账号自动授权）
+                    let is_pro =
+                        final_tier == "PRO" || final_tier == "ULTRA" || final_tier == "ENTERPRISE";
+                    let has_carbon_group = groups.iter().any(|g| {
+                        let gname = g.display_name.to_lowercase();
+                        gname.contains("carbon")
+                            || g.buckets.iter().any(|b| {
+                                let bid = b.bucket_id.to_lowercase();
+                                let bname = b.display_name.as_deref().unwrap_or("").to_lowercase();
+                                bid.contains("carbon") || bname.contains("carbon")
+                            })
+                    });
+                    if (has_carbon_group || is_pro)
+                        && !quota_data.models.iter().any(|m| {
+                            crate::proxy::common::model_mapping::extract_gemini4_codename(
+                                &m.name.to_lowercase(),
+                            )
+                            .as_deref()
+                                == Some("carbon")
+                        })
+                    {
+                        let carbon_b = groups
+                            .iter()
+                            .find_map(|g| {
+                                let gname = g.display_name.to_lowercase();
+                                if gname.contains("carbon") {
+                                    return g.buckets.first();
+                                }
+                                g.buckets.iter().find(|b| {
+                                    let bid = b.bucket_id.to_lowercase();
+                                    let bname =
+                                        b.display_name.as_deref().unwrap_or("").to_lowercase();
+                                    bid.contains("carbon") || bname.contains("carbon")
+                                })
+                            })
+                            .or_else(|| {
+                                if is_pro {
+                                    find_general_gemini_group(groups, &known_g4_codenames)
+                                        .and_then(|g| g.buckets.first())
+                                } else {
+                                    None
+                                }
+                            });
+                        let pct = carbon_b
+                            .map(|b| (b.remaining_fraction * 100.0).round() as i32)
+                            .unwrap_or(100);
+                        let reset = carbon_b.map(|b| b.reset_time.clone()).unwrap_or_default();
+                        for carbon_name in [
+                            "gemini-4-carbon",
+                            "gemini-4-carbon-high",
+                            "gemini-4-carbon-medium",
+                            "gemini-4-carbon-low",
+                            "gemini-4-carbon-xhigh",
+                            "gemini-pro-orchestrator",
+                        ] {
+                            let label = match carbon_name {
+                                "gemini-4-carbon-high" => "Gemini 4 Carbon (High)",
+                                "gemini-4-carbon-medium" => "Gemini 4 Carbon (Medium)",
+                                "gemini-4-carbon-low" => "Gemini 4 Carbon (Low)",
+                                "gemini-4-carbon-xhigh" => "Gemini 4 Carbon (XHigh)",
+                                "gemini-pro-orchestrator" => "Orchestrator (Carbon)",
+                                _ => "Gemini 4 Carbon",
+                            };
+                            let placeholder = match carbon_name {
+                                "gemini-4-carbon-xhigh" => "MODEL_PLACEHOLDER_M4_CARBON_XHIGH",
+                                "gemini-4-carbon-high" => "MODEL_PLACEHOLDER_M427",
+                                "gemini-4-carbon-medium" => "MODEL_PLACEHOLDER_M437",
+                                "gemini-4-carbon-low" => "MODEL_PLACEHOLDER_M438",
+                                "gemini-pro-orchestrator" => "MODEL_PLACEHOLDER_M667",
+                                _ => "MODEL_PLACEHOLDER_M427",
+                            };
+                            let catalog_max_output =
+                                crate::models::OfficialModelCatalog::get(carbon_name)
+                                    .and_then(|info| info.max_output_tokens)
+                                    .filter(|&v| v > 0)
+                                    .map(|v| v as i32)
+                                    .unwrap_or(262144);
+                            quota_data.add_model(crate::models::quota::ModelQuota {
+                                name: carbon_name.to_string(),
                                 percentage: pct,
                                 reset_time: reset.clone(),
                                 display_name: Some(label.to_string()),
@@ -987,12 +1099,7 @@ pub async fn fetch_quota_with_cache(
                         n.starts_with("claude") || n.starts_with("gpt")
                     });
                     if !has_claude_or_gpt {
-                        groups.retain(|g| {
-                            let gname = g.display_name.to_lowercase();
-                            !gname.contains("claude")
-                                && !gname.contains("gpt")
-                                && !gname.contains("3p")
-                        });
+                        groups.retain(|g| !g.is_third_party());
                     }
                 }
 
@@ -1019,16 +1126,90 @@ pub async fn fetch_quota_with_cache(
     }))
 }
 
+#[derive(Debug)]
+enum QuotaSummaryOutcome {
+    Groups(Vec<crate::models::quota::QuotaGroup>),
+    AccountBlocked { body: String, is_validation: bool },
+    Unavailable,
+}
+
+fn is_validation_challenge_body(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("validation_required")
+        || lower.contains("validation_url")
+        || lower.contains("verify your account")
+        || lower.contains("further action is required")
+}
+
+fn is_account_ineligible_body(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("not eligible for antigravity")
+        || lower.contains("not eligible for gemini code assist")
+}
+
+/// Classify a 403 response body from `retrieveUserQuotaSummary`.
+///
+/// Priority:
+/// 1. Region/location-unsupported 403 (`None`) so the `#3995` location guard stays intact;
+/// 2. High-confidence ban/TOS violations (`Some(false)`, enforcing `banned > validation`);
+/// 3. Explicit validation challenge (`Some(true)` -> 10m validation block + URL);
+/// 4. Account-level ineligibility (`Some(false)` -> `mark_account_forbidden`);
+/// 5. Generic permission error (`None` for GCP/Vertex fallback).
+pub(crate) fn classify_quota_summary_403(body: &str) -> Option<bool> {
+    if crate::models::account::is_location_unsupported_error(body) {
+        None
+    } else if crate::models::AccountBanInfo::classify_upstream(403, body).is_some() {
+        Some(false)
+    } else if is_validation_challenge_body(body) {
+        Some(true)
+    } else if is_account_ineligible_body(body) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn record_quota_403_forbidden(
+    account_id: Option<&str>,
+    text: &str,
+    is_validation: bool,
+    subscription_tier: Option<String>,
+    raw_tier: Option<String>,
+) -> QuotaData {
+    let mut q = QuotaData::new();
+    q.is_forbidden = true;
+    q.forbidden_reason = Some(text.to_string());
+    // 保留本次 loadCodeAssist 拿到的等级；拿不到才回退到已存值
+    q.subscription_tier = subscription_tier;
+    q.raw_tier = raw_tier;
+
+    if let Some(id) = account_id {
+        if is_validation {
+            let block_minutes = 10i64;
+            let block_until = chrono::Utc::now().timestamp() + (block_minutes * 60);
+            let _ = crate::modules::account::mark_account_validation_blocked(id, block_until, text);
+        } else {
+            let _ = crate::modules::account::mark_account_forbidden(
+                id,
+                &format!("Forbidden (403): {}", text),
+            );
+        }
+    }
+
+    q
+}
+
 /// Fetch grouped quota summary (weekly + 5h windows) via retrieveUserQuotaSummary.
 ///
-/// Best-effort: returns `None` on any failure so that the primary 5h quota fetch
-/// (fetchAvailableModels) is never blocked by this auxiliary endpoint.
+/// Best-effort on transient or unsupported endpoint errors (`Unavailable`), while
+/// explicitly propagating `VALIDATION_REQUIRED` and high-confidence ban `403`s so
+/// inaccessible accounts are not treated as 100% healthy.
 async fn fetch_quota_summary(
     access_token: &str,
     email: &str,
     project_id: Option<&str>,
     account_id: Option<&str>,
-) -> Option<Vec<crate::models::quota::QuotaGroup>> {
+) -> QuotaSummaryOutcome {
     let client = create_standard_client(account_id).await;
     let payload = if let Some(pid) = project_id {
         json!({ "project": pid })
@@ -1056,6 +1237,20 @@ async fn fetch_quota_summary(
             Ok(response) => {
                 let status = response.status();
                 if !status.is_success() {
+                    if status == rquest::StatusCode::FORBIDDEN {
+                        let body = response.text().await.unwrap_or_default();
+                        if let Some(is_validation) = classify_quota_summary_403(&body) {
+                            crate::modules::logger::log_warn(&format!(
+                                "QuotaSummary API unauthorized (403 Forbidden) for {}: {}",
+                                email, body
+                            ));
+                            return QuotaSummaryOutcome::AccountBlocked {
+                                body,
+                                is_validation,
+                            };
+                        }
+                    }
+
                     if crate::proxy::upstream::client::should_try_next_endpoint_for_url(
                         status, ep_url,
                     ) {
@@ -1084,10 +1279,11 @@ async fn fetch_quota_summary(
                             "QuotaSummary JSON parse failed for {}: {}",
                             email, e
                         ));
-                        return None;
+                        return QuotaSummaryOutcome::Unavailable;
                     }
                 };
 
+                let observed_at = chrono::Utc::now().timestamp_millis();
                 let groups: Vec<crate::models::quota::QuotaGroup> = summary
                     .groups
                     .into_iter()
@@ -1097,24 +1293,13 @@ async fn fetch_quota_summary(
                         buckets: g
                             .buckets
                             .into_iter()
-                            .filter_map(|b| {
-                                Some(crate::models::quota::QuotaBucket {
-                                    bucket_id: b.bucket_id.unwrap_or_default(),
-                                    window: b.window.unwrap_or_default(),
-                                    remaining_fraction: b.remaining_fraction?,
-                                    reset_time: b.reset_time.unwrap_or_default(),
-                                    observed_at: Some(chrono::Utc::now().timestamp_millis()),
-                                    cycle_tokens: None,
-                                    display_name: b.display_name,
-                                    description: b.description,
-                                })
-                            })
+                            .filter_map(|b| parse_quota_summary_bucket(b, observed_at))
                             .collect(),
                     })
                     .collect();
 
                 tracing::debug!("[{}] QuotaSummary fetched {} groups", email, groups.len());
-                return Some(groups);
+                return QuotaSummaryOutcome::Groups(groups);
             }
             Err(e) => {
                 health_tracker.mark_failure(ep_url);
@@ -1127,7 +1312,7 @@ async fn fetch_quota_summary(
         }
     }
 
-    None
+    QuotaSummaryOutcome::Unavailable
 }
 
 /// Internal fetch quota logic
@@ -1246,14 +1431,26 @@ pub async fn warmup_model_directly(
     match resp {
         Ok(response) => {
             let status = response.status();
+            let text = response.text().await.unwrap_or_default();
             if status.is_success() {
+                if let Ok(parsed) =
+                    serde_json::from_str::<crate::proxy::handlers::warmup::WarmupResponse>(&text)
+                {
+                    if !parsed.success {
+                        let detail = parsed.error.as_deref().unwrap_or(&parsed.message);
+                        crate::modules::logger::log_error(&format!(
+                            "[Warmup] ✗ {} for {} (was {}%): {} (WarmupResponse.success=false)",
+                            model_name, email, percentage, detail
+                        ));
+                        return false;
+                    }
+                }
                 crate::modules::logger::log_info(&format!(
                     "[Warmup] ✓ Triggered {} for {} (was {}%)",
                     model_name, email, percentage
                 ));
                 true
             } else {
-                let text = response.text().await.unwrap_or_default();
                 crate::modules::logger::log_error(&format!(
                     "[Warmup] ✗ {} for {} (was {}%): HTTP {} - {} (非服务端故障)",
                     model_name, email, percentage, status, text
@@ -1271,16 +1468,141 @@ pub async fn warmup_model_directly(
     }
 }
 
+pub(crate) fn is_account_eligible_for_warmup(
+    account: &crate::models::Account,
+    now_ts: i64,
+) -> bool {
+    !account.disabled
+        && !account.proxy_disabled
+        && !account.manual_proxy_disabled
+        && !account.banned
+        && !account.is_validation_block_active(now_ts)
+        && !account.quota.as_ref().is_some_and(|q| q.is_forbidden)
+}
+
+fn warmup_candidate_rank(name_lower: &str) -> u8 {
+    if name_lower.contains("flash")
+        && !name_lower.contains("thinking")
+        && !name_lower.contains("image")
+    {
+        0
+    } else if !name_lower.contains("thinking")
+        && !name_lower.contains("image")
+        && !name_lower.contains("imagen")
+    {
+        1
+    } else if name_lower.contains("thinking") {
+        2
+    } else {
+        3
+    }
+}
+
+pub(crate) fn select_models_for_manual_warmup(
+    fresh_quota: &QuotaData,
+) -> Vec<(String, String, i32)> {
+    let is_ultra = fresh_quota
+        .subscription_tier
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("ULTRA"));
+    let mut known_codenames: Vec<String> = Vec::new();
+    for m in &fresh_quota.models {
+        if let Some(code) = extract_g4_codename(&m.name.to_lowercase()) {
+            if !known_codenames.iter().any(|c| c == &code) {
+                known_codenames.push(code);
+            }
+        }
+    }
+
+    let groups = fresh_quota
+        .quota_groups
+        .as_deref()
+        .filter(|g| !g.is_empty());
+    let mut selected: Vec<(String, String, i32, u8)> = Vec::new();
+
+    for m in &fresh_quota.models {
+        if m.percentage < 100 {
+            continue;
+        }
+        let lower = m.name.to_lowercase();
+        let fallback_series_key = || -> Option<String> {
+            if lower.starts_with("claude") || lower.starts_with("gpt") {
+                Some("series:claude-3p".to_string())
+            } else if let Some(code) = extract_g4_codename(&lower) {
+                if code == "argon" && !is_ultra {
+                    None
+                } else {
+                    Some(format!("series:g4-{}", code))
+                }
+            } else if lower.contains("image") || lower.contains("imagen") {
+                Some("series:gemini-image".to_string())
+            } else if lower.starts_with("gemini") {
+                Some("series:gemini".to_string())
+            } else {
+                Some(format!("model:{}", lower))
+            }
+        };
+
+        let series_key = if let Some(group_list) = groups {
+            match match_quota_group_for_model_with_codenames(
+                group_list,
+                &lower,
+                is_ultra,
+                &known_codenames,
+            ) {
+                QuotaGroupMatch::SkipUnauthorized => continue,
+                QuotaGroupMatch::Matched(group) => {
+                    if let Some(code) = group.dedicated_g4_codename(&known_codenames) {
+                        format!("group:g4-{}", code)
+                    } else if group.is_third_party() {
+                        "group:3p".to_string()
+                    } else if !group.display_name.trim().is_empty() {
+                        format!("group:{}", group.display_name.trim().to_lowercase())
+                    } else {
+                        "group:gemini".to_string()
+                    }
+                }
+                QuotaGroupMatch::NoGroupKeep => match fallback_series_key() {
+                    Some(k) => k,
+                    None => continue,
+                },
+            }
+        } else {
+            match fallback_series_key() {
+                Some(k) => k,
+                None => continue,
+            }
+        };
+
+        let rank = warmup_candidate_rank(&lower);
+        if let Some(existing) = selected.iter_mut().find(|entry| entry.0 == series_key) {
+            if existing.3 > rank {
+                existing.1 = m.name.clone();
+                existing.2 = m.percentage;
+                existing.3 = rank;
+            }
+        } else {
+            selected.push((series_key, m.name.clone(), m.percentage, rank));
+        }
+    }
+
+    selected
+        .into_iter()
+        .map(|(series_key, name, pct, _)| (series_key, name, pct))
+        .collect()
+}
+
 /// Smart warmup for all accounts
 pub async fn warm_up_all_accounts() -> Result<String, String> {
     let mut retry_count = 0;
 
     loop {
         let all_accounts = crate::modules::account::list_accounts().unwrap_or_default();
-        // [FIX] 过滤掉禁用反代 / 已被上游封禁的账号
+        let now_ts = chrono::Utc::now().timestamp();
+        // Filter disabled, proxy-disabled (auto/manual), banned, forbidden, and active validation-cooldown accounts
         let target_accounts: Vec<_> = all_accounts
             .into_iter()
-            .filter(|a| !a.disabled && !a.proxy_disabled && !a.banned)
+            .filter(|a| is_account_eligible_for_warmup(a, now_ts))
             .collect();
 
         if target_accounts.is_empty() {
@@ -1321,56 +1643,56 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
 
             for handle in handles {
                 if let Ok(Some((id, email, token, pid, Some((fresh_quota, _))))) = handle.await {
-                    // [FIX] 预热阶段检测到 403 时，区分是否属于临时验证并使用统一禁用逻辑
                     if fresh_quota.is_forbidden {
-                        let is_validation =
-                            fresh_quota.forbidden_reason.as_deref().map_or(false, |r| {
-                                let lower = r.to_lowercase();
-                                lower.contains("validation_required")
-                                    || lower.contains("verify your account")
-                                    || lower.contains("validation_url")
-                            });
-
-                        if is_validation {
-                            crate::modules::logger::log_warn(&format!(
-                                "[Warmup] Account {} requires validation (VALIDATION_REQUIRED), skipping warmup",
-                                email
-                            ));
-                        } else {
-                            crate::modules::logger::log_warn(&format!(
-                                "[Warmup] Account {} returned 403 Forbidden during quota fetch, marking as forbidden",
-                                email
-                            ));
-                            let _ = crate::modules::account::mark_account_forbidden(
-                                &id,
-                                fresh_quota
-                                    .forbidden_reason
-                                    .as_deref()
-                                    .unwrap_or("Warmup: 403 Forbidden - quota fetch denied"),
-                            );
+                        let reason = fresh_quota
+                            .forbidden_reason
+                            .as_deref()
+                            .unwrap_or("Warmup: 403 Forbidden - quota fetch denied");
+                        match classify_quota_summary_403(reason) {
+                            Some(true) => {
+                                crate::modules::logger::log_warn(&format!(
+                                    "[Warmup] Account {} requires validation (VALIDATION_REQUIRED), skipping warmup",
+                                    email
+                                ));
+                            }
+                            Some(false) => {
+                                crate::modules::logger::log_warn(&format!(
+                                    "[Warmup] Account {} returned 403 Forbidden during quota fetch, marking as forbidden",
+                                    email
+                                ));
+                                let _ =
+                                    crate::modules::account::mark_account_forbidden(&id, reason);
+                            }
+                            None => {
+                                crate::modules::logger::log_warn(&format!(
+                                    "[Warmup] Account {} skipped warmup on non-ban 403 (location/permission)",
+                                    email
+                                ));
+                            }
                         }
                         continue;
                     }
-                    let mut account_warmed_series = std::collections::HashSet::new();
-                    for m in fresh_quota.models {
-                        if m.percentage >= 100 {
-                            let model_to_ping = m.name.clone();
 
-                            // Removed hardcoded whitelist - now warms up any model at 100%
-                            if !account_warmed_series.contains(&model_to_ping) {
-                                warmup_items.push((
-                                    id.clone(),
-                                    email.clone(),
-                                    model_to_ping.clone(),
-                                    token.clone(),
-                                    pid.clone(),
-                                    m.percentage,
-                                ));
-                                account_warmed_series.insert(model_to_ping);
-                            }
-                        } else if m.percentage >= NEAR_READY_THRESHOLD {
-                            has_near_ready_models = true;
-                        }
+                    if fresh_quota
+                        .models
+                        .iter()
+                        .any(|m| m.percentage >= NEAR_READY_THRESHOLD && m.percentage < 100)
+                    {
+                        has_near_ready_models = true;
+                    }
+
+                    for (series_key, model_to_ping, pct) in
+                        select_models_for_manual_warmup(&fresh_quota)
+                    {
+                        warmup_items.push((
+                            id.clone(),
+                            email.clone(),
+                            series_key,
+                            model_to_ping,
+                            token.clone(),
+                            pid.clone(),
+                            pct,
+                        ));
                     }
                 }
             }
@@ -1379,10 +1701,12 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
         if !warmup_items.is_empty() {
             let total_before = warmup_items.len();
 
-            // Filter out models warmed up within 4 hours
-            warmup_items.retain(|(_, email, model, _, _, _)| {
-                let history_key = format!("{}:{}:100", email, model);
-                !crate::modules::scheduler::check_cooldown(&history_key, 14400)
+            // Filter out series/models warmed up within 4 hours
+            warmup_items.retain(|(_, email, series_key, model, _, _, _)| {
+                let series_history_key = format!("{}:{}:100", email, series_key);
+                let model_history_key = format!("{}:{}:100", email, model);
+                !crate::modules::scheduler::check_cooldown(&series_history_key, 14400)
+                    && !crate::modules::scheduler::check_cooldown(&model_history_key, 14400)
             });
 
             if warmup_items.is_empty() {
@@ -1408,7 +1732,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             }
 
             crate::modules::logger::log_info(&format!(
-                "[Warmup] 🔥 Starting manual warmup for {} models",
+                "[Warmup] 🔥 Starting manual warmup for {} model series",
                 total
             ));
 
@@ -1416,13 +1740,9 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                 let mut success = 0;
                 let now_ts = chrono::Utc::now().timestamp();
 
-                // 按账号组织预热任务：同一账号内的多个模型必须串行执行并保持安全间隔（1.5s），
-                // 彻底杜绝因同 Token 并发涌入触发 Google 上游单会话并发互斥与 Cloud Armor WAF 403 频控拦截；
-                // 不同账号之间并发执行以保障处理效率。
-                let mut account_tasks: std::collections::HashMap<
-                    String,
-                    Vec<(String, String, String, String, String, i32)>,
-                > = std::collections::HashMap::new();
+                type WarmupTaskItem = (String, String, String, String, String, String, i32);
+                let mut account_tasks: std::collections::HashMap<String, Vec<WarmupTaskItem>> =
+                    std::collections::HashMap::new();
 
                 for item in warmup_items {
                     account_tasks.entry(item.1.clone()).or_default().push(item);
@@ -1432,8 +1752,9 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                 for (_email, items) in account_tasks {
                     let handle = tokio::spawn(async move {
                         let mut local_success = 0;
+                        let mut warmed_account_id: Option<String> = None;
                         let item_count = items.len();
-                        for (idx, (id, email, model, token, pid, pct)) in
+                        for (idx, (id, email, series_key, model, token, pid, pct)) in
                             items.into_iter().enumerate()
                         {
                             let ok = warmup_model_directly(
@@ -1448,9 +1769,15 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                             .await;
                             if ok {
                                 local_success += 1;
-                                let history_key = format!("{}:{}:100", email, model);
+                                if warmed_account_id.is_none() {
+                                    warmed_account_id = Some(id);
+                                }
                                 crate::modules::scheduler::record_warmup_history(
-                                    &history_key,
+                                    &format!("{}:{}:100", email, series_key),
+                                    now_ts,
+                                );
+                                crate::modules::scheduler::record_warmup_history(
+                                    &format!("{}:{}:100", email, model),
                                     now_ts,
                                 );
                             }
@@ -1458,14 +1785,20 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                                 tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
                             }
                         }
-                        local_success
+                        (local_success, warmed_account_id)
                     });
                     account_handles.push(handle);
                 }
 
+                let mut warmed_account_ids = Vec::new();
                 for handle in account_handles {
-                    if let Ok(count) = handle.await {
+                    if let Ok((count, acc_id_opt)) = handle.await {
                         success += count;
+                        if let Some(acc_id) = acc_id_opt {
+                            if !warmed_account_ids.contains(&acc_id) {
+                                warmed_account_ids.push(acc_id);
+                            }
+                        }
                     }
                 }
 
@@ -1474,13 +1807,19 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                     success, total
                 ));
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                let _ = crate::modules::account::refresh_all_quotas_logic().await;
+                if !warmed_account_ids.is_empty() {
+                    let _ = crate::modules::account::refresh_accounts_quotas_by_ids(
+                        &warmed_account_ids,
+                    )
+                    .await;
+                }
+                crate::modules::log_bridge::emit_accounts_refreshed();
             });
             crate::modules::logger::log_info(&format!(
-                "[Warmup] Returning to frontend: Warmup task triggered for {} models",
+                "[Warmup] Returning to frontend: Warmup task triggered for {} model series",
                 total
             ));
-            return Ok(format!("Warmup task triggered for {} models", total));
+            return Ok(format!("Warmup task triggered for {} model series", total));
         }
 
         if has_near_ready_models && retry_count < MAX_RETRIES {
@@ -1506,8 +1845,8 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
         .cloned()
         .ok_or_else(|| "Account not found".to_string())?;
 
-    if account_owned.disabled || account_owned.proxy_disabled || account_owned.banned {
-        return Err("Account is disabled".to_string());
+    if !is_account_eligible_for_warmup(&account_owned, chrono::Utc::now().timestamp()) {
+        return Err("Account is disabled or temporarily blocked from warmup".to_string());
     }
 
     let email = account_owned.email.clone();
@@ -1517,82 +1856,79 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
             .await
             .map_err(|e| format!("Failed to fetch quota: {}", e))?;
 
-    // [FIX] 预热阶段检测到 403 时，区分是否属于临时验证并使用统一禁用逻辑
     if fresh_quota.is_forbidden {
-        let is_validation = fresh_quota.forbidden_reason.as_deref().map_or(false, |r| {
-            let lower = r.to_lowercase();
-            lower.contains("validation_required")
-                || lower.contains("verify your account")
-                || lower.contains("validation_url")
-        });
-
-        if is_validation {
-            crate::modules::logger::log_warn(&format!(
-                "[Warmup] Account {} requires validation (VALIDATION_REQUIRED), skipping warmup",
-                email
-            ));
-            return Err("Account requires validation (VALIDATION_REQUIRED)".to_string());
-        } else {
-            crate::modules::logger::log_warn(&format!(
-                "[Warmup] Account {} returned 403 Forbidden during quota fetch, marking as forbidden",
-                email
-            ));
-            let reason = fresh_quota
-                .forbidden_reason
-                .as_deref()
-                .unwrap_or("Warmup: 403 Forbidden - quota fetch denied");
-            let _ = crate::modules::account::mark_account_forbidden(account_id, reason);
-            return Err("Account is forbidden (403)".to_string());
-        }
-    }
-
-    let mut models_to_warm = Vec::new();
-    let mut warmed_series = std::collections::HashSet::new();
-
-    for m in fresh_quota.models {
-        if m.percentage >= 100 {
-            let model_name = m.name.clone();
-
-            // Removed hardcoded whitelist - now warms up any model at 100%
-            if !warmed_series.contains(&model_name) {
-                models_to_warm.push((model_name.clone(), m.percentage));
-                warmed_series.insert(model_name);
+        let reason = fresh_quota
+            .forbidden_reason
+            .as_deref()
+            .unwrap_or("Warmup: 403 Forbidden - quota fetch denied");
+        match classify_quota_summary_403(reason) {
+            Some(true) => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Warmup] Account {} requires validation (VALIDATION_REQUIRED), skipping warmup",
+                    email
+                ));
+                return Err("Account requires validation (VALIDATION_REQUIRED)".to_string());
+            }
+            Some(false) => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Warmup] Account {} returned 403 Forbidden during quota fetch, marking as forbidden",
+                    email
+                ));
+                let _ = crate::modules::account::mark_account_forbidden(account_id, reason);
+                return Err("Account is forbidden (403)".to_string());
+            }
+            None => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Warmup] Account {} skipped warmup on non-ban 403 (location/permission)",
+                    email
+                ));
+                return Err(
+                    "Account warmup skipped due to location or permission error (403)".to_string(),
+                );
             }
         }
     }
 
+    let models_to_warm = select_models_for_manual_warmup(&fresh_quota);
     if models_to_warm.is_empty() {
         return Ok("No warmup needed".to_string());
     }
 
-    let warmed_count = models_to_warm.len();
-    let account_id_clone = account_id.to_string();
+    let total = models_to_warm.len();
+    let mut succeeded = 0;
 
-    tokio::spawn(async move {
-        for (name, pct) in models_to_warm {
-            if warmup_model_directly(
-                &token,
-                &name,
-                &pid,
-                &email,
-                pct,
-                Some(&account_id_clone),
-                true,
-            )
-            .await
-            {
-                let history_key = format!("{}:{}:100", email, name);
-                let now_ts = chrono::Utc::now().timestamp();
-                crate::modules::scheduler::record_warmup_history(&history_key, now_ts);
-            }
+    for (idx, (series_key, name, pct)) in models_to_warm.into_iter().enumerate() {
+        if warmup_model_directly(&token, &name, &pid, &email, pct, Some(account_id), true).await {
+            succeeded += 1;
+            let now_ts = chrono::Utc::now().timestamp();
+            crate::modules::scheduler::record_warmup_history(
+                &format!("{}:{}:100", email, series_key),
+                now_ts,
+            );
+            crate::modules::scheduler::record_warmup_history(
+                &format!("{}:{}:100", email, name),
+                now_ts,
+            );
+        }
+        if idx + 1 < total {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
         }
-        let _ = crate::modules::account::refresh_all_quotas_logic().await;
-    });
+    }
+
+    if let Ok((updated_quota, _)) =
+        fetch_quota_with_cache(&token, &email, Some(&pid), Some(account_id)).await
+    {
+        let _ = crate::modules::account::update_account_quota(account_id, updated_quota);
+    }
+    crate::modules::log_bridge::emit_accounts_refreshed();
+
+    if succeeded == 0 {
+        return Err(format!("Warmup failed for all {} model series", total));
+    }
 
     Ok(format!(
-        "Successfully triggered warmup for {} model series",
-        warmed_count
+        "Successfully warmed up {}/{} model series",
+        succeeded, total
     ))
 }
 
@@ -1614,34 +1950,14 @@ fn group_matches_codename(group: &crate::models::quota::QuotaGroup, code: &str) 
 }
 
 fn is_claude_or_3p_group(group: &crate::models::quota::QuotaGroup) -> bool {
-    let gname = group.display_name.to_lowercase();
-    gname.contains("claude") || gname.contains("gpt") || gname.contains("3p")
+    group.is_third_party()
 }
 
 fn is_dedicated_g4_group(
     group: &crate::models::quota::QuotaGroup,
     known_codenames: &[String],
 ) -> bool {
-    let gname = group.display_name.to_lowercase();
-    if crate::proxy::common::model_mapping::extract_group_g4_codename_with_known(
-        &gname,
-        "",
-        known_codenames,
-    )
-    .is_some()
-    {
-        return true;
-    }
-    group.buckets.iter().any(|b| {
-        let bid = b.bucket_id.to_lowercase();
-        let bname = b.display_name.as_deref().unwrap_or("").to_lowercase();
-        crate::proxy::common::model_mapping::extract_group_g4_codename_with_known(
-            &bname,
-            &bid,
-            known_codenames,
-        )
-        .is_some()
-    })
+    group.dedicated_g4_codename(known_codenames).is_some()
 }
 
 fn find_general_gemini_group<'a>(
@@ -1733,6 +2049,41 @@ fn match_quota_group_for_model<'a>(
 /// 已耗尽的模型显示 100%。
 ///
 /// `quotaInfo` 缺失，或既没有 `remainingFraction` 也没有非空 `resetTime` 时，返回 `None`（未知）。
+/// 解析 `retrieveUserQuotaSummary` 单个配额桶。
+///
+/// proto3 JSON 会省略值为 0 的浮点字段：已耗尽的桶（如 `3p-weekly`、`gemini-weekly`）
+/// 会省略 `remainingFraction`，仅保留 `resetTime` / `bucketId` / `window`。
+/// 与 `model_quota_percentage` 保持一致：存在非空 `reset_time` 时将缺失的
+/// `remaining_fraction` 还原为 `0.0`，避免整条已耗尽桶被静默丢弃 (Fixes #4048)。
+fn parse_quota_summary_bucket(
+    b: QuotaSummaryBucket,
+    observed_at: i64,
+) -> Option<crate::models::quota::QuotaBucket> {
+    let reset_time = b.reset_time.unwrap_or_default();
+    let bucket_id = b.bucket_id.unwrap_or_default();
+    let window = b.window.unwrap_or_default();
+    let remaining_fraction = match b.remaining_fraction {
+        Some(fraction) => fraction.clamp(0.0, 1.0),
+        None if !reset_time.trim().is_empty()
+            || (!bucket_id.trim().is_empty() && !window.trim().is_empty()) =>
+        {
+            0.0
+        }
+        None => return None,
+    };
+
+    Some(crate::models::quota::QuotaBucket {
+        bucket_id,
+        window,
+        remaining_fraction,
+        reset_time,
+        observed_at: Some(observed_at),
+        cycle_tokens: None,
+        display_name: b.display_name,
+        description: b.description,
+    })
+}
+
 fn model_quota_percentage(
     quota_info: Option<&crate::models::official_model::OfficialQuotaInfo>,
 ) -> Option<i32> {
@@ -2051,5 +2402,167 @@ mod tests {
             QuotaGroupMatch::Matched(g) => assert_eq!(g.display_name, "Gemini"),
             other => panic!("expected Gemini group, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_parse_quota_summary_bucket_preserves_exhausted_proto3_omitted_fraction() {
+        let exhausted: QuotaSummaryBucket = serde_json::from_str(
+            r#"{"bucketId":"3p-weekly","window":"weekly","resetTime":"2026-12-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let parsed = parse_quota_summary_bucket(exhausted, 12345)
+            .expect("exhausted proto3 bucket omitting remainingFraction must parse as 0.0");
+        assert_eq!(parsed.bucket_id, "3p-weekly");
+        assert_eq!(parsed.window, "weekly");
+        assert_eq!(parsed.remaining_fraction, 0.0);
+        assert_eq!(parsed.reset_time, "2026-12-01T00:00:00Z");
+
+        let explicit: QuotaSummaryBucket = serde_json::from_str(
+            r#"{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.75,"resetTime":"2026-12-01T05:00:00Z"}"#,
+        )
+        .unwrap();
+        let parsed_explicit = parse_quota_summary_bucket(explicit, 12345).unwrap();
+        assert_eq!(parsed_explicit.remaining_fraction, 0.75);
+
+        let empty: QuotaSummaryBucket = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(parse_quota_summary_bucket(empty, 12345).is_none());
+    }
+
+    #[test]
+    fn test_is_claude_or_3p_group_matches_bucket_id_when_display_name_is_generic() {
+        let group = make_test_group("Third-party models", "3p-weekly");
+        assert!(is_claude_or_3p_group(&group));
+        assert!(group.is_third_party());
+    }
+
+    #[test]
+    fn test_classify_quota_summary_403_detects_validation_and_ban_while_ignoring_generic_403() {
+        let validation_body = r#"{
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "VALIDATION_REQUIRED",
+                        "domain": "cloudcode-pa.googleapis.com",
+                        "metadata": {
+                            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=abc"
+                        }
+                    }
+                ]
+            }
+        }"#;
+        assert_eq!(classify_quota_summary_403(validation_body), Some(true));
+
+        let eligibility_body = r#"{"error":{"code":403,"message":"Your current account is not eligible for Antigravity."}}"#;
+        assert_eq!(classify_quota_summary_403(eligibility_body), Some(false));
+
+        let location_eligibility_body = r#"{"error":{"code":403,"message":"User location is not supported for the API use. Current account is not eligible for Antigravity."}}"#;
+        assert_eq!(classify_quota_summary_403(location_eligibility_body), None);
+
+        let tos_ban_with_validation_text = r#"{
+            "error": {
+                "code": 403,
+                "message": "This account has been suspended for Terms of Service violations. Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "TOS_VIOLATION",
+                        "metadata": {
+                            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=abc"
+                        }
+                    }
+                ]
+            }
+        }"#;
+        assert_eq!(
+            classify_quota_summary_403(tos_ban_with_validation_text),
+            Some(false)
+        );
+
+        let generic_body = r#"{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}"#;
+        assert_eq!(classify_quota_summary_403(generic_body), None);
+    }
+
+    fn make_test_model_quota(name: &str, percentage: i32) -> crate::models::quota::ModelQuota {
+        crate::models::quota::ModelQuota {
+            name: name.to_string(),
+            percentage,
+            reset_time: "2026-12-01T00:00:00Z".to_string(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        }
+    }
+
+    #[test]
+    fn test_is_account_eligible_for_warmup_respects_manual_proxy_disabled_and_validation_cooldown()
+    {
+        let token = crate::models::TokenData::new(
+            "at".into(),
+            "rt".into(),
+            3600,
+            Some("u@example.com".into()),
+            Some("pid".into()),
+            None,
+            false,
+            None,
+        );
+        let mut acc = crate::models::Account::new("acc-1".into(), "u@example.com".into(), token);
+        assert!(is_account_eligible_for_warmup(&acc, 1_700_000_000));
+
+        acc.manual_proxy_disabled = true;
+        assert!(!is_account_eligible_for_warmup(&acc, 1_700_000_000));
+        acc.manual_proxy_disabled = false;
+
+        acc.validation_blocked = true;
+        acc.validation_blocked_until = Some(1_700_000_600);
+        assert!(!is_account_eligible_for_warmup(&acc, 1_700_000_100));
+        assert!(is_account_eligible_for_warmup(&acc, 1_700_000_700));
+        acc.validation_blocked = false;
+
+        let mut forbidden_quota = QuotaData::new();
+        forbidden_quota.is_forbidden = true;
+        acc.quota = Some(forbidden_quota);
+        assert!(!is_account_eligible_for_warmup(&acc, 1_700_000_000));
+    }
+
+    #[test]
+    fn test_select_models_for_manual_warmup_deduplicates_groups_and_tier_variants() {
+        let mut quota = QuotaData::new();
+        quota.subscription_tier = Some("PRO".into());
+        quota.quota_groups = Some(vec![
+            make_test_group("Gemini Models", "gemini-weekly"),
+            make_test_group("Claude and GPT models", "3p-weekly"),
+        ]);
+        quota.models = vec![
+            make_test_model_quota("gemini-2.5-pro", 100),
+            make_test_model_quota("gemini-2.5-flash", 100),
+            make_test_model_quota("gemini-3-pro-high", 100),
+            make_test_model_quota("gemini-2.5-flash-thinking", 100),
+            make_test_model_quota("claude-opus-4-6-thinking", 100),
+            make_test_model_quota("claude-sonnet-4-5", 100),
+            make_test_model_quota("gpt-oss-120b-medium", 100),
+            make_test_model_quota("gemini-4-argon-high", 100),
+        ];
+
+        let selected = select_models_for_manual_warmup(&quota);
+        assert_eq!(
+            selected.len(),
+            2,
+            "expected 1 model per quota group: {:?}",
+            selected
+        );
+        assert_eq!(selected[0].1, "gemini-2.5-flash");
+        assert_eq!(selected[1].1, "claude-sonnet-4-5");
     }
 }

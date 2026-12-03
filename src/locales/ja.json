@@ -5,7 +5,8 @@
         "desc": "クライアント直接制御とカスタム Token 階層は廃止されました。thinkingLevel を持つモデルはモデル階層（low / medium / high）でレベルが決まり、それ以外は公式の thinkingBudget 既定値に従います。クライアント指定の思考強度は接尾辞なし（ベース）モデルでの階層選択にのみ使用されます。"
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — リクエストが正常であれば無視してください"
+        "available": "antigravity hub latest: {{version}} — リクエストが正常であれば無視してください",
+        "dont_show_again": "今後表示しない"
     },
     "common": {
         "loading": "読み込み中...",
@@ -115,7 +116,8 @@
         "mini_view": "ミニビュー"
     },
     "dashboard": {
-        "hello": "こんにちは 👋",
+        "hello": "こんにちは",
+        "hello_named": "こんにちは、{{name}}",
         "refresh_quota": "クォータ更新",
         "refreshing": "更新中...",
         "total_accounts": "合計アカウント数",
@@ -249,6 +251,7 @@
         "low_quota": "低クォータ",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "異常",
         "edit_label": "ラベルを編集",
@@ -542,7 +545,11 @@
         "warmup_success": "アカウントの再検証に成功しました！正常に復帰しました。",
         "warmup_failed_warning": "ロックは解除されましたが、検証に完全にはパスしませんでした。プロキシを確認してください。",
         "warmup_failed_warning_with_reason": "ロックは解除されましたが、再検証に失敗しました: {{reason}}",
-        "clear_forbidden_failed": "403状態の解除に失敗しました"
+        "clear_forbidden_failed": "403状態の解除に失敗しました",
+        "selected_count": "{{count}} 件選択中",
+        "clear_selection": "選択解除",
+        "select_all": "すべてのアカウントを選択",
+        "select_account": "{{email}} を選択"
     },
     "settings": {
         "save": "設定を保存",
@@ -593,6 +600,9 @@
         },
         "account": {
             "title": "アカウント設定",
+            "silent_mode": "サイレント常駐モード",
+            "silent_mode_desc": "起動時のクォータ更新、バックグラウンド定期更新、スマートウォームアップ、バックグラウンドのトークン/QoS探索、自動更新チェックを一時停止し、手動切り替えと手動更新のみ有効にします。",
+            "silent_mode_active_hint": "サイレント常駐モードが有効です：自動のバックグラウンド通信は停止され、手動操作のみ実行されます。",
             "auto_refresh": "クォータの自動更新",
             "auto_refresh_desc": "すべてのアカウントのクォータ情報を定期的に自動更新する",
             "auto_refresh_locked_hint": "クォータ保護が有効なため、バックグラウンド自動更新は常時有効に維持されます",
@@ -617,7 +627,11 @@
             "auto_switch_gemini": "Gemini プール",
             "auto_switch_gemini_desc": "Pro / Flash / 画像生成を含む",
             "auto_switch_third_party": "サードパーティモデル",
-            "auto_switch_third_party_desc": "Claude 3.7 / 3.5 / GPT を含む"
+            "auto_switch_third_party_desc": "Claude 3.7 / 3.5 / GPT を含む",
+            "wsl_sync_enabled": "WSL リモート環境のアカウントを同期",
+            "wsl_sync_enabled_desc": "Windows ホストでのアカウント切り替え時に、ローカル UNC 共有パス経由でトークンを WSL2 環境へ自動同期し、Remote-WSL の同時起動時におけるアカウント不整合を防止します。",
+            "wsl_custom_home": "WSL ユーザーホームディレクトリ（任意）",
+            "wsl_custom_home_desc": "空欄の場合は実行中の WSL ディストリビューションを自動検出します。特定ユーザーを指定する場合は UNC パスを入力してください（例: \\\\wsl.localhost\\Ubuntu\\home\\username）"
         },
         "warmup": {
             "title": "スマートウォームアップ",
@@ -643,6 +657,16 @@
             "title": "APIプロキシサービス"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "推奨プロキシパートナー",
+                "title_pre": "Antigravity アカウント専用",
+                "title_highlight": "静的住宅 IP",
+                "title_post": "",
+                "subtitle": "1 アカウントに専用 IP を 1 つ、HTTP / SOCKS5、通信量無制限、$3.90 から",
+                "discount": "20% OFF",
+                "copy": "プロモコードをコピー",
+                "copied": "プロモコードをコピーしました"
+            },
             "title": "プロキシプール",
             "strategy_priority": "優先度順",
             "strategy_round_robin": "ラウンドロビン",
@@ -1289,7 +1313,42 @@
                 "clear_confirm_btn": "クリアを確認",
                 "clear_success": "思考ブロックストレージを正常にクリアしました（計 {{count}} 件の履歴を削除）",
                 "clear_error": "思考ブロックのクリアに失敗しました: {{error}}",
-                "gemini_soft_budget_note": "⚠️ 思考予算の仕様について：Google Gemini 上流では thinkingBudget をヒューリスティックなソフトターゲットとして扱います。長いプロンプトや複雑なコード推論、エージェントタスクではモデルが自律的に思考チェーンを拡張し設定値を超える場合があります。0 に設定すると思考を完全に無効化します。"
+                "gemini_soft_budget_note": "⚠️ 思考予算の仕様について：Google Gemini 上流では thinkingBudget をヒューリスティックなソフトターゲットとして扱います。長いプロンプトや複雑なコード推論、エージェントタスクではモデルが自律的に思考チェーンを拡張し設定値を超える場合があります。0 に設定すると思考を完全に無効化します。",
+                "mode_mapping_title": "クロスプロトコル思考モードマッピング",
+                "mode_mapping_active": "単一パス有効",
+                "mode_mapping_disabled": "バイパス中",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "プリセット:",
+                "mode_preset_default": "公式準拠 (Max→XHigh)",
+                "mode_preset_force_xhigh": "常に最大 (Default→XHigh)",
+                "mode_preset_low_cost": "軽量 (-1 段階)",
+                "mode_reset_btn": "リセット",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "モデル既定に従う (Auto)",
+                "mode_target_off": "思考オフ (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "サフィックス付きモデルへの強度上書きを許可",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "タイムアウト設定"
@@ -1320,7 +1379,11 @@
                 "detect_success": "公式最新 Hub の検出・同期に成功: v{{version}} (CL: {{cl}})",
                 "detect_failed": "検出に失敗しました: {{error}}",
                 "version_label": "Hub バージョン (Version)",
-                "cl_label": "Piper ビルド番号 (CL)"
+                "cl_label": "Piper ビルド番号 (CL)",
+                "detect_success_newer_available_web": "公式 Hub v{{latest}} が公開されています（Web/Docker モードでは CL を自動取得できないため、現在は v{{version}} を安全に継続使用中です。下の Version と CL をペアで入力して保存するか、新しいイメージの更新をお待ちください）。",
+                "banner_newer_available_web": "💡 公式 Hub の新バージョン v{{latest}} が検出されました。Web/Docker モードではローカルクライアントから CL を自動抽出できません。上の欄に Version と対応する CL をペアで入力して保存するか、今後のイメージ更新をお待ちください。",
+                "fill_latest_version": "v{{latest}} を入力",
+                "pair_required_error": "Hub バージョン (Version) と Piper ビルド番号 (CL) は両方ペアで入力するか、両方空にして自動/ベースラインに戻す必要があります。"
             }
         },
         "stream_timeouts": {
@@ -1373,7 +1436,12 @@
             "first_byte_effective": "現在の適用値：通常 {{text}}s　画像 {{image}}s　動画 {{video}}s　補助 {{aux}}s",
             "section_stream": "③ 初文字と連続出力",
             "stream_desc": "レスポンスヘッダー待ちと最初のトークンは単一の初回バイト待ちに統合されました。HTTP 200 前はエンドポイント切替が可能、200 後は安全な終了のみ行います。",
-            "auto_summary": "例：最大待機 = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} 秒;"
+            "auto_summary": "例：最大待機 = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} 秒;",
+            "http2_keepalive_label": "HTTP/2 キープアライブ (PING)",
+            "http2_keepalive_desc": "15秒ごとにPINGを送信し、ACK未応答でもアクティブストリームを強制切断せず、長い思考中のプロキシ切断を防ぎます。",
+            "http2_keepalive_hint": "保存後すぐホットリロードされます。環境変数 ABV_HTTP2_KEEPALIVE=0 で強制無効化できます。",
+            "http2_keepalive_on": "有効 (非強制終了)",
+            "http2_keepalive_off": "無効"
         },
         "cloudflared": {
             "title": "外部公開 (Cloudflared)",
@@ -1492,7 +1560,7 @@
             "only_raw_quota_models": "Only Expose Quota Models",
             "only_raw_quota_models_tooltip": "When enabled, /v1/models only lists active quota models fetched from connected accounts, hiding built-in alias models (like gpt-4o) and image ratio variants.",
             "background_task_title": "バックグラウンドタスク用モデル",
-            "background_task_desc": "タイトル生成や要約など、Claude CLIのバックグラウンドタスクに使用されるモデル (デフォルト: gemini-3.1-flash-lite)",
+            "background_task_desc": "タイトル生成や要約などのCLIバックグラウンド・補助タスク用モデル。未設定時は公式の軽量階層モデルを自動的に使用します。",
             "use_default": "システムデフォルトを使用",
             "current_model": "現在のモデル",
             "apply_presets": "プリセットを適用",
@@ -2007,9 +2075,17 @@
     },
     "token_stats": {
         "title": "トークン統計",
-        "hourly": "時間単位",
-        "daily": "日単位",
-        "weekly": "週単位",
+        "minute": "分",
+        "minute_1h": "1時間 (1m)",
+        "minute_24h": "24時間 (5m)",
+        "minute_tip": "分単位の推移 (過去 1時間 / 24時間)",
+        "hourly": "24時間",
+        "hourly_tip": "過去 24 時間 (時間別)",
+        "daily": "今日",
+        "daily_tip": "本日 00:00 から現在まで (時間別)",
+        "weekly": "7日間",
+        "weekly_tip": "過去 7 日間・本日含む (日別)",
+        "all_time_tip": "全履歴 (日別)",
         "total_tokens": "総トークン",
         "input_tokens": "入力トークン",
         "output_tokens": "出力トークン",
@@ -2042,7 +2118,7 @@
         "metric_tokens": "トークン",
         "metric_cost": "コスト",
         "mode_insights": "インサイト",
-        "empty_range_hint": "対象期間のリクエストはありません。「週」または「全履歴」に切り替えてください。",
+        "empty_range_hint": "対象期間のリクエストはありません。「7日間」または「全履歴」に切り替えてください。",
         "mode_classic": "クラシック",
         "activity": "アクティビティ",
         "weeks_count": "{{count}} 週間",
@@ -2334,7 +2410,20 @@
         "calls_unit": "回呼び出し",
         "records_unit": "件の記録",
         "no_trend_data": "この期間の推移データはありません",
-        "no_model_data": "モデルデータがありません"
+        "no_model_data": "モデルデータがありません",
+        "account_scope": "アカウント範囲",
+        "all_accounts": "すべてのアカウント",
+        "all_accounts_unlimited": "すべてのアカウント（無制限）",
+        "specific_accounts": "指定アカウント",
+        "bound_accounts_count": "{{count}} 件のアカウント",
+        "hint_account_scope": "「すべてのアカウント」のままにすると、利用可能な任意のアカウントを使用できます。",
+        "search_accounts_placeholder": "メール、名前、またはラベルで検索...",
+        "no_accounts_found": "一致するアカウントが見つかりません",
+        "account_missing": "不明 / 削除済み",
+        "account_disabled": "無効",
+        "account_proxy_disabled": "プロキシ無効",
+        "missing_accounts_warning": "紐付けられた一部のアカウントは存在しません。下から削除できます。",
+        "all_accounts_hint": "このトークンはプール内のすべての利用可能なアカウントにアクセスできます。"
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN ハブ",

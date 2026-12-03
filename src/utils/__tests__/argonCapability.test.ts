@@ -2,8 +2,8 @@
  * Standalone verification for Argon eligibility across Ultra, Pro, and Free tiers.
  * Run: npx tsx src/utils/__tests__/argonCapability.test.ts
  */
-import { hasAccountArgonCapability, checkArgonEligibility, type QuotaData } from '../../types/account';
-import { getGroupQuotaSummaries, getModelQuotaDisplay, isSupportedDisplayModel } from '../quotaDisplay';
+import { getAccountTier, getTierLabel, hasAccountArgonCapability, checkArgonEligibility, type QuotaData } from '../../types/account';
+import { getGroupQuotaSummaries, getModelQuotaDisplay, isSupportedDisplayModel, formatFlagshipBadgeLabel } from '../quotaDisplay';
 import { inferModelGroup } from '../../config/modelConfig';
 import { extractGemini4Codename } from '../modelCategory';
 
@@ -58,9 +58,11 @@ test('Ultra tier without dedicated argon group has Argon capability', () => {
     assertEqual(hasAccountArgonCapability(ultraAccount), true, 'Ultra hasAccountArgonCapability');
     assertEqual(checkArgonEligibility(ultraAccount.quota.quota_groups, ultraAccount.quota.models, 'ultra'), true, 'Ultra checkArgonEligibility');
     const summaries = getGroupQuotaSummaries(ultraAccount.quota.quota_groups, ultraAccount.quota.models, 'ultra');
-    const argonSummary = summaries.find(s => s.key === 'argon');
-    assertEqual(Boolean(argonSummary), true, 'Argon summary present for Ultra');
-    assertEqual(argonSummary?.weekly?.percentage, 84, 'Argon inherits weekly quota from Gemini pool');
+    assertEqual(summaries.length, 2, 'Ultra on 2-group shared pool renders only 2 quota groups');
+    assertEqual(Boolean(summaries.find(s => s.key === 'argon')), false, 'No synthetic 3rd argon card when upstream shares Gemini Models');
+    const geminiSummary = summaries.find(s => s.key === 'gemini');
+    assertEqual(geminiSummary?.weekly?.percentage, 84, 'Shared Gemini group reports 84% weekly');
+    assertEqual(Boolean(geminiSummary?.supportedModels?.includes('gemini-4-argon')), true, 'Shared Gemini group includes flagship models');
 });
 
 // 2. Pro Tier Tests: With dedicated Argon quota group
@@ -143,9 +145,16 @@ test('getModelQuotaDisplay correctly preserves Ultra Argon percentage and zeros 
     assertEqual(displayZero.percentage, 0, 'Unauthorized Argon percentage is 0');
 });
 
-// 5. Orchestrator (Neon) & internal worker isolation tests
-test('gemini-pro-orchestrator-g1-pro maps to Neon group and Gemini 4, while gemini-flash-worker-agy is excluded', () => {
-    assertEqual(extractGemini4Codename('gemini-pro-orchestrator-g1-pro'), 'neon', 'Orchestrator maps to neon codename');
+// 5. Orchestrator (Neon / Carbon / Argon) & internal worker isolation tests
+test('gemini-pro-orchestrator variants map to exact codenames and Gemini 4, while gemini-flash-worker-agy is excluded', () => {
+    assertEqual(extractGemini4Codename('gemini-pro-orchestrator-neon'), 'neon', 'Orchestrator Neon maps to neon codename');
+    assertEqual(extractGemini4Codename('gemini-pro-orchestrator'), 'carbon', 'Orchestrator Carbon maps to carbon codename');
+    assertEqual(extractGemini4Codename('gemini-pro-orchestrator-argon'), 'argon', 'Orchestrator Argon maps to argon codename');
+    assertEqual(extractGemini4Codename('gemini-pro-orchestrator-g1-pro'), 'argon', 'Legacy Orchestrator Argon maps to argon codename');
+    assertEqual(extractGemini4Codename('gemini-4-hydrogen-tiered-xhigh'), 'hydrogen', 'Hydrogen tiered-xhigh strips cleanly');
+    assertEqual(extractGemini4Codename('gemini-4-hydrogen-sonar'), 'hydrogen', 'Hydrogen sonar strips cleanly');
+    assertEqual(inferModelGroup('gemini-pro-orchestrator-neon'), 'Gemini 4', 'Orchestrator Neon belongs to Gemini 4 group');
+    assertEqual(inferModelGroup('gemini-pro-orchestrator'), 'Gemini 4', 'Orchestrator Carbon belongs to Gemini 4 group');
     assertEqual(inferModelGroup('gemini-pro-orchestrator-g1-pro'), 'Gemini 4', 'Orchestrator belongs to Gemini 4 group');
     assertEqual(isSupportedDisplayModel('gemini-pro-orchestrator-g1-pro'), true, 'Orchestrator is supported display model');
     assertEqual(isSupportedDisplayModel('gemini-flash-worker-agy'), false, 'Internal worker is excluded from display');
@@ -234,6 +243,169 @@ test('getGroupQuotaSummaries generates dynamic Gemini 4 Neon label for Neon mode
     assertEqual(Boolean(neonSummary), true, 'Flagship summary present');
     assertEqual(neonSummary?.dynamicLabel, 'Gemini 4 Neon', 'Dynamic label correctly set to Gemini 4 Neon');
     assertEqual(neonSummary?.weekly?.percentage, 88, 'Weekly percentage matches Neon group');
+});
+
+// 8. Pro Tier Tests: With Carbon/Neon models sharing general Gemini pool (2 groups only)
+test('Pro tier with Carbon/Neon models sharing Gemini pool keeps capability without duplicating a 3rd quota card', () => {
+    const proCarbonAccount = {
+        quota: {
+            last_updated: Date.now(),
+            subscription_tier: 'PRO',
+            quota_groups: [
+                {
+                    display_name: 'Gemini Models',
+                    buckets: [
+                        { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.97, reset_time: '2026-10-27T08:00:00Z' },
+                        { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.91, reset_time: '2026-10-31T12:00:00Z' },
+                    ]
+                },
+                {
+                    display_name: 'Claude and GPT models',
+                    buckets: [
+                        { bucket_id: 'claude-weekly', window: 'weekly', remaining_fraction: 1.0, reset_time: '2026-10-31T12:00:00Z' },
+                    ]
+                }
+            ],
+            models: [
+                { name: 'gemini-4-hydrogen-medium', percentage: 91, reset_time: '2026-10-31T12:00:00Z' },
+                { name: 'gemini-4-carbon', percentage: 91, reset_time: '2026-10-31T12:00:00Z' },
+                { name: 'gemini-4-carbon-high', percentage: 91, reset_time: '2026-10-31T12:00:00Z' },
+                { name: 'gemini-4-neon-high', percentage: 91, reset_time: '2026-10-31T12:00:00Z' },
+            ]
+        } as QuotaData
+    };
+
+    assertEqual(hasAccountArgonCapability(proCarbonAccount), true, 'Pro with Carbon hasAccountArgonCapability');
+    assertEqual(checkArgonEligibility(proCarbonAccount.quota.quota_groups, proCarbonAccount.quota.models, 'pro'), true, 'Pro with Carbon checkArgonEligibility');
+    const summaries = getGroupQuotaSummaries(proCarbonAccount.quota.quota_groups, proCarbonAccount.quota.models, 'pro');
+    assertEqual(summaries.length, 2, 'Shared 2-group Pro account renders only 2 quota groups');
+    assertEqual(Boolean(summaries.find(s => s.key === 'argon')), false, 'No duplicated 3rd card when no dedicated flagship group exists');
+    const geminiSummary = summaries.find(s => s.key === 'gemini');
+    assertEqual(geminiSummary?.weekly?.percentage, 91, 'Shared Gemini pool reports 91% weekly');
+    assertEqual(Boolean(geminiSummary?.supportedModels?.includes('gemini-4-carbon-high')), true, 'Gemini supportedModels includes shared Carbon');
+    assertEqual(Boolean(geminiSummary?.supportedModels?.includes('gemini-4-neon-high')), true, 'Gemini supportedModels includes shared Neon');
+    assertEqual(
+        formatFlagshipBadgeLabel(geminiSummary?.supportedModels || [], 'pro'),
+        'Neon / Carbon',
+        'Flagship badge ignores Hydrogen and shows Neon / Carbon'
+    );
+});
+
+// 9. Pro Tier Tests: With dedicated Carbon quota group
+test('Pro tier with dedicated Carbon quota group uses Carbon bucket', () => {
+    const proDedicatedCarbonAccount = {
+        quota: {
+            last_updated: Date.now(),
+            subscription_tier: 'PRO',
+            quota_groups: [
+                {
+                    display_name: 'Gemini Models',
+                    buckets: [
+                        { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 1.0, reset_time: '2026-10-27T08:00:00Z' },
+                        { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.95, reset_time: '2026-10-31T12:00:00Z' },
+                    ]
+                },
+                {
+                    display_name: 'Gemini 4 Carbon',
+                    buckets: [
+                        { bucket_id: 'gemini-carbon-wtu-weekly', window: 'weekly', remaining_fraction: 0.75, reset_time: '2026-10-31T12:00:00Z' },
+                    ]
+                }
+            ],
+            models: [
+                { name: 'gemini-4-carbon', percentage: 75, reset_time: '2026-10-31T12:00:00Z' },
+            ]
+        } as QuotaData
+    };
+
+    assertEqual(hasAccountArgonCapability(proDedicatedCarbonAccount), true, 'Pro with dedicated Carbon has capability');
+    const summaries = getGroupQuotaSummaries(proDedicatedCarbonAccount.quota.quota_groups, proDedicatedCarbonAccount.quota.models, 'pro');
+    const carbonSummary = summaries.find(s => s.key === 'argon');
+    assertEqual(Boolean(carbonSummary), true, 'Flagship summary present');
+    assertEqual(carbonSummary?.dynamicLabel, 'Gemini 4 Carbon', 'Dynamic label is Gemini 4 Carbon');
+    assertEqual(carbonSummary?.weekly?.percentage, 75, 'Carbon weekly percentage uses dedicated bucket');
+});
+
+// 10. Stale Gemini 4 Argon (0%) must NOT shadow active Gemini 4 Neon / Carbon (Fixes #4048)
+test('Stale Gemini 4 Argon 0% group does not shadow active Neon/Carbon models on shared Gemini pool', () => {
+    const proAccountWithZombieArgon = {
+        quota: {
+            last_updated: Date.now(),
+            subscription_tier: 'PRO',
+            quota_groups: [
+                {
+                    display_name: 'Gemini Models',
+                    buckets: [
+                        { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.92, reset_time: '2026-10-27T08:00:00Z' },
+                        { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.86, reset_time: '2026-10-31T12:00:00Z' },
+                    ]
+                },
+                {
+                    display_name: 'Gemini 4 Argon',
+                    buckets: [
+                        { bucket_id: 'gemini-argon-wtu-weekly', window: 'weekly', remaining_fraction: 0.0, reset_time: '2026-10-31T12:00:00Z' },
+                    ]
+                }
+            ],
+            models: [
+                { name: 'gemini-4-neon', percentage: 86, reset_time: '2026-10-31T12:00:00Z' },
+                { name: 'gemini-4-carbon', percentage: 86, reset_time: '2026-10-31T12:00:00Z' },
+            ]
+        } as QuotaData
+    };
+
+    const summaries = getGroupQuotaSummaries(
+        proAccountWithZombieArgon.quota.quota_groups,
+        proAccountWithZombieArgon.quota.models,
+        'pro'
+    );
+    assertEqual(summaries.length, 2, 'Zombie Argon 0% group does not produce a 3rd card');
+    assertEqual(Boolean(summaries.find(s => s.key === 'argon')), false, 'No 3rd card when only stale zombie Argon group exists');
+    const geminiSummary = summaries.find(s => s.key === 'gemini');
+    assertEqual(geminiSummary?.weekly?.percentage, 86, 'Active Neon/Carbon uses shared Gemini pool, not zombie Argon 0%');
+    assertEqual(
+        formatFlagshipBadgeLabel(geminiSummary?.supportedModels || [], 'pro'),
+        'Neon / Carbon',
+        'Flagship badge reflects active Neon / Carbon models'
+    );
+
+    const neonDisplay = getModelQuotaDisplay(
+        'gemini-4-neon',
+        proAccountWithZombieArgon.quota.models[0],
+        proAccountWithZombieArgon.quota.quota_groups
+    );
+    assertEqual(neonDisplay.percentage, 86, 'gemini-4-neon not zeroed by zombie Argon group');
+});
+
+test('Google AI Plus (g1-plus-tier) resolves to plus, exposes 5h+weekly buckets, and is not flagship', () => {
+    const plusAccount = {
+        quota: {
+            last_updated: Date.now(),
+            subscription_tier: 'FREE',
+            raw_tier: 'g1-plus-tier',
+            quota_groups: [
+                {
+                    display_name: 'Gemini Models',
+                    buckets: [
+                        { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.99, reset_time: '2026-12-08T12:00:00Z' },
+                        { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 1.0, reset_time: '2026-12-01T19:00:00Z' },
+                    ]
+                }
+            ],
+            models: [
+                { name: 'gemini-4-hydrogen-high', percentage: 100, reset_time: '2026-12-01T19:00:00Z' }
+            ]
+        } as QuotaData
+    };
+
+    const tier = getAccountTier(plusAccount);
+    assertEqual(tier, 'plus', 'g1-plus-tier raw_tier upgrades legacy FREE cache to plus');
+    assertEqual(getTierLabel(tier), 'PLUS', 'PLUS label');
+    assertEqual(hasAccountArgonCapability(plusAccount), false, 'Plus does not grant flagship capability');
+    const summaries = getGroupQuotaSummaries(plusAccount.quota.quota_groups, plusAccount.quota.models, tier);
+    const geminiSummary = summaries.find(s => s.key === 'gemini');
+    assertEqual(geminiSummary?.fiveHour?.percentage, 100, 'Plus retains 5h quota bucket');
+    assertEqual(geminiSummary?.weekly?.percentage, 99, 'Plus retains weekly quota bucket');
 });
 
 console.log(`Passed: ${passed}, Failed: ${failed}`);

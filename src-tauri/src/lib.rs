@@ -159,33 +159,44 @@ pub async fn run_headless_server(
     let proxy_state = commands::proxy::ProxyServiceState::new();
     let cf_state = Arc::new(commands::cloudflared::CloudflaredState::new());
 
-    // Load config
+    // Load config (only `--host`/`ABV_HOST` and `--port`/`ABV_PORT`/`PORT` stay runtime-only;
+    // persistent headless security/hub overrides are synced to disk so WebUI never drifts).
     let mut config = modules::config::load_app_config().unwrap_or_default();
-    let mut modified = false;
+    let disk_port = config.proxy.port;
+    let disk_allow_lan = config.proxy.allow_lan_access;
+    let mut persist_modified = false;
 
-    if let Some(port) = port_override {
+    let effective_port = port_override.or_else(|| {
+        std::env::var("ABV_PORT")
+            .or_else(|_| std::env::var("PORT"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+    });
+    if let Some(port) = effective_port {
         config.proxy.port = port;
-        modified = true;
     }
 
-    if let Some(host) = host_override {
-        if host == "127.0.0.1" || host == "localhost" {
-            config.proxy.allow_lan_access = false;
-        } else {
-            config.proxy.allow_lan_access = true;
-        }
-        modified = true;
+    let effective_host = host_override
+        .or_else(|| std::env::var("ABV_HOST").ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+
+    let has_ephemeral_host = effective_host.is_some();
+    if let Some(host) = effective_host {
+        let is_loopback = crate::proxy::ProxyConfig::is_loopback_host(&host);
+        config.proxy.allow_lan_access = !is_loopback;
+        config.proxy.bind_host = Some(host);
     } else {
         // Headless/docker 默认允许 LAN 访问（绑定 0.0.0.0）
         // 若设置 ABV_BIND_LOCAL_ONLY，则仅绑定 127.0.0.1
         let bind_local_only = std::env::var("ABV_BIND_LOCAL_ONLY")
             .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false);
-        if bind_local_only {
-            config.proxy.allow_lan_access = false;
-            modified = true;
-        } else {
-            config.proxy.allow_lan_access = true;
+        config.proxy.bind_host = None;
+        let desired_lan = !bind_local_only;
+        if config.proxy.allow_lan_access != desired_lan {
+            config.proxy.allow_lan_access = desired_lan;
+            persist_modified = true;
         }
     }
 
@@ -196,7 +207,7 @@ pub async fn run_headless_server(
     ) {
         info!("Headless mode: Forcing auth_mode to AllExceptHealth for Web UI security");
         config.proxy.auth_mode = crate::proxy::ProxyAuthMode::AllExceptHealth;
-        modified = true;
+        persist_modified = true;
     }
 
     // Support API Key override from env
@@ -204,10 +215,10 @@ pub async fn run_headless_server(
         .or_else(|_| std::env::var("API_KEY"))
         .ok();
     if let Some(key) = env_key {
-        if !key.trim().is_empty() {
+        if !key.trim().is_empty() && config.proxy.api_key != key {
             info!("Using API Key from environment variable");
             config.proxy.api_key = key;
-            modified = true;
+            persist_modified = true;
         }
     }
 
@@ -216,10 +227,10 @@ pub async fn run_headless_server(
         .or_else(|_| std::env::var("WEB_PASSWORD"))
         .ok();
     if let Some(pwd) = env_web_password {
-        if !pwd.trim().is_empty() {
+        if !pwd.trim().is_empty() && config.proxy.admin_password.as_deref() != Some(pwd.as_str()) {
             info!("Using Web UI Password from environment variable");
             config.proxy.admin_password = Some(pwd);
-            modified = true;
+            persist_modified = true;
         }
     }
 
@@ -239,9 +250,44 @@ pub async fn run_headless_server(
             }
         };
         if let Some(m) = mode {
-            info!("Using Auth Mode from environment variable: {:?}", m);
-            config.proxy.auth_mode = m;
-            modified = true;
+            if std::mem::discriminant(&config.proxy.auth_mode) != std::mem::discriminant(&m) {
+                info!("Using Auth Mode from environment variable: {:?}", m);
+                config.proxy.auth_mode = m;
+                persist_modified = true;
+            }
+        }
+    }
+
+    // Support Hub fingerprint overrides from env
+    let env_hub_version = std::env::var("ABV_HUB_VERSION")
+        .or_else(|_| std::env::var("HUB_VERSION"))
+        .ok();
+    let env_hub_cl = std::env::var("ABV_HUB_CL")
+        .or_else(|_| std::env::var("HUB_CL"))
+        .ok();
+    let env_hub_platform = std::env::var("ABV_HUB_PLATFORM")
+        .or_else(|_| std::env::var("HUB_PLATFORM"))
+        .ok();
+    if crate::modules::hub_version::apply_hub_env_overrides(
+        &mut config.proxy,
+        env_hub_version.as_deref(),
+        env_hub_cl.as_deref(),
+        env_hub_platform.as_deref(),
+    ) {
+        info!("Using Hub fingerprint configuration from environment variables");
+        persist_modified = true;
+    }
+
+    if persist_modified {
+        let mut disk_config = config.clone();
+        if effective_port.is_some() {
+            disk_config.proxy.port = disk_port;
+        }
+        if has_ephemeral_host {
+            disk_config.proxy.allow_lan_access = disk_allow_lan;
+        }
+        if let Err(e) = modules::config::save_app_config(&disk_config) {
+            warn!("Failed to save headless config overrides: {}", e);
         }
     }
 
@@ -249,9 +295,19 @@ pub async fn run_headless_server(
         .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
 
+    let display_host = match config.proxy.get_bind_address() {
+        "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{}]", h),
+        h => h.to_string(),
+    };
+
     info!("--------------------------------------------------");
     info!("🚀 Headless mode proxy service starting...");
-    info!("📍 Port: {}", config.proxy.port);
+    info!(
+        "📍 Listen: {}:{}",
+        config.proxy.get_bind_address(),
+        config.proxy.port
+    );
     info!(
         "🔑 Current API Key: {}",
         credential_state(&config.proxy.api_key)
@@ -265,27 +321,20 @@ pub async fn run_headless_server(
             info!("🔐 Web UI Password: (Same as API Key)");
         }
         info!(
-            "💡 Tips: Access Web UI at http://127.0.0.1:{}",
-            config.proxy.port
+            "💡 Tips: Access Web UI at http://{}:{}",
+            display_host, config.proxy.port
         );
     }
     info!(
-        "🤖 API Endpoints: http://127.0.0.1:{}/v1",
-        config.proxy.port
+        "🤖 API Endpoints: http://{}:{}/v1",
+        display_host, config.proxy.port
     );
     info!("--------------------------------------------------");
-
-    if modified {
-        if let Err(e) = modules::config::save_app_config(&config) {
-            error!("Failed to persist environment overrides: {}", e);
-        } else {
-            info!("Environment overrides persisted to gui_config.json");
-        }
-    }
 
     crate::modules::hub_version::update_hub_fingerprint(
         config.proxy.hub_version.as_deref(),
         config.proxy.hub_cl.as_deref(),
+        config.proxy.hub_platform.as_deref(),
     );
 
     // Start proxy service
@@ -314,10 +363,43 @@ pub async fn run_headless_server(
     // 账号在 internal_start_proxy_service 中已完成加载，异步刷新一次全量配额
     modules::startup_refresh::spawn_startup_quota_refresh(None, proxy_state.clone());
 
-    // Wait for Ctrl-C
-    tokio::signal::ctrl_c().await.ok();
-    info!("Headless mode shutting down");
+    // Wait for Ctrl-C / SIGTERM for clean Docker & systemd shutdown
+    let signal_name = wait_for_shutdown_signal().await;
+    info!(
+        "Headless mode received {}, shutting down proxy service cleanly...",
+        signal_name
+    );
+    commands::proxy::shutdown_headless_service(&proxy_state).await;
+    info!("Headless mode shutdown complete");
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => "SIGINT",
+                    _ = sigterm.recv() => "SIGTERM",
+                }
+            }
+            Err(err) => {
+                warn!(
+                    "Failed to install SIGTERM handler ({}); falling back to SIGINT only",
+                    err
+                );
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
 }
 
 fn credential_state(value: &str) -> &'static str {
@@ -514,6 +596,9 @@ fn greet(name: &str) -> String {
 #[cfg(not(target_os = "android"))]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Tune Linux glibc allocator before spawning Tokio worker threads (Issue #4054)
+    modules::memory_stats::configure_process_allocator();
+
     // Record main thread ID on Linux for display disconnection guard
     #[cfg(target_os = "linux")]
     linux_display_guard::record_main_thread_id();
@@ -524,6 +609,12 @@ pub fn run() {
 
     // Check for headless mode
     let args: Vec<String> = std::env::args().collect();
+    if args
+        .iter()
+        .any(|arg| arg.eq_ignore_ascii_case("--silent-mode"))
+    {
+        modules::config::set_cli_silent_mode_override(true);
+    }
 
     // Check for CLI subcommands (switch, list, current, etc.)
     if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -602,19 +693,13 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // Fixes #3993: Windows 下该回调跑在 UI 线程，且可能仍持有 PluginStore 锁；
-            // 经工作线程再投递到主线程，等当前回调返回后再重建窗口。
-            #[cfg(target_os = "windows")]
-            {
-                let app_handle = app.clone();
-                modules::lightweight::defer_on_main_thread(app, move || {
-                    let _ = modules::lightweight::exit_lightweight_mode(&app_handle);
-                });
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = modules::lightweight::exit_lightweight_mode(app);
-            }
+            // 统一经工作线程异步投递到主线程，回调立即返回：
+            // - Linux/macOS：避免在 zbus/Tokio 非主线程同步建窗触发 window-state 死锁并阻塞单实例 IPC；
+            // - Windows：保留 #3993 语义，避免在 WM_COPYDATA UI 回调内联重入。
+            let app_handle = app.clone();
+            modules::lightweight::defer_on_main_thread(app, move || {
+                let _ = modules::lightweight::exit_lightweight_mode(&app_handle);
+            });
         }))
         .manage(commands::proxy::ProxyServiceState::new())
         .manage(commands::cloudflared::CloudflaredState::new())
@@ -642,19 +727,23 @@ pub fn run() {
 
             // Fixes #3993: 已对 main 设置 skip_initial_state，启动窗口的位置/尺寸恢复改在窗口
             // 构建完成后的 setup 中执行，不再嵌套于构建期间（持有 Tauri 内部 RwLock）。
+            // Fixes #3985: 初始恢复后执行多显示器边界自愈，杜绝副屏坐标漂移或出界。
             #[cfg(not(target_os = "android"))]
             if let Some(window) = app.get_webview_window("main") {
                 use tauri_plugin_window_state::{StateFlags, WindowExt};
                 let flags = StateFlags::all().difference(StateFlags::VISIBLE);
                 #[cfg(target_os = "windows")]
                 {
+                    let window_clone = window.clone();
                     modules::lightweight::defer_on_main_thread(app.handle(), move || {
-                        let _ = window.restore_state(flags);
+                        let _ = window_clone.restore_state(flags);
+                        modules::lightweight::ensure_window_on_visible_screen(&window_clone);
                     });
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
                     let _ = window.restore_state(flags);
+                    modules::lightweight::ensure_window_on_visible_screen(&window);
                 }
             }
 
@@ -683,6 +772,7 @@ pub fn run() {
                     crate::modules::hub_version::update_hub_fingerprint(
                         config.proxy.hub_version.as_deref(),
                         config.proxy.hub_cl.as_deref(),
+                        config.proxy.hub_platform.as_deref(),
                     );
                     let state = handle.state::<commands::proxy::ProxyServiceState>();
                     let cf_state = handle.state::<commands::cloudflared::CloudflaredState>();
@@ -825,6 +915,13 @@ pub fn run() {
                         if is_lightweight {
                             let _ = modules::lightweight::enter_lightweight_mode(window.app_handle());
                         } else {
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+                                let _ = window.app_handle().save_window_state(
+                                    StateFlags::all().difference(StateFlags::VISIBLE),
+                                );
+                            }
                             let _ = window.hide();
                             #[cfg(target_os = "macos")]
                             {
@@ -972,12 +1069,10 @@ pub fn run() {
             commands::warm_up_all_accounts,
             commands::warm_up_account,
             commands::update_account_label,
+            commands::update_account_model_access,
             commands::update_account_priority,
             commands::update_account_project_id,
             commands::auto_fetch_account_project_id,
-            // HTTP API settings commands
-            commands::get_http_api_settings,
-            commands::save_http_api_settings,
             // Token 统计命令
             commands::get_token_stats_minute,
             commands::get_token_stats_hourly,

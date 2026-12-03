@@ -3,13 +3,14 @@ use axum::http::StatusCode;
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 
 use crate::models::account::{classify_lock_reason, AccountLockKind};
 use crate::proxy::rate_limit::RateLimitTracker;
 use crate::proxy::server::{ImagePermit, ImageScheduler};
+use crate::proxy::text_scheduler::{TextPermit, TextScheduler};
 use crate::proxy::sticky_config::StickySessionConfig;
 
 /// 账号 JSON 模型清单的解析缓存快照（模块级，见 `get_available_models_from_json`）
@@ -188,7 +189,7 @@ pub struct ProxyToken {
     pub email: String,
     pub account_path: PathBuf, // 账号文件路径，用于更新
     pub project_id: Option<String>,
-    pub subscription_tier: Option<String>, // "FREE" | "PRO" | "ULTRA"
+    pub subscription_tier: Option<String>, // "FREE" | "PLUS" | "PRO" | "ULTRA" | "ENTERPRISE"
     pub remaining_quota: Option<i32>,      // [FIX #563] Remaining quota for priority sorting
     pub protected_models: HashSet<String>, // [NEW #621]
     pub forbidden_models: HashSet<String>, // [NEW] 模型级 403 冻结（只影响对应模型）
@@ -215,9 +216,18 @@ pub struct ProxyToken {
     pub is_gcp_tos: bool,
     /// [NEW Issue #3960] 原始未归一化的订阅等级代码 (如 "GCP_GE_PAYGO_TIER")
     pub raw_tier: Option<String>,
+    /// [NEW Issue #4004] 账号级模型访问规则 (All / Allow / Deny)
+    pub model_access: Option<crate::models::account::ModelAccessRule>,
 }
 
 impl ProxyToken {
+    /// 目标模型是否允许被该账号访问 (Fixes #4004)
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.model_access
+            .as_ref()
+            .map_or(true, |rule| rule.allows(model))
+    }
+
     /// 判定当前账号是否处于 GCP PAYGO 计费层级或具备企业自费项目
     pub fn is_paygo(&self) -> bool {
         if let Some(ref raw) = self.raw_tier {
@@ -239,18 +249,14 @@ impl ProxyToken {
         }
         false
     }
-    /// 根据当前请求的目标模型与归一化模型组，计算该账号的实际生效调度优先级。
-    /// 若设置了对应模型组（"gemini" | "claude"）的独立优先级则优先采用，否则回退至账号全局 `priority`。
+    /// 根据当前请求的目标模型与归一化模型 ID，按「具体模型 → 模型系列 → 模型族 → 账号默认」解析实际生效优先级。
     pub fn effective_priority(&self, target_model: &str, normalized_target: &str) -> u8 {
-        if self.model_priorities.is_empty() {
-            return self.priority;
-        }
-        let group =
-            crate::models::account::resolve_model_priority_group(target_model, normalized_target);
-        self.model_priorities
-            .get(group)
-            .copied()
-            .unwrap_or(self.priority)
+        crate::models::account::resolve_effective_model_priority(
+            self.priority,
+            &self.model_priorities,
+            target_model,
+            normalized_target,
+        )
     }
 
     /// 目标模型是否被模型级 403 冻结。账号级封禁/403 由加载阶段处理。
@@ -372,14 +378,41 @@ impl Drop for InFlightGuard {
     }
 }
 
+const MAX_SESSION_ACCOUNTS: usize = 10_000;
+const SESSION_ACCOUNT_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+#[derive(Debug, Clone)]
+struct SessionAccountBinding {
+    account_id: String,
+    last_used: std::time::Instant,
+}
+
+impl SessionAccountBinding {
+    fn new(account_id: String) -> Self {
+        Self {
+            account_id,
+            last_used: std::time::Instant::now(),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        self.account_id.as_str()
+    }
+
+    fn is_expired(&self) -> bool {
+        self.last_used.elapsed() >= SESSION_ACCOUNT_TTL
+    }
+}
+
 pub struct TokenManager {
     tokens: Arc<DashMap<String, ProxyToken>>, // account_id -> ProxyToken
     last_used_account: Arc<tokio::sync::Mutex<Option<(String, std::time::Instant)>>>,
     data_dir: PathBuf,
     rate_limit_tracker: Arc<RateLimitTracker>, // 新增: 限流跟踪器
     sticky_config: Arc<tokio::sync::RwLock<StickySessionConfig>>, // 新增：调度配置
-    session_accounts: Arc<DashMap<String, String>>, // 新增：会话与账号映射 (SessionID -> AccountID)
+    session_accounts: Arc<DashMap<String, SessionAccountBinding>>, // 新增：会话与账号映射 (SessionID -> AccountID, TTL + cap)
     preferred_account_id: Arc<tokio::sync::RwLock<Option<String>>>, // [FIX #820] 优先使用的账号ID（固定账号模式）
+    model_bindings: Arc<tokio::sync::RwLock<Vec<crate::proxy::config::ModelAccountBinding>>>, // [NEW Issue #4004] 模型账号绑定规则
     circuit_breaker_config: Arc<tokio::sync::RwLock<crate::models::CircuitBreakerConfig>>, // [NEW] 熔断配置缓存
 
     // [NEW] 按账号分配的同步刷新锁。
@@ -415,6 +448,7 @@ pub struct TokenManager {
     /// [NEW] QoS 智能熔断与阶梯探针守卫
     pub qos_guardian: Arc<crate::proxy::qos_guardian::QoSGuardian>,
     qos_probe_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    silent_mode: AtomicBool,
 }
 
 impl TokenManager {
@@ -438,6 +472,7 @@ impl TokenManager {
             sticky_config: Arc::new(tokio::sync::RwLock::new(StickySessionConfig::default())),
             session_accounts: Arc::new(DashMap::new()),
             preferred_account_id: Arc::new(tokio::sync::RwLock::new(None)), // [FIX #820]
+            model_bindings: Arc::new(tokio::sync::RwLock::new(Vec::new())), // [NEW Issue #4004]
             circuit_breaker_config: Arc::new(tokio::sync::RwLock::new(
                 crate::models::CircuitBreakerConfig::default(),
             )),
@@ -461,7 +496,20 @@ impl TokenManager {
                 guardian
             },
             qos_probe_handle: Arc::new(tokio::sync::Mutex::new(None)),
+            silent_mode: AtomicBool::new(crate::modules::config::is_silent_mode_enabled()),
         }
+    }
+
+    pub fn set_silent_mode(&self, enabled: bool) {
+        self.silent_mode.store(
+            enabled || crate::modules::config::is_runtime_silent_mode_override(),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn is_silent_mode(&self) -> bool {
+        self.silent_mode.load(Ordering::Relaxed)
+            || crate::modules::config::is_runtime_silent_mode_override()
     }
 
     /// 获取指定账号当前的活跃在途请求数
@@ -517,13 +565,15 @@ impl TokenManager {
         }
     }
 
-    /// 启动限流记录自动清理后台任务（每15秒检查并清除过期记录）
+    /// 启动限流记录自动清理后台任务（每15秒检查并清除过期记录，每60秒巡检会话表与 Linux glibc 堆回收）
     pub async fn start_rate_limit_cleanup(&self) {
         let tracker = self.rate_limit_tracker.clone();
+        let session_accounts = self.session_accounts.clone();
         let cancel = self.cancel_token.child_token();
 
         let handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => {
@@ -531,12 +581,23 @@ impl TokenManager {
                         break;
                     }
                     _ = interval.tick() => {
+                        tick_count = tick_count.wrapping_add(1);
                         let cleaned = tracker.cleanup_expired();
                         if cleaned > 0 {
                             tracing::info!(
                                 "Auto-cleanup: Removed {} expired rate limit record(s)",
                                 cleaned
                             );
+                        }
+                        if tick_count % 4 == 0 {
+                            let swept = Self::sweep_session_accounts(&session_accounts);
+                            if swept > 0 {
+                                tracing::debug!(
+                                    "Auto-cleanup: Swept {} expired/overflow sticky session binding(s)",
+                                    swept
+                                );
+                            }
+                            crate::modules::memory_stats::maybe_periodic_trim();
                         }
                     }
                 }
@@ -597,6 +658,9 @@ impl TokenManager {
 
     /// 执行一次主动预刷新检查轮次
     async fn run_proactive_token_refresh_tick(&self) {
+        if self.is_silent_mode() {
+            return;
+        }
         let now = chrono::Utc::now().timestamp();
         const PROACTIVE_REFRESH_BUFFER_SECS: i64 = 600; // 提前10分钟预刷新
 
@@ -623,7 +687,17 @@ impl TokenManager {
             candidates.len()
         );
 
-        for (account_id, email) in candidates {
+        for (idx, (account_id, email)) in candidates.into_iter().enumerate() {
+            if idx > 0 {
+                let stagger_ms = {
+                    use rand::Rng;
+                    rand::thread_rng().gen_range(250u64..=750)
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
+                if self.is_silent_mode() {
+                    return;
+                }
+            }
             let timeout = std::time::Duration::from_secs(10);
             match self
                 .refresh_account_token_with_timeout(
@@ -1378,7 +1452,8 @@ impl TokenManager {
         self.in_flight_requests.remove(account_id);
         self.clear_unsupported_models_for_account(account_id);
         self.qos_guardian.release_from_jail(account_id);
-        self.session_accounts.retain(|_, v| v != account_id);
+        self.session_accounts
+            .retain(|_, v| v.as_str() != account_id);
         if let Ok(mut preferred) = self.preferred_account_id.try_write() {
             if preferred.as_deref() == Some(account_id) {
                 *preferred = None;
@@ -1718,21 +1793,32 @@ impl TokenManager {
 
     /// load_single_account 与实时 429 刷新共用的 Gemini 4+ 分组额度对齐入口：
     /// 1. 对历史 `argon` 维持 #3745 专属组/Ultra 准入门禁与默认档位注入；
-    /// 2. 对其余动态代号（如 hydrogen/carbon 或未来任何代号），仅当 quota_groups 恰好拆分了对应专属桶时
+    /// 2. 对 `carbon`，上游已全量向 Pro/Ultra 账号开放，支持专属组与通用大池兜底及默认档位注入；
+    /// 3. 对其余动态代号（如 hydrogen 或未来任何代号），仅当 quota_groups 恰好拆分了对应专属桶时
     ///    同步账号已解锁变体的配额，绝不凭空注入或覆盖上游 `model_limits`。
     fn reconcile_g4_group_quotas(
         is_ultra: bool,
+        is_pro: bool,
         bucket_inputs: &[QuotaBucketInput],
         model_quotas: &mut HashMap<String, i32>,
         available_models: &mut HashSet<String>,
         model_limits: &mut HashMap<String, u64>,
     ) {
-        const ARGON_DEFAULT_MODELS: [&str; 5] = [
+        const ARGON_DEFAULT_MODELS: [&str; 6] = [
             "gemini-4-argon",
             "gemini-4-argon-high",
             "gemini-4-argon-medium",
             "gemini-4-argon-low",
             "gemini-pro-orchestrator-g1-pro",
+            "gemini-pro-orchestrator-argon",
+        ];
+        const CARBON_DEFAULT_MODELS: [&str; 6] = [
+            "gemini-4-carbon",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-xhigh",
+            "gemini-pro-orchestrator",
         ];
 
         let primary_fraction_for = |family: &str| -> Option<f64> {
@@ -1775,6 +1861,7 @@ impl TokenManager {
                 "gemini-4-argon-medium",
                 "gemini-4-argon-low",
                 "gemini-pro-orchestrator-g1-pro",
+                "gemini-pro-orchestrator-argon",
             ] {
                 model_quotas.remove(m);
                 available_models.remove(m);
@@ -1782,10 +1869,35 @@ impl TokenManager {
             }
         }
 
-        // 2. 其他 Gemini 4+ 动态代号：若上游为此代号拆出了专属桶，则仅对其已授权变体同步额度
+        // 2. Carbon 上游已向 Pro/Ultra 全量开放，支持专属桶与通用大池兜底注入
+        let carbon_frac = primary_fraction_for("carbon").or_else(|| {
+            if is_pro {
+                Some(primary_fraction_for("gemini").unwrap_or(1.0))
+            } else {
+                None
+            }
+        });
+
+        if let Some(frac) = carbon_frac {
+            let pct = (frac * 100.0).round() as i32;
+            for m in CARBON_DEFAULT_MODELS {
+                model_quotas.insert(m.to_string(), pct);
+                available_models.insert(m.to_string());
+                model_limits.entry(m.to_string()).or_insert(262144);
+            }
+        } else {
+            for m in CARBON_DEFAULT_MODELS {
+                model_quotas.remove(m);
+                available_models.remove(m);
+                model_limits.remove(m);
+            }
+        }
+
+        // 3. 其他 Gemini 4+ 动态代号：若上游为此代号拆出了专属桶，则仅对其已授权变体同步额度
         let mut dedicated_codes: Vec<String> = Vec::new();
         for b in bucket_inputs {
             if b.family != "argon"
+                && b.family != "carbon"
                 && b.family != "3p"
                 && b.family != "gemini"
                 && !dedicated_codes.iter().any(|c| c == &b.family)
@@ -2335,7 +2447,7 @@ impl TokenManager {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        // 【新增】提取订阅等级 (subscription_tier 为 "FREE" | "PRO" | "ULTRA" | "ENTERPRISE")
+        // 【新增】提取订阅等级 (subscription_tier 为 "FREE" | "PLUS" | "PRO" | "ULTRA" | "ENTERPRISE")
         let subscription_tier = account
             .get("quota")
             .and_then(|q| q.get("subscription_tier"))
@@ -2505,12 +2617,15 @@ impl TokenManager {
         });
 
         if let Some(ref inputs) = parsed_bucket_inputs {
-            let is_ultra = subscription_tier
-                .as_deref()
-                .map(|s| s.to_uppercase() == "ULTRA")
-                .unwrap_or(false);
+            let tier_upper = subscription_tier.as_deref().map(|s| s.to_uppercase());
+            let is_ultra = tier_upper.as_deref() == Some("ULTRA");
+            let is_pro = matches!(
+                tier_upper.as_deref(),
+                Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
+            );
             Self::reconcile_g4_group_quotas(
                 is_ultra,
+                is_pro,
                 inputs,
                 &mut model_quotas,
                 &mut available_models,
@@ -2526,9 +2641,25 @@ impl TokenManager {
                 "gemini-4-argon-medium",
                 "gemini-4-argon-low",
                 "gemini-pro-orchestrator-g1-pro",
+                "gemini-pro-orchestrator-argon",
             ] {
                 available_models.insert(m.to_string());
                 model_limits.entry(m.to_string()).or_insert(65536);
+            }
+        }
+
+        // 若 model_quotas 中已有 gemini-4-carbon，确保同步到 available_models 与 limits
+        if model_quotas.contains_key("gemini-4-carbon") {
+            for m in [
+                "gemini-4-carbon",
+                "gemini-4-carbon-high",
+                "gemini-4-carbon-medium",
+                "gemini-4-carbon-low",
+                "gemini-4-carbon-xhigh",
+                "gemini-pro-orchestrator",
+            ] {
+                available_models.insert(m.to_string());
+                model_limits.entry(m.to_string()).or_insert(262144);
             }
         }
 
@@ -2645,6 +2776,10 @@ impl TokenManager {
             model_quota_windows,
             is_gcp_tos,
             raw_tier,
+            model_access: account
+                .get("model_access")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok()),
         }))
     }
 
@@ -2928,15 +3063,19 @@ impl TokenManager {
             .and_then(|q| q.get("quota_groups").or_else(|| q.get("quotaGroups")))
             .and_then(|g| g.as_array())
         {
-            let is_ultra = account
+            let tier_upper = account
                 .get("quota")
                 .and_then(|q| {
                     q.get("subscription_tier")
                         .or_else(|| q.get("subscriptionTier"))
                 })
                 .and_then(|t| t.as_str())
-                .map(|s| s.to_uppercase() == "ULTRA")
-                .unwrap_or(false);
+                .map(|s| s.to_uppercase());
+            let is_ultra = tier_upper.as_deref() == Some("ULTRA");
+            let is_pro = matches!(
+                tier_upper.as_deref(),
+                Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
+            );
 
             let has_argon = groups.iter().any(|g| {
                 let name = g
@@ -2971,12 +3110,57 @@ impl TokenManager {
                 result.insert("gemini-4-argon-medium".to_string());
                 result.insert("gemini-4-argon-low".to_string());
                 result.insert("gemini-pro-orchestrator-g1-pro".to_string());
+                result.insert("gemini-pro-orchestrator-argon".to_string());
             } else {
                 result.remove("gemini-4-argon");
                 result.remove("gemini-4-argon-high");
                 result.remove("gemini-4-argon-medium");
                 result.remove("gemini-4-argon-low");
                 result.remove("gemini-pro-orchestrator-g1-pro");
+                result.remove("gemini-pro-orchestrator-argon");
+            }
+
+            let has_carbon = groups.iter().any(|g| {
+                let name = g
+                    .get("display_name")
+                    .or_else(|| g.get("displayName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let buckets = g.get("buckets").and_then(|b| b.as_array());
+                name.contains("carbon")
+                    || buckets.map_or(false, |bs| {
+                        bs.iter().any(|b| {
+                            let b_id = b
+                                .get("bucket_id")
+                                .or_else(|| b.get("bucketId"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            let b_name = b
+                                .get("display_name")
+                                .or_else(|| b.get("displayName"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            b_id.contains("carbon") || b_name.contains("carbon")
+                        })
+                    })
+            });
+            if has_carbon || is_pro {
+                result.insert("gemini-4-carbon".to_string());
+                result.insert("gemini-4-carbon-high".to_string());
+                result.insert("gemini-4-carbon-medium".to_string());
+                result.insert("gemini-4-carbon-low".to_string());
+                result.insert("gemini-4-carbon-xhigh".to_string());
+                result.insert("gemini-pro-orchestrator".to_string());
+            } else {
+                result.remove("gemini-4-carbon");
+                result.remove("gemini-4-carbon-high");
+                result.remove("gemini-4-carbon-medium");
+                result.remove("gemini-4-carbon-low");
+                result.remove("gemini-4-carbon-xhigh");
+                result.remove("gemini-pro-orchestrator");
             }
         }
         Some(result)
@@ -3646,10 +3830,28 @@ impl TokenManager {
     /// * `attempted` - 已尝试失败的账号 ID 集合
     /// * `normalized_target` - 归一化后的目标模型名
     /// * `quota_protection_enabled` - 是否启用配额保护
+    #[cfg(test)]
     fn select_with_p2c<'a>(
         &self,
         candidates: &'a [ProxyToken],
         attempted: &HashSet<String>,
+        normalized_target: &str,
+        quota_protection_enabled: bool,
+    ) -> Option<&'a ProxyToken> {
+        self.select_with_p2c_for_model(
+            candidates,
+            attempted,
+            normalized_target,
+            normalized_target,
+            quota_protection_enabled,
+        )
+    }
+
+    fn select_with_p2c_for_model<'a>(
+        &self,
+        candidates: &'a [ProxyToken],
+        attempted: &HashSet<String>,
+        target_model: &str,
         normalized_target: &str,
         quota_protection_enabled: bool,
     ) -> Option<&'a ProxyToken> {
@@ -3717,8 +3919,8 @@ impl TokenManager {
             let mut sorted_pool = available.clone();
             // 排序规则：当前模型的生效优先级数字越小越优先；相同优先级下，在途请求数越小越优先；最后按 account_id 稳定排序
             sorted_pool.sort_by(|a, b| {
-                a.effective_priority(normalized_target, normalized_target)
-                    .cmp(&b.effective_priority(normalized_target, normalized_target))
+                a.effective_priority(target_model, normalized_target)
+                    .cmp(&b.effective_priority(target_model, normalized_target))
                     .then_with(|| {
                         self.get_in_flight(&a.account_id)
                             .cmp(&self.get_in_flight(&b.account_id))
@@ -3772,7 +3974,7 @@ impl TokenManager {
         // Keep lower-priority groups for retries; only this draw is restricted.
         // [NEW] 并发感知与次级分流加速 (Concurrency-Aware & Priority Spillover Acceleration)：
         // 1. 获取当前可用池中针对目标模型的最高生效优先级 min_priority
-        let eff_p = |t: &ProxyToken| t.effective_priority(normalized_target, normalized_target);
+        let eff_p = |t: &ProxyToken| t.effective_priority(target_model, normalized_target);
         if let Some(min_priority) = available.iter().map(|t| eff_p(t)).min() {
             // 检查最高优先级是否有完全空闲（在途请求数 == 0）的健康账号
             let min_p_idle: Vec<&ProxyToken> = available
@@ -3978,6 +4180,26 @@ impl TokenManager {
         scheduler: &Arc<ImageScheduler>,
         request_timeout: u64,
     ) -> Result<(String, String, String, String, u64, ImagePermit), (StatusCode, String)> {
+        self.get_image_token_scoped(
+            force_rotate,
+            session_id,
+            target_model,
+            scheduler,
+            request_timeout,
+            None,
+        )
+        .await
+    }
+
+    pub async fn get_image_token_scoped(
+        &self,
+        force_rotate: bool,
+        session_id: Option<&str>,
+        target_model: &str,
+        scheduler: &Arc<ImageScheduler>,
+        request_timeout: u64,
+        allowed_accounts: Option<&HashSet<String>>,
+    ) -> Result<(String, String, String, String, u64, ImagePermit), (StatusCode, String)> {
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(request_timeout);
         let mut scheduler_changes = scheduler.subscribe_changes();
@@ -3989,12 +4211,13 @@ impl TokenManager {
             loop {
                 let selection = wait_for_image_token_selection(
                     deadline,
-                    self.get_token_filtered(
+                    self.get_token_scoped(
                         "image_gen",
                         force_rotate,
                         session_id,
                         target_model,
                         &busy_accounts,
+                        allowed_accounts,
                     ),
                 )
                 .await;
@@ -4019,6 +4242,9 @@ impl TokenManager {
                         busy_accounts.insert(account_id);
                     }
                     Some(Err(selection_error)) => {
+                        if selection_error.contains("allowed account list") {
+                            return Err((StatusCode::SERVICE_UNAVAILABLE, selection_error));
+                        }
                         // [FIX #3329, #3409] 图像队列降级与瞬态限流救援：
                         // 如果选号错误是临时的全账号限流冷却（如 "All accounts limited. Wait 2s."），
                         // 且距离请求截止时间 (deadline) 仍有充裕预算，则等待冷却时长后自动重选，
@@ -4075,6 +4301,147 @@ impl TokenManager {
         }
     }
 
+    /// 文本请求专用选号：在选号阶段原子校验并获取 `TextPermit`（并发 + 60s 滑动窗口 RPM）
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_text_token_scoped(
+        &self,
+        quota_group: &str,
+        force_rotate: bool,
+        session_id: Option<&str>,
+        target_model: &str,
+        excluded_accounts: &HashSet<String>,
+        allowed_accounts: Option<&HashSet<String>>,
+        scheduler: &Arc<TextScheduler>,
+        request_timeout: u64,
+    ) -> Result<(String, String, String, String, u64, TextPermit), (StatusCode, String, Option<u64>)>
+    {
+        let normalized_model =
+            crate::proxy::common::model_mapping::normalize_to_standard_id(target_model)
+                .unwrap_or_else(|| target_model.to_string());
+
+        let cfg = scheduler.config();
+        if !cfg.is_active() {
+            let (access_token, project_id, email, account_id, wait_ms) = self
+                .get_token_scoped(
+                    quota_group,
+                    force_rotate,
+                    session_id,
+                    target_model,
+                    excluded_accounts,
+                    allowed_accounts,
+                )
+                .await
+                .map_err(|e| {
+                    let status = crate::proxy::handlers::common::resolve_token_error_status(&e);
+                    (status, e, None)
+                })?;
+            let permit = scheduler
+                .try_acquire(&account_id, &normalized_model)
+                .map_err(|_| {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Text scheduler capacity saturated".to_string(),
+                        Some(1),
+                    )
+                })?;
+            return Ok((access_token, project_id, email, account_id, wait_ms, permit));
+        }
+
+        let wait_secs = cfg.saturation_wait_seconds.min(request_timeout);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+        let mut scheduler_changes = scheduler.subscribe_changes();
+
+        loop {
+            scheduler_changes.borrow_and_update();
+            let mut saturated_accounts = HashSet::new();
+            let mut earliest_ready: Option<tokio::time::Instant> = None;
+
+            loop {
+                let selection = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    self.get_token_internal(
+                        quota_group,
+                        force_rotate,
+                        session_id,
+                        target_model,
+                        excluded_accounts,
+                        allowed_accounts,
+                        Some(&saturated_accounts),
+                    ),
+                )
+                .await;
+
+                let selection = match selection {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Token acquisition timeout (15s) - system too busy or deadlock detected"
+                                .to_string(),
+                            None,
+                        ));
+                    }
+                };
+
+                match selection {
+                    Ok((access_token, project_id, email, account_id, wait_ms)) => {
+                        match scheduler.try_acquire(&account_id, &normalized_model) {
+                            Ok(permit) => {
+                                return Ok((
+                                    access_token,
+                                    project_id,
+                                    email,
+                                    account_id,
+                                    wait_ms,
+                                    permit,
+                                ));
+                            }
+                            Err(sat) => {
+                                if let Some(ready_at) = sat.next_ready_at {
+                                    earliest_ready = Some(match earliest_ready {
+                                        Some(prev) => prev.min(ready_at),
+                                        None => ready_at,
+                                    });
+                                }
+                                saturated_accounts.insert(account_id);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if err == "TEXT_SCHEDULER_BOUND_SATURATED" || !saturated_accounts.is_empty()
+                        {
+                            break;
+                        }
+                        let status =
+                            crate::proxy::handlers::common::resolve_token_error_status(&err);
+                        return Err((status, err, None));
+                    }
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let retry_after = earliest_ready
+                    .map(|r| r.saturating_duration_since(now).as_secs().max(1))
+                    .unwrap_or(1);
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!(
+                        "All accounts reached text scheduler concurrency/RPM limit. Retry after {}s.",
+                        retry_after
+                    ),
+                    Some(retry_after),
+                ));
+            }
+
+            let sleep_until = earliest_ready.map(|r| r.min(deadline)).unwrap_or(deadline);
+            tokio::select! {
+                _ = tokio::time::sleep_until(sleep_until) => {}
+                _ = scheduler_changes.changed() => {}
+            }
+        }
+    }
+
     pub async fn get_token_filtered(
         &self,
         quota_group: &str,
@@ -4082,6 +4449,26 @@ impl TokenManager {
         session_id: Option<&str>,
         target_model: &str,
         excluded_accounts: &HashSet<String>,
+    ) -> Result<(String, String, String, String, u64), String> {
+        self.get_token_scoped(
+            quota_group,
+            force_rotate,
+            session_id,
+            target_model,
+            excluded_accounts,
+            None,
+        )
+        .await
+    }
+
+    pub async fn get_token_scoped(
+        &self,
+        quota_group: &str,
+        force_rotate: bool,
+        session_id: Option<&str>,
+        target_model: &str,
+        excluded_accounts: &HashSet<String>,
+        allowed_accounts: Option<&HashSet<String>>,
     ) -> Result<(String, String, String, String, u64), String> {
         // [FIX] 检查并处理待重新加载的账号（配额保护同步）
         let pending_reload = crate::proxy::server::take_pending_reload_accounts();
@@ -4116,6 +4503,8 @@ impl TokenManager {
                 session_id,
                 target_model,
                 excluded_accounts,
+                allowed_accounts,
+                None,
             ),
         )
         .await
@@ -4205,6 +4594,7 @@ impl TokenManager {
     }
 
     /// 内部实现：获取 Token 的核心逻辑
+    #[allow(clippy::too_many_arguments)]
     async fn get_token_internal(
         &self,
         quota_group: &str,
@@ -4212,6 +4602,8 @@ impl TokenManager {
         session_id: Option<&str>,
         target_model: &str,
         excluded_accounts: &HashSet<String>,
+        allowed_accounts: Option<&HashSet<String>>,
+        scheduler_saturated: Option<&HashSet<String>>,
     ) -> Result<(String, String, String, String, u64), String> {
         let now_ts = chrono::Utc::now().timestamp();
         let mut tokens_snapshot: Vec<ProxyToken> = self
@@ -4229,9 +4621,88 @@ impl TokenManager {
             })
             .collect();
         tokens_snapshot.retain(|token| !excluded_accounts.contains(&token.account_id));
+        if let Some(allowed) = allowed_accounts {
+            tokens_snapshot.retain(|token| allowed.contains(&token.account_id));
+        }
         let mut total = tokens_snapshot.len();
         if total == 0 {
+            if allowed_accounts.is_some() {
+                return Err(
+                    "No available accounts in user token's allowed account list".to_string()
+                );
+            }
             return Err(self.empty_pool_error());
+        }
+
+        // [NEW Issue #4004] 账号级模型访问规则过滤 (Account-level Model Access Rule)
+        tokens_snapshot.retain(|t| t.allows_model(target_model));
+        if tokens_snapshot.is_empty() {
+            tracing::warn!(
+                "[Scheduler] All accounts rejected target model '{}' by account-level model access rules",
+                target_model
+            );
+            return Err(format!(
+                "No accounts allowed to access model '{}' due to account-level access rules",
+                target_model
+            ));
+        }
+
+        // [NEW Issue #4004] 全局模型账号绑定处理 (Model Account Bindings - 特异性仲裁与两阶段收敛)
+        if let Some(binding) = self.find_best_model_binding(target_model).await {
+            match binding.policy {
+                crate::proxy::config::ModelBindingPolicy::Exclusive => {
+                    let before_count = tokens_snapshot.len();
+                    tokens_snapshot.retain(|t| binding.account_ids.contains(&t.account_id));
+                    if tokens_snapshot.is_empty() {
+                        tracing::warn!(
+                            "[Scheduler] Target model '{}' is exclusively bound to {:?}, but none of those accounts are active/eligible in pool (candidates before: {})",
+                            target_model,
+                            binding.account_ids,
+                            before_count
+                        );
+                        return Err(format!(
+                            "Exclusive model binding for '{}' has no active or eligible accounts in pool (configured: {:?}, available before filter: {})",
+                            target_model, binding.account_ids, before_count
+                        ));
+                    }
+                }
+                crate::proxy::config::ModelBindingPolicy::Priority => {
+                    // 两阶段候选集收敛：若绑定的优先账号子集中有未限流、未进 QoS 小黑屋且具备有效额度的账号，优先收敛
+                    let priority_candidates: Vec<ProxyToken> = tokens_snapshot
+                        .iter()
+                        .filter(|t| binding.account_ids.contains(&t.account_id))
+                        .cloned()
+                        .collect();
+
+                    let norm_target =
+                        crate::proxy::common::model_mapping::normalize_to_standard_id(target_model)
+                            .unwrap_or_else(|| target_model.to_string());
+
+                    let has_healthy_priority = priority_candidates.iter().any(|t| {
+                        !self
+                            .rate_limit_tracker
+                            .is_rate_limited(&t.account_id, Some(&norm_target))
+                            && !self.qos_guardian.is_jailed_or_probing(&t.account_id)
+                            && Self::has_candidate_quota_admission(t, &norm_target)
+                    });
+
+                    if has_healthy_priority {
+                        tracing::debug!(
+                            "[Scheduler] Target model '{}' soft-pinned to priority accounts {:?}, converging to {} healthy candidate(s)",
+                            target_model,
+                            binding.account_ids,
+                            priority_candidates.len()
+                        );
+                        tokens_snapshot = priority_candidates;
+                    } else {
+                        tracing::info!(
+                            "[Scheduler] Priority accounts {:?} for model '{}' are busy/exhausted, gracefully falling back to general pool",
+                            binding.account_ids,
+                            target_model
+                        );
+                    }
+                }
+            }
         }
 
         // [NEW] 1. 动态能力过滤 (Capability-First Dynamic Discovery)
@@ -4264,7 +4735,7 @@ impl TokenManager {
                             .as_deref()
                             .map(str::to_uppercase)
                             .as_deref(),
-                        Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
+                        Some("PLUS") | Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
                     )
             });
             // 如果仅在付费账号中出现，或者只有部分账号拥有（灰度特征），均触发精准收敛
@@ -4288,7 +4759,7 @@ impl TokenManager {
             if !accounts_with_capability.is_empty() {
                 tokens_snapshot = accounts_with_capability;
             } else {
-                // 冷启动：先行保留符合基本高级订阅资质的账号 (PRO / ULTRA / ENTERPRISE / PAYGO)
+                // 冷启动：先行保留符合基本高级订阅资质的账号 (PLUS / PRO / ULTRA / ENTERPRISE / PAYGO)
                 tokens_snapshot.retain(|t| {
                     t.is_paygo()
                         || matches!(
@@ -4296,17 +4767,17 @@ impl TokenManager {
                                 .as_deref()
                                 .map(str::to_uppercase)
                                 .as_deref(),
-                            Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
+                            Some("PLUS") | Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
                         )
                 });
                 if tokens_snapshot.is_empty() {
                     if before_tier > 0 {
                         tracing::warn!(
-                            "Model {} requires PRO, ULTRA, ENTERPRISE or PAYGO subscription, but no matching accounts available in pool",
+                            "Model {} requires PLUS, PRO, ULTRA, ENTERPRISE or PAYGO subscription, but no matching accounts available in pool",
                             target_model
                         );
                         return Err(format!(
-                            "Model {} requires PRO, ULTRA, ENTERPRISE or PAYGO subscription, but no eligible accounts are available",
+                            "Model {} requires PLUS, PRO, ULTRA, ENTERPRISE or PAYGO subscription, but no eligible accounts are available",
                             target_model
                         ));
                     }
@@ -4568,6 +5039,12 @@ impl TokenManager {
                             }
 
                             if total == 0 {
+                                if allowed_accounts.is_some() {
+                                    return Err(
+                                        "No available accounts in user token's allowed account list"
+                                            .to_string(),
+                                    );
+                                }
                                 return Err(self.empty_pool_error());
                             }
                         }
@@ -4580,6 +5057,12 @@ impl TokenManager {
                             tokens_snapshot.retain(|t| t.account_id != preferred_token.account_id);
                             total = tokens_snapshot.len();
                             if total == 0 {
+                                if allowed_accounts.is_some() {
+                                    return Err(
+                                        "No available accounts in user token's allowed account list"
+                                            .to_string(),
+                                    );
+                                }
                                 return Err(self.empty_pool_error());
                             }
                         }
@@ -4626,9 +5109,17 @@ impl TokenManager {
                                         > 0
                             });
 
+                            let is_scheduler_saturated = scheduler_saturated
+                                .is_some_and(|s| s.contains(&preferred_token.account_id));
+
                             if is_validation_blocked {
                                 tracing::warn!(
                                     "🔒 [Validation-Blocked] Preferred account {} is blocked for validation, seamlessly falling back to available account in pool",
+                                    preferred_token.email
+                                );
+                            } else if is_scheduler_saturated {
+                                tracing::debug!(
+                                    "🔒 [TextScheduler] Preferred account {} is saturated, falling back to pool",
                                     preferred_token.email
                                 );
                             } else if has_zero_quota && has_healthy_alternative {
@@ -4737,8 +5228,8 @@ impl TokenManager {
             {
                 let sid = session_id.unwrap();
 
-                // 1. 检查会话是否已绑定账号
-                if let Some(bound_id) = self.session_accounts.get(sid).map(|v| v.clone()) {
+                // 1. 检查会话是否已绑定账号（若已过期则自动淘汰，命中则刷新 last_used）
+                if let Some(bound_id) = self.get_session_account_touch(sid) {
                     // 【修复】先通过 account_id 找到对应的账号，获取其 email
                     // 2. 转换 email -> account_id 检查绑定的账号是否限流
                     if let Some(bound_token) =
@@ -4808,6 +5299,18 @@ impl TokenManager {
                         {
                             tracing::debug!("Sticky Session: Bound account {} is quota-protected for model {} [{}], unbinding and switching.", bound_token.email, normalized_target, target_model);
                             self.session_accounts.remove(sid);
+                        } else if scheduler_saturated.is_some_and(|s| s.contains(&bound_id)) {
+                            if scheduling.mode == SchedulingMode::CacheFirst {
+                                tracing::debug!(
+                                    "Sticky Session (CacheFirst): Bound account {} is saturated in TextScheduler, waiting in-place without unbinding",
+                                    bound_token.email
+                                );
+                                return Err("TEXT_SCHEDULER_BOUND_SATURATED".to_string());
+                            }
+                            tracing::debug!(
+                                "Sticky Session (Balance): Bound account {} is saturated in TextScheduler, spilling over without unbinding",
+                                bound_token.email
+                            );
                         } else if attempted.contains(&bound_id) {
                             // [FIX] 绑定的账号在当前轮次请求中已尝试失败，立即解绑避免死锁
                             tracing::debug!("Sticky Session: Bound account {} already attempted in current request, unbinding", bound_token.email);
@@ -4933,7 +5436,10 @@ impl TokenManager {
                 if session_id.is_none() {
                     if let Some((account_id, last_time)) = &last_used_account_id {
                         // [FIX #3] 60s 锁定逻辑应检查 `attempted` 集合，避免重复尝试失败的账号
-                        if last_time.elapsed().as_secs() < 60 && !attempted.contains(account_id) {
+                        if last_time.elapsed().as_secs() < 60
+                            && !attempted.contains(account_id)
+                            && !scheduler_saturated.is_some_and(|s| s.contains(account_id))
+                        {
                             if let Some(found) =
                                 tokens_snapshot.iter().find(|t| &t.account_id == account_id)
                             {
@@ -5021,18 +5527,20 @@ impl TokenManager {
                     // 先过滤出未限流且未被 QoS 封禁的账号
                     let mut non_limited: Vec<ProxyToken> = Vec::new();
                     for t in &tokens_snapshot {
-                        if !self
-                            .is_rate_limited(&t.account_id, Some(&normalized_target))
-                            .await
+                        if !scheduler_saturated.is_some_and(|s| s.contains(&t.account_id))
+                            && !self
+                                .is_rate_limited(&t.account_id, Some(&normalized_target))
+                                .await
                             && !self.qos_guardian.is_jailed_or_probing(&t.account_id)
                         {
                             non_limited.push(t.clone());
                         }
                     }
 
-                    if let Some(selected) = self.select_with_p2c(
+                    if let Some(selected) = self.select_with_p2c_for_model(
                         &non_limited,
                         &attempted,
+                        target_model,
                         &normalized_target,
                         quota_protection_enabled,
                     ) {
@@ -5048,17 +5556,19 @@ impl TokenManager {
                 // 先过滤出未限流的账号
                 let mut non_limited: Vec<ProxyToken> = Vec::new();
                 for t in &tokens_snapshot {
-                    if !self
-                        .is_rate_limited(&t.account_id, Some(&normalized_target))
-                        .await
+                    if !scheduler_saturated.is_some_and(|s| s.contains(&t.account_id))
+                        && !self
+                            .is_rate_limited(&t.account_id, Some(&normalized_target))
+                            .await
                     {
                         non_limited.push(t.clone());
                     }
                 }
 
-                if let Some(selected) = self.select_with_p2c(
+                if let Some(selected) = self.select_with_p2c_for_model(
                     &non_limited,
                     &attempted,
+                    target_model,
                     &normalized_target,
                     quota_protection_enabled,
                 ) {
@@ -5075,12 +5585,7 @@ impl TokenManager {
             if let Some(ref selected) = target_token {
                 if let Some(sid) = session_id {
                     if scheduling.mode != SchedulingMode::PerformanceFirst && !rotate {
-                        let bound = {
-                            self.session_accounts
-                                .entry(sid.to_string())
-                                .or_insert_with(|| selected.account_id.clone())
-                                .clone()
-                        };
+                        let bound = self.bind_session_account_if_absent(sid, &selected.account_id);
                         if bound != selected.account_id {
                             if let Some(winner) =
                                 tokens_snapshot.iter().find(|t| t.account_id == bound)
@@ -5733,7 +6238,8 @@ impl TokenManager {
             .map(|c| c.mode == crate::proxy::sticky_config::SchedulingMode::CacheFirst)
             .unwrap_or(false);
         if !is_cache_first {
-            self.session_accounts.retain(|_, v| *v != resolved_id);
+            self.session_accounts
+                .retain(|_, v| v.as_str() != resolved_id);
         }
         tracing::warn!(
             account_id = %resolved_id,
@@ -5748,9 +6254,19 @@ impl TokenManager {
     ///
     /// 供模型列表归一使用：只有真实有额度的变体才会把基底模型带入列表。
     pub fn models_with_positive_quota(&self) -> Vec<String> {
+        self.models_with_positive_quota_scoped(None)
+    }
+
+    pub fn models_with_positive_quota_scoped(
+        &self,
+        allowed_accounts: Option<&HashSet<String>>,
+    ) -> Vec<String> {
         let mut positive: HashSet<String> = HashSet::new();
         for entry in self.tokens.iter() {
             let token = entry.value();
+            if allowed_accounts.is_some_and(|ids| !ids.contains(entry.key())) {
+                continue;
+            }
             for (model, quota) in token.model_quotas.iter() {
                 if *quota > 0 && !token.is_model_forbidden(model) {
                     positive.insert(model.clone());
@@ -5765,7 +6281,15 @@ impl TokenManager {
     /// 用于入站模型的配额闸门：返回 0 且池中确实存在支持该模型的活跃账号时，
     /// 应当由网关直接 502 拒答；若当前活跃池中没有任何支持该模型的账号，则由门禁返回 503。
     pub fn accounts_with_positive_quota(&self, model: &str) -> usize {
-        self.count_matching_accounts(model, true)
+        self.accounts_with_positive_quota_scoped(model, None)
+    }
+
+    pub fn accounts_with_positive_quota_scoped(
+        &self,
+        model: &str,
+        allowed_accounts: Option<&HashSet<String>>,
+    ) -> usize {
+        self.count_matching_accounts(model, true, allowed_accounts)
     }
 
     /// 检查当前活跃代理池（`self.tokens`）中是否存在至少一个“具备该模型资格（含 0% 配额）”的可用账号。
@@ -5775,11 +6299,74 @@ impl TokenManager {
     /// - 503 `no available accounts`（活跃池中没有支持/未禁用此模型的账号）
     /// - 502 `no quota accounts`（活跃池里有支持此模型的账号，但全部剩余配额归零）
     pub fn has_any_capable_account_in_pool(&self, model: &str) -> bool {
-        self.count_matching_accounts(model, false) > 0
+        self.has_any_capable_account_in_pool_scoped(model, None)
+    }
+
+    pub fn has_any_capable_account_in_pool_scoped(
+        &self,
+        model: &str,
+        allowed_accounts: Option<&HashSet<String>>,
+    ) -> bool {
+        self.count_matching_accounts(model, false, allowed_accounts) > 0
+    }
+
+    /// 检查当前活跃池（及可选账号作用域）内是否存在未冻结且真实上报了该模型的账号。
+    pub fn has_available_model_scoped(
+        &self,
+        model: &str,
+        allowed_accounts: Option<&HashSet<String>>,
+    ) -> bool {
+        let model_lower = model.trim().to_lowercase();
+        let base_name = crate::proxy::common::model_mapping::strip_tier_suffix(&model_lower);
+        self.tokens.iter().any(|entry| {
+            let token = entry.value();
+            if let Some(allowed) = allowed_accounts {
+                if !allowed.contains(&token.account_id) {
+                    return false;
+                }
+            }
+            if token.is_model_forbidden(model) {
+                return false;
+            }
+            token.available_models.iter().any(|m| {
+                let ml = m.to_lowercase();
+                ml == model_lower || (!base_name.is_empty() && ml == base_name)
+            }) || Self::get_available_models_from_json(&token.account_path).is_some_and(|raw| {
+                raw.iter().any(|m| {
+                    let ml = m.to_lowercase();
+                    !token.is_model_forbidden(m)
+                        && (ml == model_lower || (!base_name.is_empty() && ml == base_name))
+                })
+            })
+        })
+    }
+
+    /// 检查作用域内是否存在至少一个非验证锁定的活跃账号（用于模型门禁 fail-closed 校验）。
+    pub fn has_any_active_account_in_scope(
+        &self,
+        allowed_accounts: Option<&HashSet<String>>,
+    ) -> bool {
+        let now_ts = chrono::Utc::now().timestamp();
+        self.tokens.iter().any(|entry| {
+            let token = entry.value();
+            if token.validation_blocked
+                && (token.validation_blocked_until == 0 || token.validation_blocked_until > now_ts)
+            {
+                return false;
+            }
+            allowed_accounts
+                .map(|allowed| allowed.contains(&token.account_id))
+                .unwrap_or(true)
+        })
     }
 
     /// 共享账号能力/正配额判定 helper：避免双套族判规则漂移。
-    fn count_matching_accounts(&self, model: &str, require_positive_quota: bool) -> usize {
+    fn count_matching_accounts(
+        &self,
+        model: &str,
+        require_positive_quota: bool,
+        allowed_accounts: Option<&HashSet<String>>,
+    ) -> usize {
         let normalized = crate::proxy::common::model_mapping::normalize_to_standard_id(model)
             .unwrap_or_else(|| model.to_string());
         // 生图基底：若账号只上报了尺寸变体（-4k / -2k / -preview …），同族变体配额即代表基底可用
@@ -5801,6 +6388,11 @@ impl TokenManager {
             .iter()
             .filter(|entry| {
                 let token = entry.value();
+                if let Some(allowed) = allowed_accounts {
+                    if !allowed.contains(&token.account_id) {
+                        return false;
+                    }
+                }
                 // 模型级 403 冻结：该模型不计入可用账号/可用配额
                 if token.is_model_forbidden(model) {
                     return false;
@@ -6425,12 +7017,13 @@ impl TokenManager {
                     }
 
                     // 实时刷新时复用统一 Gemini 4+ 分组同步与三套配额窗口快照写入入口，
-                    // 确保 Argon 门禁、未来新代号专属桶（若上游拆分）以及重置时间戳与冷启动加载完全一致。
-                    let is_ultra = token
-                        .subscription_tier
-                        .as_deref()
-                        .map(|s| s.to_uppercase() == "ULTRA")
-                        .unwrap_or(false);
+                    // 确保 Argon/Carbon 门禁、未来新代号专属桶（若上游拆分）以及重置时间戳与冷启动加载完全一致。
+                    let tier_upper = token.subscription_tier.as_deref().map(|s| s.to_uppercase());
+                    let is_ultra = tier_upper.as_deref() == Some("ULTRA");
+                    let is_pro = matches!(
+                        tier_upper.as_deref(),
+                        Some("PRO") | Some("ULTRA") | Some("ENTERPRISE")
+                    );
                     let known_codenames = Self::collect_known_g4_codenames(
                         token.available_models.iter().map(String::as_str),
                     );
@@ -6443,6 +7036,7 @@ impl TokenManager {
                             let token_ref = &mut *token;
                             Self::reconcile_g4_group_quotas(
                                 is_ultra,
+                                is_pro,
                                 &inputs,
                                 &mut token_ref.model_quotas,
                                 &mut token_ref.available_models,
@@ -7276,6 +7870,65 @@ impl TokenManager {
         }
     }
 
+    fn sweep_session_accounts(session_accounts: &DashMap<String, SessionAccountBinding>) -> usize {
+        let before = session_accounts.len();
+        session_accounts.retain(|_, v| !v.is_expired());
+        if session_accounts.len() > MAX_SESSION_ACCOUNTS {
+            let target = MAX_SESSION_ACCOUNTS * 4 / 5;
+            let remove_count = session_accounts.len().saturating_sub(target);
+            let mut by_age: Vec<(String, std::time::Instant)> = session_accounts
+                .iter()
+                .map(|e| (e.key().clone(), e.value().last_used))
+                .collect();
+            by_age.sort_unstable_by_key(|(_, ts)| *ts);
+            for (k, _) in by_age.into_iter().take(remove_count) {
+                session_accounts.remove(&k);
+            }
+        }
+        before.saturating_sub(session_accounts.len())
+    }
+
+    fn get_session_account_touch(&self, session_id: &str) -> Option<String> {
+        let mut expired = false;
+        let hit = if let Some(mut entry) = self.session_accounts.get_mut(session_id) {
+            if entry.is_expired() {
+                expired = true;
+                None
+            } else {
+                entry.last_used = std::time::Instant::now();
+                Some(entry.account_id.clone())
+            }
+        } else {
+            None
+        };
+        if expired {
+            self.session_accounts.remove(session_id);
+        }
+        hit
+    }
+
+    fn bind_session_account_if_absent(&self, session_id: &str, account_id: &str) -> String {
+        let bound = {
+            let mut entry = self
+                .session_accounts
+                .entry(session_id.to_string())
+                .or_insert_with(|| SessionAccountBinding::new(account_id.to_string()));
+            if entry.is_expired() {
+                entry.account_id = account_id.to_string();
+            }
+            entry.last_used = std::time::Instant::now();
+            entry.account_id.clone()
+        };
+        if self.session_accounts.len() > MAX_SESSION_ACCOUNTS {
+            Self::sweep_session_accounts(&self.session_accounts);
+        }
+        bound
+    }
+
+    pub fn session_accounts_len(&self) -> usize {
+        self.session_accounts.len()
+    }
+
     /// 上游成功后写下真正用过的账号。轮换成功的新账号也从这里进入粘性表。
     ///
     /// 若会话当前仍绑定在另一账号上（未经过 `abandon_session` 或失效解绑），
@@ -7284,9 +7937,7 @@ impl TokenManager {
         if session_id.is_empty() || account_id.is_empty() {
             return;
         }
-        self.session_accounts
-            .entry(session_id.to_string())
-            .or_insert_with(|| account_id.to_string());
+        let _ = self.bind_session_account_if_absent(session_id, account_id);
     }
 
     /// 解绑当前会话。不清全局 last_used，避免一个租户的失败打散别人的 60 秒窗口。
@@ -7328,6 +7979,64 @@ impl TokenManager {
     /// 获取当前优先使用的账号ID
     pub async fn get_preferred_account(&self) -> Option<String> {
         self.preferred_account_id.read().await.clone()
+    }
+
+    /// 更新模型账号绑定规则列表 (Fixes #4004)
+    pub async fn update_model_bindings(
+        &self,
+        bindings: Vec<crate::proxy::config::ModelAccountBinding>,
+    ) {
+        let mut slot = self.model_bindings.write().await;
+        tracing::info!(
+            "[Scheduler] Updated model account bindings: {} rule(s)",
+            bindings.len()
+        );
+        *slot = bindings;
+    }
+
+    /// 获取当前模型账号绑定规则列表
+    pub async fn get_model_bindings(&self) -> Vec<crate::proxy::config::ModelAccountBinding> {
+        self.model_bindings.read().await.clone()
+    }
+
+    /// 查找与目标模型最匹配的绑定规则（特异性最高者胜出；同特异性下 Exclusive 强绑定优于 Priority，Fixes #4004）
+    pub async fn find_best_model_binding(
+        &self,
+        target_model: &str,
+    ) -> Option<crate::proxy::config::ModelAccountBinding> {
+        let bindings = self.model_bindings.read().await;
+        let mut best: Option<(usize, bool, crate::proxy::config::ModelAccountBinding)> = None;
+
+        for b in bindings
+            .iter()
+            .filter(|b| b.enabled && !b.account_ids.is_empty())
+        {
+            if crate::models::account::wildcard_match(&b.pattern, target_model) {
+                let specificity = b.pattern.chars().count()
+                    - b.pattern.matches('*').count()
+                    - b.pattern.matches('?').count();
+                let is_exclusive = b.policy == crate::proxy::config::ModelBindingPolicy::Exclusive;
+
+                let should_replace = match &best {
+                    None => true,
+                    Some((best_spec, best_exclusive, _)) => {
+                        if specificity > *best_spec {
+                            true
+                        } else if specificity == *best_spec {
+                            is_exclusive && !*best_exclusive
+                        } else {
+                            false
+                        }
+                    }
+                };
+
+                if should_replace {
+                    best = Some((specificity, is_exclusive, b.clone()));
+                }
+            }
+        }
+
+        best.map(|(_, _, b)| b)
     }
 
     /// 使用 Authorization Code 交换 Refresh Token (Web OAuth)
@@ -7652,6 +8361,9 @@ impl TokenManager {
 
     /// 执行一次 QoS 阶梯自愈扫描轮次
     async fn run_qos_probing_tick(&self) {
+        if self.is_silent_mode() {
+            return;
+        }
         let expired_jails = self.qos_guardian.take_expired_jails_for_probing();
         for (account_id, level) in expired_jails {
             let guardian = self.qos_guardian.clone();
@@ -8143,6 +8855,17 @@ impl TokenManager {
                                     "gemini-4-argon-medium".to_string(),
                                     "gemini-4-argon-low".to_string(),
                                     "gemini-pro-orchestrator-g1-pro".to_string(),
+                                    "gemini-pro-orchestrator-argon".to_string(),
+                                ]
+                            } else if code == "carbon" {
+                                vec![
+                                    "gemini-4-carbon".to_string(),
+                                    "gemini-pro-orchestrator".to_string(),
+                                ]
+                            } else if code == "neon" {
+                                vec![
+                                    "gemini-4-neon".to_string(),
+                                    "gemini-pro-orchestrator-neon".to_string(),
                                 ]
                             } else {
                                 vec![format!("gemini-4-{}", code)]
@@ -8501,7 +9224,8 @@ impl TokenManager {
         .await?;
 
         // Clear sticky session if blocked
-        self.session_accounts.retain(|_, v| *v != account_id);
+        self.session_accounts
+            .retain(|_, v| v.as_str() != account_id);
 
         tracing::info!(
             "🚫 Account {} validation blocked until {} (reason: {})",
@@ -8555,15 +9279,22 @@ impl TokenManager {
             alt_model,
         )?;
 
-        // Clear sticky session if forbidden
-        self.session_accounts.retain(|_, v| *v != account_id);
-
         match outcome {
+            crate::modules::account::ForbiddenApplyResult::Skipped => {
+                // 出口 IP 地区限制等假 403：保留账号池、模型可用性与现有粘性会话。
+                return Ok(());
+            }
             crate::modules::account::ForbiddenApplyResult::AccountLocked => {
+                // Clear sticky session if forbidden
+                self.session_accounts
+                    .retain(|_, v| v.as_str() != account_id);
                 // 账号级 403/封禁：从内存池中移除，避免重试时再次选中
                 self.remove_account(account_id);
             }
             crate::modules::account::ForbiddenApplyResult::ModelLocked(scope) => {
+                // Clear sticky session if forbidden
+                self.session_accounts
+                    .retain(|_, v| v.as_str() != account_id);
                 // 模型级 403：保留账号供其他模型使用，立即冻结当前模型。
                 // mark_account_forbidden 已经触发 reload；这里同步内存 token，
                 // 让本次请求的后续重试立即避开该模型。
@@ -8620,6 +9351,75 @@ mod tests {
     use super::*;
     use std::cmp::Ordering;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_set_forbidden_location_unsupported_does_not_poison_memory_or_sticky_session() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-token-manager-test-location-403-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let acc_json = serde_json::json!({
+            "id": "acc-loc",
+            "email": "loc@test.com",
+            "token": {
+                "access_token": "atk",
+                "refresh_token": "rtk",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            accounts_dir.join("acc-loc.json"),
+            serde_json::to_string_pretty(&acc_json).unwrap(),
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        manager.load_accounts().await.unwrap();
+        assert_eq!(manager.tokens.len(), 1);
+        manager.session_accounts.insert(
+            "sess-loc".to_string(),
+            SessionAccountBinding::new("acc-loc".to_string()),
+        );
+
+        manager
+            .set_forbidden_with_models(
+                "acc-loc",
+                "Forbidden (403): Location not supported",
+                Some("gemini-3.8-flash"),
+                Some("gemini-3.8-flash-high"),
+            )
+            .await
+            .unwrap();
+
+        let token = manager
+            .tokens
+            .get("acc-loc")
+            .expect("location 403 must keep account in pool");
+        assert!(
+            token.forbidden_models.is_empty(),
+            "location 403 must not insert empty or model scopes into forbidden_models: {:?}",
+            token.forbidden_models
+        );
+        assert_eq!(
+            manager
+                .session_accounts
+                .get("sess-loc")
+                .as_deref()
+                .map(|b| b.account_id.as_str()),
+            Some("acc-loc"),
+            "location 403 must preserve existing sticky session"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
 
     #[tokio::test]
     async fn test_empty_pool_error_reports_banned_accounts_instead_of_generic_429() {
@@ -9206,9 +10006,10 @@ mod tests {
             .is_rate_limited(account_id, Some(temporary_model)));
 
         // Prime extra caches to ensure remove_account() is really called.
-        manager
-            .session_accounts
-            .insert("sid1".to_string(), account_id.to_string());
+        manager.session_accounts.insert(
+            "sid1".to_string(),
+            SessionAccountBinding::new(account_id.to_string()),
+        );
         {
             let mut preferred = manager.preferred_account_id.write().await;
             *preferred = Some(account_id.to_string());
@@ -9709,7 +10510,10 @@ mod tests {
             .unwrap();
         assert_eq!(account_id, "acc1");
         assert_eq!(
-            manager.session_accounts.get("sid1").map(|v| v.clone()),
+            manager
+                .session_accounts
+                .get("sid1")
+                .map(|v| v.account_id.clone()),
             Some("acc1".to_string())
         );
 
@@ -9726,7 +10530,10 @@ mod tests {
         assert_eq!(email, "b@test.com");
         assert!(manager.tokens.get("acc1").is_none());
         assert_ne!(
-            manager.session_accounts.get("sid1").map(|v| v.clone()),
+            manager
+                .session_accounts
+                .get("sid1")
+                .map(|v| v.account_id.clone()),
             Some("acc1".to_string())
         );
 
@@ -9770,6 +10577,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         }
     }
 
@@ -9837,15 +10645,115 @@ mod tests {
             None,
             Some(50),
         );
+        let plus = create_test_token("plus@test.com", Some("PLUS"), 1.0, None, Some(50));
         let free = create_test_token("free@test.com", Some("FREE"), 1.0, None, Some(50));
 
         assert_eq!(compare_tokens(&ultra, &pro), Ordering::Less);
         assert_eq!(compare_tokens(&ultra, &premium), Ordering::Less);
+        assert_eq!(compare_tokens(&pro, &plus), Ordering::Less);
+        assert_eq!(compare_tokens(&plus, &free), Ordering::Less);
         assert_eq!(compare_tokens(&pro, &free), Ordering::Less);
         assert_eq!(compare_tokens(&premium, &free), Ordering::Less);
         assert_eq!(compare_tokens(&advanced, &free), Ordering::Less);
         assert_eq!(compare_tokens(&ultra, &free), Ordering::Less);
         assert_eq!(compare_tokens(&free, &ultra), Ordering::Greater);
+    }
+
+    #[tokio::test]
+    async fn test_plus_tier_cold_start_and_canary_convergence() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let accounts_dir = temp_dir.path().join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let manager = TokenManager::new(temp_dir.path().to_path_buf());
+
+        let write_account = |id: &str, email: &str, tier: &str, with_model: bool| {
+            let now = chrono::Utc::now().timestamp();
+            let account_path = accounts_dir.join(format!("{id}.json"));
+            let models = if with_model {
+                serde_json::json!([{ "name": "claude-opus-4-6-thinking", "percentage": 80 }])
+            } else {
+                serde_json::json!([])
+            };
+            let json = serde_json::json!({
+                "id": id,
+                "email": email,
+                "name": id,
+                "token": {
+                    "access_token": format!("{id}-access"),
+                    "refresh_token": format!("{id}-refresh"),
+                    "expires_in": 3600,
+                    "expiry_timestamp": now + 3600,
+                    "token_type": "Bearer"
+                },
+                "quota": {
+                    "subscription_tier": tier,
+                    "models": models
+                },
+                "disabled": false,
+                "proxy_disabled": false,
+                "created_at": now,
+                "last_used": now
+            });
+            std::fs::write(&account_path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+            account_path
+        };
+
+        let mut plus_token = create_test_token("plus@test.com", Some("PLUS"), 1.0, None, Some(80));
+        plus_token.account_id = "acc_plus_1".to_string();
+        plus_token.account_path = write_account("acc_plus_1", "plus@test.com", "PLUS", false);
+        plus_token.raw_tier = Some("g1-plus-tier".to_string());
+        plus_token
+            .model_quotas
+            .insert("claude-opus-4-6-thinking".to_string(), 80);
+        plus_token.model_quotas.insert("claude".to_string(), 80);
+
+        let mut free_token = create_test_token("free@test.com", Some("FREE"), 1.0, None, Some(100));
+        free_token.account_id = "acc_free_1".to_string();
+        free_token.account_path = write_account("acc_free_1", "free@test.com", "FREE", false);
+        free_token.raw_tier = Some("free-tier".to_string());
+        free_token
+            .model_quotas
+            .insert("claude-opus-4-6-thinking".to_string(), 100);
+        free_token.model_quotas.insert("claude".to_string(), 100);
+
+        manager
+            .tokens
+            .insert(plus_token.account_id.clone(), plus_token.clone());
+        manager
+            .tokens
+            .insert(free_token.account_id.clone(), free_token);
+
+        // Cold start: neither account has populated available_models yet.
+        // PLUS must be retained by the paid-tier cold-start gate and selected over FREE.
+        let res = manager
+            .get_token("claude", false, None, "claude-opus-4-6-thinking")
+            .await;
+        assert!(
+            res.is_ok(),
+            "PLUS tier must be eligible on cold start: {:?}",
+            res
+        );
+        let (_, _, _, account_id, _) = res.unwrap();
+        assert_eq!(account_id, "acc_plus_1");
+
+        // Dynamic capability convergence: when only PLUS lists the advanced model,
+        // only_in_paid_tiers must recognize PLUS as paid even when PLUS is the sole account.
+        manager.tokens.remove("acc_free_1");
+        if let Some(mut entry) = manager.tokens.get_mut("acc_plus_1") {
+            entry
+                .available_models
+                .insert("claude-opus-4-6-thinking".to_string());
+        }
+        let res_canary = manager
+            .get_token("claude", false, None, "claude-opus-4-6-thinking")
+            .await;
+        assert!(
+            res_canary.is_ok(),
+            "PLUS tier must converge in only_in_paid_tiers: {:?}",
+            res_canary
+        );
+        let (_, _, _, account_id_canary, _) = res_canary.unwrap();
+        assert_eq!(account_id_canary, "acc_plus_1");
     }
 
     #[test]
@@ -10163,6 +11071,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         }
     }
 
@@ -10794,6 +11703,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         };
 
         // 账号 2: PRO 订阅，经定时刷新成功上报 Claude 5.5 模型配额
@@ -10834,6 +11744,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         };
 
         // 验证辅助函数检测
@@ -11054,6 +11965,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         };
 
         std::fs::write(
@@ -11132,6 +12044,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         };
 
         manager.tokens.insert(token.account_id.clone(), token);
@@ -11733,7 +12646,7 @@ mod tests {
             manager
                 .session_accounts
                 .get(session_id)
-                .map(|v| v.clone())
+                .map(|v| v.account_id.clone())
                 .as_deref(),
             Some(acc1_id),
             "CacheFirst 模式下进入 QoS 小黑屋时绝不能解除会话绑定"
@@ -11932,7 +12845,7 @@ mod tests {
             manager
                 .session_accounts
                 .get(session_id)
-                .map(|v| v.clone())
+                .map(|v| v.account_id.clone())
                 .as_deref()
                 != Some(acc1_id),
             "原账号绑定应已被解除"
@@ -12786,6 +13699,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         };
 
         manager.tokens.insert(token.account_id.clone(), token);
@@ -14017,6 +14931,107 @@ mod tests {
         assert_eq!(id_gemini_after, "acc_personal");
     }
 
+    #[tokio::test]
+    async fn account_model_priorities_route_individual_models_within_same_family() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let manager = TokenManager::new(temp_dir.path().to_path_buf());
+
+        let acc_ultra_file = temp_dir.path().join("acc_ultra.json");
+        let acc_pro_file = temp_dir.path().join("acc_pro.json");
+        std::fs::write(&acc_ultra_file, r#"{"disabled": false}"#).unwrap();
+        std::fs::write(&acc_pro_file, r#"{"disabled": false}"#).unwrap();
+
+        let argon_high = "gemini-4-argon-high";
+        let flash_high = "gemini-3.8-flash-high";
+        let flash_medium = "gemini-3.8-flash-medium";
+        let opus_high = "claude-opus-5-5-high";
+        let sonnet_high = "claude-sonnet-5-5-high";
+
+        let all_models = [
+            argon_high,
+            "gemini-4-argon",
+            flash_high,
+            flash_medium,
+            "gemini-3.8-flash",
+            opus_high,
+            sonnet_high,
+            "claude",
+            "gemini",
+        ];
+
+        // Ultra account: prefer Argon (1) & Opus 5.5 (1), defer Flash (85) & other Claude (80),
+        // except exact variant `gemini-3.8-flash-high` explicitly set to 10.
+        let mut ultra = create_test_token("ultra@example.com", Some("ULTRA"), 1.0, None, Some(80));
+        ultra.account_id = "acc_ultra".to_string();
+        ultra.access_token = "tok_ultra".to_string();
+        ultra.account_path = acc_ultra_file;
+        ultra.priority = 50;
+        ultra.model_priorities.insert("gemini".to_string(), 85);
+        ultra
+            .model_priorities
+            .insert("gemini-4-argon".to_string(), 1);
+        ultra
+            .model_priorities
+            .insert("gemini-3.8-flash-high".to_string(), 10);
+        ultra.model_priorities.insert("claude".to_string(), 80);
+        ultra
+            .model_priorities
+            .insert("claude-opus-5-5".to_string(), 1);
+        for m in all_models {
+            ultra.available_models.insert(m.to_string());
+            ultra.model_quotas.insert(m.to_string(), 80);
+        }
+
+        // Standard Pro pool account: flat priority 50 across all models
+        let mut pro = create_test_token("pro@example.com", Some("PRO"), 1.0, None, Some(90));
+        pro.account_id = "acc_pro".to_string();
+        pro.access_token = "tok_pro".to_string();
+        pro.account_path = acc_pro_file;
+        pro.priority = 50;
+        for m in all_models {
+            pro.available_models.insert(m.to_string());
+            pro.model_quotas.insert(m.to_string(), 90);
+        }
+
+        manager.tokens.insert("acc_ultra".to_string(), ultra);
+        manager.tokens.insert("acc_pro".to_string(), pro);
+
+        // 1. Gemini 4 Argon routes to acc_ultra (series priority 1 < 50)
+        let (_, _, _, id_argon, _) = manager
+            .get_token("gemini", false, Some("sess-argon"), argon_high)
+            .await
+            .unwrap();
+        assert_eq!(id_argon, "acc_ultra");
+
+        // 2. Gemini 3.8 Flash Medium falls back to gemini family (85 > 50) -> routes to acc_pro
+        let (_, _, _, id_flash_med, _) = manager
+            .get_token("gemini", false, Some("sess-flash-med"), flash_medium)
+            .await
+            .unwrap();
+        assert_eq!(id_flash_med, "acc_pro");
+
+        // 3. Exact variant Gemini 3.8 Flash High (10 < 50) beats family (85) -> routes to acc_ultra
+        let (_, _, _, id_flash_high, _) = manager
+            .get_token("gemini", false, Some("sess-flash-high"), flash_high)
+            .await
+            .unwrap();
+        assert_eq!(id_flash_high, "acc_ultra");
+
+        // 4. Claude Opus 5.5 High routes to acc_ultra (series 1 < 50) even though normalized_target == "claude"
+        let (_, _, _, id_opus, _) = manager
+            .get_token("claude", false, Some("sess-opus"), opus_high)
+            .await
+            .unwrap();
+        assert_eq!(id_opus, "acc_ultra");
+
+        // 5. Claude Sonnet 5.5 High falls back to claude family (80 > 50) -> routes to acc_pro
+        let (_, _, _, id_sonnet, _) = manager
+            .get_token("claude", false, Some("sess-sonnet"), sonnet_high)
+            .await
+            .unwrap();
+        assert_eq!(id_sonnet, "acc_pro");
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "short reset map drifted")]
@@ -14201,11 +15216,80 @@ mod tests {
             .tokens
             .get("acc_ultra_only_3x")
             .expect("ultra account should load");
-        // Ultra keeps Argon fallback compatibility...
+        // Ultra keeps Argon and Carbon fallback compatibility...
         assert!(token.available_models.contains("gemini-4-argon"));
-        // ...without fabricating ungranted hydrogen/carbon models not in quota.models.
+        assert!(token.available_models.contains("gemini-4-carbon"));
+        // ...without fabricating ungranted hydrogen models not in quota.models.
         assert!(!token.available_models.contains("gemini-4-hydrogen"));
-        assert!(!token.available_models.contains("gemini-4-carbon"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_load_accounts_free_tier_does_not_fabricate_argon_or_carbon() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-token-manager-test-free-no-fab-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let future_reset = chrono::DateTime::from_timestamp(now + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let free_json = serde_json::json!({
+            "id": "acc_free_only_3x",
+            "email": "free@test.com",
+            "token": {
+                "access_token": "atk_f",
+                "refresh_token": "rtk_f",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "quota": {
+                "subscription_tier": "FREE",
+                "models": [
+                    {
+                        "name": "gemini-3.8-flash-high",
+                        "percentage": 90,
+                        "reset_time": future_reset,
+                        "max_output_tokens": 65536
+                    }
+                ],
+                "quota_groups": [
+                    {
+                        "display_name": "Gemini",
+                        "buckets": [
+                            {
+                                "bucket_id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.90,
+                                "reset_time": future_reset
+                            }
+                        ]
+                    }
+                ]
+            },
+            "created_at": now,
+            "last_used": now
+        });
+
+        std::fs::write(
+            accounts_dir.join("acc_free_only_3x.json"),
+            serde_json::to_string_pretty(&free_json).unwrap(),
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        manager.load_accounts().await.unwrap();
+        let free_token = manager
+            .tokens
+            .get("acc_free_only_3x")
+            .expect("free account should load");
+        assert!(!free_token.available_models.contains("gemini-4-argon"));
+        assert!(!free_token.available_models.contains("gemini-4-carbon"));
+        assert!(!free_token.available_models.contains("gemini-4-hydrogen"));
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
@@ -14540,6 +15624,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         };
         manager.tokens.insert("acc-active".to_string(), tok);
         let future_reset =
@@ -14621,6 +15706,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         };
         manager.tokens.insert("acc-toggle".to_string(), tok);
         manager
@@ -14630,9 +15716,10 @@ mod tests {
             let mut last_used = manager.last_used_account.lock().await;
             *last_used = Some(("acc-toggle".to_string(), std::time::Instant::now()));
         }
-        manager
-            .session_accounts
-            .insert("sess-1".to_string(), "acc-toggle".to_string());
+        manager.session_accounts.insert(
+            "sess-1".to_string(),
+            SessionAccountBinding::new("acc-toggle".to_string()),
+        );
         manager.mark_model_unsupported("acc-toggle", "gemini-4-hydrogen-high", Some(900));
         manager
             .invalid_grant_failures
@@ -14803,6 +15890,502 @@ mod tests {
             .available_models
             .contains("gemini-pro-orchestrator-g1-pro"));
         assert!(!pro_tok.available_models.contains("gemini-flash-worker-agy"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    fn make_scoped_test_token(
+        account_id: &str,
+        email: &str,
+        account_path: PathBuf,
+        model: &str,
+        quota: i32,
+    ) -> ProxyToken {
+        let mut model_quotas = HashMap::new();
+        model_quotas.insert(model.to_string(), quota);
+        let mut available_models = HashSet::new();
+        available_models.insert(model.to_string());
+        ProxyToken {
+            account_id: account_id.to_string(),
+            priority: 0,
+            model_priorities: HashMap::new(),
+            access_token: format!("ya29.{}", account_id),
+            refresh_token: format!("1//{}", account_id),
+            expires_in: 3600,
+            timestamp: chrono::Utc::now().timestamp() + 3600,
+            email: email.to_string(),
+            account_path,
+            project_id: Some(format!("proj-{}", account_id)),
+            subscription_tier: Some("PRO".to_string()),
+            remaining_quota: Some(quota),
+            protected_models: HashSet::new(),
+            forbidden_models: HashSet::new(),
+            reset_time: None,
+            weekly_reset_time: None,
+            validation_blocked: false,
+            validation_blocked_until: 0,
+            validation_url: None,
+            model_quotas,
+            model_limits: HashMap::new(),
+            available_models,
+            model_metadata: HashMap::new(),
+            model_reset_times: HashMap::new(),
+            model_weekly_reset_times: HashMap::new(),
+            model_quota_windows: HashMap::new(),
+            is_gcp_tos: false,
+            raw_tier: None,
+            model_access: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_issue_4058_get_token_scoped_allowlist_and_fail_closed() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("tm_scoped_4058_{}", uuid::Uuid::new_v4()));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+
+        let acc_a_path = accounts_dir.join("acc-a.json");
+        let acc_b_path = accounts_dir.join("acc-b.json");
+        std::fs::write(
+            &acc_a_path,
+            r#"{"id":"acc-a","disabled":false,"proxy_disabled":false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &acc_b_path,
+            r#"{"id":"acc-b","disabled":false,"proxy_disabled":false}"#,
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        let model = "gemini-3.8-flash-high";
+        manager.tokens.insert(
+            "acc-a".to_string(),
+            make_scoped_test_token("acc-a", "a@test.com", acc_a_path, model, 100),
+        );
+        manager.tokens.insert(
+            "acc-b".to_string(),
+            make_scoped_test_token("acc-b", "b@test.com", acc_b_path, model, 100),
+        );
+
+        let excluded = HashSet::new();
+        let allow_b: HashSet<String> = ["acc-b".to_string()].into_iter().collect();
+        let (_, _, _, picked, _) = manager
+            .get_token_scoped("gemini", false, None, model, &excluded, Some(&allow_b))
+            .await
+            .expect("should pick acc-b when allowlist restricts to acc-b");
+        assert_eq!(picked, "acc-b");
+
+        // Empty allowlist must fail closed
+        let empty_allow: HashSet<String> = HashSet::new();
+        let err = manager
+            .get_token_scoped("gemini", false, None, model, &excluded, Some(&empty_allow))
+            .await
+            .unwrap_err();
+        assert!(err.contains("allowed account list"));
+
+        // Missing/disabled account in allowlist must fail closed
+        let missing_allow: HashSet<String> = ["acc-missing".to_string()].into_iter().collect();
+        let err = manager
+            .get_token_scoped(
+                "gemini",
+                false,
+                None,
+                model,
+                &excluded,
+                Some(&missing_allow),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("allowed account list"));
+
+        // Rate-limited allowed account must NOT fall back outside allowlist
+        manager
+            .mark_rate_limited_fast(
+                "b@test.com",
+                429,
+                None,
+                r#"{"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"2h"}}]}}"#,
+                Some(model),
+            )
+            .await;
+        let err = manager
+            .get_token_scoped("gemini", false, None, model, &excluded, Some(&allow_b))
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_issue_4058_get_token_scoped_preferred_and_sticky_session() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("tm_scoped_pref_4058_{}", uuid::Uuid::new_v4()));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+
+        let acc_a_path = accounts_dir.join("acc-a.json");
+        let acc_b_path = accounts_dir.join("acc-b.json");
+        std::fs::write(
+            &acc_a_path,
+            r#"{"id":"acc-a","disabled":false,"proxy_disabled":false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &acc_b_path,
+            r#"{"id":"acc-b","disabled":false,"proxy_disabled":false}"#,
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        let model = "gemini-3.8-flash-high";
+        manager.tokens.insert(
+            "acc-a".to_string(),
+            make_scoped_test_token("acc-a", "a@test.com", acc_a_path, model, 100),
+        );
+        manager.tokens.insert(
+            "acc-b".to_string(),
+            make_scoped_test_token("acc-b", "b@test.com", acc_b_path, model, 100),
+        );
+
+        // Set global preferred_account_id to acc-a
+        *manager.preferred_account_id.write().await = Some("acc-a".to_string());
+
+        let excluded = HashSet::new();
+        let allow_b: HashSet<String> = ["acc-b".to_string()].into_iter().collect();
+
+        // Preferred outside allowlist: must pick acc-b and NOT clear global preferred_account_id
+        let (_, _, _, picked, _) = manager
+            .get_token_scoped("gemini", false, None, model, &excluded, Some(&allow_b))
+            .await
+            .expect("should pick acc-b when preferred acc-a is outside allowlist");
+        assert_eq!(picked, "acc-b");
+        assert_eq!(
+            manager.preferred_account_id.read().await.as_deref(),
+            Some("acc-a")
+        );
+
+        // Preferred inside allowlist: normal preferred-account precedence applies
+        let allow_both: HashSet<String> = ["acc-a".to_string(), "acc-b".to_string()]
+            .into_iter()
+            .collect();
+        let (_, _, _, picked, _) = manager
+            .get_token_scoped("gemini", false, None, model, &excluded, Some(&allow_both))
+            .await
+            .expect("should pick preferred acc-a when inside allowlist");
+        assert_eq!(picked, "acc-a");
+
+        // Clear preferred, test sticky session rebinding when bound account is removed from allowlist
+        *manager.preferred_account_id.write().await = None;
+        manager.session_accounts.insert(
+            "sid-4058".to_string(),
+            SessionAccountBinding::new("acc-a".to_string()),
+        );
+        let (_, _, _, picked, _) = manager
+            .get_token_scoped(
+                "gemini",
+                false,
+                Some("sid-4058"),
+                model,
+                &excluded,
+                Some(&allow_b),
+            )
+            .await
+            .expect("should unbind acc-a and rebind to acc-b");
+        assert_eq!(picked, "acc-b");
+        assert_eq!(
+            manager
+                .session_accounts
+                .get("sid-4058")
+                .map(|v| v.account_id.clone()),
+            Some("acc-b".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_issue_4058_scoped_quota_and_active_helpers() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("tm_scoped_helpers_4058_{}", uuid::Uuid::new_v4()));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        let model = "gemini-3.8-flash-high";
+        manager.tokens.insert(
+            "acc-a".to_string(),
+            make_scoped_test_token(
+                "acc-a",
+                "a@test.com",
+                accounts_dir.join("acc-a.json"),
+                model,
+                100,
+            ),
+        );
+        manager.tokens.insert(
+            "acc-b".to_string(),
+            make_scoped_test_token(
+                "acc-b",
+                "b@test.com",
+                accounts_dir.join("acc-b.json"),
+                model,
+                0,
+            ),
+        );
+        manager.rate_limit_tracker.parse_from_error(
+            "acc-b",
+            429,
+            Some("60"),
+            "quota exhausted",
+            Some(model.to_string()),
+            &[],
+        );
+
+        let allow_a: HashSet<String> = ["acc-a".to_string()].into_iter().collect();
+        let allow_b: HashSet<String> = ["acc-b".to_string()].into_iter().collect();
+        let allow_none: HashSet<String> = ["acc-missing".to_string()].into_iter().collect();
+
+        assert!(manager.has_any_active_account_in_scope(Some(&allow_a)));
+        assert!(manager.has_any_active_account_in_scope(Some(&allow_b)));
+        assert!(!manager.has_any_active_account_in_scope(Some(&allow_none)));
+
+        assert_eq!(
+            manager.accounts_with_positive_quota_scoped(model, Some(&allow_a)),
+            1
+        );
+        assert_eq!(
+            manager.accounts_with_positive_quota_scoped(model, Some(&allow_b)),
+            0
+        );
+        assert!(manager.has_any_capable_account_in_pool_scoped(model, Some(&allow_b)));
+        assert!(!manager.has_any_capable_account_in_pool_scoped(model, Some(&allow_none)));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_issue_4054_session_accounts_ttl_and_hard_cap() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("ag_session_cap_test_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp_root);
+        let manager = TokenManager::new(tmp_root.clone());
+
+        // Insert expired entry and verify sweep removes it
+        manager.session_accounts.insert(
+            "expired_sess".to_string(),
+            SessionAccountBinding {
+                account_id: "acc-old".to_string(),
+                last_used: std::time::Instant::now()
+                    - SESSION_ACCOUNT_TTL
+                    - Duration::from_secs(10),
+            },
+        );
+        manager.bind_session_account_if_absent("fresh_sess", "acc-fresh");
+        assert_eq!(
+            TokenManager::sweep_session_accounts(&manager.session_accounts),
+            1
+        );
+        assert_eq!(manager.get_session_account_touch("expired_sess"), None);
+        assert_eq!(
+            manager.get_session_account_touch("fresh_sess").as_deref(),
+            Some("acc-fresh")
+        );
+
+        // Exceed hard cap and verify sweep trims back under MAX_SESSION_ACCOUNTS
+        for i in 0..(MAX_SESSION_ACCOUNTS + 250) {
+            manager.session_accounts.insert(
+                format!("sess_{i}"),
+                SessionAccountBinding::new(format!("acc_{}", i % 4)),
+            );
+        }
+        let evicted = TokenManager::sweep_session_accounts(&manager.session_accounts);
+        assert!(evicted > 0, "expected hard-cap sweep to evict entries");
+        assert!(
+            manager.session_accounts_len() <= MAX_SESSION_ACCOUNTS,
+            "session_accounts exceeded hard cap: {} > {}",
+            manager.session_accounts_len(),
+            MAX_SESSION_ACCOUNTS
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_model_binding_specificity_arbitration() {
+        let manager = TokenManager::new(PathBuf::from("/tmp/test_binding"));
+        let bindings = vec![
+            crate::proxy::config::ModelAccountBinding {
+                id: "b1".to_string(),
+                pattern: "gemini-*".to_string(),
+                account_ids: vec!["acc1".to_string()],
+                policy: crate::proxy::config::ModelBindingPolicy::Priority,
+                enabled: true,
+            },
+            crate::proxy::config::ModelAccountBinding {
+                id: "b2".to_string(),
+                pattern: "gemini-*-pro*".to_string(),
+                account_ids: vec!["acc2".to_string()],
+                policy: crate::proxy::config::ModelBindingPolicy::Exclusive,
+                enabled: true,
+            },
+            crate::proxy::config::ModelAccountBinding {
+                id: "b3".to_string(),
+                pattern: "claude*".to_string(),
+                account_ids: vec!["acc3".to_string()],
+                policy: crate::proxy::config::ModelBindingPolicy::Priority,
+                enabled: true,
+            },
+            crate::proxy::config::ModelAccountBinding {
+                id: "b4".to_string(),
+                pattern: "claude*".to_string(),
+                account_ids: vec!["acc4".to_string()],
+                policy: crate::proxy::config::ModelBindingPolicy::Exclusive,
+                enabled: true,
+            },
+        ];
+        manager.update_model_bindings(bindings).await;
+
+        // gemini-2.5-pro 命中 b1 和 b2，b2 (gemini-*-pro*) 特异性更高胜出，策略应为 Exclusive
+        let best_gemini = manager.find_best_model_binding("gemini-2.5-pro").await;
+        assert!(best_gemini.is_some());
+        assert_eq!(best_gemini.as_ref().unwrap().id, "b2");
+        assert_eq!(
+            best_gemini.as_ref().unwrap().policy,
+            crate::proxy::config::ModelBindingPolicy::Exclusive
+        );
+
+        // gemini-2.5-flash 仅命中 b1
+        let best_flash = manager.find_best_model_binding("gemini-2.5-flash").await;
+        assert!(best_flash.is_some());
+        assert_eq!(best_flash.as_ref().unwrap().id, "b1");
+
+        // claude-3-7-sonnet 命中 b3 和 b4 (特异性相同)，同特异性下 Exclusive (b4) 优先于 Priority (b3)
+        let best_claude = manager.find_best_model_binding("claude-3-7-sonnet").await;
+        assert!(best_claude.is_some());
+        assert_eq!(best_claude.as_ref().unwrap().id, "b4");
+        assert_eq!(
+            best_claude.as_ref().unwrap().policy,
+            crate::proxy::config::ModelBindingPolicy::Exclusive
+        );
+    }
+
+    #[tokio::test]
+    async fn test_account_model_access_and_binding_pipeline() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-token-manager-test-pipeline-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        // 账号 1: 仅允许 Claude 系列白名单
+        let acc1_json = serde_json::json!({
+            "id": "acc-claude-only",
+            "email": "claude@test.com",
+            "token": {
+                "access_token": "atk1",
+                "refresh_token": "rtk1",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "disabled": false,
+            "quota": {
+                "models": [
+                    { "name": "claude-3-7-sonnet", "percentage": 100, "reset_time": "2026-12-31T00:00:00Z" },
+                    { "name": "gemini-2.5-flash", "percentage": 100, "reset_time": "2026-12-31T00:00:00Z" }
+                ]
+            },
+            "model_access": {
+                "mode": "allow",
+                "patterns": ["claude*"]
+            },
+            "created_at": now,
+            "last_used": now
+        });
+
+        // 账号 2: 禁用 Claude 黑名单（仅跑 Gemini）
+        let acc2_json = serde_json::json!({
+            "id": "acc-gemini-only",
+            "email": "gemini@test.com",
+            "token": {
+                "access_token": "atk2",
+                "refresh_token": "rtk2",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "disabled": false,
+            "quota": {
+                "models": [
+                    { "name": "claude-3-7-sonnet", "percentage": 100, "reset_time": "2026-12-31T00:00:00Z" },
+                    { "name": "gemini-2.5-flash", "percentage": 100, "reset_time": "2026-12-31T00:00:00Z" }
+                ]
+            },
+            "model_access": {
+                "mode": "deny",
+                "patterns": ["claude*"]
+            },
+            "created_at": now,
+            "last_used": now
+        });
+
+        std::fs::write(
+            accounts_dir.join("acc-claude-only.json"),
+            serde_json::to_string_pretty(&acc1_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            accounts_dir.join("acc-gemini-only.json"),
+            serde_json::to_string_pretty(&acc2_json).unwrap(),
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        manager.load_accounts().await.unwrap();
+
+        let excluded = HashSet::new();
+
+        // 1. 请求 claude-3-7-sonnet: 只有 acc-claude-only 允许，acc-gemini-only 应该被过滤
+        let (token, _, email, _, _) = manager
+            .get_token_filtered("claude", false, None, "claude-3-7-sonnet", &excluded)
+            .await
+            .unwrap();
+        assert_eq!(email, "claude@test.com");
+        assert_eq!(token, "atk1");
+
+        // 2. 请求 gemini-2.5-flash: 只有 acc-gemini-only 允许，acc-claude-only 应该被白名单过滤
+        let (token, _, email, _, _) = manager
+            .get_token_filtered("gemini", false, None, "gemini-2.5-flash", &excluded)
+            .await
+            .unwrap();
+        assert_eq!(email, "gemini@test.com");
+        assert_eq!(token, "atk2");
+
+        // 3. 配置 Exclusive 绑定: gemini-* 专属绑定给不存在的账号 acc-nobody
+        manager
+            .update_model_bindings(vec![crate::proxy::config::ModelAccountBinding {
+                id: "ex1".to_string(),
+                pattern: "gemini-*".to_string(),
+                account_ids: vec!["acc-nobody".to_string()],
+                policy: crate::proxy::config::ModelBindingPolicy::Exclusive,
+                enabled: true,
+            }])
+            .await;
+
+        // 请求 gemini-2.5-flash: 专属排他绑定拦截，清晰报错
+        let err = manager
+            .get_token_filtered("gemini", false, None, "gemini-2.5-flash", &excluded)
+            .await;
+        assert!(err.is_err());
+        let err_msg = err.unwrap_err();
+        assert!(
+            err_msg.contains("Exclusive model binding"),
+            "error message must clearly indicate exclusive binding: {}",
+            err_msg
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

@@ -12,19 +12,47 @@ use tokio::sync::RwLock;
 
 use crate::proxy::{ProxyAuthMode, ProxySecurityConfig};
 
-/// 检查是否为 Web 控制台的静态资源或前端路由
-pub fn is_static_asset_path(path: &str) -> bool {
-    path == "/"
-        || path == "/index.html"
-        || path == "/favicon.ico"
-        || path.starts_with("/assets/")
-        || path.starts_with("/icons/")
-        || path.ends_with(".js")
-        || path.ends_with(".css")
-        || path.ends_with(".png")
-        || path.ends_with(".svg")
-        || path.ends_with(".woff")
-        || path.ends_with(".woff2")
+/// Verify admin credentials directly from request headers (reusing the exact
+/// constant-time secret comparison and ciphertext guard from `auth_middleware`).
+pub(crate) fn is_admin_headers_authorized(
+    security: &crate::proxy::ProxySecurityConfig,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    let active_secret = match security.admin_password.as_deref() {
+        Some(pwd) if !pwd.is_empty() => pwd,
+        _ => security.api_key.as_str(),
+    };
+    if active_secret.is_empty() || crate::utils::crypto::is_undecrypted_ciphertext(active_secret) {
+        return false;
+    }
+
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if let Some(stripped) = trimmed.strip_prefix("Bearer ") {
+                stripped.trim()
+            } else if let Some(stripped) = trimmed.strip_prefix("bearer ") {
+                stripped.trim()
+            } else if trimmed.eq_ignore_ascii_case("bearer") {
+                ""
+            } else {
+                trimmed
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|h| h.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    provided
+        .map(|token| constant_time_eq(token, active_secret))
+        .unwrap_or(false)
 }
 
 /// 从请求中提取 API Key / Token
@@ -122,6 +150,22 @@ pub async fn admin_auth_middleware(
     auth_middleware_internal(state, request, next, true).await
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.is_empty() || bb.is_empty() {
+        return false;
+    }
+    let max_len = ab.len().max(bb.len());
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..max_len {
+        let lhs = ab.get(i).copied().unwrap_or(0);
+        let rhs = bb.get(i).copied().unwrap_or(0);
+        diff |= usize::from(std::hint::black_box(lhs ^ rhs));
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// 内部认证逻辑
 async fn auth_middleware_internal(
     State(security): State<Arc<RwLock<ProxySecurityConfig>>>,
@@ -132,18 +176,16 @@ async fn auth_middleware_internal(
     let method = request.method().clone();
     let path = request.uri().path().to_string();
 
-    // 静态资源文件与前端入口白名单 (用于 Headless/Docker/Web UI 正常加载)
-    let is_static_asset = is_static_asset_path(&path);
-
     // 过滤心跳、健康检查与探针请求,避免日志噪音
+    // 仅匹配显式端点；Web UI 静态资源由外层 fallback_service 提供，不经过本中间件，
+    // 因此不得按路径后缀放行，否则 `/v1beta/models/x.js` 之类的路由会绕过鉴权。
     let is_health_check = path == "/healthz"
         || path == "/api/health"
         || path == "/health"
         || path == "/version"
         || path == "/v1/version"
         || path == "/props"
-        || path == "/v1/props"
-        || is_static_asset;
+        || path == "/v1/props";
     let is_internal_endpoint = path.starts_with("/internal/");
     if !path.contains("event_logging") && !is_health_check {
         tracing::info!("Request: {} {}", method, path);
@@ -185,11 +227,11 @@ async fn auth_middleware_internal(
                 if let Ok(Some(user_token)) =
                     crate::modules::user_token_db::get_token_by_value(token)
                 {
-                    let identity = UserTokenIdentity {
-                        token_id: user_token.id,
-                        token: user_token.token,
-                        username: user_token.username,
-                    };
+                    crate::proxy::pipeline::budget::set_allow_local_files(false);
+                    let identity = UserTokenIdentity::from_user_token(user_token);
+                    if let Some(ctx) = crate::proxy::pipeline::budget::current() {
+                        ctx.set_model_access(identity.model_access.clone(), "");
+                    }
                     // 注入 identity 到请求
                     let (mut parts, body) = request.into_parts();
                     parts.extensions.insert(identity);
@@ -227,25 +269,26 @@ async fn auth_middleware_internal(
     }
 
     // 认证逻辑
-    let authorized = if force_strict {
-        // 管理接口：优先使用独立的 admin_password，如果没有则回退使用 api_key
-        match &security.admin_password {
-            Some(pwd) if !pwd.is_empty() => api_key.as_deref().map(|k| k == pwd).unwrap_or(false),
-            _ => {
-                // 回退使用 api_key
-                api_key
-                    .as_deref()
-                    .map(|k| k == security.api_key)
-                    .unwrap_or(false)
-            }
+    let active_secret = if force_strict {
+        match security.admin_password.as_deref() {
+            Some(pwd) if !pwd.is_empty() => pwd,
+            _ => security.api_key.as_str(),
         }
     } else {
-        // AI 代理接口：仅允许使用 api_key
-        api_key
-            .as_deref()
-            .map(|k| k == security.api_key)
-            .unwrap_or(false)
+        security.api_key.as_str()
     };
+
+    if crate::utils::crypto::is_undecrypted_ciphertext(active_secret) {
+        tracing::error!(
+            "Configured auth credential could not be decrypted (retains ag_enc_* prefix); denying request"
+        );
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let authorized = api_key
+        .as_deref()
+        .map(|k| constant_time_eq(k, active_secret))
+        .unwrap_or(false);
 
     if authorized {
         Ok(next.run(request).await)
@@ -264,11 +307,11 @@ async fn auth_middleware_internal(
                 if let Ok(Some(user_token)) =
                     crate::modules::user_token_db::get_token_by_value(token)
                 {
-                    let identity = UserTokenIdentity {
-                        token_id: user_token.id,
-                        token: user_token.token,
-                        username: user_token.username,
-                    };
+                    crate::proxy::pipeline::budget::set_allow_local_files(false);
+                    let identity = UserTokenIdentity::from_user_token(user_token);
+                    if let Some(ctx) = crate::proxy::pipeline::budget::current() {
+                        ctx.set_model_access(identity.model_access.clone(), "");
+                    }
 
                     // [FIX] 将身份信息注入到请求 extensions 中，而不是响应
                     // 这样 monitor_middleware 在处理请求时就能获取到 identity
@@ -323,6 +366,52 @@ pub struct UserTokenIdentity {
     #[allow(dead_code)] // 保留原始 token 便于审计/调试
     pub token: String,
     pub username: String,
+    pub allowed_account_ids: Option<std::collections::HashSet<String>>,
+    pub model_access: Option<crate::models::account::ModelAccessRule>,
+}
+
+impl UserTokenIdentity {
+    pub fn from_user_token(user_token: crate::modules::user_token_db::UserToken) -> Self {
+        Self {
+            token_id: user_token.id,
+            token: user_token.token,
+            username: user_token.username,
+            allowed_account_ids: user_token
+                .allowed_account_ids
+                .map(|ids| ids.into_iter().collect()),
+            model_access: user_token.model_access,
+        }
+    }
+
+    pub fn allowed_accounts(&self) -> Option<&std::collections::HashSet<String>> {
+        self.allowed_account_ids.as_ref()
+    }
+
+    pub fn allows_listed_model(&self, model_id: &str) -> bool {
+        let Some(rule) = self.model_access.as_ref() else {
+            return true;
+        };
+        let clean = model_id
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(model_id.trim());
+        rule.allows(clean)
+    }
+
+    /// Check whether this token is permitted to invoke `requested_model` (and its optional resolved target).
+    pub fn allows_model_request(
+        &self,
+        requested_model: &str,
+        resolved_model: Option<&str>,
+    ) -> bool {
+        if let Some(ctx) = crate::proxy::pipeline::budget::current() {
+            ctx.set_model_access(self.model_access.clone(), requested_model);
+        }
+        let Some(rule) = self.model_access.as_ref() else {
+            return true;
+        };
+        rule.allows_request(requested_model, resolved_model)
+    }
 }
 
 #[cfg(test)]
@@ -439,6 +528,104 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
+    #[tokio::test]
+    async fn test_static_asset_suffix_does_not_bypass_auth() {
+        use axum::routing::{delete, get, post};
+        use tower::ServiceExt;
+
+        let security = Arc::new(RwLock::new(ProxySecurityConfig {
+            auth_mode: ProxyAuthMode::AllExceptHealth,
+            api_key: "sk-test".to_string(),
+            admin_password: None,
+            allow_lan_access: true,
+            port: 8045,
+            security_monitor: crate::proxy::config::SecurityMonitorConfig::default(),
+        }));
+
+        // 与 server.rs 的组合方式一致：鉴权层只作用于 proxy/admin 路由，
+        // 静态文件 fallback 加在最外层，不经过鉴权中间件。
+        let proxy = axum::Router::new()
+            .route("/v1beta/models/:model", post(|| async { StatusCode::OK }))
+            .route("/health", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                security.clone(),
+                auth_middleware,
+            ));
+        let admin = axum::Router::new()
+            .route("/accounts/:accountId", delete(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                security.clone(),
+                admin_auth_middleware,
+            ));
+        let app = axum::Router::new()
+            .nest("/api", admin)
+            .merge(proxy)
+            .fallback(|| async { "static" });
+
+        let send = |method: &'static str, uri: &'static str, key: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut builder = Request::builder().method(method).uri(uri);
+                if let Some(key) = key {
+                    builder = builder.header("Authorization", format!("Bearer {}", key));
+                }
+                let mut req = builder.body(axum::body::Body::empty()).unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    "192.168.1.50:5000".parse::<std::net::SocketAddr>().unwrap(),
+                ));
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+
+        // a. 代理路由以 .js 结尾：无 Key -> 401，带 Key -> 200
+        assert_eq!(
+            send("POST", "/v1beta/models/gemini-x.js", None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send("POST", "/v1beta/models/gemini-x.js", Some("sk-test")).await,
+            StatusCode::OK
+        );
+
+        // b. 其它静态后缀同样不得绕过鉴权
+        for uri in [
+            "/v1beta/models/gemini-x.png",
+            "/v1beta/models/gemini-x.css",
+            "/v1beta/models/gemini-x.svg",
+            "/v1beta/models/gemini-x.woff2",
+        ] {
+            assert_eq!(
+                send("POST", uri, None).await,
+                StatusCode::UNAUTHORIZED,
+                "{} must require auth",
+                uri
+            );
+        }
+
+        // c. 管理路由以 .js 结尾：无 Key -> 401，带 Key -> 200
+        assert_eq!(
+            send("DELETE", "/api/accounts/abc.js", None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send("DELETE", "/api/accounts/abc.js", Some("sk-test")).await,
+            StatusCode::OK
+        );
+
+        // d. Web UI 静态资源由 fallback 提供，不经过鉴权
+        for uri in ["/assets/index.js", "/", "/index.html"] {
+            assert_eq!(
+                send("GET", uri, None).await,
+                StatusCode::OK,
+                "{} must be served by fallback",
+                uri
+            );
+        }
+
+        // e. 显式健康检查端点在 AllExceptHealth 下保持公开
+        assert_eq!(send("GET", "/health", None).await, StatusCode::OK);
+    }
+
     #[test]
     fn test_extract_api_key_sources() {
         // 1. Authorization: Bearer
@@ -529,6 +716,9 @@ mod tests {
         use axum::routing::get;
         use tower::ServiceExt;
 
+        let _env_guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = crate::modules::user_token_db::init_db();
 
         let security = Arc::new(RwLock::new(ProxySecurityConfig {
@@ -570,5 +760,118 @@ mod tests {
             .unwrap();
         let resp = app.clone().oneshot(req_none).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn test_constant_time_eq_cases() {
+        assert!(constant_time_eq("sk-secret-123", "sk-secret-123"));
+        assert!(!constant_time_eq("sk-secret-123", "sk-secret-124"));
+        assert!(!constant_time_eq("sk-secret-12", "sk-secret-123"));
+        assert!(!constant_time_eq("sk-secret-1234", "sk-secret-123"));
+        assert!(!constant_time_eq("", ""));
+        assert!(!constant_time_eq("", "sk-secret-123"));
+        assert!(!constant_time_eq("sk-secret-123", ""));
+        assert!(constant_time_eq("密钥-αβγ", "密钥-αβγ"));
+        assert!(!constant_time_eq("密钥-αβγ", "密钥-αβδ"));
+    }
+
+    #[tokio::test]
+    async fn test_auth_rejects_undecrypted_ciphertext_credentials() {
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let encrypted_placeholder = "ag_enc_v2_abc.def";
+        let security = Arc::new(RwLock::new(ProxySecurityConfig {
+            auth_mode: ProxyAuthMode::Strict,
+            api_key: encrypted_placeholder.to_string(),
+            admin_password: Some(encrypted_placeholder.to_string()),
+            allow_lan_access: true,
+            port: 8045,
+            security_monitor: crate::proxy::config::SecurityMonitorConfig::default(),
+        }));
+
+        let proxy_app = axum::Router::new()
+            .route("/v1/models", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                security.clone(),
+                auth_middleware,
+            ));
+
+        let admin_app = axum::Router::new()
+            .route("/api/config", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                security.clone(),
+                admin_auth_middleware,
+            ));
+
+        let proxy_req = Request::builder()
+            .uri("/v1/models")
+            .header("Authorization", format!("Bearer {}", encrypted_placeholder))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let proxy_resp = proxy_app.oneshot(proxy_req).await.unwrap();
+        assert_eq!(proxy_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let admin_req = Request::builder()
+            .uri("/api/config")
+            .header("Authorization", format!("Bearer {}", encrypted_placeholder))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let admin_resp = admin_app.oneshot(admin_req).await.unwrap();
+        assert_eq!(admin_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn test_is_admin_headers_authorized_variants() {
+        use axum::http::{HeaderMap, HeaderValue};
+
+        let make_cfg = |api_key: &str, admin_password: Option<&str>| ProxySecurityConfig {
+            auth_mode: ProxyAuthMode::Strict,
+            api_key: api_key.to_string(),
+            admin_password: admin_password.map(str::to_string),
+            allow_lan_access: true,
+            port: 8045,
+            security_monitor: crate::proxy::config::SecurityMonitorConfig::default(),
+        };
+
+        // 1. When admin_password is set, Authorization (Bearer/bearer/raw) and x-api-key match admin_password,
+        //    while api_key alone is rejected.
+        let cfg_with_admin = make_cfg("sk-api", Some("adm-secret"));
+        for (hdr_name, hdr_val) in [
+            ("authorization", "Bearer adm-secret"),
+            ("authorization", "bearer adm-secret"),
+            ("authorization", "adm-secret"),
+            ("x-api-key", "adm-secret"),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(hdr_name, HeaderValue::from_str(hdr_val).unwrap());
+            assert!(
+                is_admin_headers_authorized(&cfg_with_admin, &h),
+                "expected authorized for {hdr_name}: {hdr_val}"
+            );
+        }
+        let mut api_only = HeaderMap::new();
+        api_only.insert("x-api-key", HeaderValue::from_static("sk-api"));
+        assert!(!is_admin_headers_authorized(&cfg_with_admin, &api_only));
+
+        // 2. When admin_password is None or empty, falls back to api_key.
+        for admin_pw in [None, Some("")] {
+            let cfg_fallback = make_cfg("sk-api", admin_pw);
+            let mut h = HeaderMap::new();
+            h.insert("authorization", HeaderValue::from_static("Bearer sk-api"));
+            assert!(is_admin_headers_authorized(&cfg_fallback, &h));
+        }
+
+        // 3. Rejects undecrypted ciphertext and empty secrets.
+        let cfg_cipher = make_cfg("ag_enc_v2_abc.def", Some("ag_enc_v2_abc.def"));
+        let mut h_cipher = HeaderMap::new();
+        h_cipher.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer ag_enc_v2_abc.def"),
+        );
+        assert!(!is_admin_headers_authorized(&cfg_cipher, &h_cipher));
+
+        let cfg_empty = make_cfg("", None);
+        assert!(!is_admin_headers_authorized(&cfg_empty, &HeaderMap::new()));
     }
 }

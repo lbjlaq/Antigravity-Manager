@@ -66,21 +66,30 @@ impl ModelGate {
 }
 
 /// 仅应用「用户自定义映射」与官方淘汰重定向；无命中时保留原值，不做任何系统映射。
-pub fn resolve_requested_model(
+/// 同时返回是否命中了自定义/淘汰重定向映射（供下游保留“未传 effort 不改写自定义裸模型目标”契约）。
+pub fn resolve_requested_model_with_origin(
     requested: &str,
     custom_mapping: &HashMap<String, String>,
-) -> String {
+) -> (String, bool) {
     if let Some(target) = model_mapping::resolve_custom_model_route(requested, custom_mapping) {
-        return target;
+        return (target, true);
     }
     // 客户端联网修饰后缀处理：如 `gemini-3.8-flash-online` 剥离 `-online` 后匹配自定义映射或基准模型
     if let Some(base) = requested.strip_suffix("-online") {
         if let Some(target) = model_mapping::resolve_custom_model_route(base, custom_mapping) {
-            return target;
+            return (target, true);
         }
-        return base.to_string();
+        return (base.to_string(), false);
     }
-    requested.to_string()
+    (requested.to_string(), false)
+}
+
+/// 仅应用「用户自定义映射」与官方淘汰重定向；无命中时保留原值，不做任何系统映射。
+pub fn resolve_requested_model(
+    requested: &str,
+    custom_mapping: &HashMap<String, String>,
+) -> String {
+    resolve_requested_model_with_origin(requested, custom_mapping).0
 }
 
 /// 已下线模型族硬门禁（作用于**映射后的最终出站模型 ID**，而非客户端原始请求名）。
@@ -102,6 +111,10 @@ pub fn is_retired_model_id(model: &str) -> bool {
     }
 
     if let Some(rest) = id.strip_prefix("gemini-") {
+        // [Issue #4019 BUG-06] gemini-3.1-flash-lite 为已下线实验旧模型，硬门禁拦截返回 404
+        if id == "gemini-3.1-flash-lite" {
+            return true;
+        }
         // 仅对带版本号的 Gemini ID 判定；gemini-pro / gemini-flash 这类别名交由基准线过滤器处理
         if let Some((major, _minor)) = model_mapping::parse_version_tuple(rest) {
             return major <= 2;
@@ -359,26 +372,84 @@ pub async fn gate_inbound_model(
     custom_mapping: &tokio::sync::RwLock<HashMap<String, String>>,
     token_manager: &TokenManager,
 ) -> ModelGate {
+    gate_inbound_model_scoped(requested_model, custom_mapping, token_manager, None).await
+}
+
+fn no_available_accounts(is_background_auto: bool, final_model: &str) -> ModelGate {
+    if is_background_auto {
+        tracing::warn!(
+            "[ModelGate] Background model '{}' resolved from official tiered catalog is not supported by any active account; configure a manual Background Task Model in Settings",
+            final_model
+        );
+    }
+    ModelGate::NoAvailableAccounts
+}
+
+/// 带可选账号作用域的入站模型闸门主入口。
+pub async fn gate_inbound_model_scoped(
+    requested_model: Option<&str>,
+    custom_mapping: &tokio::sync::RwLock<HashMap<String, String>>,
+    token_manager: &TokenManager,
+    allowed_accounts: Option<&HashSet<String>>,
+) -> ModelGate {
+    gate_inbound_model_scoped_with_origin(
+        requested_model,
+        custom_mapping,
+        token_manager,
+        allowed_accounts,
+    )
+    .await
+    .0
+}
+
+/// 带可选账号作用域及来源标记的入站模型闸门入口：
+/// 额外返回 `from_custom_route`（是否命中用户自定义映射/后台别名），避免下游对自定义裸目标误施加默认档位。
+pub async fn gate_inbound_model_scoped_with_origin(
+    requested_model: Option<&str>,
+    custom_mapping: &tokio::sync::RwLock<HashMap<String, String>>,
+    token_manager: &TokenManager,
+    allowed_accounts: Option<&HashSet<String>>,
+) -> (ModelGate, bool) {
     let requested = requested_model.map(str::trim).unwrap_or("");
     if requested.is_empty() {
-        return ModelGate::NotFound;
+        return (ModelGate::NotFound, false);
     }
 
-    // 自定义映射与号池自适应暗路由前置解析：
+    // 自定义映射与号池自适应暗路由前置解析（持读锁传引用，零 HashMap::clone）：
     // 用户显式声明的别名与 auto: 自适应协议目标优先转换为目标物理/逻辑模型
-    let raw_target = {
+    let (final_model, is_background_auto, from_custom_route) = {
         let mapping = custom_mapping.read().await;
-        resolve_requested_model(requested, &mapping)
+        let (raw_target, from_custom) = resolve_requested_model_with_origin(requested, &mapping);
+        let is_bg_auto = raw_target == model_mapping::AUTO_BACKGROUND_TARGET
+            || raw_target == model_mapping::LEGACY_AUTO_BACKGROUND_TARGET;
+        let lookup_base = requested.strip_suffix("-online").unwrap_or(requested);
+        let resolved = model_mapping::resolve_adaptive_target_scoped(
+            &raw_target,
+            lookup_base,
+            None,
+            Some(&mapping),
+            Some(token_manager),
+            allowed_accounts,
+        );
+        (resolved, is_bg_auto, from_custom)
     };
-    let lookup_base = requested.strip_suffix("-online").unwrap_or(requested);
-    let final_model =
-        model_mapping::resolve_adaptive_target(&raw_target, lookup_base, None, Some(token_manager));
 
     // 已下线模型族硬门禁：检查 **映射后的真实出站模型**，
     // 允许用户把已下线的旧名作为别名键映射到合规模型。
     if is_retired_model_id(&final_model) {
         tracing::warn!("[ModelGate] Rejected retired model family: {}", final_model);
-        return ModelGate::NotFound;
+        return (ModelGate::NotFound, from_custom_route);
+    }
+
+    // Fail-closed: when a token restricts allowed_accounts, never fail-open if
+    // no active account in the allowed scope exists in the pool.
+    if let Some(allowed_set) = allowed_accounts {
+        if !token_manager.has_any_active_account_in_scope(Some(allowed_set)) {
+            token_manager.refresh_pool_for_gate_if_stale().await;
+            if !token_manager.has_any_active_account_in_scope(Some(allowed_set)) {
+                return (ModelGate::NoAvailableAccounts, from_custom_route);
+            }
+        }
     }
 
     let only_raw_quota_models = crate::modules::config::load_app_config()
@@ -403,9 +474,9 @@ pub async fn gate_inbound_model(
                 "[ModelGate] Account pool has no model metadata yet, skipping existence gate for '{}'",
                 final_model
             );
-            return ModelGate::Allow(final_model);
+            return (ModelGate::Allow(final_model), from_custom_route);
         }
-        return if is_known_catalog_or_disk_model(
+        let decision = if is_known_catalog_or_disk_model(
             &final_model,
             &routed,
             custom_mapping,
@@ -414,10 +485,11 @@ pub async fn gate_inbound_model(
         )
         .await
         {
-            ModelGate::NoAvailableAccounts
+            no_available_accounts(is_background_auto, &final_model)
         } else {
             ModelGate::NotFound
         };
+        return (decision, from_custom_route);
     }
 
     let mut allowed =
@@ -429,7 +501,7 @@ pub async fn gate_inbound_model(
             "[ModelGate] Exposed model set is empty after baseline filtering; fail-open for '{}'",
             final_model
         );
-        return ModelGate::Allow(final_model);
+        return (ModelGate::Allow(final_model), from_custom_route);
     }
 
     let strip = |s: &str| model_mapping::strip_tier_suffix(s);
@@ -465,7 +537,7 @@ pub async fn gate_inbound_model(
                 "[ModelGate] Exposed model set is empty after gate self-heal; fail-open for '{}'",
                 final_model
             );
-            return ModelGate::Allow(final_model);
+            return (ModelGate::Allow(final_model), from_custom_route);
         }
         exact_allowed = allowed.contains(&final_model);
         routed_allowed = allowed.contains(&routed);
@@ -481,7 +553,7 @@ pub async fn gate_inbound_model(
             || is_image_family_allowed(&final_model, &allowed)
             || is_image_family_allowed(&routed, &allowed);
         if !exposed {
-            return if is_known_catalog_or_disk_model(
+            let decision = if is_known_catalog_or_disk_model(
                 &final_model,
                 &routed,
                 custom_mapping,
@@ -490,10 +562,11 @@ pub async fn gate_inbound_model(
             )
             .await
             {
-                ModelGate::NoAvailableAccounts
+                no_available_accounts(is_background_auto, &final_model)
             } else {
                 ModelGate::NotFound
             };
+            return (decision, from_custom_route);
         }
     }
 
@@ -508,9 +581,10 @@ pub async fn gate_inbound_model(
     } else {
         final_model.clone()
     };
-    let accounts_quota = token_manager.accounts_with_positive_quota(&quota_model);
+    let accounts_quota =
+        token_manager.accounts_with_positive_quota_scoped(&quota_model, allowed_accounts);
     let accounts_final = if quota_model != final_model {
-        token_manager.accounts_with_positive_quota(&final_model)
+        token_manager.accounts_with_positive_quota_scoped(&final_model, allowed_accounts)
     } else {
         accounts_quota
     };
@@ -521,25 +595,29 @@ pub async fn gate_inbound_model(
         // 因此在下“整池无配额”结论前，强制刷新一次账号池并复查。
         token_manager.refresh_pool_for_gate_if_stale().await;
 
-        let retry_quota = token_manager.accounts_with_positive_quota(&quota_model);
+        let retry_quota =
+            token_manager.accounts_with_positive_quota_scoped(&quota_model, allowed_accounts);
         let retry_final = if quota_model != final_model {
-            token_manager.accounts_with_positive_quota(&final_model)
+            token_manager.accounts_with_positive_quota_scoped(&final_model, allowed_accounts)
         } else {
             retry_quota
         };
         if retry_quota == 0 && retry_final == 0 {
-            let has_capable = token_manager.has_any_capable_account_in_pool(&quota_model)
+            let has_capable = token_manager
+                .has_any_capable_account_in_pool_scoped(&quota_model, allowed_accounts)
                 || (quota_model != final_model
-                    && token_manager.has_any_capable_account_in_pool(&final_model));
-            return if has_capable {
+                    && token_manager
+                        .has_any_capable_account_in_pool_scoped(&final_model, allowed_accounts));
+            let decision = if has_capable {
                 ModelGate::NoQuota
             } else {
-                ModelGate::NoAvailableAccounts
+                no_available_accounts(is_background_auto, &final_model)
             };
+            return (decision, from_custom_route);
         }
     }
 
-    ModelGate::Allow(final_model)
+    (ModelGate::Allow(final_model), from_custom_route)
 }
 
 /// 「只查存在性」的入站模型闸门（不做整池配额检查）
@@ -553,23 +631,50 @@ pub async fn gate_inbound_model_exists(
     custom_mapping: &tokio::sync::RwLock<HashMap<String, String>>,
     token_manager: &TokenManager,
 ) -> ModelGate {
+    gate_inbound_model_exists_scoped(requested_model, custom_mapping, token_manager, None).await
+}
+
+/// 带可选账号作用域的「只查存在性」入站模型闸门。
+pub async fn gate_inbound_model_exists_scoped(
+    requested_model: Option<&str>,
+    custom_mapping: &tokio::sync::RwLock<HashMap<String, String>>,
+    token_manager: &TokenManager,
+    allowed_accounts: Option<&HashSet<String>>,
+) -> ModelGate {
     let requested = requested_model.map(str::trim).unwrap_or("");
     if requested.is_empty() {
         return ModelGate::NotFound;
     }
 
-    let raw_target = {
+    let final_model = {
         let mapping = custom_mapping.read().await;
-        resolve_requested_model(requested, &mapping)
+        let raw_target = resolve_requested_model(requested, &mapping);
+        let lookup_base = requested.strip_suffix("-online").unwrap_or(requested);
+        model_mapping::resolve_adaptive_target_scoped(
+            &raw_target,
+            lookup_base,
+            None,
+            Some(&mapping),
+            Some(token_manager),
+            allowed_accounts,
+        )
     };
-    let lookup_base = requested.strip_suffix("-online").unwrap_or(requested);
-    let final_model =
-        model_mapping::resolve_adaptive_target(&raw_target, lookup_base, None, Some(token_manager));
 
     // 检查映射后的真实出站模型，允许旧名作为自定义别名键。
     if is_retired_model_id(&final_model) {
         tracing::warn!("[ModelGate] Rejected retired model family: {}", final_model);
         return ModelGate::NotFound;
+    }
+
+    // Fail-closed: when a token restricts allowed_accounts, never fail-open if
+    // no active account in the allowed scope exists in the pool.
+    if let Some(allowed_set) = allowed_accounts {
+        if !token_manager.has_any_active_account_in_scope(Some(allowed_set)) {
+            token_manager.refresh_pool_for_gate_if_stale().await;
+            if !token_manager.has_any_active_account_in_scope(Some(allowed_set)) {
+                return ModelGate::NoAvailableAccounts;
+            }
+        }
     }
 
     // 冷启动（号池与磁盘均尚未同步模型目录）：只做已下线检查，避免误杀；
@@ -870,10 +975,12 @@ mod tests {
             "gemini-2.5-flash-thinking",
             "gemini-2.0-flash",
             "models/gemini-2.5-pro",
+            "gemini-3.1-flash-lite",
+            "models/gemini-3.1-flash-lite",
         ] {
             assert!(
                 is_retired_model_id(model),
-                "{model} 应判定为已下线 Gemini 2.x"
+                "{model} 应判定为已下线 Gemini 模型"
             );
         }
 
@@ -896,7 +1003,7 @@ mod tests {
         }
 
         for model in [
-            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
             "gemini-3.8-flash-high",
             "gemini-4-argon",
             "claude-sonnet-4-6",
@@ -916,10 +1023,34 @@ mod tests {
     fn test_adaptive_dark_routing_bypasses_retired_check() {
         let default_custom = crate::proxy::config::default_custom_mapping();
         let raw_target = resolve_requested_model("claude-haiku-4-5", &default_custom);
-        let final_model =
-            model_mapping::resolve_adaptive_target(&raw_target, "claude-haiku-4-5", None, None);
-        assert_eq!(final_model, "gemini-3.8-flash-low");
+        let final_model = model_mapping::resolve_adaptive_target(
+            &raw_target,
+            "claude-haiku-4-5",
+            None,
+            None,
+            None,
+        );
+        assert_eq!(final_model, "gemini-3.5-flash-lite");
         assert!(!is_retired_model_id(&final_model));
+    }
+
+    #[test]
+    fn test_resolve_requested_model_with_origin_preserves_online_custom_routes() {
+        let mut custom = crate::proxy::config::default_custom_mapping();
+        custom.insert("my-alias".to_string(), "gemini-4-hydrogen".to_string());
+
+        assert_eq!(
+            resolve_requested_model_with_origin("my-alias-online", &custom),
+            ("gemini-4-hydrogen".to_string(), true)
+        );
+        assert_eq!(
+            resolve_requested_model_with_origin("claude-haiku-4-5-online", &custom),
+            ("auto:gemini-flash-low".to_string(), true)
+        );
+        assert_eq!(
+            resolve_requested_model_with_origin("gemini-3.8-flash-online", &custom),
+            ("gemini-3.8-flash".to_string(), false)
+        );
     }
 
     #[test]
@@ -1173,6 +1304,254 @@ mod tests {
         assert_eq!(
             gate_inbound_model_exists(Some("totally-fake-image-model"), &custom_mapping, &tm).await,
             ModelGate::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_4019_bug06_deprecated_flash_lite_returns_404_not_503() {
+        // [Issue #4019 BUG-06]
+        // 验证 gemini-3.1-flash-lite 作为已下线旧模型，硬门禁必须直接判定为 NotFound (HTTP 404)，
+        // 绝不得因官方目录曾收录该条目而误判为已知模型返回 NoAvailableAccounts (HTTP 503) 引发客户端死循环重试。
+        let temp_dir =
+            std::env::temp_dir().join(format!("gate_bug06_test_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let tm = TokenManager::new(temp_dir.clone());
+        let custom_mapping = tokio::sync::RwLock::new(HashMap::new());
+
+        let gate_res =
+            gate_inbound_model(Some("gemini-3.1-flash-lite"), &custom_mapping, &tm).await;
+        assert_eq!(gate_res, ModelGate::NotFound);
+        assert_eq!(
+            gate_res.rejection().unwrap().0,
+            axum::http::StatusCode::NOT_FOUND
+        );
+
+        let exists_res =
+            gate_inbound_model_exists(Some("gemini-3.1-flash-lite"), &custom_mapping, &tm).await;
+        assert_eq!(exists_res, ModelGate::NotFound);
+        assert_eq!(
+            exists_res.rejection().unwrap().0,
+            axum::http::StatusCode::NOT_FOUND
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_issue_4058_gate_inbound_model_scoped_isolation_and_fail_closed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let data_dir = temp_dir.path().to_path_buf();
+        let accounts_dir = data_dir.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+
+        let tm = TokenManager::new(data_dir.clone());
+        let custom_mapping = tokio::sync::RwLock::new(HashMap::new());
+        let missing_scope: HashSet<String> = ["acc-missing".to_string()].into_iter().collect();
+
+        // Cold start / empty pool must STILL fail closed when allowed_accounts is Some
+        assert_eq!(
+            gate_inbound_model_scoped(
+                Some("gemini-3.8-flash-high"),
+                &custom_mapping,
+                &tm,
+                Some(&missing_scope),
+            )
+            .await,
+            ModelGate::NoAvailableAccounts
+        );
+        assert_eq!(
+            gate_inbound_model_exists_scoped(
+                Some("gemini-3.1-flash-image"),
+                &custom_mapping,
+                &tm,
+                Some(&missing_scope),
+            )
+            .await,
+            ModelGate::NoAvailableAccounts
+        );
+
+        let now = chrono::Utc::now().timestamp();
+        let future_reset = chrono::DateTime::from_timestamp(now + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let acc_pos = serde_json::json!({
+            "id": "acc-pos",
+            "email": "pos@example.com",
+            "proxy_disabled": false,
+            "token": {
+                "access_token": "ya29.pos",
+                "refresh_token": "1//pos",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "quota": {
+                "last_updated": now,
+                "models": [
+                    { "name": "gemini-3.8-flash-high", "percentage": 80, "reset_time": future_reset }
+                ]
+            }
+        });
+        let acc_zero = serde_json::json!({
+            "id": "acc-zero",
+            "email": "zero@example.com",
+            "proxy_disabled": false,
+            "token": {
+                "access_token": "ya29.zero",
+                "refresh_token": "1//zero",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "quota": {
+                "last_updated": now,
+                "models": [
+                    { "name": "gemini-3.8-flash-high", "percentage": 0, "reset_time": future_reset }
+                ],
+                "quota_groups": [
+                    {
+                        "display_name": "Gemini Models",
+                        "buckets": [{ "bucket_id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": future_reset }]
+                    }
+                ]
+            }
+        });
+        std::fs::write(
+            accounts_dir.join("acc-pos.json"),
+            serde_json::to_string(&acc_pos).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            accounts_dir.join("acc-zero.json"),
+            serde_json::to_string(&acc_zero).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("accounts.json"),
+            serde_json::json!({
+                "accounts": [
+                    { "id": "acc-pos", "email": "pos@example.com", "disabled": false, "proxy_disabled": false },
+                    { "id": "acc-zero", "email": "zero@example.com", "disabled": false, "proxy_disabled": false }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        tm.load_accounts().await.unwrap();
+
+        let pos_scope: HashSet<String> = ["acc-pos".to_string()].into_iter().collect();
+        let zero_scope: HashSet<String> = ["acc-zero".to_string()].into_iter().collect();
+
+        assert!(matches!(
+            gate_inbound_model_scoped(
+                Some("gemini-3.8-flash-high"),
+                &custom_mapping,
+                &tm,
+                Some(&pos_scope),
+            )
+            .await,
+            ModelGate::Allow(_)
+        ));
+        // Scoped to zero-quota account -> 502 NoQuota (never borrows acc-pos quota)
+        assert_eq!(
+            gate_inbound_model_scoped(
+                Some("gemini-3.8-flash-high"),
+                &custom_mapping,
+                &tm,
+                Some(&zero_scope),
+            )
+            .await,
+            ModelGate::NoQuota
+        );
+        // Scoped to missing account -> 503 NoAvailableAccounts
+        assert_eq!(
+            gate_inbound_model_scoped(
+                Some("gemini-3.8-flash-high"),
+                &custom_mapping,
+                &tm,
+                Some(&missing_scope),
+            )
+            .await,
+            ModelGate::NoAvailableAccounts
+        );
+        assert_eq!(
+            gate_inbound_model_exists_scoped(
+                Some("gemini-3.8-flash-high"),
+                &custom_mapping,
+                &tm,
+                Some(&missing_scope),
+            )
+            .await,
+            ModelGate::NoAvailableAccounts
+        );
+    }
+
+    #[tokio::test]
+    async fn background_model_unsupported_by_pool_returns_503() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let data_dir = temp_dir.path().to_path_buf();
+        std::fs::create_dir_all(data_dir.join("accounts")).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let reset = chrono::DateTime::from_timestamp(now + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let acc = serde_json::json!({
+            "id": "acc-1", "email": "free@example.invalid", "proxy_disabled": false,
+            "token": { "access_token": "a", "refresh_token": "r", "expires_in": 3600, "expiry_timestamp": now + 3600 },
+            "quota": { "last_updated": now, "models": [{ "name": "claude-sonnet-4-6", "percentage": 100, "reset_time": reset }] }
+        });
+        std::fs::write(data_dir.join("accounts/acc-1.json"), acc.to_string()).unwrap();
+        std::fs::write(
+            data_dir.join("accounts.json"),
+            r#"{"accounts":[{"id":"acc-1","email":"free@example.invalid","disabled":false,"proxy_disabled":false}]}"#,
+        )
+        .unwrap();
+
+        let tm = TokenManager::new(data_dir);
+        tm.load_accounts().await.unwrap();
+        let mapping = tokio::sync::RwLock::new(HashMap::new());
+        let decision = gate_inbound_model(Some("internal-background-task"), &mapping, &tm).await;
+        assert_eq!(decision, ModelGate::NoAvailableAccounts);
+        assert_eq!(
+            decision.rejection().map(|(s, _)| s),
+            Some(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[tokio::test]
+    async fn background_model_pool_aware_picks_supported_candidate_before_503() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let data_dir = temp_dir.path().to_path_buf();
+        std::fs::create_dir_all(data_dir.join("accounts")).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let reset = chrono::DateTime::from_timestamp(now + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        // Account does NOT have gemini-3.5-flash-lite, only gemini-4-hydrogen-tiered-high
+        let acc = serde_json::json!({
+            "id": "acc-1", "email": "pool@example.invalid", "proxy_disabled": false,
+            "token": { "access_token": "a", "refresh_token": "r", "expires_in": 3600, "expiry_timestamp": now + 3600 },
+            "quota": { "last_updated": now, "models": [{ "name": "gemini-4-hydrogen-tiered-high", "percentage": 100, "reset_time": reset }] }
+        });
+        std::fs::write(data_dir.join("accounts/acc-1.json"), acc.to_string()).unwrap();
+        std::fs::write(
+            data_dir.join("accounts.json"),
+            r#"{"accounts":[{"id":"acc-1","email":"pool@example.invalid","disabled":false,"proxy_disabled":false}]}"#,
+        )
+        .unwrap();
+
+        let tm = TokenManager::new(data_dir);
+        tm.load_accounts().await.unwrap();
+        let mapping = tokio::sync::RwLock::new(crate::proxy::config::default_custom_mapping());
+        let (decision, from_custom) = gate_inbound_model_scoped_with_origin(
+            Some("gemini-3.1-flash-lite-preview"),
+            &mapping,
+            &tm,
+            None,
+        )
+        .await;
+        assert!(from_custom);
+        assert_eq!(
+            decision,
+            ModelGate::Allow("gemini-4-hydrogen-tiered-high".to_string())
         );
     }
 }

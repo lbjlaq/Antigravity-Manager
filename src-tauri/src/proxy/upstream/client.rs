@@ -808,26 +808,41 @@ impl UpstreamClient {
         }
     }
 
-    /// Base client builder configured with common connection pool, timeouts, and TCP keep-alive
+    /// Base client builder configured with common connection pool, timeouts, and adaptive HTTP/2 keep-alive
     fn base_client_builder() -> rquest::ClientBuilder {
-        // [Fixes #3763] 连接期看门狗可配置：仅约束 TCP/TLS 建连阶段，超时即切换下一端点；
-        // 上传/响应头阶段由请求级分阶段预算接管。客户端在构建时快照该值，修改后需重启服务。
+        // [Fixes #3763 / #4044] 连接期看门狗与 HTTP/2 保活开关在客户端构建时读取快照，
+        // 修改后随 UpstreamClient 热重建或重启服务生效。
+        const UPSTREAM_HTTP2_KEEPALIVE_INTERVAL_SECS: u64 = 15;
+        // 与请求总超时 7200s 对齐：在 hyper2 1.5.5 状态机中，收到 PING ACK 会立即清零计时并按 15s 继续保活，
+        // 而静默丢弃 PING 的线路会保持单个未决 PING 且不会在 75s 处自杀强断活跃长流（由 15s pool_idle_timeout 回收空闲连接）。
+        const UPSTREAM_HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 7200;
+
         let timeout_cfg = crate::proxy::get_upload_timeout_config();
         let connect_secs = timeout_cfg.connect_secs.clamp(3, 120);
-        let builder = Client::builder()
+        let mut builder = Client::builder()
             .emulation(rquest_util::Emulation::Chrome123)
             // Connection settings (优化连接复用，减少建立开销)
             // [FIX #3763] 建连仅涉及 TCP/TLS 握手，默认 10s，兼顾跨国网络抖动与快速识别死端点
             .connect_timeout(Duration::from_secs(connect_secs))
             .pool_max_idle_per_host(10) // 每主机最多 10 个空闲连接 (防止过多闲置连接被上游服务端静默掐断)
             // [FIX] 空闲连接收紧至 15s，避免 GFE 在 20~30s 静默掐断空闲 TCP 后客户端复用死连接引发 error reading a body from connection
-            .pool_idle_timeout(Duration::from_secs(15))
-            // [FIX #3593 / #3571] 彻底恢复 Chrome 123 原生协议行为：
-            // 1. 实测证实 Google GFE 对客户端 HTTP/2 PING 帧静默丢弃、不回复 PING ACK，
-            //    导致 hyper2 在 keep_alive_timeout 到期时本地自杀式掐死连接并抛出 error reading a body from connection；
-            // 2. 移除破坏性的底层 HTTP/2 PING 配置，回归 4.8.8 稳态基线；
-            // 3. 依赖标准 L4 TCP Keep-Alive (30s) 保活，防 NAT / GFE 空闲超时掐断长连接，下游已有 PR #3578 的 3s SSE 注释心跳防客户端超时。
-            .tcp_keepalive(Duration::from_secs(30)) // TCP 稳态保活探测 (从 60s 收紧至 30s)
+            .pool_idle_timeout(Duration::from_secs(15));
+
+        if timeout_cfg.http2_keepalive_enabled {
+            // [FIX #4044] 自适应无自杀 HTTP/2 保活：
+            // 1. 长思考静默期仅依赖 TCP 保活无法刷新代理侧应用层空闲计时器，需定期发送 HTTP/2 PING；
+            // 2. 在 hyper2 1.5.5 下需启用 keep_alive_while_idle(true) 才能稳定触发 PING，同时依赖上方的 15s 空闲回收避免池内闲置连接长期发送探测；
+            // 3. 将 keep_alive_timeout 对齐请求总超时 (7200s) 而非 60s，避免在静默丢弃 PING ACK 的线路上于 75s 主动掐死活跃流；
+            // 4. 可通过 upload_timeouts.http2_keepalive_enabled 或环境变量 ABV_HTTP2_KEEPALIVE=0 关闭作为逃生开关。
+            builder = builder.http2(|mut h2| {
+                h2.keep_alive_interval(Duration::from_secs(UPSTREAM_HTTP2_KEEPALIVE_INTERVAL_SECS))
+                    .keep_alive_timeout(Duration::from_secs(UPSTREAM_HTTP2_KEEPALIVE_TIMEOUT_SECS))
+                    .keep_alive_while_idle(true);
+            });
+        }
+
+        let builder = builder
+            .tcp_keepalive(Duration::from_secs(30))
             .timeout(Duration::from_secs(7200));
 
         Self::apply_default_user_agent(builder)
@@ -844,7 +859,9 @@ impl UpstreamClient {
                 let url = crate::proxy::config::normalize_proxy_url(&config.url);
                 if let Ok(proxy) = rquest::Proxy::all(&url) {
                     builder = builder.proxy(proxy);
-                    tracing::info!("UpstreamClient enabled proxy: {}", url);
+                    let redacted =
+                        crate::proxy::proxy_pool::ProxyPoolManager::redact_proxy_url(&url);
+                    tracing::info!("UpstreamClient enabled proxy: {}", redacted);
                 }
             }
         }
@@ -852,13 +869,10 @@ impl UpstreamClient {
         builder.build()
     }
 
-    /// Build a client with a specific PoolProxyConfig (from ProxyPool)
-    fn build_client_with_proxy(
-        &self,
-        proxy_config: crate::proxy::proxy_pool::PoolProxyConfig,
-    ) -> Result<Client, rquest::Error> {
+    /// Build a client with a specific proxy (from ProxyPool)
+    fn build_client_with_proxy(&self, proxy: rquest::Proxy) -> Result<Client, rquest::Error> {
         // Reuse base settings similar to default client but with specific proxy
-        let builder = Self::base_client_builder().proxy(proxy_config.proxy);
+        let builder = Self::base_client_builder().proxy(proxy);
         builder.build()
     }
 
@@ -896,38 +910,65 @@ impl UpstreamClient {
         }
     }
 
-    /// Get client for a specific account (or default if no proxy bound)
-    pub async fn get_client(&self, account_id: Option<&str>) -> Client {
+    /// Get client for a specific account and optional active proxy-pool in-flight guard
+    /// (fallible: respects proxy pool strict mode).
+    pub async fn try_acquire_client(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<
+        (
+            Client,
+            Option<Arc<crate::proxy::proxy_pool::ProxyInFlightGuard>>,
+        ),
+        String,
+    > {
         if let Some(pool) = &self.proxy_pool {
+            let strict = pool.is_strict_mode().await;
             if let Some(acc_id) = account_id {
                 // Try to get per-account proxy
                 match pool.get_proxy_for_account(acc_id).await {
                     Ok(Some(proxy_cfg)) => {
+                        let in_flight_guard = proxy_cfg.in_flight_guard.clone();
                         // Check cache
                         if let Some(client) = self.client_cache.get(&proxy_cfg.entry_id) {
-                            return client.clone();
+                            return Ok((client.clone(), in_flight_guard));
                         }
                         // Build new client and cache it
-                        match self.build_client_with_proxy(proxy_cfg.clone()) {
+                        let entry_id = proxy_cfg.entry_id.clone();
+                        match self.build_client_with_proxy(proxy_cfg.proxy) {
                             Ok(client) => {
-                                self.client_cache
-                                    .insert(proxy_cfg.entry_id.clone(), client.clone());
+                                self.client_cache.insert(entry_id.clone(), client.clone());
                                 tracing::info!(
                                     "Using ProxyPool proxy ID: {} for account: {}",
-                                    proxy_cfg.entry_id,
+                                    entry_id,
                                     acc_id
                                 );
-                                return client;
+                                return Ok((client, in_flight_guard));
                             }
                             Err(e) => {
-                                tracing::error!("Failed to build client for proxy {}: {}, falling back to default", proxy_cfg.entry_id, e);
+                                if strict {
+                                    return Err(format!(
+                                        "[Strict Proxy] 构建账号 {} 代理 {} 客户端失败: {}",
+                                        acc_id, entry_id, e
+                                    ));
+                                }
+                                tracing::error!("Failed to build client for proxy {}: {}, falling back to default", entry_id, e);
                             }
                         }
                     }
                     Ok(None) => {
+                        if strict {
+                            return Err(format!(
+                                "[Strict Proxy] 严格代理模式已开启，但账号 {} 未解析到可用代理节点，已禁止回退直连/默认出口",
+                                acc_id
+                            ));
+                        }
                         // No proxy found or required for this account, use default
                     }
                     Err(e) => {
+                        if strict {
+                            return Err(e);
+                        }
                         tracing::error!(
                             "Error getting proxy for account {}: {}, falling back to default",
                             acc_id,
@@ -938,7 +979,41 @@ impl UpstreamClient {
             }
         }
         // Fallback to default client
-        self.default_client.read().await.clone()
+        Ok((self.default_client.read().await.clone(), None))
+    }
+
+    /// Get client for a specific account (fallible: respects proxy pool strict mode)
+    pub async fn try_get_client(&self, account_id: Option<&str>) -> Result<Client, String> {
+        self.try_acquire_client(account_id)
+            .await
+            .map(|(client, _)| client)
+    }
+
+    /// Get client for a specific account (or default if no proxy bound) along with
+    /// any active proxy-pool in-flight connection guard.
+    pub async fn acquire_client(
+        &self,
+        account_id: Option<&str>,
+    ) -> (
+        Client,
+        Option<Arc<crate::proxy::proxy_pool::ProxyInFlightGuard>>,
+    ) {
+        match self.try_acquire_client(account_id).await {
+            Ok(acquired) => acquired,
+            Err(e) => {
+                tracing::error!(
+                    "[Strict Proxy] Fallback triggered on infallible get_client({:?}): {}",
+                    account_id,
+                    e
+                );
+                (self.default_client.read().await.clone(), None)
+            }
+        }
+    }
+
+    /// Get client for a specific account (or default if no proxy bound)
+    pub async fn get_client(&self, account_id: Option<&str>) -> Client {
+        self.acquire_client(account_id).await.0
     }
 
     /// Build v1internal URL
@@ -1026,12 +1101,16 @@ impl UpstreamClient {
             return 15;
         }
 
+        let (base_cap, ceiling_cap) = crate::proxy::pipeline::budget::effective_first_byte_caps_for(
+            stream_cfg,
+            crate::proxy::pipeline::budget::env_gateway_request_budget_secs(),
+        );
         let estimated_tokens = crate::proxy::pipeline::budget::estimated_tokens()
             .unwrap_or_else(|| estimate_payload_tokens(body_len));
         let base = stream_cfg
             .initial_ttft_secs
             .max(adaptive_ttft_secs(estimated_tokens))
-            .clamp(15, MAX_FIRST_BYTE_BUDGET_SECS);
+            .clamp(15, base_cap.max(15));
 
         let offset = media_kind.first_byte_offset_secs();
         // 次要端点增量减半（仅对“加时”方向）；负增量保持原值，
@@ -1041,8 +1120,7 @@ impl UpstreamClient {
         } else {
             offset / 2
         };
-        let value =
-            (base as i64 + scaled_offset).clamp(15, MAX_FIRST_BYTE_CEILING_SECS as i64) as u64;
+        let value = (base as i64 + scaled_offset).clamp(15, ceiling_cap.max(15) as i64) as u64;
         value
     }
 
@@ -1307,20 +1385,29 @@ impl UpstreamClient {
         };
 
         let stream_cfg = crate::proxy::config::get_stream_timeout_config();
+        let env_override = crate::proxy::pipeline::budget::env_gateway_request_budget_secs();
+        let (_, ceiling_cap) = crate::proxy::pipeline::budget::effective_first_byte_caps_for(
+            &stream_cfg,
+            env_override,
+        );
+        let safe_total_cap = crate::proxy::pipeline::budget::effective_gateway_budget_secs_for(
+            &stream_cfg,
+            env_override,
+        );
         let primary =
             Self::calculate_first_byte_wait_secs(media_kind, 0, cfg, &stream_cfg, body_len, false);
         let fallback =
             Self::calculate_first_byte_wait_secs(media_kind, 1, cfg, &stream_cfg, body_len, false);
-        // 首字预算在端点之间共享（不再逐端点相乘），并受含媒体增量后的硬上限约束
-        let first_byte_total_secs = primary.max(fallback).min(MAX_FIRST_BYTE_CEILING_SECS);
+        // 首字预算在端点之间共享（不再逐端点相乘），并受当前生效首字天花板约束
+        let first_byte_total_secs = primary.max(fallback).min(ceiling_cap);
 
         // 每个端点尝试都包含完整上传阶段；首字预算全链只计一份
-        // 关键防护：total_budget_secs 必须严格受客户端绝对安全上限约束，
-        // 彻底杜绝上传预算乘以多端点叠加首字超时后击穿 180s 看门狗！
+        // 关键防护：total_budget_secs 必须受全局预算上限约束，
+        // 默认 270s 保护看门狗；开启扩展开关/环境覆写后按配置总预算放行。
         let total_budget_secs = upload_budget_secs
             .saturating_mul(endpoint_attempt_limit as u64)
             .saturating_add(first_byte_total_secs)
-            .min(MAX_CLIENT_SAFE_TOTAL_BUDGET_SECS);
+            .min(safe_total_cap);
 
         // 停滞超时：上传阶段单次持续无进展超时。不随 body 体积估算结果被挤压到极小值，
         // 至少给足建连与握手宽限（max connect_secs）。
@@ -1379,6 +1466,16 @@ impl UpstreamClient {
         extra_headers: std::collections::HashMap<String, String>,
         account_id: Option<&str>,
     ) -> Result<UpstreamCallResult, String> {
+        // Enforce the final canonical model after tier selection and account-specific rewrites,
+        // before creating a client or performing any network/credential side effects.
+        if matches!(
+            method,
+            "generateContent" | "streamGenerateContent" | "countTokens"
+        ) {
+            if let Some(ctx) = crate::proxy::pipeline::budget::current() {
+                ctx.check_model_access(&body)?;
+            }
+        }
         let Some(remaining_secs) = crate::proxy::pipeline::budget::remaining_secs() else {
             // 无入口上下文（后台任务 / 辅助调用 / 单测）：行为不变
             return self
@@ -1416,6 +1513,26 @@ impl UpstreamClient {
                 method
             )),
         }
+    }
+
+    pub(crate) fn capture_upstream_request_snapshot(
+        headers: &header::HeaderMap,
+        body: &Value,
+        account_id: Option<&str>,
+    ) {
+        let _ = crate::proxy::monitor::CURRENT_UPSTREAM_CAPTURE.try_with(|holder| {
+            holder.set_value(body);
+            let pairs: Vec<(&str, &str)> = headers
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
+                .collect();
+            holder.set_headers_json(crate::proxy::payload_audit::header_pairs_to_redacted_json(
+                pairs,
+            ));
+            if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                holder.set_account_id(aid.to_string());
+            }
+        });
     }
 
     /// 裁决发送阶段失败是否构成上游终态（阻止跨端点回退与跨账号重放）。
@@ -1477,24 +1594,24 @@ impl UpstreamClient {
         account_id: Option<&str>, // [NEW] Account ID
     ) -> Result<UpstreamCallResult, String> {
         // [DEFENSE] 全局终极防御拦截：净化所有发往上游报文中的损坏/空 inlineData 以及触发 Google WAF 拦截的违规计费元数据，并最终统一对齐官方信封与前缀拓扑
-        if let Some(inner) = body.get_mut("request") {
-            crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(inner);
-            crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(
-                inner,
-            );
-            crate::proxy::mappers::common_utils::ensure_gemini_payload_ends_with_user(inner);
-        } else {
-            crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(&mut body);
-            crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(
-                &mut body,
-            );
-            crate::proxy::mappers::common_utils::ensure_gemini_payload_ends_with_user(&mut body);
-        }
-        if method == "countTokens" {
-            crate::proxy::pipeline::InboundThinkingPipeline::align_count_tokens_envelope(&mut body);
-        } else {
-            crate::proxy::pipeline::InboundThinkingPipeline::align_official_envelope(&mut body);
-        }
+        crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::with_rewrite_snapshot(|| {
+            if let Some(inner) = body.get_mut("request") {
+                crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(inner);
+                crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(
+                    inner,
+                );
+                crate::proxy::mappers::common_utils::ensure_gemini_payload_ends_with_user(inner);
+            } else {
+                crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(&mut body);
+                crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::sanitize_gemini_payload(
+                    &mut body,
+                );
+                crate::proxy::mappers::common_utils::ensure_gemini_payload_ends_with_user(
+                    &mut body,
+                );
+            }
+            Self::finalize_request_body(method, &mut body);
+        });
 
         // [Pipeline First] 在**统一的转出报文**（Gemini Canonical IR）上估一次 token：
         // 四条协议适配器最终都汇聚到这里，因此估算口径天然一致，
@@ -1535,8 +1652,8 @@ impl UpstreamClient {
             }
         }
 
-        // [NEW] Get client based on account (cached in proxy pool manager)
-        let client = self.get_client(account_id).await;
+        // [NEW] Get client based on account (cached in proxy pool manager; strict mode rejects silent fallback)
+        let (client, _proxy_in_flight_guard) = self.try_acquire_client(account_id).await?;
 
         // 构建 Headers (所有端点复用)
         let mut headers = header::HeaderMap::new();
@@ -1624,15 +1741,7 @@ impl UpstreamClient {
         // [DEBUG] Log headers for verification
         tracing::debug!(?headers, "Final Upstream Request Headers");
 
-        let _ = crate::proxy::monitor::CURRENT_UPSTREAM_CAPTURE.try_with(|holder| {
-            let pairs: Vec<(&str, &str)> = headers
-                .iter()
-                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
-                .collect();
-            holder.set_headers_json(crate::proxy::payload_audit::header_pairs_to_redacted_json(
-                pairs,
-            ));
-        });
+        Self::capture_upstream_request_snapshot(&headers, &body, account_id);
 
         let mut has_triggered_downgrade = false;
         let mut fallback_attempts: Vec<FallbackAttemptLog> = Vec::new();
@@ -2215,6 +2324,25 @@ impl UpstreamClient {
         }
     }
 
+    /// Finish envelope construction on the transport-owned body.
+    fn finalize_request_body(method: &str, body: &mut Value) {
+        use crate::proxy::mappers::prompt_sanitizer::PromptSanitizer;
+        PromptSanitizer::with_rewrite_snapshot(|| {
+            Self::align_request_body(method, body);
+            let sideloaded =
+                crate::proxy::pipeline::InboundThinkingPipeline::finalize_prompt_sideload(body);
+            PromptSanitizer::finalize_prompt_rewrites_after_sideload(body, sideloaded);
+        });
+    }
+
+    fn align_request_body(method: &str, body: &mut Value) {
+        if method == "countTokens" {
+            crate::proxy::pipeline::InboundThinkingPipeline::align_count_tokens_envelope(body);
+        } else {
+            crate::proxy::pipeline::InboundThinkingPipeline::align_official_envelope(body);
+        }
+    }
+
     /// 获取可用模型列表
     ///
     /// 获取远端模型列表，支持多端点自动 Fallback
@@ -2268,12 +2396,8 @@ impl UpstreamClient {
         account_id: Option<&str>,
         timeout_secs: u64,
     ) -> Result<Value, String> {
-        if method == "countTokens" {
-            crate::proxy::pipeline::InboundThinkingPipeline::align_count_tokens_envelope(&mut body);
-        } else {
-            crate::proxy::pipeline::InboundThinkingPipeline::align_official_envelope(&mut body);
-        }
-        let client = self.get_client(account_id).await;
+        Self::finalize_request_body(method, &mut body);
+        let (client, _proxy_in_flight_guard) = self.try_acquire_client(account_id).await?;
         let mut last_error = String::new();
 
         let candidate_endpoints = self
@@ -2365,6 +2489,10 @@ fn derive_session_uuid(seed: &str) -> String {
         hash[10], hash[11], hash[12], hash[13], hash[14], hash[15]
     )
 }
+
+#[cfg(test)]
+#[path = "prompt_rewrite_tests.rs"]
+mod prompt_rewrite_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3078,6 +3206,7 @@ mod tests {
     fn test_connect_timeout_config() {
         let cfg = crate::proxy::config::UploadTimeoutConfig::default();
         assert_eq!(cfg.connect_secs, 10);
+        assert!(cfg.http2_keepalive_enabled);
 
         let normalized = crate::proxy::config::UploadTimeoutConfig {
             connect_secs: 0,
@@ -3085,6 +3214,31 @@ mod tests {
         }
         .normalized();
         assert_eq!(normalized.connect_secs, 3);
+    }
+
+    #[test]
+    fn test_base_client_builder_respects_http2_keepalive_toggle() {
+        let _guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_abv = std::env::var_os("ABV_HTTP2_KEEPALIVE");
+        let prev_antigravity = std::env::var_os("ANTIGRAVITY_HTTP2_KEEPALIVE");
+
+        std::env::remove_var("ANTIGRAVITY_HTTP2_KEEPALIVE");
+        std::env::set_var("ABV_HTTP2_KEEPALIVE", "1");
+        assert!(UpstreamClient::build_client_internal(None).is_ok());
+
+        std::env::set_var("ABV_HTTP2_KEEPALIVE", "0");
+        assert!(UpstreamClient::build_client_internal(None).is_ok());
+
+        match prev_abv {
+            Some(v) => std::env::set_var("ABV_HTTP2_KEEPALIVE", v),
+            None => std::env::remove_var("ABV_HTTP2_KEEPALIVE"),
+        }
+        match prev_antigravity {
+            Some(v) => std::env::set_var("ANTIGRAVITY_HTTP2_KEEPALIVE", v),
+            None => std::env::remove_var("ANTIGRAVITY_HTTP2_KEEPALIVE"),
+        }
     }
 
     #[test]
@@ -3146,5 +3300,56 @@ mod tests {
             "samples below the 4KB/s floor must stay ignored"
         );
         reset_upload_throughput_estimate();
+    }
+
+    #[test]
+    fn first_byte_wait_respects_extended_ttft_opt_in() {
+        let cfg = default_upload_cfg();
+        let capped = crate::proxy::config::StreamTimeoutConfig {
+            initial_ttft_secs: 600,
+            gateway_request_budget_secs: 900,
+            allow_extended_ttft_budget: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            UpstreamClient::calculate_first_byte_wait_secs(
+                PayloadMediaKind::TextChat,
+                0,
+                &cfg,
+                &capped,
+                1024,
+                false,
+            ),
+            MAX_FIRST_BYTE_BUDGET_SECS
+        );
+
+        let extended = crate::proxy::config::StreamTimeoutConfig {
+            initial_ttft_secs: 600,
+            gateway_request_budget_secs: 900,
+            allow_extended_ttft_budget: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            UpstreamClient::calculate_first_byte_wait_secs(
+                PayloadMediaKind::TextChat,
+                0,
+                &cfg,
+                &extended,
+                1024,
+                false,
+            ),
+            600
+        );
+        assert_eq!(
+            UpstreamClient::calculate_first_byte_wait_secs(
+                PayloadMediaKind::Video,
+                0,
+                &cfg,
+                &extended,
+                1024,
+                false,
+            ),
+            660
+        );
     }
 }

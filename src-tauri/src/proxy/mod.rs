@@ -28,6 +28,7 @@ pub mod payload_audit; // 报文审计：头脱敏 / 简要存储
 pub mod proxy_pool; // 代理池管理器
 pub mod qos_guardian; // QoS 智能熔断与阶梯探针守卫
 pub mod rate_limit; // 限流跟踪
+pub mod text_scheduler; // 文本请求账号级并发与 RPM 调度器
 pub mod session_manager; // 会话指纹管理
 pub mod signature_cache; // Signature Cache (v3.3.16)
 pub mod stage_trace; // 请求阶段时间线（可观测性）
@@ -45,6 +46,8 @@ pub use config::update_multimodal_config;
 pub use config::update_stream_timeout_config;
 pub use config::update_thinking_budget_config;
 pub use config::update_upload_timeout_config;
+pub use config::ModelAccountBinding;
+pub use config::ModelBindingPolicy;
 pub use config::ProxyAuthMode;
 pub use config::ProxyConfig;
 pub use config::ProxyPoolConfig;

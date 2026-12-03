@@ -59,6 +59,7 @@ pub fn payload_enables_thinking(gemini_body: &serde_json::Value, model_hint: Opt
             || lower.contains("-high-")
             || crate::proxy::model_specs::is_explicit_heuristic_tier_model(&lower)
             || crate::proxy::model_specs::is_gemini_v4_or_above(&lower)
+            || crate::proxy::model_specs::is_claude_v5_or_above(&lower)
         {
             return true;
         }
@@ -480,6 +481,7 @@ mod tests {
             model_quota_windows: std::collections::HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         };
         let mut acc_b = acc_a.clone();
         acc_b.account_id = "acc_b".to_string();

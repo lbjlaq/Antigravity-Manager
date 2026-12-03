@@ -3,8 +3,19 @@ export interface UpstreamProxyConfig {
     url: string;
 }
 
+export type ModelBindingPolicy = 'exclusive' | 'priority';
+
+export interface ModelAccountBinding {
+    id: string;
+    pattern: string;
+    account_ids: string[];
+    policy: ModelBindingPolicy;
+    enabled: boolean;
+}
+
 export interface ProxyConfig {
     enabled: boolean;
+    model_bindings?: ModelAccountBinding[];
     allow_lan_access?: boolean;
     auth_mode?: 'off' | 'strict' | 'all_except_health' | 'auto';
     port: number;
@@ -21,12 +32,14 @@ export interface ProxyConfig {
     internal_error_log_retention?: InternalErrorLogRetentionConfig;
     debug_logging?: DebugLoggingConfig;
     upstream_proxy: UpstreamProxyConfig;
+    preferred_account_id?: string | null;
     scheduling?: StickySessionConfig;
     experimental?: ExperimentalConfig;
     user_agent_override?: string;
     saved_user_agent?: string;
     hub_version?: string;
     hub_cl?: string;
+    hub_platform?: 'windows' | 'linux';
     thinking_budget?: ThinkingBudgetConfig;
     global_system_prompt?: GlobalSystemPromptConfig;
     prompt_rewrite?: PromptRewriteConfig;
@@ -48,12 +61,15 @@ export interface UploadTimeoutConfig {
     header_wait_secs?: number;
     large_body_threshold_mb?: number;
     large_body_endpoint_attempts?: number;
+    http2_keepalive_enabled?: boolean;
 }
 
 export interface StreamTimeoutConfig {
     initial_ttft_secs?: number;
     transition_secs?: number;
     streaming_sliding_secs?: number;
+    gateway_request_budget_secs?: number;
+    allow_extended_ttft_budget?: boolean;
 }
 
 export interface MultimodalConfig {
@@ -90,6 +106,37 @@ export type ThinkingBudgetMode = 'default' | 'custom' | 'auto' | 'passthrough' |
 /** Thinking Effort 等级 (仅 adaptive 模式) */
 export type ThinkingEffort = 'low' | 'medium' | 'high';
 
+/** 客户端思考模式映射源键 */
+export type ThinkingModeSourceKey =
+    | 'default'
+    | 'off'
+    | 'minimal'
+    | 'low'
+    | 'medium'
+    | 'high'
+    | 'xhigh'
+    | 'max';
+
+/** 网关侧思考模式映射目标档位 */
+export type ThinkingModeTargetValue =
+    | 'auto'
+    | 'off'
+    | 'minimal'
+    | 'low'
+    | 'medium'
+    | 'high'
+    | 'xhigh';
+
+/** 跨协议思考模式映射配置 */
+export interface ThinkingModeMappingConfig {
+    /** 是否启用跨协议思考模式映射 */
+    enabled: boolean;
+    /** 是否允许显式映射强度覆盖具名档位后缀模型（如 -high -> -xhigh） */
+    override_suffixed_models: boolean;
+    /** 客户端源模式 -> 网关目标档位映射表 */
+    rules: Record<string, ThinkingModeTargetValue | string>;
+}
+
 /**
  * Thinking Budget 配置。
  *
@@ -100,6 +147,9 @@ export type ThinkingEffort = 'low' | 'medium' | 'high';
 export interface ThinkingBudgetConfig {
     /** 控制权大选择（仅兼容旧配置；运行期强制 gateway） */
     control_source?: ThinkingControlSource;
+
+    /** 跨协议思考模式映射配置 */
+    mode_mapping?: ThinkingModeMappingConfig;
 
     // --- Gemini Flash 系列（仅官方未收录模型生效；-1 = 自适应）---
     flash_mode?: ThinkingBudgetMode;
@@ -319,6 +369,7 @@ export interface ClassicAutoSwitchConfig {
 }
 
 export interface AppConfig {
+    config_revision?: number;
     language: string;
     theme: string;
     auto_refresh: boolean;
@@ -356,6 +407,9 @@ export interface AppConfig {
     suggestion_delete_thinking_store?: boolean; // [NEW] 建议删除历史思考块缓存开关
     thinking_cleanup_dismissed?: boolean; // [NEW] 用户是否已确认/忽略该建议
     dismissed_thinking_cleanup_version?: string; // [NEW] 用户已确认或忽略建议的目标版本号
+    wsl_sync_enabled?: boolean; // [NEW] 同步更新 WSL 远程环境账号登录状态
+    wsl_custom_home?: string; // [NEW] 自定义 WSL 用户主目录路径（例如 \\wsl.localhost\Ubuntu\home\username）
+    silent_mode?: boolean; // [NEW] 静默常驻模式：暂停后台自动探测，仅保留手动切号与手动刷新
 }
 
 // ============================================================================
@@ -415,6 +469,7 @@ export interface ProxyPoolConfig {
     health_check_interval: number;
     auto_failover: boolean;
     strategy: ProxySelectionStrategy;
+    strict_mode?: boolean;
     account_bindings?: Record<string, string>;
 }
 

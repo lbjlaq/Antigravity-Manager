@@ -43,8 +43,12 @@ import {
     Check,
     Trash2,
     X,
+    Shield,
+    Eye,
+    EyeOff,
 } from 'lucide-react';
-import { type Account, type ActiveClientsStatus, getAccountTier, getEffectiveModelPriority, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
+import { type Account, type ActiveClientsStatus, getAccountTier, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
+import { formatAccountPriorityBadge, formatAccountPriorityTooltip } from '../../utils/modelPriority';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../utils/cn';
 
@@ -52,7 +56,7 @@ import { useConfigStore } from '../../stores/useConfigStore';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { usePedalModeStore } from '../../stores/usePedalModeStore';
 import { GroupQuotaCard } from './GroupQuotaCard';
-import { getGroupQuotaSummaries } from '../../utils/quotaDisplay';
+import { getGroupQuotaSummaries, formatFlagshipBadgeLabel } from '../../utils/quotaDisplay';
 import { getValidationBlockedStatusLabel } from './accountValidationStatus';
 import { showToast } from '../common/ToastContainer';
 import { exportAccounts, releaseAccountQoSJail } from '../../services/accountService';
@@ -62,8 +66,17 @@ import { QoSStatusBadge } from './QoSStatusBadge';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { isValidationBlockActive } from '../../utils/accountStatus';
 import { parseTags } from '../../utils/tagUtils';
-import { isFlagshipModel, extractGemini4Codename } from '../../utils/modelCategory';
+import { isFlagshipModel } from '../../utils/modelCategory';
+import {
+    hasAnyDedicatedArgonQuota,
+    nextSortStateOnMetricChange,
+    nextSortStateOnToggle,
+    sortAccounts,
+    type AccountSortState,
+    type QuotaSortMetric,
+} from '../../utils/accountSort';
 import AccountActionsModal from './AccountActionsModal';
+import SelectionCheckbox from './SelectionCheckbox';
 
 // ============================================================================
 // 类型定义
@@ -90,6 +103,11 @@ interface AccountTableProps {
     /** 拖拽排序回调，当用户完成拖拽时触发 */
     onReorder?: (accountIds: string[]) => void;
     onViewError: (accountId: string) => void;
+    sortState?: AccountSortState;
+    hasArgonQuotaGroup?: boolean;
+    onSortToggle?: (key: 'quota' | 'last_used') => void;
+    onQuotaMetricChange?: (metric: QuotaSortMetric) => void;
+    totalSortedCount?: number;
 }
 
 interface SortableRowProps {
@@ -112,6 +130,7 @@ interface SortableRowProps {
     onUpdateLabel?: (label: string) => void;
     onViewError: () => void;
     isDragDisabled?: boolean;
+    hideClaudeGptQuota?: boolean;
 }
 
 interface AccountRowContentProps {
@@ -131,55 +150,26 @@ interface AccountRowContentProps {
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
     onViewError: () => void;
+    hideClaudeGptQuota?: boolean;
 }
 
 // ============================================================================
 // 辅助函数
 // ============================================================================
 
-function isGroupProtected(protectedModels: string[] | undefined, groupKey: 'gemini' | 'claude' | 'argon'): boolean {
+function isGroupProtected(
+    protectedModels: string[] | undefined,
+    groupKey: 'gemini' | 'claude' | 'argon',
+    hasDedicatedArgon = false
+): boolean {
     if (!protectedModels || protectedModels.length === 0) return false;
     if (groupKey === 'argon') {
         return protectedModels.some(isFlagshipModel);
     } else if (groupKey === 'gemini') {
-        return protectedModels.some(m => m.toLowerCase().startsWith('gemini') && !isFlagshipModel(m));
+        return protectedModels.some(m => m.toLowerCase().startsWith('gemini') && (!hasDedicatedArgon || !isFlagshipModel(m)));
     } else {
         return protectedModels.some(m => m.toLowerCase().startsWith('claude') || m.toLowerCase().startsWith('gpt'));
     }
-}
-
-/**
- * 提取账号的最快配额重置时间（毫秒时间戳）
- * 用于表格排序
- */
-function extractAccountResetTime(account: Account): number | null {
-    let earliestTime: number | null = null;
-
-    // 优先从 quota_groups 的各个 bucket 获取最早重置时间
-    const groups = account.quota?.quota_groups || [];
-    for (const group of groups) {
-        for (const bucket of group.buckets || []) {
-            if (bucket.reset_time) {
-                const t = new Date(bucket.reset_time).getTime();
-                if (!isNaN(t) && (earliestTime === null || t < earliestTime)) {
-                    earliestTime = t;
-                }
-            }
-        }
-    }
-
-    // 也遍历 models 获取最早重置时间作为补充
-    const models = account.quota?.models || [];
-    for (const model of models) {
-        if (model.reset_time) {
-            const t = new Date(model.reset_time).getTime();
-            if (!isNaN(t) && (earliestTime === null || t < earliestTime)) {
-                earliestTime = t;
-            }
-        }
-    }
-
-    return earliestTime;
 }
 
 // ============================================================================
@@ -210,6 +200,7 @@ function SortableAccountRow({
     onUpdateLabel,
     onViewError,
     isDragDisabled = false,
+    hideClaudeGptQuota = false,
 }: SortableRowProps) {
     const { t } = useTranslation();
     const {
@@ -251,7 +242,7 @@ function SortableAccountRow({
             )}
         >
             {/* 拖拽手柄 */}
-            <td className="pl-2 py-1 w-8 align-middle">
+            <td className="pl-2 pr-0 py-1.5 w-8 min-w-[32px] align-middle">
                 <div
                     {...(!isDragDisabled ? attributes : {})}
                     {...(!isDragDisabled ? listeners : {})}
@@ -267,14 +258,15 @@ function SortableAccountRow({
                 </div>
             </td>
             {/* 复选框 */}
-            <td className="px-2 py-1 w-10 align-middle">
-                <input
-                    type="checkbox"
-                    className="checkbox checkbox-sm rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
-                    checked={selected}
-                    onChange={onSelect}
-                    disabled={isRefreshing}
-                />
+            <td className="px-1 py-1.5 w-9 min-w-[36px] align-middle">
+                <div className="flex items-center justify-center">
+                    <SelectionCheckbox
+                        checked={selected}
+                        disabled={isRefreshing}
+                        onChange={onSelect}
+                        ariaLabel={t('accounts.select_account', { email: account.email, defaultValue: 'Select {{email}}' })}
+                    />
+                </div>
             </td>
             <AccountRowContent
                 account={account}
@@ -293,6 +285,7 @@ function SortableAccountRow({
                 onWarmup={onWarmup}
                 onUpdateLabel={onUpdateLabel}
                 onViewError={onViewError}
+                hideClaudeGptQuota={hideClaudeGptQuota}
             />
         </tr>
     );
@@ -319,6 +312,7 @@ function AccountRowContent({
     onWarmup,
     onUpdateLabel,
     onViewError,
+    hideClaudeGptQuota = false,
 }: AccountRowContentProps) {
     const { t } = useTranslation();
     const { config } = useConfigStore();
@@ -329,7 +323,14 @@ function AccountRowContent({
     const isBanned = Boolean(account.banned);
 
     const [isActionsModalOpen, setIsActionsModalOpen] = useState(false);
+    const [actionsModalInitialView, setActionsModalInitialView] = useState<'menu' | 'tags'>('menu');
     const [isCopied, setIsCopied] = useState(false);
+
+    const openTagEditor = (e: React.MouseEvent) => {
+        e.stopPropagation();
+        setActionsModalInitialView('tags');
+        setIsActionsModalOpen(true);
+    };
 
     const handleCopyCredentials = async (e: React.MouseEvent) => {
         e.stopPropagation();
@@ -374,14 +375,19 @@ function AccountRowContent({
 
     const tier = useMemo(() => getAccountTier(account), [account]);
     const groupSummaries = useMemo(() => {
-        return getGroupQuotaSummaries(account.quota?.quota_groups, account.quota?.models, tier);
-    }, [account.quota?.quota_groups, account.quota?.models, tier]);
+        const summaries = getGroupQuotaSummaries(account.quota?.quota_groups, account.quota?.models, tier);
+        return summaries.filter((s) => {
+            if (s.key !== 'claude') return true;
+            if (hideClaudeGptQuota) return false;
+            // 无 Claude/GPT 配额数据时（如 FREE 账号显示 "-"）不占位显示
+            return s.fiveHour != null || s.weekly != null;
+        });
+    }, [account.quota?.quota_groups, account.quota?.models, tier, hideClaudeGptQuota]);
 
     const modelCapabilities = useMemo(() => {
         const supported = Array.from(new Set(groupSummaries.flatMap(s => s.supportedModels || [])));
         const hasFlagship = hasAccountFlagshipCapability(account) || groupSummaries.some(s => s.key === 'argon') || supported.some(isFlagshipModel);
-        const flagshipCode = supported.map(extractGemini4Codename).find(Boolean) || (hasFlagship ? 'neon' : null);
-        const flagshipLabel = flagshipCode ? flagshipCode.charAt(0).toUpperCase() + flagshipCode.slice(1) : 'Neon';
+        const flagshipLabel = formatFlagshipBadgeLabel(supported, tier);
         const hasClaude55 = supported.some(m => m.includes('5-5') || m.includes('5.5'));
         const hasClaude46 = supported.some(m => m.includes('4-6') || m.includes('4.6'));
         const hasGpt = supported.some(m => m.startsWith('gpt'));
@@ -396,7 +402,7 @@ function AccountRowContent({
                 <div className="flex flex-col gap-1 min-w-0">
                     <div className="flex items-center gap-1.5 min-w-0">
                         <span className={cn(
-                            "font-medium text-sm break-all transition-colors",
+                            "font-medium text-sm truncate min-w-0 transition-colors",
                             isRowActive ? "text-blue-700 dark:text-blue-400" : "text-gray-900 dark:text-base-content"
                         )} title={account.email}>
                             {account.email}
@@ -412,6 +418,15 @@ function AccountRowContent({
                             ) : (
                                 <BookCopy className="w-3.5 h-3.5" />
                             )}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={openTagEditor}
+                            className="p-1 rounded hover:bg-orange-50 dark:hover:bg-orange-950/30 text-gray-400 hover:text-orange-600 dark:hover:text-orange-400 transition-colors shrink-0"
+                            title={t('accounts.edit_label', '编辑标签')}
+                            aria-label={t('accounts.edit_label', '编辑标签')}
+                        >
+                            <Tag className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
                         <button
                             type="button"
@@ -532,6 +547,24 @@ function AccountRowContent({
                             onRelease={handleReleaseJail}
                         />
 
+                        {account.model_access && account.model_access.mode !== 'all' && (
+                            <span
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-bold flex items-center gap-1 shadow-sm border cursor-default ${
+                                    account.model_access.mode === 'allow'
+                                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border-emerald-200/50'
+                                        : 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300 border-rose-200/50'
+                                }`}
+                                title={account.model_access.patterns?.join(', ') || ''}
+                            >
+                                <Shield className="w-2.5 h-2.5" />
+                                <span>
+                                    {account.model_access.mode === 'allow'
+                                        ? t('accounts.model_access.badge_allow', '白名单')
+                                        : t('accounts.model_access.badge_deny', '黑名单')}
+                                </span>
+                            </span>
+                        )}
+
 
                         {/* 订阅类型徽章 */}
                         {(() => {
@@ -555,6 +588,13 @@ function AccountRowContent({
                                     <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-gradient-to-r from-blue-600 to-indigo-600 text-white text-[10px] font-bold shadow-sm hover:scale-105 transition-transform cursor-default">
                                         <Diamond className="w-2.5 h-2.5 fill-current" />
                                         {t('accounts.pro')}
+                                    </span>
+                                );
+                            } else if (tier === 'plus') {
+                                return (
+                                    <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-gradient-to-r from-teal-500 to-cyan-600 text-white text-[10px] font-bold shadow-sm hover:scale-105 transition-transform cursor-default">
+                                        <Diamond className="w-2.5 h-2.5 fill-current" />
+                                        {t('accounts.plus', 'PLUS')}
                                     </span>
                                 );
                             } else {
@@ -586,29 +626,37 @@ function AccountRowContent({
                                         ? "bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/50"
                                         : "bg-gray-100 dark:bg-base-300 text-gray-500 dark:text-gray-400"
                             )}
-                            title={
-                                hasCustomModelPriorities(account)
-                                    ? `Gemini: ${getEffectiveModelPriority(account, 'gemini')} | Claude: ${getEffectiveModelPriority(account, 'claude')} (${t('accounts.priority')}: ${account.priority ?? 50})`
-                                    : t('accounts.priority_hint')
-                            }
+                            title={formatAccountPriorityTooltip(account, {
+                                priority: t('accounts.priority'),
+                                defaultHint: t('accounts.priority_hint'),
+                            })}
                         >
-                            {hasCustomModelPriorities(account)
-                                ? `${t('accounts.priority')}: G:${getEffectiveModelPriority(account, 'gemini')} · C:${getEffectiveModelPriority(account, 'claude')}`
-                                : `${t('accounts.priority')}: ${account.priority ?? 50}`}
+                            {formatAccountPriorityBadge(account, t('accounts.priority'))}
                         </span>
-                        {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章) */}
+                        {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章，点击直接编辑标签) */}
                         {tags.length > 0 && (
                             <>
                                 {tags.slice(0, 2).map((tag, idx) => (
-                                    <span key={`${tag}-${idx}`} className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-md font-bold bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300 border border-orange-200/50 dark:border-orange-800/50 shadow-sm">
-                                        <Tag className="w-2.5 h-2.5" />
+                                    <button
+                                        key={`${tag}-${idx}`}
+                                        type="button"
+                                        onClick={openTagEditor}
+                                        title={t('accounts.edit_label', '编辑标签')}
+                                        className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-md font-bold bg-orange-100 hover:bg-orange-200/80 text-orange-700 dark:bg-orange-900/40 dark:hover:bg-orange-900/60 dark:text-orange-300 border border-orange-200/50 dark:border-orange-800/50 shadow-sm cursor-pointer transition-colors"
+                                    >
+                                        <Tag className="w-2.5 h-2.5" aria-hidden="true" />
                                         {tag}
-                                    </span>
+                                    </button>
                                 ))}
                                 {tags.length > 2 && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded-md text-gray-500 bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 font-bold" title={tags.slice(2).join(', ')}>
+                                    <button
+                                        type="button"
+                                        onClick={openTagEditor}
+                                        className="text-[10px] px-1.5 py-0.5 rounded-md text-gray-500 hover:text-orange-700 bg-gray-100 hover:bg-orange-50 dark:bg-base-200 dark:hover:bg-orange-900/30 border border-gray-200 dark:border-base-300 font-bold cursor-pointer transition-colors"
+                                        title={tags.slice(2).join(', ')}
+                                    >
                                         +{tags.length - 2}
-                                    </span>
+                                    </button>
                                 )}
                             </>
                         )}
@@ -680,17 +728,25 @@ function AccountRowContent({
                     </div>
                 ) : (
                     <div className="flex flex-col gap-1.5 py-0.5">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                            {groupSummaries.filter(s => s.key !== 'argon').map((summary) => (
-                                <GroupQuotaCard
-                                    key={summary.key}
-                                    summary={summary}
-                                    isProtected={Boolean(config?.quota_protection?.enabled && isGroupProtected(account.protected_models, summary.key))}
-                                    liveLimit={summary.key === 'gemini' ? getLiveLimitForModel(account, 'gemini-pro') : getLiveLimitForModel(account, 'claude')}
-                                    compact
-                                />
-                            ))}
-                        </div>
+                        {(() => {
+                            const nonArgonSummaries = groupSummaries.filter(s => s.key !== 'argon');
+                            return (
+                                <div className={cn(
+                                    "grid gap-1.5",
+                                    nonArgonSummaries.length <= 1 ? "grid-cols-1" : "grid-cols-1 sm:grid-cols-2"
+                                )}>
+                                    {nonArgonSummaries.map((summary) => (
+                                        <GroupQuotaCard
+                                            key={summary.key}
+                                            summary={summary}
+                                            isProtected={Boolean(config?.quota_protection?.enabled && isGroupProtected(account.protected_models, summary.key, groupSummaries.some(s => s.key === 'argon')))}
+                                            liveLimit={summary.key === 'gemini' ? getLiveLimitForModel(account, 'gemini-pro') : getLiveLimitForModel(account, 'claude')}
+                                            compact
+                                        />
+                                    ))}
+                                </div>
+                            );
+                        })()}
                         {(() => {
                             const argon = groupSummaries.find(s => s.key === 'argon');
                             if (!argon) return null;
@@ -699,7 +755,7 @@ function AccountRowContent({
                                     <GroupQuotaCard
                                         summary={argon}
                                         isProtected={Boolean(config?.quota_protection?.enabled && isGroupProtected(account.protected_models, 'argon'))}
-                                        liveLimit={getLiveLimitForModel(account, 'gemini-4-neon') || getLiveLimitForModel(account, 'gemini-4-argon')}
+                                        liveLimit={getLiveLimitForModel(account, 'gemini-4-carbon') || getLiveLimitForModel(account, 'gemini-4-neon') || getLiveLimitForModel(account, 'gemini-4-argon')}
                                         compact
                                         fullWidth
                                     />
@@ -724,14 +780,14 @@ function AccountRowContent({
 
             {/* 操作列 */}
             <td className={cn(
-                "px-1 py-1 sticky right-0 w-[136px] min-w-[136px] max-w-[136px] z-10 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center align-middle",
+                "px-1 py-1 sticky right-0 w-[164px] min-w-[164px] max-w-[164px] z-10 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center align-middle",
                 // 动态背景色处理
-                isCurrent
+                isRowActive
                     ? "bg-[#f1f6ff] dark:bg-[#1e2330]" // 接近 blue-50/50 的实色
                     : "bg-white dark:bg-base-100",
-                !isCurrent && "group-hover:bg-gray-50 dark:group-hover:bg-base-200"
+                !isRowActive && "group-hover:bg-gray-50 dark:group-hover:bg-base-200"
             )}>
-                <div className="grid grid-cols-2 gap-1 w-full max-w-[128px] mx-auto">
+                <div className="grid grid-cols-2 gap-1 w-full max-w-[156px] mx-auto">
                     {/* 1. 切换（点击向上展开 4 个客户端微标选项） */}
                     <AccountSwitchMenu
                         accountId={account.id}
@@ -781,7 +837,11 @@ function AccountRowContent({
                     {/* 4. 更多 */}
                     <button
                         className="flex items-center justify-center gap-0.5 px-1 py-1 rounded-lg text-xs font-semibold transition-all shadow-xs bg-gray-50 dark:bg-base-200 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-base-300 border border-gray-200 dark:border-base-300 active:scale-95"
-                        onClick={(e) => { e.stopPropagation(); setIsActionsModalOpen(true); }}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            setActionsModalInitialView('menu');
+                            setIsActionsModalOpen(true);
+                        }}
                         title={t('accounts.actions_modal.title', '账号操作管理')}
                     >
                         <MoreHorizontal className="w-3 h-3 flex-shrink-0" />
@@ -793,6 +853,7 @@ function AccountRowContent({
                 <AccountActionsModal
                     isOpen={isActionsModalOpen}
                     onClose={() => setIsActionsModalOpen(false)}
+                    initialView={actionsModalInitialView}
                     account={account}
                     onSwitch={(target) => onSwitch(target)}
                     onWarmup={onWarmup}
@@ -846,60 +907,96 @@ function AccountTable({
     onWarmup,
     onUpdateLabel,
     onViewError,
+    sortState,
+    hasArgonQuotaGroup,
+    onSortToggle,
+    onQuotaMetricChange,
+    totalSortedCount,
 }: AccountTableProps) {
     const { t } = useTranslation();
 
     const [activeId, setActiveId] = useState<string | null>(null);
-    // 排序状态配置: 支持按配额重置时间 (reset_time) 或最后使用时间 (last_used) 排序
-    const [sortConfig, setSortConfig] = useState<{
-        key: 'reset_time' | 'last_used' | null;
-        direction: 'asc' | 'desc' | null;
-    }>({
+    const [internalSortState, setInternalSortState] = useState<AccountSortState>({
         key: null,
         direction: null,
+        quotaMetric: 'gemini_5h',
     });
-
-    const isSortingActive = sortConfig.key !== null && sortConfig.direction !== null;
-
-    const handleSortToggle = (key: 'reset_time' | 'last_used') => {
-        setSortConfig(prev => {
-            if (prev.key !== key) {
-                return { key, direction: 'asc' };
+    const [hasUserSorted, setHasUserSorted] = useState(false);
+    const [hideClaudeGptQuota, setHideClaudeGptQuota] = useState<boolean>(() => {
+        try {
+            return localStorage.getItem('accounts_hide_claude_gpt_quota') === 'true';
+        } catch {
+            return false;
+        }
+    });
+    const toggleHideClaudeGptQuota = () => {
+        setHideClaudeGptQuota((prev) => {
+            const next = !prev;
+            try {
+                localStorage.setItem('accounts_hide_claude_gpt_quota', String(next));
+            } catch {
+                // ignore storage errors
             }
-            if (prev.direction === 'asc') {
-                return { key, direction: 'desc' };
-            }
-            return { key: null, direction: null };
+            return next;
         });
     };
 
-    // 根据排序状态对 accounts 进行拦截排序
+    const isControlledSort = sortState !== undefined && onSortToggle !== undefined;
+    const effectiveSort = sortState ?? internalSortState;
+    const isSortingActive = effectiveSort.key !== null && effectiveSort.direction !== null;
+    const showArgonOption = useMemo(
+        () => hasArgonQuotaGroup ?? hasAnyDedicatedArgonQuota(accounts),
+        [hasArgonQuotaGroup, accounts]
+    );
+
+    const handleSortToggle = (key: 'quota' | 'last_used') => {
+        setHasUserSorted(true);
+        if (onSortToggle) {
+            onSortToggle(key);
+        } else {
+            setInternalSortState((prev) => nextSortStateOnToggle(prev, key));
+        }
+    };
+
+    const handleMetricChange = (metric: QuotaSortMetric) => {
+        setHasUserSorted(true);
+        if (onQuotaMetricChange) {
+            onQuotaMetricChange(metric);
+        } else {
+            setInternalSortState((prev) => nextSortStateOnMetricChange(prev, metric));
+        }
+    };
+
     const sortedAccounts = useMemo(() => {
-        if (!isSortingActive) return accounts;
+        if (isControlledSort || !isSortingActive) return accounts;
+        return sortAccounts(accounts, effectiveSort);
+    }, [accounts, effectiveSort, isControlledSort, isSortingActive]);
 
-        return [...accounts].sort((a, b) => {
-            if (sortConfig.key === 'reset_time') {
-                const timeA = extractAccountResetTime(a);
-                const timeB = extractAccountResetTime(b);
+    const metricLabelMap: Record<QuotaSortMetric, string> = {
+        gemini_5h: t('accounts.table.sort_metric_gemini_5h', 'Gemini · 5H'),
+        gemini_weekly: t('accounts.table.sort_metric_gemini_weekly', 'Gemini · Weekly'),
+        claude_5h: t('accounts.table.sort_metric_claude_5h', 'Claude/GPT · 5H'),
+        claude_weekly: t('accounts.table.sort_metric_claude_weekly', 'Claude/GPT · Weekly'),
+        argon_weekly: t('accounts.table.sort_metric_argon_weekly', 'Gemini 4 · Weekly'),
+        reset_time: t('accounts.table.sort_metric_reset_time', 'Earliest Reset'),
+    };
 
-                // 没有 reset_time 的排到后面
-                if (timeA === null && timeB === null) return 0;
-                if (timeA === null) return 1;
-                if (timeB === null) return -1;
-
-                return sortConfig.direction === 'asc' ? timeA - timeB : timeB - timeA;
-            }
-
-            if (sortConfig.key === 'last_used') {
-                const timeA = a.last_used || 0;
-                const timeB = b.last_used || 0;
-
-                return sortConfig.direction === 'asc' ? timeA - timeB : timeB - timeA;
-            }
-
-            return 0;
+    const sortAnnouncement = useMemo(() => {
+        if (!hasUserSorted || !effectiveSort.key || !effectiveSort.direction) return '';
+        const column =
+            effectiveSort.key === 'quota'
+                ? metricLabelMap[effectiveSort.quotaMetric]
+                : t('accounts.table.last_used', 'Last Used');
+        const direction =
+            effectiveSort.direction === 'asc'
+                ? t('accounts.table.sort_direction_asc', 'ascending')
+                : t('accounts.table.sort_direction_desc', 'descending');
+        return t('accounts.table.sort_announcement', {
+            column,
+            direction,
+            count: totalSortedCount ?? sortedAccounts.length,
         });
-    }, [accounts, sortConfig, isSortingActive]);
+    }, [hasUserSorted, effectiveSort, metricLabelMap, sortedAccounts.length, totalSortedCount, t]);
 
     // 配置拖拽传感器
     const sensors = useSensors(
@@ -913,32 +1010,6 @@ function AccountTable({
 
     const accountIds = useMemo(() => sortedAccounts.map(a => a.id), [sortedAccounts]);
     const activeAccount = useMemo(() => sortedAccounts.find(a => a.id === activeId), [sortedAccounts, activeId]);
-
-    const [isCopyingSelected, setIsCopyingSelected] = useState(false);
-    const handleCopySelectedCredentials = async (e: React.MouseEvent) => {
-        e.stopPropagation();
-        if (selectedIds.size === 0 || isCopyingSelected) return;
-        try {
-            setIsCopyingSelected(true);
-            const response = await exportAccounts(Array.from(selectedIds));
-            if (response.accounts && response.accounts.length > 0) {
-                const content = JSON.stringify(response.accounts, null, 2);
-                const ok = await copyToClipboard(content);
-                if (ok) {
-                    showToast(t('accounts.selected_credentials_copied', {
-                        count: response.accounts.length,
-                        defaultValue: `已复制 ${response.accounts.length} 个账号凭据到剪贴板`,
-                    }), 'success');
-                }
-            } else {
-                showToast(t('accounts.no_credentials_found', '未获取到账号凭据'), 'warning');
-            }
-        } catch (err) {
-            showToast(`${t('common.error')}: ${err}`, 'error');
-        } finally {
-            setIsCopyingSelected(false);
-        }
-    };
 
     const handleDragStart = (event: DragStartEvent) => {
         if (isSortingActive) return;
@@ -978,74 +1049,136 @@ function AccountTable({
             onDragEnd={handleDragEnd}
         >
             <div className="overflow-x-auto">
+                <p role="status" className="sr-only">{sortAnnouncement}</p>
                 <table className="w-full">
                     <thead>
                         <tr className="border-b border-gray-100 dark:border-base-200 bg-gray-50 dark:bg-base-200">
-                            <th className="pl-2 py-2 text-left w-8">
+                            <th scope="col" className="pl-2 pr-0 py-2 text-left w-8 min-w-[32px] align-middle">
                                 <span className="sr-only">{t('accounts.drag_to_reorder')}</span>
                             </th>
-                            <th className="px-2 py-2 text-left w-10">
-                                <input
-                                    type="checkbox"
-                                    className="checkbox checkbox-sm rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
-                                    checked={accounts.length > 0 && selectedIds.size === accounts.length}
-                                    onChange={onToggleAll}
-                                />
-                            </th>
-                            <th className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider w-[300px] whitespace-nowrap">
-                                <div className="flex items-center gap-2">
-                                    <span>{t('accounts.table.email')}</span>
-                                    {selectedIds.size > 0 && (
-                                        <button
-                                            type="button"
-                                            onClick={handleCopySelectedCredentials}
-                                            disabled={isCopyingSelected}
-                                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium normal-case bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50 border border-blue-200 dark:border-blue-800/60 shadow-xs transition-colors"
-                                            title={t('accounts.copy_selected_credentials_tooltip', '复制所有选中账号凭据 (JSON)')}
-                                        >
-                                            <BookCopy className="w-3 h-3" />
-                                            <span>{t('accounts.copy_selected_credentials', '复制所有凭据')} ({selectedIds.size})</span>
-                                        </button>
-                                    )}
+                            <th scope="col" className="px-1 py-2 text-center w-9 min-w-[36px] align-middle">
+                                <div className="flex items-center justify-center">
+                                    <SelectionCheckbox
+                                        checked={accounts.length > 0 && selectedIds.size === accounts.length}
+                                        indeterminate={selectedIds.size > 0 && selectedIds.size < accounts.length}
+                                        onChange={onToggleAll}
+                                        ariaLabel={t('accounts.select_all', 'Select all accounts')}
+                                    />
                                 </div>
                             </th>
-                            <th className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider min-w-[340px] whitespace-nowrap">
-                                <button
-                                    type="button"
-                                    onClick={() => handleSortToggle('reset_time')}
-                                    className={cn(
-                                        "inline-flex items-center gap-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors uppercase font-medium",
-                                        sortConfig.key === 'reset_time' && "text-blue-600 dark:text-blue-400 font-semibold"
-                                    )}
-                                    title={t('accounts.table.sort_by_reset_time', '点击按配额重置时间排序')}
-                                >
-                                    <span>{t('accounts.table.quota', '模型配额')}</span>
-                                    {sortConfig.key === 'reset_time' ? (
-                                        sortConfig.direction === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" /> : <ArrowDown className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                                    ) : (
-                                        <ArrowUpDown className="w-3 h-3 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 opacity-60 hover:opacity-100" />
-                                    )}
-                                </button>
+                            <th scope="col" className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider w-[300px] whitespace-nowrap">
+                                <span>{t('accounts.table.email')}</span>
                             </th>
-                            <th className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider w-[90px] whitespace-nowrap">
+                            <th
+                                scope="col"
+                                aria-sort={
+                                    effectiveSort.key === 'quota'
+                                        ? effectiveSort.direction === 'asc'
+                                            ? 'ascending'
+                                            : 'descending'
+                                        : undefined
+                                }
+                                className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider min-w-[340px] whitespace-nowrap"
+                            >
+                                <div className="inline-flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSortToggle('quota')}
+                                        className={cn(
+                                            'inline-flex items-center gap-1 min-h-[24px] px-1 -ml-1 rounded cursor-pointer transition-colors uppercase font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
+                                            effectiveSort.key === 'quota'
+                                                ? 'text-blue-700 dark:text-blue-300 font-semibold'
+                                                : 'text-gray-600 dark:text-gray-300 hover:text-blue-700 dark:hover:text-blue-300'
+                                        )}
+                                        title={t('accounts.table.sort_by_quota_metric', {
+                                            metric: metricLabelMap[effectiveSort.quotaMetric],
+                                            defaultValue: `Sort by ${metricLabelMap[effectiveSort.quotaMetric]}`,
+                                        })}
+                                    >
+                                        <span>{t('accounts.table.quota', '模型配额')}</span>
+                                        {effectiveSort.key === 'quota' ? (
+                                            effectiveSort.direction === 'asc' ? (
+                                                <ArrowUp className="w-3.5 h-3.5 text-blue-700 dark:text-blue-300" aria-hidden="true" />
+                                            ) : (
+                                                <ArrowDown className="w-3.5 h-3.5 text-blue-700 dark:text-blue-300" aria-hidden="true" />
+                                            )
+                                        ) : (
+                                            <ArrowUpDown className="w-3 h-3 text-gray-500 dark:text-gray-400 opacity-75 hover:opacity-100" aria-hidden="true" />
+                                        )}
+                                    </button>
+                                    <select
+                                        aria-label={t('accounts.table.quota_sort_target', 'Quota sort target')}
+                                        value={effectiveSort.quotaMetric}
+                                        onChange={(e) => handleMetricChange(e.target.value as QuotaSortMetric)}
+                                        className={cn(
+                                            'cursor-pointer min-h-[24px] px-1.5 py-0.5 rounded-md text-[11px] normal-case font-medium border transition-colors [color-scheme:light] dark:[color-scheme:dark] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
+                                            effectiveSort.key === 'quota'
+                                                ? 'border-blue-500 dark:border-blue-400 bg-blue-50/80 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200'
+                                                : 'border-gray-500 dark:border-gray-500 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-200 hover:border-blue-500 dark:hover:border-blue-400'
+                                        )}
+                                    >
+                                        <option value="gemini_5h">{metricLabelMap.gemini_5h}</option>
+                                        <option value="gemini_weekly">{metricLabelMap.gemini_weekly}</option>
+                                        <option value="claude_5h">{metricLabelMap.claude_5h}</option>
+                                        <option value="claude_weekly">{metricLabelMap.claude_weekly}</option>
+                                        {(showArgonOption || effectiveSort.quotaMetric === 'argon_weekly') && (
+                                            <option value="argon_weekly">{metricLabelMap.argon_weekly}</option>
+                                        )}
+                                        <option value="reset_time">{metricLabelMap.reset_time}</option>
+                                    </select>
+                                    <button
+                                        type="button"
+                                        onClick={toggleHideClaudeGptQuota}
+                                        title={hideClaudeGptQuota
+                                            ? t('accounts.table.show_claude_gpt_quota', '显示 Claude & GPT 配额')
+                                            : t('accounts.table.hide_claude_gpt_quota', '隐藏 Claude & GPT 配额')}
+                                        className={cn(
+                                            'inline-flex items-center gap-1 h-[24px] px-2 rounded-md text-[11px] normal-case font-medium border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
+                                            hideClaudeGptQuota
+                                                ? 'border-blue-500 dark:border-blue-400 bg-blue-50/80 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                                                : 'border-gray-300 dark:border-gray-600 bg-white dark:bg-base-100 text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-gray-100 hover:border-blue-500 dark:hover:border-blue-400'
+                                        )}
+                                    >
+                                        {hideClaudeGptQuota ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                                        <span>Claude/GPT</span>
+                                    </button>
+                                </div>
+                            </th>
+                            <th
+                                scope="col"
+                                aria-sort={
+                                    effectiveSort.key === 'last_used'
+                                        ? effectiveSort.direction === 'asc'
+                                            ? 'ascending'
+                                            : 'descending'
+                                        : undefined
+                                }
+                                className="px-2 py-1 text-left rtl:text-right text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider w-[90px] whitespace-nowrap"
+                            >
                                 <button
                                     type="button"
                                     onClick={() => handleSortToggle('last_used')}
                                     className={cn(
-                                        "inline-flex items-center gap-1 hover:text-blue-600 dark:hover:text-blue-400 transition-colors uppercase font-medium",
-                                        sortConfig.key === 'last_used' && "text-blue-600 dark:text-blue-400 font-semibold"
+                                        'inline-flex items-center gap-1 min-h-[24px] px-1 -ml-1 rounded cursor-pointer transition-colors uppercase font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
+                                        effectiveSort.key === 'last_used'
+                                            ? 'text-blue-700 dark:text-blue-300 font-semibold'
+                                            : 'text-gray-600 dark:text-gray-300 hover:text-blue-700 dark:hover:text-blue-300'
                                     )}
                                     title={t('accounts.table.sort_by_last_used', '点击按最后使用时间排序')}
                                 >
                                     <span>{t('accounts.table.last_used')}</span>
-                                    {sortConfig.key === 'last_used' ? (
-                                        sortConfig.direction === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" /> : <ArrowDown className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                                    {effectiveSort.key === 'last_used' ? (
+                                        effectiveSort.direction === 'asc' ? (
+                                            <ArrowUp className="w-3.5 h-3.5 text-blue-700 dark:text-blue-300" aria-hidden="true" />
+                                        ) : (
+                                            <ArrowDown className="w-3.5 h-3.5 text-blue-700 dark:text-blue-300" aria-hidden="true" />
+                                        )
                                     ) : (
-                                        <ArrowUpDown className="w-3 h-3 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 opacity-60 hover:opacity-100" />
+                                        <ArrowUpDown className="w-3 h-3 text-gray-500 dark:text-gray-400 opacity-75 hover:opacity-100" aria-hidden="true" />
                                     )}
                                 </button>
                             </th>
-                            <th className="px-1 py-1 text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider whitespace-nowrap sticky right-0 w-[136px] min-w-[136px] max-w-[136px] bg-gray-50 dark:bg-base-200 z-20 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center">{t('accounts.table.actions')}</th>
+                            <th scope="col" className="px-1 py-1 text-xs font-medium text-gray-600 dark:text-gray-300 uppercase tracking-wider whitespace-nowrap sticky right-0 w-[164px] min-w-[164px] max-w-[164px] bg-gray-50 dark:bg-base-200 z-20 shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.1)] dark:shadow-[-12px_0_12px_-12px_rgba(255,255,255,0.05)] text-center">{t('accounts.table.actions')}</th>
                         </tr >
                     </thead >
                     <SortableContext items={accountIds} strategy={verticalListSortingStrategy}>
@@ -1072,6 +1205,7 @@ function AccountTable({
                                     onUpdateLabel={onUpdateLabel ? (label: string) => onUpdateLabel(account.id, label) : undefined}
                                     onViewError={() => onViewError(account.id)}
                                     isDragDisabled={isSortingActive}
+                                    hideClaudeGptQuota={hideClaudeGptQuota}
                                 />
                             ))}
                         </tbody>
@@ -1086,18 +1220,19 @@ function AccountTable({
                         <table className="w-full bg-white dark:bg-base-100 shadow-2xl rounded-lg border border-blue-200 dark:border-blue-800">
                             <tbody>
                                 <tr className="bg-blue-50 dark:bg-blue-900/30">
-                                    <td className="pl-2 py-1 w-8">
+                                    <td className="pl-2 pr-0 py-1.5 w-8 min-w-[32px] align-middle">
                                         <div className="flex items-center justify-center w-6 h-6 text-blue-500">
                                             <GripVertical className="w-4 h-4" />
                                         </div>
                                     </td>
-                                    <td className="px-2 py-1 w-10">
-                                        <input
-                                            type="checkbox"
-                                            className="checkbox checkbox-xs rounded border-2"
-                                            checked={selectedIds.has(activeAccount.id)}
-                                            readOnly
-                                        />
+                                    <td className="px-1 py-1.5 w-9 min-w-[36px] align-middle">
+                                        <div className="flex items-center justify-center">
+                                            <SelectionCheckbox
+                                                checked={selectedIds.has(activeAccount.id)}
+                                                onChange={() => { }}
+                                                ariaLabel={t('accounts.select_account', { email: activeAccount.email, defaultValue: 'Select {{email}}' })}
+                                            />
+                                        </div>
                                     </td>
                                     <AccountRowContent
                                         account={activeAccount}

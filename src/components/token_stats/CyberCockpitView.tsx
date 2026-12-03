@@ -33,6 +33,8 @@ interface CyberCockpitViewProps {
     modelShareItems: ModelShareItem[];
     accountData: AccountTokenStats[];
     timeRange: 'minute' | 'hourly' | 'daily' | 'weekly' | 'all';
+    minuteSpan?: '1h' | '24h';
+    rankingQuery?: { timeRange: 'minute' | 'hourly' | 'daily' | 'weekly' | 'all'; startTs: number; seq: number } | null;
     totalEstimatedCost: number;
     cacheMetrics: { hitRate: number; savings: number };
     formatNumber: (n: number) => string;
@@ -64,6 +66,8 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
     modelShareItems = [],
     accountData = [],
     timeRange,
+    minuteSpan,
+    rankingQuery,
     totalEstimatedCost,
     cacheMetrics,
     formatNumber,
@@ -81,13 +85,14 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
 
     // 获取用户 Token 消耗排行榜数据
     useEffect(() => {
+        if (!rankingQuery) return;
         let isMounted = true;
         const fetchUserRankings = async () => {
             try {
                 setUserTokensLoading(true);
                 const res = await invoke<UserTokenRankItem[]>('get_user_tokens_ranking', {
-                    timeRange,
-                    time_range: timeRange,
+                    timeRange: rankingQuery.timeRange,
+                    startTs: rankingQuery.startTs,
                 });
                 if (isMounted && Array.isArray(res)) {
                     setUserTokensRank(res);
@@ -104,16 +109,21 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
         return () => {
             isMounted = false;
         };
-    }, [timeRange, summary]);
+    }, [rankingQuery]);
 
-    // 1. 输入输出比例与生成比
+    // 1. 输入输出比例与生成比（兼顾 Claude 历史未合并 prompt 模式）
     const inOutRatio = useMemo(() => {
         if (!summary || summary.total_tokens === 0) return { inPct: 50, outPct: 50, inOutMultiplier: '1.0' };
-        const total = summary.total_input_tokens + summary.total_output_tokens;
+        const totalInput = summary.total_input_tokens || 0;
+        const totalCached = summary.total_cached_tokens || 0;
+        const effectiveInput = (totalCached > 0 && totalInput < totalCached)
+            ? totalInput + totalCached
+            : totalInput;
+        const total = effectiveInput + summary.total_output_tokens;
         if (total === 0) return { inPct: 50, outPct: 50, inOutMultiplier: '1.0' };
-        const inPct = Math.round((summary.total_input_tokens / total) * 100);
+        const inPct = Math.round((effectiveInput / total) * 100);
         const mult = summary.total_output_tokens > 0
-            ? (summary.total_input_tokens / summary.total_output_tokens).toFixed(1)
+            ? (effectiveInput / summary.total_output_tokens).toFixed(1)
             : '0.0';
         return { inPct, outPct: 100 - inPct, inOutMultiplier: mult };
     }, [summary]);
@@ -121,14 +131,20 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
     // 2. 均次负载与真实未缓存输入
     const deepMetrics = useMemo(() => {
         const totalReqs = summary?.total_requests || 1;
-        const totalTokens = summary?.total_tokens || 0;
         const totalInput = summary?.total_input_tokens || 0;
         const totalOutput = summary?.total_output_tokens || 0;
         const totalCached = summary?.total_cached_tokens || 0;
         const totalReasoning = summary?.total_reasoning_tokens || 0;
 
-        const avgTokensPerReq = Math.round(totalTokens / totalReqs);
-        const uncachedInput = Math.max(0, totalInput - totalCached);
+        const effectiveInput = (totalCached > 0 && totalInput < totalCached)
+            ? totalInput + totalCached
+            : totalInput;
+        const effectiveTotal = effectiveInput + totalOutput;
+
+        const avgTokensPerReq = Math.round(effectiveTotal / totalReqs);
+        const uncachedInput = (totalCached > 0 && totalInput < totalCached)
+            ? totalInput
+            : Math.max(0, totalInput - totalCached);
         const avgCostPerReq = totalReqs > 0 ? totalEstimatedCost / totalReqs : 0;
         const reasoningPctOfOutput = totalOutput > 0 ? Math.round((totalReasoning / totalOutput) * 100) : 0;
         const avgReasoningPerReq = Math.round(totalReasoning / totalReqs);
@@ -369,13 +385,13 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                                     {t('token_stats.cockpit_period_label', '周期')}:{' '}
                                     <strong className="text-gray-900 dark:text-white">
                                         {timeRange === 'minute'
-                                            ? t('token_stats.minute', '分钟')
-                                            : timeRange === 'hourly'
-                                            ? t('token_stats.hourly', '小时')
+                                            ? `${t('token_stats.minute', '分钟')} (${minuteSpan || '1h'})`
                                             : timeRange === 'daily'
-                                            ? t('token_stats.daily', '日')
+                                            ? t('token_stats.daily', '今日')
+                                            : timeRange === 'hourly'
+                                            ? t('token_stats.hourly', '24小时')
                                             : timeRange === 'weekly'
-                                            ? t('token_stats.weekly', '周')
+                                            ? t('token_stats.weekly', '近7天')
                                             : t('token_stats.all_time', '全部历史')}
                                     </strong>
                                 </span>

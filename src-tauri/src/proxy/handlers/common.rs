@@ -120,6 +120,81 @@ mod tests {
         all_503.record(StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(all_503.final_status(), StatusCode::SERVICE_UNAVAILABLE);
     }
+
+    #[test]
+    fn enforce_token_model_access_respects_allow_and_deny_rules() {
+        use crate::models::account::{ModelAccessMode, ModelAccessRule};
+        use crate::proxy::middleware::auth::UserTokenIdentity;
+
+        let make_id = |mode: ModelAccessMode, patterns: Vec<&str>| UserTokenIdentity {
+            token_id: "tok-1".into(),
+            token: "sk-test".into(),
+            username: "alice".into(),
+            allowed_account_ids: None,
+            model_access: Some(ModelAccessRule {
+                mode,
+                patterns: patterns.into_iter().map(str::to_string).collect(),
+            }),
+        };
+
+        // Master key (None) is unrestricted
+        assert!(enforce_token_model_access(None, "claude-opus-4-6", None, "openai", None).is_ok());
+
+        // Allowlist permits matching wildcard and rejects others with 403
+        let allow_id = make_id(ModelAccessMode::Allow, vec!["gemini-*", "*sonnet*"]);
+        assert!(enforce_token_model_access(
+            Some(&allow_id),
+            "gemini-2.5-flash",
+            None,
+            "openai",
+            None
+        )
+        .is_ok());
+        assert!(enforce_token_model_access(
+            Some(&allow_id),
+            "models/gemini-2.5-pro",
+            None,
+            "gemini",
+            None
+        )
+        .is_ok());
+        let err_resp = enforce_token_model_access(
+            Some(&allow_id),
+            "claude-opus-4-6",
+            Some("claude-opus-4-6"),
+            "claude",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_resp.status(), StatusCode::FORBIDDEN);
+
+        // Blocklist permits unlisted models and rejects matching requested or resolved targets
+        let deny_id = make_id(ModelAccessMode::Deny, vec!["*opus*", "gpt-4*"]);
+        assert!(enforce_token_model_access(
+            Some(&deny_id),
+            "claude-3-7-sonnet",
+            None,
+            "claude",
+            None
+        )
+        .is_ok());
+        let deny_alias = enforce_token_model_access(
+            Some(&deny_id),
+            "my-alias",
+            Some("claude-opus-4-6"),
+            "openai",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(deny_alias.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+/// 入站模型闸门放行结果（供协议层直接复用，区分是否来自自定义映射/后台别名）。
+#[derive(Debug, Clone)]
+pub struct GatedModel {
+    pub model: String,
+    pub from_custom_route: bool,
 }
 
 /// 入站模型闸门（协议无关）。
@@ -136,15 +211,50 @@ pub async fn enforce_model_gate(
     protocol: &str,
     upstream_recorder: Option<&crate::proxy::monitor::UpstreamRequestBodyHolder>,
 ) -> Result<String, Response> {
-    let decision = crate::proxy::common::model_gate::gate_inbound_model(
+    enforce_model_gate_scoped(state, requested_model, protocol, upstream_recorder, None).await
+}
+
+/// 带可选账号作用域的入站模型闸门（协议无关）。
+pub async fn enforce_model_gate_scoped(
+    state: &AppState,
+    requested_model: Option<&str>,
+    protocol: &str,
+    upstream_recorder: Option<&crate::proxy::monitor::UpstreamRequestBodyHolder>,
+    allowed_accounts: Option<&std::collections::HashSet<String>>,
+) -> Result<String, Response> {
+    enforce_model_gate_resolved_scoped(
+        state,
         requested_model,
-        &state.custom_mapping,
-        &state.token_manager,
+        protocol,
+        upstream_recorder,
+        allowed_accounts,
     )
-    .await;
+    .await
+    .map(|gated| gated.model)
+}
+
+/// 带可选账号作用域与来源标记的入站模型闸门（供主协议处理器复用）。
+pub async fn enforce_model_gate_resolved_scoped(
+    state: &AppState,
+    requested_model: Option<&str>,
+    protocol: &str,
+    upstream_recorder: Option<&crate::proxy::monitor::UpstreamRequestBodyHolder>,
+    allowed_accounts: Option<&std::collections::HashSet<String>>,
+) -> Result<GatedModel, Response> {
+    let (decision, from_custom_route) =
+        crate::proxy::common::model_gate::gate_inbound_model_scoped_with_origin(
+            requested_model,
+            &state.custom_mapping,
+            &state.token_manager,
+            allowed_accounts,
+        )
+        .await;
 
     let Some((status, reason)) = decision.rejection() else {
-        return Ok(decision.allowed_model().unwrap_or_default().to_string());
+        return Ok(GatedModel {
+            model: decision.allowed_model().unwrap_or_default().to_string(),
+            from_custom_route,
+        });
     };
 
     let requested = requested_model.unwrap_or("").trim().to_string();
@@ -175,6 +285,72 @@ pub async fn enforce_model_gate(
         Json(body),
     )
         .into_response())
+}
+
+/// Enforce per-UserToken model allowlist / blocklist after model gate normalization.
+#[allow(clippy::result_large_err)]
+pub fn enforce_token_model_access(
+    identity: Option<&crate::proxy::middleware::auth::UserTokenIdentity>,
+    requested_model: &str,
+    resolved_model: Option<&str>,
+    protocol: &str,
+    upstream_recorder: Option<&crate::proxy::monitor::UpstreamRequestBodyHolder>,
+) -> Result<(), Response> {
+    let trimmed = requested_model.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let Some(id) = identity else {
+        return Ok(());
+    };
+    if id.allows_model_request(trimmed, resolved_model) {
+        return Ok(());
+    }
+
+    let reason = format!("Model '{}' is not permitted for this API token", trimmed);
+    tracing::warn!(
+        "[TokenModelAccess] Blocked '{}' for user '{}' (protocol={})",
+        trimmed,
+        id.username,
+        protocol
+    );
+    if let Some(holder) = upstream_recorder {
+        holder.set(
+            serde_json::json!({
+                "stage": "token_model_access",
+                "protocol": protocol,
+                "username": id.username,
+                "requested_model": trimmed,
+                "resolved_model": resolved_model,
+                "reason": reason,
+            })
+            .to_string(),
+        );
+    }
+
+    let body = build_dual_track_error(protocol, StatusCode::FORBIDDEN.as_u16(), trimmed, &reason);
+    Err((
+        StatusCode::FORBIDDEN,
+        [
+            ("X-Account-Email", "token model restricted"),
+            ("X-Mapped-Model", trimmed),
+            ("X-Gateway-Error", "token model restricted"),
+        ],
+        Json(body),
+    )
+        .into_response())
+}
+
+/// 统一收集模型列表，并按可选的用户令牌模型白/黑名单过滤。
+pub async fn collect_model_list_entries_scoped(
+    state: &crate::proxy::server::AppState,
+    identity: Option<&crate::proxy::middleware::auth::UserTokenIdentity>,
+) -> Vec<ModelListEntry> {
+    collect_model_list_entries(state)
+        .await
+        .into_iter()
+        .filter(|entry| identity.is_none_or(|id| id.allows_listed_model(&entry.id)))
+        .collect()
 }
 
 /// 模型列表投影的公共输入（协议无关）
@@ -286,10 +462,13 @@ pub async fn handle_detect_model(
     }
 
     // 1. Resolve mapping
-    let mapped_model = crate::proxy::common::model_mapping::resolve_model_route(
-        model_name,
-        &*state.custom_mapping.read().await,
-    );
+    let mapped_model =
+        crate::proxy::common::model_mapping::resolve_model_route_with_effort_and_pool(
+            model_name,
+            &*state.custom_mapping.read().await,
+            None,
+            Some(&state.token_manager),
+        );
 
     // 2. Resolve capabilities
     let config = crate::proxy::mappers::common_utils::resolve_request_config(
@@ -413,6 +592,88 @@ pub fn build_token_error_response(
     );
     let dual_err = build_dual_track_error(protocol, status.as_u16(), mapped_model, error_text);
     (status, headers, axum::Json(dual_err)).into_response()
+}
+
+/// 文本调度器全员饱和超时时返回带 `Retry-After` 的 429 双轨制响应
+pub fn build_text_scheduler_saturated_response(
+    protocol: &str,
+    mapped_model: &str,
+    error_text: &str,
+    retry_after_secs: u64,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = axum::http::StatusCode::TOO_MANY_REQUESTS;
+    let mut headers =
+        build_token_error_headers_for_protocol(protocol, Some(mapped_model), None, error_text);
+    if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        headers.insert(axum::http::header::RETRY_AFTER, val);
+    }
+    let dual_err = build_dual_track_error(protocol, status.as_u16(), mapped_model, error_text);
+    (status, headers, axum::Json(dual_err)).into_response()
+}
+
+/// 文本请求统一选号与并发/RPM 准入 Helper（含瞬态错误重试）
+#[allow(clippy::too_many_arguments)]
+pub async fn acquire_text_token_and_permit(
+    token_manager: &crate::proxy::token_manager::TokenManager,
+    text_scheduler: &std::sync::Arc<crate::proxy::text_scheduler::TextScheduler>,
+    quota_group: &str,
+    force_rotate: bool,
+    session_id: Option<&str>,
+    target_model: &str,
+    attempted_accounts: &std::collections::HashSet<String>,
+    allowed_accounts: Option<&std::collections::HashSet<String>>,
+    request_timeout: u64,
+) -> Result<
+    (
+        String,
+        String,
+        String,
+        String,
+        u64,
+        crate::proxy::text_scheduler::TextPermit,
+    ),
+    (axum::http::StatusCode, String, Option<u64>),
+> {
+    let mut res = token_manager
+        .get_text_token_scoped(
+            quota_group,
+            force_rotate,
+            session_id,
+            target_model,
+            attempted_accounts,
+            allowed_accounts,
+            text_scheduler,
+            request_timeout,
+        )
+        .await;
+
+    if let Err((status, ref e, retry_after)) = res {
+        if retry_after.is_none()
+            && status != axum::http::StatusCode::TOO_MANY_REQUESTS
+            && is_transient_token_error(e)
+        {
+            tracing::warn!(
+                "Token acquisition transient error ({}), retrying once with force_rotate...",
+                e
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            res = token_manager
+                .get_text_token_scoped(
+                    quota_group,
+                    true,
+                    session_id,
+                    target_model,
+                    attempted_accounts,
+                    allowed_accounts,
+                    text_scheduler,
+                    request_timeout,
+                )
+                .await;
+        }
+    }
+
+    res
 }
 
 fn map_status_code_to_gemini_status(status_code: u16) -> &'static str {
@@ -569,12 +830,68 @@ pub fn check_outdated_user_agent_issue_with_lang(
     None
 }
 
+static TOKEN_LIMIT_MAX_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)exceeds\s+the\s+maximum\s+number\s+of\s+tokens\s+allowed(?:\s+of)?\s*:?\s*\(?\s*(\d+)\s*\)?",
+    )
+    .expect("valid regex for token limit max")
+});
+
+static TOKEN_LIMIT_INPUT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)input\s+token\s+count(?:\s+of)?[:\s]+\(?(\d+)\)?")
+        .expect("valid regex for token limit input")
+});
+
+/// [Fixes #4024] 解析上游 1M 上下文硬超限报错：
+/// - "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1050377."
+/// - "The input token count exceeds the maximum number of tokens allowed 1048576"
+/// 若上游未返回具体 input token count，则使用 estimated_input 兜底并保证 > max，返回 (最大允许 token 数, 实际/估算输入 token 数)。
+pub fn parse_token_limit_error_with_estimate(
+    status_code: u16,
+    error_text: &str,
+    estimated_input: Option<u64>,
+) -> Option<(u64, u64)> {
+    if !crate::proxy::pipeline::UpstreamClassification::is_input_token_limit_exceeded(
+        status_code,
+        error_text,
+    ) {
+        return None;
+    }
+    let max_caps = TOKEN_LIMIT_MAX_RE.captures(error_text)?;
+    let max = max_caps.get(1)?.as_str().parse::<u64>().ok()?;
+    let input = TOKEN_LIMIT_INPUT_RE
+        .captures(error_text)
+        .and_then(|caps| caps.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())
+        .unwrap_or_else(|| estimated_input.unwrap_or(0).max(max.saturating_add(1)));
+    Some((max, input))
+}
+
+/// [Fixes #4024] 解析上游 1M 上下文硬超限报错：
+/// "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1050377."
+/// 兼容无括号变体 (`allowed 1048576`) 以及省略 `input token count` 的情况（回退为 `max + 1`）。
+/// 返回 (最大允许 token 数, 实际输入 token 数)。
+pub fn parse_token_limit_error(status_code: u16, error_text: &str) -> Option<(u64, u64)> {
+    parse_token_limit_error_with_estimate(status_code, error_text, None)
+}
+
 /// 格式化双轨制错误报文（四大标准协议原始字段散开 + 顶层/UI层不阉割双轨诊断）
 pub fn build_dual_track_error(
     protocol: &str, // "claude", "openai", "responses", or "gemini"
     status_code: u16,
     model: &str,
     error_text: &str,
+) -> serde_json::Value {
+    build_dual_track_error_with_estimate(protocol, status_code, model, error_text, None)
+}
+
+/// [Fixes #4024] 格式化双轨制错误报文，允许传入网关本地估算输入 token（供上游省略 input token count 时兜底）
+pub fn build_dual_track_error_with_estimate(
+    protocol: &str, // "claude", "openai", "responses", or "gemini"
+    status_code: u16,
+    model: &str,
+    error_text: &str,
+    estimated_input: Option<u64>,
 ) -> serde_json::Value {
     // 动态提取当前生效的自定义 User-Agent 覆盖与语言环境
     let cfg = crate::modules::config::load_app_config().ok();
@@ -585,13 +902,14 @@ pub fn build_dual_track_error(
         .as_ref()
         .map(|c| c.language.clone())
         .unwrap_or_else(|| "zh".to_string());
-    build_dual_track_error_with_ua_and_lang(
+    build_dual_track_error_inner(
         protocol,
         status_code,
         model,
         error_text,
         active_ua_override.as_deref(),
         Some(&lang),
+        estimated_input,
     )
 }
 
@@ -607,13 +925,14 @@ pub fn build_dual_track_error_with_ua(
         .ok()
         .map(|c| c.language)
         .unwrap_or_else(|| "zh".to_string());
-    build_dual_track_error_with_ua_and_lang(
+    build_dual_track_error_inner(
         protocol,
         status_code,
         model,
         error_text,
         custom_ua,
         Some(&lang),
+        None,
     )
 }
 
@@ -625,6 +944,26 @@ pub fn build_dual_track_error_with_ua_and_lang(
     error_text: &str,
     custom_ua: Option<&str>,
     lang: Option<&str>,
+) -> serde_json::Value {
+    build_dual_track_error_inner(
+        protocol,
+        status_code,
+        model,
+        error_text,
+        custom_ua,
+        lang,
+        None,
+    )
+}
+
+fn build_dual_track_error_inner(
+    protocol: &str,
+    status_code: u16,
+    model: &str,
+    error_text: &str,
+    custom_ua: Option<&str>,
+    lang: Option<&str>,
+    estimated_input: Option<u64>,
 ) -> serde_json::Value {
     let effective_lang = lang.unwrap_or("zh");
     let i18n_err = crate::modules::i18n::get_gateway_error_strings(effective_lang);
@@ -655,6 +994,12 @@ pub fn build_dual_track_error_with_ua_and_lang(
         || lower.contains("未收到请求回报");
 
     let is_not_found = is_model_not_found_error(status_code, error_text);
+
+    // [Fixes #4024] 上游 1M 上下文硬超限（400 "input token count exceeds ..."）：
+    // 归一化为 Anthropic 标准的 invalid_request_error + "prompt is too long"，
+    // 让 Claude Code 客户端的 prompt_too_long 恢复机制（自动压缩/降配）可以识别。
+    let token_limit =
+        parse_token_limit_error_with_estimate(status_code, error_text, estimated_input);
 
     // 账号被上游封禁 / 权限拒绝：与「容量耗尽」「模型不存在」严格区分，
     // 避免 403 被 Claude 协议映射为 503 后与真实容量问题混淆。
@@ -733,6 +1078,20 @@ pub fn build_dual_track_error_with_ua_and_lang(
             "invalid_request_error",
             "model_not_found",
         )
+    } else if let Some((max_tokens, input_tokens)) = token_limit {
+        (
+            format!(
+                "prompt is too long: {} tokens > {} maximum",
+                input_tokens, max_tokens
+            ),
+            i18n_err
+                .upstream_error_diag
+                .replace("{model}", model)
+                .replace("{status}", &status_code.to_string()),
+            i18n_err.upstream_error_sug.to_string(),
+            "invalid_request_error",
+            "prompt_too_long",
+        )
     } else if status_code == 429 || status_code == 529 {
         (
             i18n_err
@@ -766,12 +1125,24 @@ pub fn build_dual_track_error_with_ua_and_lang(
     // 2. 确定散开到各自协议标准 message 字段的内容：
     //    若是网关自身限制或网络异常（无有效上游业务报文参与），则使用网关诊断文本；
     //    若是上游发生的真实报错，100% 保持上游原始报错（raw_upstream_msg），绝不被网关硬编码覆盖！
-    let effective_message =
+    let mut effective_message =
         if is_internal_limited || is_network_error || raw_upstream_msg.trim().is_empty() {
             readable_message.clone()
         } else {
             raw_upstream_msg
         };
+
+    // [Fixes #4024] 对 Claude 协议，超限终态响应的 message 必须使用 Anthropic 标准格式，
+    // 而不是保留 Gemini 原文，否则 Claude Code 客户端无法识别 prompt_too_long 触发自动压缩；
+    // 其他原生协议（如 Gemini/OpenAI）保持上游原有格式，维护多协议保真度。
+    if protocol == "claude" {
+        if let Some((max_tokens, input_tokens)) = token_limit {
+            effective_message = format!(
+                "prompt is too long: {} tokens > {} maximum",
+                input_tokens, max_tokens
+            );
+        }
+    }
 
     let gateway_error_obj = serde_json::json!({
         "error_code": err_code,
@@ -1518,6 +1889,87 @@ mod retry_after_tests {
         assert_eq!(
             gemini_res["error"]["gateway_error"]["error_code"],
             "no_available_accounts"
+        );
+    }
+
+    #[test]
+    fn test_parse_token_limit_error_and_claude_normalization() {
+        let raw = "HTTP 400: {\"error\":{\"code\":400,\"message\":\"The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1050377.\",\"status\":\"INVALID_ARGUMENT\"}}";
+
+        assert_eq!(parse_token_limit_error(400, raw), Some((1048576, 1050377)));
+        assert_eq!(
+            parse_token_limit_error(
+                400,
+                "The input token count exceeds the maximum number of tokens allowed 1048576"
+            ),
+            Some((1048576, 1048577))
+        );
+        assert_eq!(parse_token_limit_error(500, raw), None);
+        assert_eq!(parse_token_limit_error(400, "some other 400 error"), None);
+
+        // Claude 协议终态报文必须归一化为 Anthropic 标准 prompt is too long，
+        // 使 Claude Code 的 prompt_too_long 恢复机制（自动压缩）能够识别
+        let res = build_dual_track_error_with_ua_and_lang(
+            "claude",
+            400,
+            "gemini-4-hydrogen",
+            raw,
+            None,
+            Some("zh"),
+        );
+        assert_eq!(res["error"]["type"], "invalid_request_error");
+        assert_eq!(res["error"]["code"], "prompt_too_long");
+        let msg = res["error"]["message"].as_str().unwrap();
+        assert_eq!(msg, "prompt is too long: 1050377 tokens > 1048576 maximum");
+
+        // Gemini 协议保持原生上游错误报文，不被 Anthropic 格式覆盖
+        let gemini_res = build_dual_track_error_with_ua_and_lang(
+            "gemini",
+            400,
+            "gemini-4-hydrogen",
+            raw,
+            None,
+            Some("zh"),
+        );
+        assert!(gemini_res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("The input token count exceeds the maximum number of tokens allowed"));
+
+        // 兼容无括号形式以及未携带具体 input token count 的变体
+        let raw_no_parens =
+            "The input token count exceeds the maximum number of tokens allowed 1048576";
+        assert_eq!(
+            parse_token_limit_error(400, raw_no_parens),
+            Some((1048576, 1048577))
+        );
+        let fallback_res = build_dual_track_error_with_ua_and_lang(
+            "claude",
+            400,
+            "gemini-4-hydrogen",
+            raw_no_parens,
+            None,
+            Some("en"),
+        );
+        assert_eq!(
+            fallback_res["error"]["message"],
+            "prompt is too long: 1048577 tokens > 1048576 maximum"
+        );
+
+        assert_eq!(
+            parse_token_limit_error_with_estimate(400, raw_no_parens, Some(1_060_200)),
+            Some((1048576, 1060200))
+        );
+        let est_res = build_dual_track_error_with_estimate(
+            "claude",
+            400,
+            "gemini-4-hydrogen",
+            raw_no_parens,
+            Some(1_060_200),
+        );
+        assert_eq!(
+            est_res["error"]["message"],
+            "prompt is too long: 1060200 tokens > 1048576 maximum"
         );
     }
 }

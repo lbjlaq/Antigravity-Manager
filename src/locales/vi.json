@@ -5,7 +5,8 @@
         "desc": "Chế độ khách hàng điều khiển trực tiếp và các mức token tùy chỉnh đã bị gỡ bỏ: các mô hình có thinkingLevel lấy mức từ phân hạng của mô hình (low / medium / high), các mô hình còn lại dùng thinkingBudget mặc định chính thức. Mức suy nghĩ do client gửi chỉ áp dụng cho mô hình không có hậu tố để chọn đúng mô hình phân hạng."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — bỏ qua nếu các yêu cầu vẫn hoạt động bình thường"
+        "available": "antigravity hub latest: {{version}} — bỏ qua nếu các yêu cầu vẫn hoạt động bình thường",
+        "dont_show_again": "Không hiển thị lại"
     },
     "common": {
         "empty": "Trống",
@@ -114,7 +115,8 @@
         "mini_view": "Mini View"
     },
     "dashboard": {
-        "hello": "Xin chào, Bạn 👋",
+        "hello": "Xin chào",
+        "hello_named": "Xin chào, {{name}}",
         "refresh_quota": "Làm mới Hạn mức",
         "refreshing": "Đang làm mới...",
         "total_accounts": "Tổng số Tài khoản",
@@ -248,6 +250,7 @@
         "low_quota": "Hạn mức thấp",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "MIỄN PHÍ",
         "filter_abnormal": "Bất thường",
         "edit_label": "Chỉnh sửa nhãn",
@@ -542,7 +545,11 @@
         "warmup_success": "Kiểm tra lại tài khoản thành công! Đã khôi phục hoạt động.",
         "warmup_failed_warning": "Đã xóa khóa nhưng kiểm tra chưa hoàn toàn thành công. Vui lòng kiểm tra proxy.",
         "warmup_failed_warning_with_reason": "Đã xóa khóa nhưng kiểm tra lại thất bại: {{reason}}",
-        "clear_forbidden_failed": "Xóa trạng thái 403 thất bại"
+        "clear_forbidden_failed": "Xóa trạng thái 403 thất bại",
+        "selected_count": "Đã chọn {{count}}",
+        "clear_selection": "Bỏ chọn",
+        "select_all": "Chọn tất cả tài khoản",
+        "select_account": "Chọn {{email}}"
     },
     "settings": {
         "save": "Lưu Cài đặt",
@@ -593,6 +600,9 @@
         },
         "account": {
             "title": "Cài đặt Tài khoản",
+            "silent_mode": "Chế độ im lặng",
+            "silent_mode_desc": "Tạm dừng làm mới khi khởi động, thăm dò nền định kỳ, làm ấm theo lịch, kiểm tra token/QoS nền và tự động kiểm tra cập nhật, chỉ giữ lại chuyển tài khoản và làm mới thủ công.",
+            "silent_mode_active_hint": "Chế độ im lặng đang bật: các tác vụ thăm dò mạng tự động ở nền đã tạm dừng, thao tác thủ công vẫn hoạt động bình thường.",
             "auto_refresh": "Tự động làm mới ngầm",
             "auto_refresh_desc": "Tự động làm mới hạn mức tất cả tài khoản trong nền. Cần thiết cho tính năng bảo vệ hạn mức và làm nóng thông minh.",
             "auto_refresh_locked_hint": "Bảo vệ hạn mức đang bật; tự động làm mới trong nền được duy trì luôn hoạt động",
@@ -617,7 +627,11 @@
             "auto_switch_gemini": "Nhóm Gemini",
             "auto_switch_gemini_desc": "Bao gồm Pro / Flash / Tạo ảnh",
             "auto_switch_third_party": "Model bên thứ ba",
-            "auto_switch_third_party_desc": "Bao gồm Claude 3.7 / 3.5 / GPT"
+            "auto_switch_third_party_desc": "Bao gồm Claude 3.7 / 3.5 / GPT",
+            "wsl_sync_enabled": "Đồng bộ tài khoản môi trường từ xa WSL",
+            "wsl_sync_enabled_desc": "Tự động đồng bộ mã token OAuth sang WSL2 qua đường dẫn chia sẻ UNC cục bộ khi chuyển tài khoản trên Windows host, ngăn ngừa lệch tài khoản khi phát triển song song với Remote-WSL.",
+            "wsl_custom_home": "Thư mục Home người dùng WSL (Tùy chọn)",
+            "wsl_custom_home_desc": "Để trống để tự động phát hiện các bản phân phối WSL đang chạy. Hoặc nhập đường dẫn UNC, ví dụ: \\\\wsl.localhost\\Ubuntu\\home\\username"
         },
         "warmup": {
             "title": "Làm nóng Thông minh (Smart Warmup)",
@@ -643,6 +657,16 @@
             "title": "Cài đặt Proxy"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "Đối tác proxy được đề xuất",
+                "title_pre": "",
+                "title_highlight": "IP dân cư tĩnh",
+                "title_post": " cho tài khoản Antigravity",
+                "subtitle": "Mỗi tài khoản một IP riêng, HTTP / SOCKS5, không giới hạn lưu lượng, từ $3.90",
+                "discount": "Giảm 20%",
+                "copy": "Sao chép mã khuyến mãi",
+                "copied": "Đã sao chép mã khuyến mãi"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",
@@ -1273,7 +1297,42 @@
                 "clear_confirm_btn": "Xác nhận xóa",
                 "clear_success": "Đã xóa thành công kho lưu trữ suy nghĩ (đã dọn dẹp {{count}} bản ghi)",
                 "clear_error": "Xóa khối suy nghĩ thất bại: {{error}}",
-                "gemini_soft_budget_note": "⚠️ Hành vi ngân sách suy nghĩ: Google Gemini coi thinkingBudget là mục tiêu mềm (soft target). Đối với prompt dài hoặc tác vụ suy luận mã phức tạp, mô hình có thể tự động mở rộng chuỗi suy nghĩ và vượt quá giá trị đã đặt; đặt 0 để tắt hoàn toàn suy nghĩ."
+                "gemini_soft_budget_note": "⚠️ Hành vi ngân sách suy nghĩ: Google Gemini coi thinkingBudget là mục tiêu mềm (soft target). Đối với prompt dài hoặc tác vụ suy luận mã phức tạp, mô hình có thể tự động mở rộng chuỗi suy nghĩ và vượt quá giá trị đã đặt; đặt 0 để tắt hoàn toàn suy nghĩ.",
+                "mode_mapping_title": "Cross-Protocol Thinking Mode Mapping",
+                "mode_mapping_active": "Single-Pass Active",
+                "mode_mapping_disabled": "Bypassed",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "Presets:",
+                "mode_preset_default": "Official (Max→XHigh)",
+                "mode_preset_force_xhigh": "Always Max (Default→XHigh)",
+                "mode_preset_low_cost": "Eco (-1 Tier)",
+                "mode_reset_btn": "Reset",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "Follow Model Default (Auto)",
+                "mode_target_off": "Disable Thinking (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "Allow mapping/effort to override suffixed models",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "Cài đặt thời gian chờ"
@@ -1367,7 +1426,11 @@
                 "detect_success": "Đã dò tìm và đồng bộ Hub chính thức: v{{version}} (CL: {{cl}})",
                 "detect_failed": "Dò tìm thất bại: {{error}}",
                 "version_label": "Phiên bản Hub",
-                "cl_label": "Số hiệu Piper CL"
+                "cl_label": "Số hiệu Piper CL",
+                "detect_success_newer_available_web": "Đã có Hub chính thức v{{latest}} (chế độ Web/Docker không thể tự trích xuất CL, hiện vẫn giữ an toàn v{{version}}; hãy nhập cặp Version + CL bên dưới và lưu, hoặc chờ bản cập nhật image mới).",
+                "banner_newer_available_web": "💡 Phát hiện phiên bản Hub chính thức mới v{{latest}}. Chế độ Web/Docker không thể tự trích xuất CL từ ứng dụng cục bộ; hãy nhập cặp Version và CL tương ứng ở trên rồi lưu, hoặc chờ bản cập nhật chuẩn trong image tiếp theo.",
+                "fill_latest_version": "Điền v{{latest}}",
+                "pair_required_error": "Phiên bản Hub (Version) và mã bản dựng Piper (CL) phải được điền theo cặp, hoặc để trống cả hai để khôi phục mức chuẩn tự động."
             }
         },
         "stream_timeouts": {
@@ -1420,7 +1483,12 @@
             "first_byte_effective": "Đang áp dụng: văn bản/mã {{text}}s　hình ảnh {{image}}s　video {{video}}s　phụ trợ {{aux}}s",
             "section_stream": "③ Token đầu và xuất liên tục",
             "stream_desc": "Chờ header và token đầu tiên đã được gộp thành một độ trễ byte đầu duy nhất: được phép chuyển endpoint trước HTTP 200, sau đó chỉ kết thúc an toàn.",
-            "auto_summary": "Ví dụ: chờ tối đa = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} giây;"
+            "auto_summary": "Ví dụ: chờ tối đa = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} giây;",
+            "http2_keepalive_label": "Giữ kết nối HTTP/2 (PING)",
+            "http2_keepalive_desc": "Gửi thăm dò PING mỗi 15s mà không tự ngắt luồng đang chạy khi thiếu ACK, tránh proxy ngắt kết nối khi suy luận dài.",
+            "http2_keepalive_hint": "Áp dụng ngay khi lưu; đặt ABV_HTTP2_KEEPALIVE=0 để tắt bắt buộc.",
+            "http2_keepalive_on": "Đang bật (An toàn)",
+            "http2_keepalive_off": "Đã tắt"
         },
         "example": {
             "title": "Ví dụ Sử dụng",
@@ -1484,7 +1552,7 @@
             "subtitle": "Định tuyến model theo nhóm (Series) hoặc thêm ánh xạ chính xác.\nLưu ý: Các native model Claude (ví dụ: claude-opus-4-6-thinking) mặc định sẽ bỏ qua nhóm series và đi thẳng. Dùng \"Định tuyến Tùy chỉnh Cao cấp\" để ghi đè.",
             "subtitle_simple": "Tùy chỉnh định tuyến model với ký tự đại diện hoặc ánh xạ chính xác",
             "background_task_title": "Mô hình tác vụ nền",
-            "background_task_desc": "Mô hình được sử dụng cho các tác vụ nền của Claude CLI như tạo tiêu đề, tóm tắt, v.v. (Mặc định: gemini-3.1-flash-lite)",
+            "background_task_desc": "Mô hình dùng cho các tác vụ nền và phụ trợ của CLI như tạo tiêu đề, tóm tắt. Khi để trống, tự động dùng mô hình phân tầng nhẹ chính thức.",
             "use_default": "Sử dụng mặc định hệ thống",
             "current_model": "Mô hình hiện tại",
             "apply_presets": "Áp dụng Cài sẵn",
@@ -2050,9 +2118,17 @@
     },
     "token_stats": {
         "title": "Thống kê Token",
-        "hourly": "Hàng giờ",
-        "daily": "Hàng ngày",
-        "weekly": "Hàng tuần",
+        "minute": "Phút",
+        "minute_1h": "1h (1m)",
+        "minute_24h": "24h (5m)",
+        "minute_tip": "Chi tiết theo phút (1h / 24h qua)",
+        "hourly": "24h",
+        "hourly_tip": "24 giờ qua (theo giờ)",
+        "daily": "Hôm nay",
+        "daily_tip": "Hôm nay từ 00:00 (theo giờ)",
+        "weekly": "7d",
+        "weekly_tip": "7 ngày qua gồm hôm nay (theo ngày)",
+        "all_time_tip": "Toàn bộ lịch sử (theo ngày)",
         "total_tokens": "Tổng Token",
         "input_tokens": "Token đầu vào",
         "output_tokens": "Token đầu ra",
@@ -2085,7 +2161,7 @@
         "metric_tokens": "Token",
         "metric_cost": "Chi phí",
         "mode_insights": "Thông tin chi tiết",
-        "empty_range_hint": "Không có yêu cầu trong khoảng thời gian này. Chuyển sang Theo tuần hoặc Toàn bộ lịch sử.",
+        "empty_range_hint": "Không có yêu cầu trong khoảng thời gian này. Chuyển sang 7d hoặc Toàn bộ lịch sử.",
         "mode_classic": "Cổ điển",
         "activity": "Hoạt động",
         "weeks_count": "{{count}} tuần",
@@ -2368,7 +2444,20 @@
         "calls_unit": "lượt gọi",
         "records_unit": "bản ghi",
         "no_trend_data": "Không có dữ liệu xu hướng trong khoảng thời gian này",
-        "no_model_data": "Không có dữ liệu mô hình"
+        "no_model_data": "Không có dữ liệu mô hình",
+        "account_scope": "Phạm vi tài khoản",
+        "all_accounts": "Tất cả tài khoản",
+        "all_accounts_unlimited": "Tất cả tài khoản (Không giới hạn)",
+        "specific_accounts": "Tài khoản cụ thể",
+        "bound_accounts_count": "{{count}} tài khoản",
+        "hint_account_scope": "Để ở chế độ Tất cả tài khoản để cho phép định tuyến qua bất kỳ tài khoản khả dụng nào.",
+        "search_accounts_placeholder": "Tìm theo email, tên hoặc nhãn...",
+        "no_accounts_found": "Không tìm thấy tài khoản phù hợp",
+        "account_missing": "Thiếu / Đã xóa",
+        "account_disabled": "Đã tắt",
+        "account_proxy_disabled": "Đã tắt Proxy",
+        "missing_accounts_warning": "Một số tài khoản đã liên kết không còn tồn tại. Bạn có thể gỡ bỏ bên dưới.",
+        "all_accounts_hint": "Token này có thể truy cập tất cả các tài khoản khả dụng trong pool."
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN Hub",

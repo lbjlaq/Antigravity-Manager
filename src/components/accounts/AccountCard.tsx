@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Power, MoreHorizontal, BookCopy, Check, Trash2, X } from 'lucide-react';
-import { Account, ActiveClientsStatus, getAccountTier, getEffectiveModelPriority, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
+import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Power, MoreHorizontal, BookCopy, Check, Trash2, X, Shield } from 'lucide-react';
+import { Account, ActiveClientsStatus, getAccountTier, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
+import { formatAccountPriorityBadge, formatAccountPriorityTooltip } from '../../utils/modelPriority';
 import { cn } from '../../utils/cn';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
@@ -15,11 +16,12 @@ import { copyToClipboard } from '../../utils/clipboard';
 import AccountSwitchMenu from './AccountSwitchMenu';
 import { QoSStatusBadge } from './QoSStatusBadge';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
-import { getGroupQuotaSummaries } from '../../utils/quotaDisplay';
+import { getGroupQuotaSummaries, formatFlagshipBadgeLabel } from '../../utils/quotaDisplay';
 import { isValidationBlockActive } from '../../utils/accountStatus';
 import { parseTags } from '../../utils/tagUtils';
-import { extractGemini4Codename, isFlagshipModel } from '../../utils/modelCategory';
+import { isFlagshipModel } from '../../utils/modelCategory';
 import AccountActionsModal from './AccountActionsModal';
+import SelectionCheckbox from './SelectionCheckbox';
 
 interface AccountCardProps {
     account: Account;
@@ -53,7 +55,14 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
 
     // Modal states
     const [isActionsModalOpen, setIsActionsModalOpen] = useState(false);
+    const [actionsModalInitialView, setActionsModalInitialView] = useState<'menu' | 'tags'>('menu');
     const [isCopied, setIsCopied] = useState(false);
+
+    const openTagEditor = (e: React.MouseEvent) => {
+        e.stopPropagation();
+        setActionsModalInitialView('tags');
+        setIsActionsModalOpen(true);
+    };
 
     const handleCopyCredentials = async (e: React.MouseEvent) => {
         e.stopPropagation();
@@ -99,8 +108,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
     const modelCapabilities = useMemo(() => {
         const supported = Array.from(new Set(groupSummaries.flatMap(s => s.supportedModels || [])));
         const hasFlagship = hasAccountFlagshipCapability(account) || groupSummaries.some(s => s.key === 'argon') || supported.some(isFlagshipModel);
-        const flagshipCode = supported.map(extractGemini4Codename).find(Boolean) || (hasFlagship ? 'neon' : null);
-        const flagshipLabel = flagshipCode ? flagshipCode.charAt(0).toUpperCase() + flagshipCode.slice(1) : 'Neon';
+        const flagshipLabel = formatFlagshipBadgeLabel(supported, tier);
         const hasClaude55 = supported.some(m => m.includes('5-5') || m.includes('5.5'));
         const hasClaude46 = supported.some(m => m.includes('4-6') || m.includes('4.6'));
         const hasGpt = supported.some(m => m.startsWith('gpt'));
@@ -116,7 +124,8 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
             return account.protected_models.some(isFlagshipModel);
         }
         if (key === 'gemini') {
-            return account.protected_models.some(m => m.toLowerCase().startsWith('gemini') && !isFlagshipModel(m));
+            const hasDedicatedArgon = groupSummaries.some(s => s.key === 'argon');
+            return account.protected_models.some(m => m.toLowerCase().startsWith('gemini') && (!hasDedicatedArgon || !isFlagshipModel(m)));
         } else {
             return account.protected_models.some(m => m.toLowerCase().startsWith('claude') || m.toLowerCase().startsWith('gpt'));
         }
@@ -138,13 +147,13 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
         >
 
             {/* Header: Checkbox + Email + Badges */}
-            <div className="flex-none flex items-start gap-3 mb-2">
-                <input
-                    type="checkbox"
-                    className="mt-1 checkbox checkbox-xs rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
+            <div className="flex-none flex items-start gap-2.5 mb-2">
+                <SelectionCheckbox
                     checked={selected}
-                    onChange={() => onSelect()}
-                    onClick={(e) => e.stopPropagation()}
+                    disabled={isRefreshing}
+                    onChange={onSelect}
+                    ariaLabel={t('accounts.select_account', { email: account.email, defaultValue: 'Select {{email}}' })}
+                    className="mt-0.5 -ml-1 shrink-0"
                 />
                 <div className="flex-1 min-w-0 flex flex-col gap-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">
@@ -165,6 +174,15 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                             ) : (
                                 <BookCopy className="w-3.5 h-3.5" />
                             )}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={openTagEditor}
+                            className="p-1 rounded hover:bg-orange-50 dark:hover:bg-orange-950/30 text-gray-400 hover:text-orange-600 dark:hover:text-orange-400 transition-colors shrink-0"
+                            title={t('accounts.edit_label', '编辑标签')}
+                            aria-label={t('accounts.edit_label', '编辑标签')}
+                        >
+                            <Tag className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
                         <button
                             type="button"
@@ -260,6 +278,21 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                 size="sm"
                                 onRelease={handleReleaseJail}
                             />
+                            {account.model_access && account.model_access.mode !== 'all' && (
+                                <span
+                                    className={`px-1.5 py-0.5 rounded-md text-[9px] font-bold flex items-center gap-1 shadow-sm border ${
+                                        account.model_access.mode === 'allow'
+                                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border-emerald-200/50'
+                                            : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 border-rose-200/50'
+                                    }`}
+                                    title={account.model_access.patterns?.join(', ') || ''}
+                                >
+                                    <Shield className="w-2.5 h-2.5" />
+                                    {account.model_access.mode === 'allow'
+                                        ? t('accounts.model_access.badge_allow', '白名单')
+                                        : t('accounts.model_access.badge_deny', '黑名单')}
+                                </span>
+                            )}
                             {/* 订阅类型徽章 */}
                             {(() => {
                                 const tier = getAccountTier(account);
@@ -282,6 +315,13 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                         <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-gradient-to-r from-blue-600 to-indigo-600 text-white text-[9px] font-bold shadow-sm">
                                             <Diamond className="w-2.5 h-2.5 fill-current" />
                                             PRO
+                                        </span>
+                                    );
+                                } else if (tier === 'plus') {
+                                    return (
+                                        <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-gradient-to-r from-teal-500 to-cyan-600 text-white text-[9px] font-bold shadow-sm">
+                                            <Diamond className="w-2.5 h-2.5 fill-current" />
+                                            PLUS
                                         </span>
                                     );
                                 } else {
@@ -313,29 +353,37 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                             ? "bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/50"
                                             : "bg-gray-100 dark:bg-white/10 text-gray-500 dark:text-gray-400"
                                 )}
-                                title={
-                                    hasCustomModelPriorities(account)
-                                        ? `Gemini: ${getEffectiveModelPriority(account, 'gemini')} | Claude: ${getEffectiveModelPriority(account, 'claude')} (${t('accounts.priority')}: ${account.priority ?? 50})`
-                                        : t('accounts.priority_hint')
-                                }
+                                title={formatAccountPriorityTooltip(account, {
+                                    priority: t('accounts.priority'),
+                                    defaultHint: t('accounts.priority_hint'),
+                                })}
                             >
-                                {hasCustomModelPriorities(account)
-                                    ? `${t('accounts.priority')}: G:${getEffectiveModelPriority(account, 'gemini')} · C:${getEffectiveModelPriority(account, 'claude')}`
-                                    : `${t('accounts.priority')}: ${account.priority ?? 50}`}
+                                {formatAccountPriorityBadge(account, t('accounts.priority'))}
                             </span>
-                            {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章) */}
+                            {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章，点击直接编辑标签) */}
                             {tags.length > 0 && (
                                 <>
                                     {tags.slice(0, 2).map((tag, idx) => (
-                                        <span key={`${tag}-${idx}`} className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded-md font-bold bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300 border border-orange-200/50 dark:border-orange-800/50 shadow-sm">
-                                            <Tag className="w-2.5 h-2.5" />
+                                        <button
+                                            key={`${tag}-${idx}`}
+                                            type="button"
+                                            onClick={openTagEditor}
+                                            title={t('accounts.edit_label', '编辑标签')}
+                                            className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded-md font-bold bg-orange-100 hover:bg-orange-200/80 text-orange-700 dark:bg-orange-900/40 dark:hover:bg-orange-900/60 dark:text-orange-300 border border-orange-200/50 dark:border-orange-800/50 shadow-sm cursor-pointer transition-colors"
+                                        >
+                                            <Tag className="w-2.5 h-2.5" aria-hidden="true" />
                                             {tag}
-                                        </span>
+                                        </button>
                                     ))}
                                     {tags.length > 2 && (
-                                        <span className="text-[9px] px-1.5 py-0.5 rounded-md text-gray-500 bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 font-bold" title={tags.slice(2).join(', ')}>
+                                        <button
+                                            type="button"
+                                            onClick={openTagEditor}
+                                            className="text-[9px] px-1.5 py-0.5 rounded-md text-gray-500 hover:text-orange-700 bg-gray-100 hover:bg-orange-50 dark:bg-base-200 dark:hover:bg-orange-900/30 border border-gray-200 dark:border-base-300 font-bold cursor-pointer transition-colors"
+                                            title={tags.slice(2).join(', ')}
+                                        >
                                             +{tags.length - 2}
-                                        </span>
+                                        </button>
                                     )}
                                 </>
                             )}
@@ -442,7 +490,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                     <GroupQuotaCard
                                         summary={argon}
                                         isProtected={isGroupProtected('argon')}
-                                        liveLimit={getLiveLimitForModel(account, 'gemini-4-neon') || getLiveLimitForModel(account, 'gemini-4-argon')}
+                                        liveLimit={getLiveLimitForModel(account, 'gemini-4-carbon') || getLiveLimitForModel(account, 'gemini-4-neon') || getLiveLimitForModel(account, 'gemini-4-argon')}
                                         fullWidth
                                     />
                                 </div>
@@ -503,7 +551,11 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                 {/* 4. 更多 */}
                 <button
                     type="button"
-                    onClick={(e) => { e.stopPropagation(); setIsActionsModalOpen(true); }}
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        setActionsModalInitialView('menu');
+                        setIsActionsModalOpen(true);
+                    }}
                     className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition-all bg-gray-50 hover:bg-indigo-50 dark:bg-base-200/50 dark:hover:bg-indigo-900/30 text-gray-700 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 border border-gray-200/60 dark:border-base-300"
                     title={t('common.more', '更多操作')}
                 >
@@ -516,6 +568,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
             <AccountActionsModal
                 isOpen={isActionsModalOpen}
                 onClose={() => setIsActionsModalOpen(false)}
+                initialView={actionsModalInitialView}
                 account={account}
                 onSwitch={onSwitch}
                 onWarmup={onWarmup}

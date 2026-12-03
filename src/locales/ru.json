@@ -5,7 +5,8 @@
         "desc": "Прямое управление клиентом и пользовательские токен-уровни отключены: модели с thinkingLevel берут уровень из своего тира (low / medium / high), остальные используют официальный thinkingBudget по умолчанию. Усилие от клиента применяется только к моделям без суффикса для выбора конкретного тира."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — игнорируйте, если запросы работают нормально"
+        "available": "antigravity hub latest: {{version}} — игнорируйте, если запросы работают нормально",
+        "dont_show_again": "Больше не показывать"
     },
     "common": {
         "loading": "Загрузка...",
@@ -115,7 +116,8 @@
         "mini_view": "Mini View"
     },
     "dashboard": {
-        "hello": "Привет, Пользователь 👋",
+        "hello": "Здравствуйте",
+        "hello_named": "Привет, {{name}}",
         "refresh_quota": "Обновить квоту",
         "refreshing": "Обновление...",
         "total_accounts": "Всего аккаунтов",
@@ -249,6 +251,7 @@
         "low_quota": "Низкая квота",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "Аномальные",
         "edit_label": "Редактировать метку",
@@ -542,7 +545,11 @@
         "warmup_success": "Проверка аккаунта прошла успешно! Аккаунт восстановлен.",
         "warmup_failed_warning": "Блокировка сброшена, но проверка не прошла полностью. Проверьте прокси.",
         "warmup_failed_warning_with_reason": "Блокировка сброшена, но повторная проверка не удалась: {{reason}}",
-        "clear_forbidden_failed": "Не удалось сбросить статус 403"
+        "clear_forbidden_failed": "Не удалось сбросить статус 403",
+        "selected_count": "Выбрано: {{count}}",
+        "clear_selection": "Снять выбор",
+        "select_all": "Выбрать все аккаунты",
+        "select_account": "Выбрать {{email}}"
     },
     "settings": {
         "save": "Сохранить настройки",
@@ -593,6 +600,9 @@
         },
         "account": {
             "title": "Настройки аккаунта",
+            "silent_mode": "Тихий режим",
+            "silent_mode_desc": "Приостанавливает обновление квот при запуске, фоновый опрос, запланированный прогрев, фоновые проверки токенов/QoS и автопроверку обновлений, оставляя только ручное переключение и ручное обновление.",
+            "silent_mode_active_hint": "Тихий режим включен: фоновые автоматические сетевые проверки приостановлены, ручные действия доступны как обычно.",
             "auto_refresh": "Фоновое автообновление",
             "auto_refresh_desc": "Автоматически обновлять квоты всех аккаунтов в фоне. Это необходимо для защиты квоты и умного разогрева.",
             "auto_refresh_locked_hint": "Защита квоты включена; автообновление в фоновом режиме постоянно активно",
@@ -617,7 +627,11 @@
             "auto_switch_gemini": "Пул Gemini",
             "auto_switch_gemini_desc": "Включает Pro / Flash / генерацию изображений",
             "auto_switch_third_party": "Сторонние модели",
-            "auto_switch_third_party_desc": "Включает Claude 3.7 / 3.5 / GPT"
+            "auto_switch_third_party_desc": "Включает Claude 3.7 / 3.5 / GPT",
+            "wsl_sync_enabled": "Синхронизация аккаунта в удаленной среде WSL",
+            "wsl_sync_enabled_desc": "Автоматически синхронизирует токены OAuth с WSL2 через локальные общие пути UNC при смене аккаунта на хосте Windows, предотвращая рассинхронизацию учетных записей при разработке в Remote-WSL.",
+            "wsl_custom_home": "Домашний каталог пользователя WSL (необязательно)",
+            "wsl_custom_home_desc": "Оставьте пустым для автообнаружения запущенных дистрибутивов WSL. Либо укажите путь UNC, например: \\\\wsl.localhost\\Ubuntu\\home\\username"
         },
         "warmup": {
             "title": "Умный разогрев",
@@ -643,6 +657,16 @@
             "title": "Настройки прокси"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "Рекомендуемый прокси-партнёр",
+                "title_pre": "",
+                "title_highlight": "Статические резидентские IP",
+                "title_post": " для аккаунтов Antigravity",
+                "subtitle": "Отдельный IP на каждый аккаунт, HTTP / SOCKS5, безлимитный трафик, от $3.90",
+                "discount": "−20%",
+                "copy": "Скопировать промокод",
+                "copied": "Промокод скопирован"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",
@@ -1289,7 +1313,42 @@
                 "clear_confirm_btn": "Подтвердить очистку",
                 "clear_success": "Хранилище размышлений успешно очищено (удалено {{count}} записей)",
                 "clear_error": "Не удалось очистить блоки размышлений: {{error}}",
-                "gemini_soft_budget_note": "⚠️ Особенности бюджета размышлений: Google Gemini рассматривает thinkingBudget как мягкий ориентир (soft target). При длинных промптах или сложных задачах модель может самостоятельно расширять цепочку рассуждений сверх установленного лимита; значение 0 полностью отключает размышления."
+                "gemini_soft_budget_note": "⚠️ Особенности бюджета размышлений: Google Gemini рассматривает thinkingBudget как мягкий ориентир (soft target). При длинных промптах или сложных задачах модель может самостоятельно расширять цепочку рассуждений сверх установленного лимита; значение 0 полностью отключает размышления.",
+                "mode_mapping_title": "Cross-Protocol Thinking Mode Mapping",
+                "mode_mapping_active": "Single-Pass Active",
+                "mode_mapping_disabled": "Bypassed",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "Presets:",
+                "mode_preset_default": "Official (Max→XHigh)",
+                "mode_preset_force_xhigh": "Always Max (Default→XHigh)",
+                "mode_preset_low_cost": "Eco (-1 Tier)",
+                "mode_reset_btn": "Reset",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "Follow Model Default (Auto)",
+                "mode_target_off": "Disable Thinking (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "Allow mapping/effort to override suffixed models",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "Настройки таймаутов"
@@ -1320,7 +1379,11 @@
                 "detect_success": "Определена последняя версия Hub: v{{version}} (CL: {{cl}})",
                 "detect_failed": "Ошибка определения: {{error}}",
                 "version_label": "Версия Hub",
-                "cl_label": "Номер сборки Piper (CL)"
+                "cl_label": "Номер сборки Piper (CL)",
+                "detect_success_newer_available_web": "Доступна официальная версия Hub v{{latest}} (в режиме Web/Docker невозможно автоматически извлечь CL, поэтому безопасно используется v{{version}}; укажите пару Version + CL ниже и сохраните или дождитесь обновления образа).",
+                "banner_newer_available_web": "💡 Обнаружена новая официальная версия Hub v{{latest}}. Режим Web/Docker не может автоматически извлечь CL из локального клиента; укажите выше пару Version и соответствующий CL и сохраните, или дождитесь обновления базового профиля в образе.",
+                "fill_latest_version": "Вставить v{{latest}}",
+                "pair_required_error": "Версия Hub и номер сборки Piper (CL) должны заполняться парой или оба оставаться пустыми для возврата к базовому профилю."
             }
         },
         "stream_timeouts": {
@@ -1373,7 +1436,12 @@
             "first_byte_effective": "Действует сейчас: текст/код {{text}} с　изображение {{image}} с　видео {{video}} с　вспомогательное {{aux}} с",
             "section_stream": "③ Первый токен и непрерывный вывод",
             "stream_desc": "Ожидание заголовков и первого токена объединено в единую задержку первого байта: переключение эндпоинта разрешено до HTTP 200, после него — только безопасное завершение.",
-            "auto_summary": "Пример: максимум = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} с;"
+            "auto_summary": "Пример: максимум = 47MB ÷ {{mbps}}Mbps × {{factor}} ≈ {{big}} с;",
+            "http2_keepalive_label": "HTTP/2 Keep-Alive (PING)",
+            "http2_keepalive_desc": "Отправляет PING каждые 15с без принудительного разрыва активных потоков при отсутствии ACK, предотвращая обрывы прокси при долгом размышлении.",
+            "http2_keepalive_hint": "Применяется сразу после сохранения; ABV_HTTP2_KEEPALIVE=0 принудительно отключает.",
+            "http2_keepalive_on": "Включено (Безопасно)",
+            "http2_keepalive_off": "Отключено"
         },
         "cloudflared": {
             "title": "Публичный доступ (Cloudflared)",
@@ -1492,7 +1560,7 @@
             "only_raw_quota_models": "Отображать только квотированные модели",
             "only_raw_quota_models_tooltip": "Если включено, эндпоинт /v1/models возвращает только активные модели с квотами, полученные из подключенных аккаунтов, скрывая встроенные псевдонимы (например, gpt-4o) и варианты соотношения сторон изображений.",
             "background_task_title": "Модель фоновых задач",
-            "background_task_desc": "Модель, используемая для фоновых задач Claude CLI, таких как генерация заголовков, резюме и т. д. (По умолчанию: gemini-3.1-flash-lite)",
+            "background_task_desc": "Модель для фоновых и вспомогательных задач CLI (генерация заголовков, резюме и т. д.). Если не задана, автоматически используется официальная лёгкая уровневая модель.",
             "use_default": "Использовать системное значение по умолчанию",
             "current_model": "Текущая модель",
             "apply_presets": "Применить пресеты",
@@ -2075,9 +2143,17 @@
     },
     "token_stats": {
         "title": "Статистика токенов",
-        "hourly": "Почасовая",
-        "daily": "Ежедневная",
-        "weekly": "Еженедельная",
+        "minute": "Минуты",
+        "minute_1h": "1ч (1м)",
+        "minute_24h": "24ч (5м)",
+        "minute_tip": "Поминутная детализация (1ч / 24ч)",
+        "hourly": "24ч",
+        "hourly_tip": "Последние 24 часа (по часам)",
+        "daily": "Сегодня",
+        "daily_tip": "Сегодня с 00:00 (по часам)",
+        "weekly": "7 дн.",
+        "weekly_tip": "Последние 7 дней вкл. сегодня (по дням)",
+        "all_time_tip": "Вся история (по дням)",
         "total_tokens": "Всего токенов",
         "input_tokens": "Входящие токены",
         "output_tokens": "Исходящие токены",
@@ -2110,7 +2186,7 @@
         "metric_tokens": "Токены",
         "metric_cost": "Стоимость",
         "mode_insights": "Аналитика",
-        "empty_range_hint": "За выбранный период нет запросов. Переключитесь на «Неделю» или «Всю историю».",
+        "empty_range_hint": "За выбранный период нет запросов. Переключитесь на «7 дн.» или «Всю историю».",
         "mode_classic": "Классический",
         "activity": "Активность",
         "weeks_count": "{{count}} нед.",
@@ -2402,7 +2478,20 @@
         "calls_unit": "вызовов",
         "records_unit": "записей",
         "no_trend_data": "Нет данных о динамике за этот период",
-        "no_model_data": "Нет данных по моделям"
+        "no_model_data": "Нет данных по моделям",
+        "account_scope": "Доступ к аккаунтам",
+        "all_accounts": "Все аккаунты",
+        "all_accounts_unlimited": "Все аккаунты (без ограничений)",
+        "specific_accounts": "Выбранные аккаунты",
+        "bound_accounts_count": "{{count}} акк.",
+        "hint_account_scope": "Оставьте «Все аккаунты», чтобы разрешить маршрутизацию через любой доступный аккаунт.",
+        "search_accounts_placeholder": "Поиск по email, имени или метке...",
+        "no_accounts_found": "Подходящие аккаунты не найдены",
+        "account_missing": "Отсутствует / Удалён",
+        "account_disabled": "Отключён",
+        "account_proxy_disabled": "Прокси отключён",
+        "missing_accounts_warning": "Некоторые привязанные аккаунты больше не существуют. Вы можете удалить их ниже.",
+        "all_accounts_hint": "Этот токен может использовать все доступные аккаунты в пуле."
     },
     "apiKeyFun": {
         "title": "Хаб APIKEY.FUN",

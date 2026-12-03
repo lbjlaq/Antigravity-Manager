@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 // 用户令牌存储，部分接口留作后续扩展
 
+use crate::models::account::{ModelAccessMode, ModelAccessRule};
 use chrono::{FixedOffset, Timelike, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,9 @@ pub struct UserToken {
     pub max_ips: i32,                 // 0 = unlimited
     pub curfew_start: Option<String>, // "HH:MM" 宵禁开始时间
     pub curfew_end: Option<String>,   // "HH:MM" 宵禁结束时间
+    pub allowed_account_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_access: Option<ModelAccessRule>,
     pub created_at: i64,
     pub updated_at: i64,
     pub last_used_at: Option<i64>,
@@ -72,7 +76,11 @@ pub fn connect_db() -> Result<Connection, String> {
 /// 初始化数据库
 pub fn init_db() -> Result<(), String> {
     let conn = connect_db()?;
+    init_db_with_conn(&conn)
+}
 
+/// 在指定连接上初始化数据库（便于测试迁移逻辑）
+fn init_db_with_conn(conn: &Connection) -> Result<(), String> {
     // 创建 user_tokens 表
     conn.execute(
         "CREATE TABLE IF NOT EXISTS user_tokens (
@@ -90,7 +98,9 @@ pub fn init_db() -> Result<(), String> {
             total_requests INTEGER NOT NULL DEFAULT 0,
             total_tokens_used INTEGER NOT NULL DEFAULT 0,
             curfew_start TEXT,
-            curfew_end TEXT
+            curfew_end TEXT,
+            allowed_account_ids TEXT,
+            model_access TEXT
         )",
         [],
     )
@@ -117,6 +127,11 @@ pub fn init_db() -> Result<(), String> {
     );
     let _ = conn.execute("ALTER TABLE user_tokens ADD COLUMN curfew_start TEXT", []);
     let _ = conn.execute("ALTER TABLE user_tokens ADD COLUMN curfew_end TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE user_tokens ADD COLUMN allowed_account_ids TEXT",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE user_tokens ADD COLUMN model_access TEXT", []);
 
     // 创建 token_ip_bindings 表
     conn.execute(
@@ -183,7 +198,103 @@ pub fn init_db() -> Result<(), String> {
     Ok(())
 }
 
+/// 规范化允许的账号 ID 列表：去除首尾空白、过滤空项、保序去重；空列表归约为 None（不限制）
+pub fn normalize_allowed_account_ids(ids: Option<Vec<String>>) -> Option<Vec<String>> {
+    let ids = ids?;
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized = Vec::new();
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            normalized.push(trimmed.to_string());
+        }
+    }
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+/// 从数据库 TEXT 字段解析允许的账号 ID 列表（fail-closed：畸形 JSON 视为空限制而非无限制）
+pub fn parse_allowed_account_ids(raw: Option<String>) -> Option<Vec<String>> {
+    let raw = raw?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Vec<String>>(&raw) {
+        Ok(ids) => Some(ids),
+        Err(e) => {
+            tracing::error!(
+                "Failed to parse allowed_account_ids JSON from DB (fail-closed to empty list): {}",
+                e
+            );
+            Some(Vec::new())
+        }
+    }
+}
+
+fn serialize_allowed_account_ids(ids: &Option<Vec<String>>) -> Result<Option<String>, String> {
+    ids.as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| format!("Failed to serialize allowed_account_ids: {}", e))
+}
+
+/// Normalize token-level model access rules (`mode == All` maps to `None`; patterns are trimmed and deduplicated case-insensitively).
+pub fn normalize_model_access(rule: Option<ModelAccessRule>) -> Option<ModelAccessRule> {
+    let rule = rule?;
+    if rule.mode == ModelAccessMode::All {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut patterns = Vec::new();
+    for raw in rule.patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            patterns.push(trimmed.to_string());
+        }
+    }
+    Some(ModelAccessRule {
+        mode: rule.mode,
+        patterns,
+    })
+}
+
+/// Parse stored JSON string for token model access rules (fail-closed: malformed JSON denies all models).
+pub fn parse_model_access(raw: Option<String>) -> Option<ModelAccessRule> {
+    let raw = raw?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<ModelAccessRule>(&raw) {
+        Ok(rule) => normalize_model_access(Some(rule)),
+        Err(e) => {
+            tracing::error!(
+                "Failed to parse model_access JSON from DB (fail-closed to empty allowlist): {}",
+                e
+            );
+            Some(ModelAccessRule {
+                mode: ModelAccessMode::Allow,
+                patterns: Vec::new(),
+            })
+        }
+    }
+}
+
+fn serialize_model_access(rule: &Option<ModelAccessRule>) -> Result<Option<String>, String> {
+    rule.as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| format!("Failed to serialize model_access: {}", e))
+}
+
 /// 创建新令牌
+#[allow(clippy::too_many_arguments)]
 pub fn create_token(
     username: String,
     expires_type: String,
@@ -192,11 +303,44 @@ pub fn create_token(
     curfew_start: Option<String>,
     curfew_end: Option<String>,
     custom_expires_at: Option<i64>, // 自定义过期时间戳 (秒)
+    allowed_account_ids: Option<Vec<String>>,
+    model_access: Option<ModelAccessRule>,
 ) -> Result<UserToken, String> {
     let conn = connect_db()?;
+    create_token_with_conn(
+        &conn,
+        username,
+        expires_type,
+        description,
+        max_ips,
+        curfew_start,
+        curfew_end,
+        custom_expires_at,
+        allowed_account_ids,
+        model_access,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_token_with_conn(
+    conn: &Connection,
+    username: String,
+    expires_type: String,
+    description: Option<String>,
+    max_ips: i32,
+    curfew_start: Option<String>,
+    curfew_end: Option<String>,
+    custom_expires_at: Option<i64>,
+    allowed_account_ids: Option<Vec<String>>,
+    model_access: Option<ModelAccessRule>,
+) -> Result<UserToken, String> {
     let id = Uuid::new_v4().to_string();
     let token = format!("sk-{}", Uuid::new_v4().to_string().replace("-", ""));
     let now = Utc::now().timestamp();
+    let normalized_allowed_accounts = normalize_allowed_account_ids(allowed_account_ids);
+    let serialized_allowed_accounts = serialize_allowed_account_ids(&normalized_allowed_accounts)?;
+    let normalized_model_access = normalize_model_access(model_access);
+    let serialized_model_access = serialize_model_access(&normalized_model_access)?;
 
     let expires_at = match expires_type.as_str() {
         "day" => Some(
@@ -232,6 +376,8 @@ pub fn create_token(
         max_ips,
         curfew_start: curfew_start.clone(),
         curfew_end: curfew_end.clone(),
+        allowed_account_ids: normalized_allowed_accounts,
+        model_access: normalized_model_access,
         created_at: now,
         updated_at: now,
         last_used_at: None,
@@ -242,9 +388,9 @@ pub fn create_token(
     conn.execute(
         "INSERT INTO user_tokens (
             id, token, username, description, enabled, expires_type, expires_at, max_ips,
-            curfew_start, curfew_end,
+            curfew_start, curfew_end, allowed_account_ids, model_access,
             created_at, updated_at, total_requests, total_tokens_used
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             user_token.id,
             user_token.token,
@@ -256,6 +402,8 @@ pub fn create_token(
             user_token.max_ips,
             user_token.curfew_start,
             user_token.curfew_end,
+            serialized_allowed_accounts,
+            serialized_model_access,
             user_token.created_at,
             user_token.updated_at,
             user_token.total_requests,
@@ -270,6 +418,10 @@ pub fn create_token(
 /// 列出所有令牌
 pub fn list_tokens() -> Result<Vec<UserToken>, String> {
     let conn = connect_db()?;
+    list_tokens_with_conn(&conn)
+}
+
+fn list_tokens_with_conn(conn: &Connection) -> Result<Vec<UserToken>, String> {
     let mut stmt = conn
         .prepare("SELECT * FROM user_tokens ORDER BY created_at DESC")
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
@@ -287,6 +439,10 @@ pub fn list_tokens() -> Result<Vec<UserToken>, String> {
                 max_ips: row.get("max_ips").unwrap_or(0),
                 curfew_start: row.get("curfew_start").unwrap_or(None),
                 curfew_end: row.get("curfew_end").unwrap_or(None),
+                allowed_account_ids: parse_allowed_account_ids(
+                    row.get("allowed_account_ids").unwrap_or(None),
+                ),
+                model_access: parse_model_access(row.get("model_access").unwrap_or(None)),
                 created_at: row.get("created_at")?,
                 updated_at: row.get("updated_at")?,
                 last_used_at: row.get("last_used_at").unwrap_or(None),
@@ -307,6 +463,10 @@ pub fn list_tokens() -> Result<Vec<UserToken>, String> {
 /// 获取单个令牌信息
 pub fn get_token_by_id(id: &str) -> Result<Option<UserToken>, String> {
     let conn = connect_db()?;
+    get_token_by_id_with_conn(&conn, id)
+}
+
+fn get_token_by_id_with_conn(conn: &Connection, id: &str) -> Result<Option<UserToken>, String> {
     let mut stmt = conn
         .prepare("SELECT * FROM user_tokens WHERE id = ?1")
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
@@ -324,6 +484,10 @@ pub fn get_token_by_id(id: &str) -> Result<Option<UserToken>, String> {
                 max_ips: row.get("max_ips")?,
                 curfew_start: row.get("curfew_start").unwrap_or(None),
                 curfew_end: row.get("curfew_end").unwrap_or(None),
+                allowed_account_ids: parse_allowed_account_ids(
+                    row.get("allowed_account_ids").unwrap_or(None),
+                ),
+                model_access: parse_model_access(row.get("model_access").unwrap_or(None)),
                 created_at: row.get("created_at")?,
                 updated_at: row.get("updated_at")?,
                 last_used_at: row.get("last_used_at")?,
@@ -340,6 +504,13 @@ pub fn get_token_by_id(id: &str) -> Result<Option<UserToken>, String> {
 /// 根据 Token 值获取令牌信息
 pub fn get_token_by_value(token: &str) -> Result<Option<UserToken>, String> {
     let conn = connect_db()?;
+    get_token_by_value_with_conn(&conn, token)
+}
+
+fn get_token_by_value_with_conn(
+    conn: &Connection,
+    token: &str,
+) -> Result<Option<UserToken>, String> {
     let mut stmt = conn
         .prepare("SELECT * FROM user_tokens WHERE token = ?1")
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
@@ -357,6 +528,10 @@ pub fn get_token_by_value(token: &str) -> Result<Option<UserToken>, String> {
                 max_ips: row.get("max_ips")?,
                 curfew_start: row.get("curfew_start").unwrap_or(None),
                 curfew_end: row.get("curfew_end").unwrap_or(None),
+                allowed_account_ids: parse_allowed_account_ids(
+                    row.get("allowed_account_ids").unwrap_or(None),
+                ),
+                model_access: parse_model_access(row.get("model_access").unwrap_or(None)),
                 created_at: row.get("created_at")?,
                 updated_at: row.get("updated_at")?,
                 last_used_at: row.get("last_used_at")?,
@@ -371,6 +546,7 @@ pub fn get_token_by_value(token: &str) -> Result<Option<UserToken>, String> {
 }
 
 /// 更新令牌状态/备注等
+#[allow(clippy::too_many_arguments)]
 pub fn update_token(
     id: &str,
     username: Option<String>,
@@ -379,8 +555,37 @@ pub fn update_token(
     max_ips: Option<i32>,
     curfew_start: Option<Option<String>>,
     curfew_end: Option<Option<String>>,
+    allowed_account_ids: Option<Option<Vec<String>>>,
+    model_access: Option<Option<ModelAccessRule>>,
 ) -> Result<(), String> {
     let conn = connect_db()?;
+    update_token_with_conn(
+        &conn,
+        id,
+        username,
+        description,
+        enabled,
+        max_ips,
+        curfew_start,
+        curfew_end,
+        allowed_account_ids,
+        model_access,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_token_with_conn(
+    conn: &Connection,
+    id: &str,
+    username: Option<String>,
+    description: Option<String>,
+    enabled: Option<bool>,
+    max_ips: Option<i32>,
+    curfew_start: Option<Option<String>>,
+    curfew_end: Option<Option<String>>,
+    allowed_account_ids: Option<Option<Vec<String>>>,
+    model_access: Option<Option<ModelAccessRule>>,
+) -> Result<(), String> {
     let now = Utc::now().timestamp();
 
     let mut query = "UPDATE user_tokens SET updated_at = ?1".to_string();
@@ -420,6 +625,22 @@ pub fn update_token(
     if let Some(end) = curfew_end {
         query.push_str(&format!(", curfew_end = ?{}", param_idx));
         params_vec.push(Box::new(end));
+        param_idx += 1;
+    }
+
+    if let Some(maybe_allowed) = allowed_account_ids {
+        let normalized = normalize_allowed_account_ids(maybe_allowed);
+        let serialized = serialize_allowed_account_ids(&normalized)?;
+        query.push_str(&format!(", allowed_account_ids = ?{}", param_idx));
+        params_vec.push(Box::new(serialized));
+        param_idx += 1;
+    }
+
+    if let Some(maybe_model_access) = model_access {
+        let normalized = normalize_model_access(maybe_model_access);
+        let serialized = serialize_model_access(&normalized)?;
+        query.push_str(&format!(", model_access = ?{}", param_idx));
+        params_vec.push(Box::new(serialized));
         param_idx += 1;
     }
 
@@ -755,8 +976,8 @@ pub fn get_token_detailed_stats(
                 COALESCE(SUM(input_tokens), 0),
                 COALESCE(SUM(output_tokens), 0),
                 COALESCE(SUM(input_tokens + output_tokens), 0),
-                COALESCE(SUM(CASE WHEN status >= 200 AND status < 400 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN status = 101 OR (status >= 200 AND status < 400) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status != 101 AND (status < 200 OR status >= 400) THEN 1 ELSE 0 END), 0)
             FROM token_usage_logs
             WHERE token_id = ?1 AND request_time >= ?2",
             params![token_id, start_time],
@@ -896,18 +1117,35 @@ pub struct UserTokenRankItem {
 }
 
 /// 查询用户 Token 的消耗排行榜
-pub fn get_user_tokens_ranking(time_range: &str) -> Result<Vec<UserTokenRankItem>, String> {
+pub fn get_user_tokens_ranking(
+    time_range: &str,
+    start_ts: Option<i64>,
+) -> Result<Vec<UserTokenRankItem>, String> {
     let conn = connect_db()?;
-    let now = Utc::now().timestamp();
+    get_user_tokens_ranking_with_conn(&conn, time_range, start_ts, chrono::Local::now())
+}
 
-    let start_time = match time_range {
-        "minute" => now - 3600,
-        "hourly" | "24h" => now - 86400,
-        "daily" | "7d" => now - 7 * 86400,
-        "weekly" | "30d" => now - 30 * 86400,
-        _ => 0,
+pub(crate) fn get_user_tokens_ranking_with_conn(
+    conn: &Connection,
+    time_range: &str,
+    start_ts: Option<i64>,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> Result<Vec<UserTokenRankItem>, String> {
+    let start_time = if let Some(ts) = start_ts {
+        ts.max(0)
+    } else {
+        let now = now_local.timestamp();
+        match time_range {
+            "minute" | "1h" => now.saturating_sub(3600).max(0),
+            "hourly" | "24h" => now.saturating_sub(86400).max(0),
+            "daily" | "today" => {
+                crate::modules::token_stats::local_day_start_timestamp(1, now_local)
+            }
+            "weekly" | "7d" => crate::modules::token_stats::local_day_start_timestamp(7, now_local),
+            "30d" => now.saturating_sub(30 * 86400).max(0),
+            _ => 0,
+        }
     };
-
     let mut stmt = conn
         .prepare(
             "SELECT 
@@ -994,6 +1232,29 @@ pub fn get_user_tokens_ranking(time_range: &str) -> Result<Vec<UserTokenRankItem
     Ok(list)
 }
 
+fn count_requests_since_with_conn(conn: &Connection, since_ts: i64) -> Result<i64, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM token_usage_logs WHERE request_time >= ?1",
+            params![since_ts],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to count token requests: {}", e))?;
+    Ok(count.max(0))
+}
+
+/// Count user token requests recorded since local midnight today.
+pub fn count_today_requests() -> Result<i64, String> {
+    let conn = connect_db()?;
+    let today_start = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| Utc::now().timestamp() - 86400);
+    count_requests_since_with_conn(&conn, today_start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1270,8 @@ mod tests {
             "day".to_string(),
             Some("Test token".to_string()),
             0,
+            None,
+            None,
             None,
             None,
             None,
@@ -1036,6 +1299,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         );
         assert!(token_res.is_ok());
         let token = token_res.unwrap();
@@ -1057,6 +1322,8 @@ mod tests {
             "month".to_string(),
             Some("Stats token".to_string()),
             0,
+            None,
+            None,
             None,
             None,
             None,
@@ -1086,5 +1353,510 @@ mod tests {
         assert_eq!(stats.models[0].model, "gemini-2.5-flash");
         assert_eq!(stats.recent_ips.len(), 1);
         assert_eq!(stats.recent_ips[0].ip_address, "127.0.0.1");
+    }
+
+    #[test]
+    fn test_allowed_account_ids_create_update_and_clear() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_conn(&conn).unwrap();
+
+        // 1. Create unlimited token
+        let unlimited = create_token_with_conn(
+            &conn,
+            "unlimited_user".to_string(),
+            "never".to_string(),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unlimited.allowed_account_ids, None);
+
+        // 2. Create restricted token (with whitespace, empties, and duplicates)
+        let restricted = create_token_with_conn(
+            &conn,
+            "restricted_user".to_string(),
+            "never".to_string(),
+            None,
+            0,
+            None,
+            None,
+            None,
+            Some(vec![
+                " acc-1 ".to_string(),
+                "".to_string(),
+                "acc-2".to_string(),
+                "acc-1".to_string(),
+                "   ".to_string(),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            restricted.allowed_account_ids,
+            Some(vec!["acc-1".to_string(), "acc-2".to_string()])
+        );
+
+        let fetched = get_token_by_value_with_conn(&conn, &restricted.token)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fetched.allowed_account_ids,
+            Some(vec!["acc-1".to_string(), "acc-2".to_string()])
+        );
+
+        // 3. Update with None (omit) -> no change
+        update_token_with_conn(
+            &conn,
+            &restricted.id,
+            None,
+            Some("updated desc".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let after_omit = get_token_by_id_with_conn(&conn, &restricted.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_omit.allowed_account_ids,
+            Some(vec!["acc-1".to_string(), "acc-2".to_string()])
+        );
+
+        // 4. Update with Some(Some(vec!["acc-3"])) -> replace
+        update_token_with_conn(
+            &conn,
+            &restricted.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(vec![" acc-3 ".to_string()])),
+            None,
+        )
+        .unwrap();
+        let after_replace = get_token_by_id_with_conn(&conn, &restricted.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_replace.allowed_account_ids,
+            Some(vec!["acc-3".to_string()])
+        );
+
+        // 5. Update with Some(None) -> clear restriction
+        update_token_with_conn(
+            &conn,
+            &restricted.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(None),
+            None,
+        )
+        .unwrap();
+        let after_clear_null = get_token_by_id_with_conn(&conn, &restricted.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_clear_null.allowed_account_ids, None);
+
+        // 6. Set again, then clear via Some(Some(vec![]))
+        update_token_with_conn(
+            &conn,
+            &restricted.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(vec!["acc-4".to_string()])),
+            None,
+        )
+        .unwrap();
+        update_token_with_conn(
+            &conn,
+            &restricted.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(vec![])),
+            None,
+        )
+        .unwrap();
+        let after_clear_empty = get_token_by_id_with_conn(&conn, &restricted.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_clear_empty.allowed_account_ids, None);
+    }
+
+    #[test]
+    fn test_user_token_model_access_create_update_and_clear() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_conn(&conn).unwrap();
+
+        let allow_rule = ModelAccessRule {
+            mode: ModelAccessMode::Allow,
+            patterns: vec![
+                " gemini-* ".to_string(),
+                "GEMINI-*".to_string(),
+                "".to_string(),
+                "claude-sonnet-*".to_string(),
+            ],
+        };
+        let created = create_token_with_conn(
+            &conn,
+            "model_scoped_user".to_string(),
+            "never".to_string(),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            Some(allow_rule),
+        )
+        .unwrap();
+        let expected_allow = ModelAccessRule {
+            mode: ModelAccessMode::Allow,
+            patterns: vec!["gemini-*".to_string(), "claude-sonnet-*".to_string()],
+        };
+        assert_eq!(created.model_access, Some(expected_allow.clone()));
+
+        let listed = list_tokens_with_conn(&conn).unwrap();
+        assert_eq!(listed[0].model_access, Some(expected_allow.clone()));
+
+        let by_value = get_token_by_value_with_conn(&conn, &created.token)
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_value.model_access, Some(expected_allow));
+
+        // Omit (None) leaves model_access unchanged; switching to Deny replaces it
+        let deny_rule = ModelAccessRule {
+            mode: ModelAccessMode::Deny,
+            patterns: vec!["*opus*".to_string()],
+        };
+        update_token_with_conn(
+            &conn,
+            &created.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(deny_rule.clone())),
+        )
+        .unwrap();
+        let after_deny = get_token_by_id_with_conn(&conn, &created.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_deny.model_access, Some(deny_rule));
+
+        // Some(None) clears back to unrestricted (None)
+        update_token_with_conn(
+            &conn,
+            &created.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(None),
+        )
+        .unwrap();
+        let after_clear = get_token_by_id_with_conn(&conn, &created.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_clear.model_access, None);
+
+        // Malformed DB JSON fails closed to empty allowlist (denies every model)
+        let fail_closed = parse_model_access(Some("{not-json".to_string())).unwrap();
+        assert_eq!(fail_closed.mode, ModelAccessMode::Allow);
+        assert!(!fail_closed.allows("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn test_legacy_db_migration_adds_allowed_account_ids_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE user_tokens (
+                id TEXT PRIMARY KEY,
+                token TEXT UNIQUE NOT NULL,
+                username TEXT NOT NULL,
+                description TEXT,
+                enabled BOOLEAN NOT NULL DEFAULT 1,
+                expires_type TEXT NOT NULL,
+                expires_at INTEGER,
+                max_ips INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_used_at INTEGER,
+                total_requests INTEGER NOT NULL DEFAULT 0,
+                total_tokens_used INTEGER NOT NULL DEFAULT 0,
+                curfew_start TEXT,
+                curfew_end TEXT
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO user_tokens (id, token, username, expires_type, created_at, updated_at)
+             VALUES ('legacy-1', 'sk-legacy1', 'legacy_user', 'never', 100, 100)",
+            [],
+        )
+        .unwrap();
+
+        init_db_with_conn(&conn).unwrap();
+
+        let fetched = get_token_by_id_with_conn(&conn, "legacy-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.allowed_account_ids, None);
+
+        let all = list_tokens_with_conn(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].allowed_account_ids, None);
+    }
+
+    #[test]
+    fn test_parse_allowed_account_ids_fail_closed() {
+        assert_eq!(parse_allowed_account_ids(None), None);
+        assert_eq!(parse_allowed_account_ids(Some("".to_string())), None);
+        assert_eq!(parse_allowed_account_ids(Some("   ".to_string())), None);
+        assert_eq!(
+            parse_allowed_account_ids(Some("[]".to_string())),
+            Some(vec![])
+        );
+        assert_eq!(
+            parse_allowed_account_ids(Some(r#"["acc-1","acc-2"]"#.to_string())),
+            Some(vec!["acc-1".to_string(), "acc-2".to_string()])
+        );
+        // Malformed JSON must fail-closed to Some(vec![]) rather than None
+        assert_eq!(
+            parse_allowed_account_ids(Some("{not-valid-json".to_string())),
+            Some(vec![])
+        );
+        assert_eq!(
+            parse_allowed_account_ids(Some("12345".to_string())),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn test_token_detailed_summary_counts_101_as_success() {
+        let _config_lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_lock = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("ABV_DATA_DIR").ok();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ag_user_token_db_101_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        struct EnvGuard {
+            prev: Option<String>,
+            dir: PathBuf,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.prev {
+                    std::env::set_var("ABV_DATA_DIR", p);
+                } else {
+                    std::env::remove_var("ABV_DATA_DIR");
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _restore = EnvGuard {
+            prev,
+            dir: temp_dir.clone(),
+        };
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        init_db().expect("init user_token_db");
+        let token = create_token(
+            format!("Ws101User_{}", Uuid::new_v4()),
+            "never".to_string(),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create token");
+
+        record_token_usage_and_ip(
+            &token.id,
+            "127.0.0.1",
+            "gpt-5.3-codex",
+            50,
+            25,
+            101,
+            Some("codex-ws".to_string()),
+        )
+        .expect("record 101");
+        record_token_usage_and_ip(
+            &token.id,
+            "127.0.0.1",
+            "gpt-5.3-codex",
+            10,
+            0,
+            500,
+            Some("codex-ws".to_string()),
+        )
+        .expect("record 500");
+
+        let stats = get_token_detailed_stats(&token.id, "7d").expect("detailed stats");
+        assert_eq!(stats.summary.total_requests, 2);
+        assert_eq!(stats.summary.success_requests, 1);
+        assert_eq!(stats.summary.failed_requests, 1);
+    }
+
+    #[test]
+    fn count_requests_since_with_conn_counts_from_cutoff_inclusive() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE token_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_id TEXT NOT NULL,
+                request_time INTEGER NOT NULL
+            );",
+        )
+        .expect("schema");
+
+        let cutoff = 1_700_000_000;
+        for ts in [cutoff - 1, cutoff, cutoff + 120] {
+            conn.execute(
+                "INSERT INTO token_usage_logs (token_id, request_time) VALUES ('tok-1', ?1)",
+                params![ts],
+            )
+            .expect("insert log");
+        }
+
+        assert_eq!(count_requests_since_with_conn(&conn, cutoff).unwrap(), 2);
+    }
+
+    #[test]
+    fn test_user_tokens_ranking_start_ts_and_fallbacks() {
+        use chrono::TimeZone;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE user_tokens (
+                id TEXT PRIMARY KEY,
+                token TEXT NOT NULL,
+                username TEXT NOT NULL,
+                description TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                expires_type TEXT NOT NULL,
+                expires_at INTEGER,
+                max_ips INTEGER NOT NULL DEFAULT 0,
+                total_tokens_used INTEGER NOT NULL DEFAULT 0,
+                total_requests INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE token_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_id TEXT NOT NULL,
+                request_time INTEGER NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO user_tokens (id, token, username, expires_type, total_tokens_used, total_requests)
+             VALUES ('t1', 'sk-1', 'alice', 'never', 999, 9)",
+            [],
+        )
+        .unwrap();
+
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2025, 6, 15, 14, 30, 0)
+            .unwrap();
+        let now = now_local.timestamp();
+        let today_midnight = chrono::Local
+            .with_ymd_and_hms(2025, 6, 15, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let six_days_ago_midnight = chrono::Local
+            .with_ymd_and_hms(2025, 6, 9, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+
+        // 8 days ago (all only)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 1000, 0)",
+            params![six_days_ago_midnight - 1],
+        )
+        .unwrap();
+        // 6 days ago 00:00:00 (weekly)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 200, 0)",
+            params![six_days_ago_midnight],
+        )
+        .unwrap();
+        // Yesterday 23:59:59 (hourly/24h + weekly, excluded by daily)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 100, 0)",
+            params![today_midnight - 1],
+        )
+        .unwrap();
+        // Today 00:00:00 (daily + hourly/24h + weekly)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 40, 0)",
+            params![today_midnight],
+        )
+        .unwrap();
+        // 10 minutes ago (minute + daily + hourly + weekly)
+        conn.execute(
+            "INSERT INTO token_usage_logs (token_id, request_time, input_tokens, output_tokens) VALUES ('t1', ?1, 10, 0)",
+            params![now - 600],
+        )
+        .unwrap();
+
+        let minute = get_user_tokens_ranking_with_conn(&conn, "minute", None, now_local).unwrap();
+        assert_eq!(minute[0].total_tokens, 10);
+
+        // Explicit start_ts overrides "minute" (e.g. minute 24h span)
+        let minute_24h =
+            get_user_tokens_ranking_with_conn(&conn, "minute", Some(now - 86400), now_local)
+                .unwrap();
+        assert_eq!(minute_24h[0].total_tokens, 150);
+
+        let daily = get_user_tokens_ranking_with_conn(&conn, "daily", None, now_local).unwrap();
+        assert_eq!(daily[0].total_tokens, 50);
+
+        let hourly = get_user_tokens_ranking_with_conn(&conn, "hourly", None, now_local).unwrap();
+        assert_eq!(hourly[0].total_tokens, 150);
+
+        let weekly = get_user_tokens_ranking_with_conn(&conn, "weekly", None, now_local).unwrap();
+        assert_eq!(weekly[0].total_tokens, 350);
+
+        let all = get_user_tokens_ranking_with_conn(&conn, "all", None, now_local).unwrap();
+        assert_eq!(all[0].total_tokens, 1350);
     }
 }

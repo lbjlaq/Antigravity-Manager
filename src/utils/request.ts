@@ -18,6 +18,7 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'reorder_accounts': { url: '/api/accounts/reorder', method: 'POST' },
   'toggle_proxy_status': { url: '/api/accounts/:accountId/toggle-proxy', method: 'POST' },
   'clear_account_forbidden': { url: '/api/accounts/:accountId/clear-forbidden', method: 'POST' },
+  'remove_account_forbidden_model': { url: '/api/accounts/:accountId/remove-forbidden-model', method: 'POST' },
   'warm_up_accounts': { url: '/api/accounts/warmup', method: 'POST' },
   'warm_up_all_accounts': { url: '/api/accounts/warmup', method: 'POST' },
   'warm_up_account': { url: '/api/accounts/:accountId/warmup', method: 'POST' },
@@ -58,6 +59,8 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
 
   // Logs & Monitoring
   'get_proxy_logs_filtered': { url: '/api/logs', method: 'GET' },
+  'get_proxy_logs_paginated': { url: '/api/logs', method: 'GET' },
+  'get_proxy_logs_count': { url: '/api/logs/count', method: 'GET' },
   'get_proxy_logs_count_filtered': { url: '/api/logs/count', method: 'GET' },
   'get_proxy_db_disk_size': { url: '/api/logs/disk-size', method: 'GET' },
   'clear_proxy_logs': { url: '/api/logs/clear', method: 'POST' },
@@ -105,15 +108,24 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'execute_openclaw_clear': { url: '/api/proxy/openclaw/clear', method: 'POST' },
   'get_openclaw_config_content': { url: '/api/proxy/openclaw/config', method: 'POST' },
 
+  // Droid (Factory CLI) configuration sync
+  'get_droid_sync_status': { url: '/api/proxy/droid/status', method: 'POST' },
+  'execute_droid_sync': { url: '/api/proxy/droid/sync', method: 'POST' },
+  'execute_droid_restore': { url: '/api/proxy/droid/restore', method: 'POST' },
+  'get_droid_config_content': { url: '/api/proxy/droid/config', method: 'POST' },
+
   // Stats
+  'get_token_stats_minute': { url: '/api/stats/token/minute', method: 'GET' },
   'get_token_stats_hourly': { url: '/api/stats/token/hourly', method: 'GET' },
   'get_token_stats_daily': { url: '/api/stats/token/daily', method: 'GET' },
   'get_token_stats_weekly': { url: '/api/stats/token/weekly', method: 'GET' },
   'get_token_stats_by_account': { url: '/api/stats/token/by-account', method: 'GET' },
   'get_token_stats_summary': { url: '/api/stats/token/summary', method: 'GET' },
   'get_token_stats_by_model': { url: '/api/stats/token/by-model', method: 'GET' },
+  'get_token_stats_model_trend_minute': { url: '/api/stats/token/model-trend/minute', method: 'GET' },
   'get_token_stats_model_trend_hourly': { url: '/api/stats/token/model-trend/hourly', method: 'GET' },
   'get_token_stats_model_trend_daily': { url: '/api/stats/token/model-trend/daily', method: 'GET' },
+  'get_token_stats_account_trend_minute': { url: '/api/stats/token/account-trend/minute', method: 'GET' },
   'get_token_stats_account_trend_hourly': { url: '/api/stats/token/account-trend/hourly', method: 'GET' },
   'get_token_stats_account_trend_daily': { url: '/api/stats/token/account-trend/daily', method: 'GET' },
   'clear_token_stats': { url: '/api/stats/token/clear', method: 'POST' },
@@ -127,8 +139,6 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'save_update_settings': { url: '/api/system/updates/save', method: 'POST' },
   'is_auto_launch_enabled': { url: '/api/system/autostart/status', method: 'GET' },
   'toggle_auto_launch': { url: '/api/system/autostart/toggle', method: 'POST' },
-  'get_http_api_settings': { url: '/api/system/http-api/settings', method: 'GET' },
-  'save_http_api_settings': { url: '/api/system/http-api/settings', method: 'POST' },
   'get_antigravity_path': { url: '/api/system/antigravity/path', method: 'GET' },
   'get_antigravity_args': { url: '/api/system/antigravity/args', method: 'GET' },
 
@@ -228,6 +238,8 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
 
   // [FIX] 创建 args 副本，用于移除已使用的路径参数
   let bodyArgs = args ? { ...args } : undefined;
+  // [FIX] 记录已被路径替换使用的参数 key，避免对 query/body 值做子串匹配
+  const usedPathKeys = new Set<string>();
 
   // 通用路径参数处理：替换 :key 为 args[key]
   if (args) {
@@ -236,6 +248,7 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
       if (url.includes(placeholder)) {
         url = url.replace(placeholder, encodeURIComponent(String(args[key])));
         // [FIX] 从 body 参数中移除已用于路径的参数
+        usedPathKeys.add(key);
         if (bodyArgs) {
           delete bodyArgs[key];
         }
@@ -261,8 +274,8 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
   if ((mapping.method === 'GET' || mapping.method === 'DELETE') && args) {
     const params = new URLSearchParams();
     Object.entries(args).forEach(([key, value]) => {
-      // [FIX] 跳过已用于路径替换的参数
-      if (url.includes(encodeURIComponent(String(value)))) return;
+      // [FIX] 跳过已用于路径替换的参数（按 key 精确匹配，避免值出现在路径中导致 query 参数被误丢弃）
+      if (usedPathKeys.has(key)) return;
       if (value !== undefined && value !== null) {
         params.append(key, String(value));
       }

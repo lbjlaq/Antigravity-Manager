@@ -34,6 +34,13 @@ pub trait ProtocolStreamHandler: Send + 'static {
         false
     }
 
+    /// 可选：上游是否已通过 finishReason=MAX_TOKENS 合法截断。
+    /// 无 content 时属于 token 预算被 thinking 耗尽的正常语义截断（而非异常流中断），
+    /// 生命周期守卫应放行并交由协议终结帧表达 finish_reason=length。(Fixes #4019)
+    fn saw_max_tokens_finish(&self) -> bool {
+        false
+    }
+
     /// 检查协议是否已进入不可逆的终结状态（例如 Claude 发送了 message_stop，或流已结束）
     /// 一旦返回 true，生命周期驱动器必须立即退出轮询循环并断开下游连接，
     /// 严禁继续等待上游 TCP EOF 或发送心跳，防止客户端界面持续转圈计时或报错。
@@ -115,27 +122,26 @@ pub struct StreamLifecycleConfig {
 }
 
 impl StreamLifecycleConfig {
-    pub fn new(
+    pub fn from_timeouts(
+        timeouts: crate::proxy::config::StreamTimeoutConfig,
+        remaining_secs: Option<u64>,
+        env_budget_override: Option<u64>,
         adapter_name: &'static str,
         function_name: &'static str,
         trace_info: String,
     ) -> Self {
-        let timeouts = crate::proxy::get_stream_timeout_config();
-        // 首字阶段与上游首字节预算同源：
-        // - 同一 15..MAX_FIRST_BYTE_CEILING_SECS(270) 上限，避免前端配置 > 上限时两段行为不一致；
-        // - 再用全局剩余预算封顶，避免“响应头已耗时 + 又等满 180s”超出 270s。
-        let mut initial_ttft_secs = timeouts.initial_ttft_secs.clamp(
-            15,
-            crate::proxy::upstream::client::MAX_FIRST_BYTE_CEILING_SECS,
+        let (_, ceiling_cap) = crate::proxy::pipeline::budget::effective_first_byte_caps_for(
+            &timeouts,
+            env_budget_override,
         );
-        let mut transition_secs = timeouts.transition_secs;
-        let mut streaming_sliding_secs = timeouts.streaming_sliding_secs;
+        let mut initial_ttft_secs = timeouts.initial_ttft_secs.clamp(15, ceiling_cap.max(15));
+        let transition_secs = timeouts.transition_secs;
+        let streaming_sliding_secs = timeouts.streaming_sliding_secs;
 
-        if let Some(remaining) = crate::proxy::pipeline::budget::remaining_secs() {
-            let rem = remaining.max(3);
-            initial_ttft_secs = initial_ttft_secs.min(rem);
-            transition_secs = transition_secs.min(rem);
-            streaming_sliding_secs = streaming_sliding_secs.min(rem);
+        // 仅首字等待与上游首字节预算同源封顶；TTFT 之后的 transition / sliding
+        // 超时不再被排队/轮换/长思考消耗的 admission 预算压缩，避免流中短暂停顿被提前熔断。
+        if let Some(remaining) = remaining_secs {
+            initial_ttft_secs = initial_ttft_secs.min(remaining.max(3));
         }
         Self {
             heartbeat_secs: 3,
@@ -146,6 +152,21 @@ impl StreamLifecycleConfig {
             function_name,
             trace_info,
         }
+    }
+
+    pub fn new(
+        adapter_name: &'static str,
+        function_name: &'static str,
+        trace_info: String,
+    ) -> Self {
+        Self::from_timeouts(
+            crate::proxy::get_stream_timeout_config(),
+            crate::proxy::pipeline::budget::remaining_secs(),
+            crate::proxy::pipeline::budget::env_gateway_request_budget_secs(),
+            adapter_name,
+            function_name,
+            trace_info,
+        )
     }
 
     #[cfg(test)]
@@ -361,9 +382,13 @@ where
                             // [关键契约守卫] 若冲刷后上游仍未处于终止态，且从未产生任何正文或工具调用（无论是否产生了思考）：
                             // 严禁作为正常 EOF 终结或伪造收尾帧！如实作为 Err 透传底层中断，
                             // 促使 Claude Code 等客户端状态机捕获 ConnectionLost 并自动触发原生重试。
+                            // [FIX #4019] 例外：上游已下发 finishReason=MAX_TOKENS 时，属于 thinking
+                            // 耗尽 token 预算的正常语义截断，而非异常中断；放行并交由 emit_finalize
+                            // 下发 [DONE]，让客户端正确感知 finish_reason=length 的截断语义。
                             if !handler.is_terminal()
                                 && !handler.has_content()
                                 && !handler.finalize_without_content()
+                                && !handler.saw_max_tokens_finish()
                             {
                                 let reason = if handler.has_thinking() {
                                     "upstream stream ended after thinking without content"
@@ -383,8 +408,21 @@ where
                                     handler.has_thinking(),
                                     report.client_message()
                                 );
+                                if !handler.has_thinking() {
+                                    let err_chunks = handler.emit_initial_error(&report);
+                                    for c in err_chunks {
+                                        yield Ok(c);
+                                    }
+                                }
+                                let (error_frames, error_handled) =
+                                    handler.emit_error_finalize(&report);
+                                for c in error_frames {
+                                    yield Ok(c);
+                                }
                                 error_emitted = true;
-                                yield Err(report.client_message());
+                                if !error_handled {
+                                    yield Err(report.client_message());
+                                }
                                 break;
                             }
                             break; // 上游流正常到达 EOF
@@ -515,7 +553,12 @@ where
 
         // [关键契约守卫] 若流结束且冲刷后仍未处于终止态且未产生任何正文/工具调用（无论是否产生了思考）：
         // 严禁下发伪造终结帧，如实透传 Err 促使客户端原生重试
-        if !handler.is_terminal() && !handler.has_content() && !handler.finalize_without_content() {
+        // [FIX #4019] 例外：MAX_TOKENS 合法语义截断放行（详见上方循环内守卫注释）。
+        if !handler.is_terminal()
+            && !handler.has_content()
+            && !handler.finalize_without_content()
+            && !handler.saw_max_tokens_finish()
+        {
             let reason = if handler.has_thinking() {
                 "upstream stream ended after thinking without content"
             } else {
@@ -534,7 +577,19 @@ where
                 handler.has_thinking(),
                 report.client_message()
             );
-            yield Err(report.client_message());
+            if !handler.has_thinking() {
+                let err_chunks = handler.emit_initial_error(&report);
+                for c in err_chunks {
+                    yield Ok(c);
+                }
+            }
+            let (error_frames, error_handled) = handler.emit_error_finalize(&report);
+            for c in error_frames {
+                yield Ok(c);
+            }
+            if !error_handled {
+                yield Err(report.client_message());
+            }
             handler.on_finish();
             return;
         }
@@ -1035,5 +1090,53 @@ mod tests {
             error_propagated,
             "Must propagate Err on premature stream EOF to trigger client native retry"
         );
+    }
+
+    #[test]
+    fn from_timeouts_respects_extended_ttft_opt_in_and_preserves_post_ttft() {
+        let mut timeouts = crate::proxy::config::StreamTimeoutConfig {
+            initial_ttft_secs: 600,
+            transition_secs: 300,
+            streaming_sliding_secs: 240,
+            gateway_request_budget_secs: 900,
+            allow_extended_ttft_budget: false,
+        };
+
+        let capped = StreamLifecycleConfig::from_timeouts(
+            timeouts.clone(),
+            None,
+            None,
+            "test",
+            "fn",
+            "t".into(),
+        );
+        assert_eq!(capped.initial_ttft_secs, 270);
+        assert_eq!(capped.transition_secs, 300);
+        assert_eq!(capped.streaming_sliding_secs, 240);
+
+        timeouts.allow_extended_ttft_budget = true;
+        let extended = StreamLifecycleConfig::from_timeouts(
+            timeouts.clone(),
+            Some(750),
+            None,
+            "test",
+            "fn",
+            "t".into(),
+        );
+        assert_eq!(extended.initial_ttft_secs, 600);
+        assert_eq!(extended.transition_secs, 300);
+        assert_eq!(extended.streaming_sliding_secs, 240);
+
+        let tightly_clamped = StreamLifecycleConfig::from_timeouts(
+            timeouts,
+            Some(12),
+            None,
+            "test",
+            "fn",
+            "t".into(),
+        );
+        assert_eq!(tightly_clamped.initial_ttft_secs, 12);
+        assert_eq!(tightly_clamped.transition_secs, 300);
+        assert_eq!(tightly_clamped.streaming_sliding_secs, 240);
     }
 }

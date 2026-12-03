@@ -130,7 +130,7 @@ pub async fn clear_ip_blacklist() -> Result<(), String> {
     // 获取所有黑名单条目并逐个删除
     let entries = security_db::get_blacklist()?;
     for entry in entries {
-        security_db::remove_from_blacklist(&entry.ip_pattern)?;
+        security_db::remove_from_blacklist(&entry.id)?;
     }
     Ok(())
 }
@@ -184,7 +184,7 @@ pub async fn clear_ip_whitelist() -> Result<(), String> {
     // 获取所有白名单条目并逐个删除
     let entries = security_db::get_whitelist()?;
     for entry in entries {
-        security_db::remove_from_whitelist(&entry.ip_pattern)?;
+        security_db::remove_from_whitelist(&entry.id)?;
     }
     Ok(())
 }
@@ -220,12 +220,13 @@ pub async fn update_security_config(
     config: crate::proxy::config::SecurityMonitorConfig,
     app_state: State<'_, crate::commands::proxy::ProxyServiceState>,
 ) -> Result<(), String> {
+    let _publication = crate::modules::config::lock_config_publication().await?;
     // 1. 同步保存到配置文件
-    let mut app_config = crate::modules::config::load_app_config()
-        .map_err(|e| format!("Failed to load config: {}", e))?;
-    app_config.proxy.security_monitor = config.clone();
-    crate::modules::config::save_app_config(&app_config)
-        .map_err(|e| format!("Failed to save config: {}", e))?;
+    let security_cfg = config.clone();
+    let app_config = crate::modules::config::update_app_config(|app_config| {
+        app_config.proxy.security_monitor = security_cfg;
+    })
+    .map_err(|e| format!("Failed to save config: {}", e))?;
 
     // 2. 更新内存中的配置 (如果服务正在运行，同步覆盖 instance 与 admin_server)
     {

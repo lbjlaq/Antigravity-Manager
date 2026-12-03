@@ -21,20 +21,48 @@ pub(crate) fn deserialize_priority<'de, D: serde::Deserializer<'de>>(
     Ok(priority)
 }
 
+const MAX_MODEL_PRIORITY_KEY_LEN: usize = 128;
+const MAX_MODEL_PRIORITY_ENTRIES: usize = 256;
+
+pub(crate) fn is_valid_model_priority_key(key: &str) -> bool {
+    if key.is_empty() || key.len() > MAX_MODEL_PRIORITY_KEY_LEN {
+        return false;
+    }
+    let bytes = key.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || key.contains("..") || key.ends_with('/') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@'))
+}
+
 pub(crate) fn validate_model_priorities(
     priorities: &HashMap<String, u8>,
 ) -> Result<HashMap<String, u8>, String> {
-    let mut normalized = HashMap::new();
+    if priorities.len() > MAX_MODEL_PRIORITY_ENTRIES {
+        return Err(format!(
+            "too many model priority overrides ({} > {})",
+            priorities.len(),
+            MAX_MODEL_PRIORITY_ENTRIES
+        ));
+    }
+    let mut normalized = HashMap::with_capacity(priorities.len());
     for (raw_key, &value) in priorities {
         validate_priority(value)?;
         let key = raw_key.trim().to_ascii_lowercase();
-        if !matches!(key.as_str(), "gemini" | "claude") {
+        if !is_valid_model_priority_key(&key) {
             return Err(format!(
-                "unsupported model priority group '{}': expected 'gemini' or 'claude'",
+                "invalid model priority key '{}': expected 'gemini', 'claude', or a valid model identifier",
                 raw_key
             ));
         }
-        normalized.insert(key, value);
+        if normalized.insert(key.clone(), value).is_some() {
+            return Err(format!(
+                "duplicate model priority key '{}' after normalization",
+                key
+            ));
+        }
     }
     Ok(normalized)
 }
@@ -75,6 +103,188 @@ pub(crate) fn resolve_model_priority_group(
     } else {
         "gemini"
     }
+}
+
+/// 账号级模型访问策略模式 (Fixes #4004)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelAccessMode {
+    #[default]
+    All,
+    Allow,
+    Deny,
+}
+
+/// 账号级模型访问控制规则配置
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ModelAccessRule {
+    #[serde(default)]
+    pub mode: ModelAccessMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
+}
+
+impl ModelAccessRule {
+    /// Aliases may grant access, but a deny rule always checks the actual target too.
+    pub fn allows_request(&self, requested_model: &str, resolved_model: Option<&str>) -> bool {
+        let req_clean = requested_model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(requested_model.trim());
+        let res_clean = resolved_model
+            .map(|m| m.trim().strip_prefix("models/").unwrap_or(m.trim()))
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case(req_clean));
+
+        match self.mode {
+            crate::models::account::ModelAccessMode::All => true,
+            crate::models::account::ModelAccessMode::Allow => {
+                self.allows(req_clean) || res_clean.is_some_and(|r| self.allows(r))
+            }
+            crate::models::account::ModelAccessMode::Deny => {
+                self.allows(req_clean) && res_clean.is_none_or(|r| self.allows(r))
+            }
+        }
+    }
+
+    /// 判定指定模型是否满足该账号的模型访问规则
+    pub fn allows(&self, model: &str) -> bool {
+        match self.mode {
+            ModelAccessMode::All => true,
+            ModelAccessMode::Allow => {
+                if self.patterns.is_empty() {
+                    false
+                } else {
+                    self.patterns.iter().any(|p| wildcard_match(p, model))
+                }
+            }
+            ModelAccessMode::Deny => {
+                if self.patterns.is_empty() {
+                    true
+                } else {
+                    !self.patterns.iter().any(|p| wildcard_match(p, model))
+                }
+            }
+        }
+    }
+}
+
+/// 高性能通用通配符匹配算法（支持 `*` 匹配零或多个字符、`?` 匹配单个字符，大小写不敏感，O(1) 辅助内存，零堆分配）
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p_bytes = pattern.trim().as_bytes();
+    let t_bytes = text.trim().as_bytes();
+    let mut p_idx = 0;
+    let mut t_idx = 0;
+    let mut star_idx = None;
+    let mut match_idx = 0;
+
+    while t_idx < t_bytes.len() {
+        if p_idx < p_bytes.len()
+            && (p_bytes[p_idx] == b'?'
+                || p_bytes[p_idx].to_ascii_lowercase() == t_bytes[t_idx].to_ascii_lowercase())
+        {
+            p_idx += 1;
+            t_idx += 1;
+        } else if p_idx < p_bytes.len() && p_bytes[p_idx] == b'*' {
+            star_idx = Some(p_idx);
+            match_idx = t_idx;
+            p_idx += 1;
+        } else if let Some(star) = star_idx {
+            p_idx = star + 1;
+            match_idx += 1;
+            t_idx = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while p_idx < p_bytes.len() && p_bytes[p_idx] == b'*' {
+        p_idx += 1;
+    }
+
+    p_idx == p_bytes.len()
+}
+
+/// Iteratively strip known thinking/tier suffixes (e.g. `gemini-4-hydrogen-tiered-high`
+/// -> `gemini-4-hydrogen-tiered` -> `gemini-4-hydrogen`).
+fn strip_all_tier_suffixes(model: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut cur = model.trim().to_ascii_lowercase();
+    for _ in 0..4 {
+        let next =
+            crate::proxy::common::model_mapping::strip_tier_suffix(&cur).to_ascii_lowercase();
+        if next.is_empty() || next == cur {
+            break;
+        }
+        chain.push(next.clone());
+        cur = next;
+    }
+    chain
+}
+
+/// Resolve the effective scheduling priority (1-100; lower wins) for an account.
+///
+/// Precedence (most specific to least specific):
+/// 1. Exact requested model ID (e.g. `gemini-3.8-flash-high`, `claude-opus-5-5-high`)
+/// 2. Tier-stripped / image-variant base model IDs (e.g. `gemini-4-argon`, `claude-opus-5-5`,
+///    `gemini-3.8-flash`, `gemini-3.1-flash-image`)
+/// 3. Normalized standard ID (and its tier-stripped base) when more specific than the coarse family
+/// 4. Coarse model-family override (`"gemini"` or `"claude"`)
+/// 5. Account default `base_priority`
+pub(crate) fn resolve_effective_model_priority(
+    base_priority: u8,
+    model_priorities: &HashMap<String, u8>,
+    target_model: &str,
+    normalized_target: &str,
+) -> u8 {
+    if model_priorities.is_empty() {
+        return base_priority;
+    }
+
+    let raw = target_model.trim().to_ascii_lowercase();
+    let norm = normalized_target.trim().to_ascii_lowercase();
+    let family = resolve_model_priority_group(&raw, &norm);
+
+    if !raw.is_empty() && raw != family {
+        if let Some(&p) = model_priorities.get(&raw) {
+            return p;
+        }
+    }
+
+    if !raw.is_empty() {
+        for base in strip_all_tier_suffixes(&raw) {
+            if base != family {
+                if let Some(&p) = model_priorities.get(&base) {
+                    return p;
+                }
+            }
+        }
+        let img_base = crate::proxy::common::model_mapping::strip_image_variant_suffix(&raw)
+            .to_ascii_lowercase();
+        if !img_base.is_empty() && img_base != raw && img_base != family {
+            if let Some(&p) = model_priorities.get(&img_base) {
+                return p;
+            }
+        }
+    }
+
+    if !norm.is_empty() && norm != raw && norm != family {
+        if let Some(&p) = model_priorities.get(&norm) {
+            return p;
+        }
+        for base in strip_all_tier_suffixes(&norm) {
+            if base != family {
+                if let Some(&p) = model_priorities.get(&base) {
+                    return p;
+                }
+            }
+        }
+    }
+
+    if let Some(&p) = model_priorities.get(family) {
+        return p;
+    }
+
+    base_priority
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -540,14 +750,17 @@ pub struct Account {
         deserialize_with = "deserialize_priority"
     )]
     pub priority: u8,
-    /// Optional per-model-family priority overrides ("gemini" / "claude", 1-100; lower is selected first).
-    /// Falls back to `priority` when a family override is not set.
+    /// Optional per-model-family ("gemini" / "claude") and per-model / series priority overrides
+    /// (1-100; lower is selected first). Resolves exact model -> series/base -> family -> `priority`.
     #[serde(
         default,
         skip_serializing_if = "HashMap::is_empty",
         deserialize_with = "deserialize_model_priorities"
     )]
     pub model_priorities: HashMap<String, u8>,
+    /// Optional account-level model access whitelist/blacklist rule (Fixes #4004)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_access: Option<ModelAccessRule>,
     pub token: TokenData,
     /// 可选的设备指纹，用于切换账号时固定机器信息
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -649,6 +862,7 @@ impl Account {
             name: None,
             priority: default_priority(),
             model_priorities: HashMap::new(),
+            model_access: None,
             token,
             device_profile: None,
             device_history: Vec::new(),
@@ -758,21 +972,73 @@ impl Account {
     }
 
     pub fn update_quota(&mut self, mut quota: QuotaData) {
-        // A failed/partial summary is not evidence that a previously observed bucket recovered.
+        // A failed/partial summary is not evidence that a previously observed active bucket recovered,
+        // but already-expired buckets and retired groups omitted from a fresh summary must not resurrect (Fixes #4048).
+        let now_ts = chrono::Utc::now().timestamp();
+        let has_fresh_groups = quota
+            .quota_groups
+            .as_ref()
+            .is_some_and(|groups| !groups.is_empty());
+        let active_g4_codenames: HashSet<String> = quota
+            .models
+            .iter()
+            .filter_map(|m| {
+                let lower = m.name.to_lowercase();
+                if lower.contains("-disabled") || lower.ends_with("_disabled") {
+                    return None;
+                }
+                crate::proxy::common::model_mapping::extract_gemini4_codename(&lower)
+            })
+            .collect();
+        let known_codenames: Vec<String> = active_g4_codenames.iter().cloned().collect();
+
         if let Some(existing) = &self.quota {
             if let Some(old_groups) = &existing.quota_groups {
                 let groups = quota.quota_groups.get_or_insert_with(Vec::new);
                 for old_group in old_groups {
-                    let index = groups
+                    let fresh_index = groups
                         .iter()
-                        .position(|g| g.display_name == old_group.display_name)
-                        .unwrap_or_else(|| {
-                            groups.push(crate::models::quota::QuotaGroup {
-                                buckets: Vec::new(),
-                                ..old_group.clone()
-                            });
-                            groups.len() - 1
+                        .position(|g| g.display_name == old_group.display_name);
+
+                    if fresh_index.is_none() && has_fresh_groups {
+                        // A fresh non-empty summary dropped this group entirely.
+                        // Never resurrect a dedicated G4 group (e.g. retired Gemini 4 Argon) whose
+                        // codename is no longer in the account's active models, and never resurrect
+                        // any dropped group whose buckets have all expired.
+                        if let Some(code) = old_group.dedicated_g4_codename(&known_codenames) {
+                            if !quota.models.is_empty() && !active_g4_codenames.contains(&code) {
+                                continue;
+                            }
+                        }
+                        let active_old_buckets: Vec<_> = old_group
+                            .buckets
+                            .iter()
+                            .filter(|b| !b.is_expired(now_ts))
+                            .cloned()
+                            .collect();
+                        if active_old_buckets.is_empty() {
+                            continue;
+                        }
+                        let mut restored = old_group.clone();
+                        restored.buckets = active_old_buckets
+                            .into_iter()
+                            .map(|mut b| {
+                                b.observed_at
+                                    .get_or_insert(existing.last_updated.saturating_mul(1000));
+                                b
+                            })
+                            .collect();
+                        groups.push(restored);
+                        continue;
+                    }
+
+                    let index = fresh_index.unwrap_or_else(|| {
+                        groups.push(crate::models::quota::QuotaGroup {
+                            buckets: Vec::new(),
+                            ..old_group.clone()
                         });
+                        groups.len() - 1
+                    });
                     for old_bucket in &old_group.buckets {
                         let mut previous = old_bucket.clone();
                         let observed_at = *previous
@@ -786,10 +1052,12 @@ impl Account {
                             let current_observed_at = current
                                 .observed_at
                                 .unwrap_or(quota.last_updated.saturating_mul(1000));
-                            if current_observed_at <= observed_at {
+                            if current_observed_at <= observed_at
+                                && (!previous.is_expired(now_ts) || current.is_expired(now_ts))
+                            {
                                 *current = previous;
                             }
-                        } else {
+                        } else if !has_fresh_groups || !previous.is_expired(now_ts) {
                             groups[index].buckets.push(previous);
                         }
                     }
@@ -811,10 +1079,7 @@ impl Account {
         });
         if !has_claude_or_gpt {
             if let Some(ref mut groups) = quota.quota_groups {
-                groups.retain(|g| {
-                    let gname = g.display_name.to_lowercase();
-                    !gname.contains("claude") && !gname.contains("gpt") && !gname.contains("3p")
-                });
+                groups.retain(|g| !g.is_third_party());
             }
         }
 
@@ -1113,19 +1378,40 @@ mod tests {
 
         json["model_priorities"] = serde_json::json!({
             "claude": 1,
-            "gemini": 80
+            "gemini": 80,
+            "Gemini-4-Argon": 10,
+            "claude-opus-5-5-high": 5,
+            "gpt-oss-120b-medium": 65
         });
         let parsed = serde_json::from_value::<Account>(json.clone()).unwrap();
         assert_eq!(parsed.model_priorities.get("claude"), Some(&1));
         assert_eq!(parsed.model_priorities.get("gemini"), Some(&80));
+        assert_eq!(parsed.model_priorities.get("gemini-4-argon"), Some(&10));
+        assert_eq!(
+            parsed.model_priorities.get("claude-opus-5-5-high"),
+            Some(&5)
+        );
+        assert_eq!(
+            parsed.model_priorities.get("gpt-oss-120b-medium"),
+            Some(&65)
+        );
 
         for invalid in [
             serde_json::json!({"claude": 0}),
             serde_json::json!({"gemini": 101}),
-            serde_json::json!({"unknown_group": 10}),
+            serde_json::json!({"": 10}),
+            serde_json::json!({"   ": 10}),
+            serde_json::json!({"bad model": 10}),
+            serde_json::json!({"gemini-*": 10}),
+            serde_json::json!({"../etc": 10}),
+            serde_json::json!({"-leading-dash": 10}),
+            serde_json::json!({"Gemini": 10, "gemini": 20}),
         ] {
             json["model_priorities"] = invalid;
-            assert!(serde_json::from_value::<Account>(json.clone()).is_err());
+            assert!(
+                serde_json::from_value::<Account>(json.clone()).is_err(),
+                "expected invalid model_priorities payload to fail deserialization"
+            );
         }
 
         assert_eq!(
@@ -1143,6 +1429,117 @@ mod tests {
         assert_eq!(
             resolve_model_priority_group("gemini-4-argon-high", "gemini-4-argon-high"),
             "gemini"
+        );
+    }
+
+    #[test]
+    fn account_model_priorities_resolve_hierarchical_precedence() {
+        let mut overrides = HashMap::new();
+        overrides.insert("gemini".to_string(), 80);
+        overrides.insert("claude".to_string(), 70);
+        overrides.insert("gemini-4-argon".to_string(), 20);
+        overrides.insert("gemini-4-argon-high".to_string(), 5);
+        overrides.insert("gemini-4-hydrogen".to_string(), 15);
+        overrides.insert("gemini-3.1-flash-image".to_string(), 30);
+        overrides.insert("claude-opus-5-5".to_string(), 8);
+        overrides.insert("claude-opus-5-5-high".to_string(), 2);
+        overrides.insert("gpt-oss-120b".to_string(), 90);
+
+        // 1. Exact model variant beats series, family, and default
+        assert_eq!(
+            resolve_effective_model_priority(
+                50,
+                &overrides,
+                "gemini-4-argon-high",
+                "gemini-4-argon"
+            ),
+            5
+        );
+        assert_eq!(
+            resolve_effective_model_priority(50, &overrides, "claude-opus-5-5-high", "claude"),
+            2
+        );
+
+        // 2. Tier-stripped series beats family and default (even when normalized_target == "claude")
+        assert_eq!(
+            resolve_effective_model_priority(
+                50,
+                &overrides,
+                "gemini-4-argon-medium",
+                "gemini-4-argon"
+            ),
+            20
+        );
+        assert_eq!(
+            resolve_effective_model_priority(50, &overrides, "claude-opus-5-5-medium", "claude"),
+            8
+        );
+        // Double-suffix tier stripping (gemini-4-hydrogen-tiered-xhigh -> gemini-4-hydrogen)
+        assert_eq!(
+            resolve_effective_model_priority(
+                50,
+                &overrides,
+                "gemini-4-hydrogen-tiered-xhigh",
+                "gemini-4-hydrogen"
+            ),
+            15
+        );
+        // Image resolution variant stripping (gemini-3.1-flash-image-4k -> gemini-3.1-flash-image)
+        assert_eq!(
+            resolve_effective_model_priority(
+                50,
+                &overrides,
+                "gemini-3.1-flash-image-4k",
+                "gemini-3.1-flash-image"
+            ),
+            30
+        );
+        // GPT-OSS tier stripping beats coarse "claude" family
+        assert_eq!(
+            resolve_effective_model_priority(
+                50,
+                &overrides,
+                "gpt-oss-120b-medium",
+                "gpt-oss-120b-medium"
+            ),
+            90
+        );
+
+        // 3. Unmatched model falls back to coarse family
+        assert_eq!(
+            resolve_effective_model_priority(
+                50,
+                &overrides,
+                "gemini-3.8-flash-high",
+                "gemini-3.8-flash"
+            ),
+            80
+        );
+        assert_eq!(
+            resolve_effective_model_priority(50, &overrides, "claude-sonnet-5-5-high", "claude"),
+            70
+        );
+
+        // 4. Without family override, unmatched model falls back to account default priority
+        let mut only_argon = HashMap::new();
+        only_argon.insert("gemini-4-argon".to_string(), 10);
+        assert_eq!(
+            resolve_effective_model_priority(
+                50,
+                &only_argon,
+                "gemini-4-argon-low",
+                "gemini-4-argon"
+            ),
+            10
+        );
+        assert_eq!(
+            resolve_effective_model_priority(
+                50,
+                &only_argon,
+                "gemini-3.8-flash-high",
+                "gemini-3.8-flash"
+            ),
+            50
         );
     }
 
@@ -1242,6 +1639,123 @@ mod tests {
         // 3P 分组必须被彻底剥离留空，不得残留任何 Claude and GPT models 分组
         assert_eq!(final_groups.len(), 1);
         assert_eq!(final_groups[0].display_name, "Gemini Models");
+    }
+
+    #[test]
+    fn account_update_quota_drops_retired_argon_and_expired_buckets_on_fresh_summary() {
+        let now = chrono::Utc::now().timestamp();
+        let past_reset = chrono::DateTime::from_timestamp(now - 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let future_reset = chrono::DateTime::from_timestamp(now + 7200, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let token = TokenData::new(
+            "test".into(),
+            "test".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new("test".into(), "test@test.invalid".into(), token);
+
+        let mut initial_quota = QuotaData::new();
+        initial_quota.quota_groups = Some(vec![
+            crate::models::quota::QuotaGroup {
+                display_name: "Gemini Models".to_string(),
+                description: None,
+                buckets: vec![
+                    crate::models::quota::QuotaBucket {
+                        bucket_id: "gemini-5h".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 0.0,
+                        reset_time: past_reset.clone(),
+                        observed_at: Some((now - 7200) * 1000),
+                        cycle_tokens: None,
+                        display_name: None,
+                        description: None,
+                    },
+                    crate::models::quota::QuotaBucket {
+                        bucket_id: "gemini-weekly".to_string(),
+                        window: "weekly".to_string(),
+                        remaining_fraction: 0.9,
+                        reset_time: future_reset.clone(),
+                        observed_at: Some((now - 60) * 1000),
+                        cycle_tokens: None,
+                        display_name: None,
+                        description: None,
+                    },
+                ],
+            },
+            crate::models::quota::QuotaGroup {
+                display_name: "Gemini 4 Argon".to_string(),
+                description: None,
+                buckets: vec![crate::models::quota::QuotaBucket {
+                    bucket_id: "gemini-argon-wtu-weekly".to_string(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: 0.0,
+                    reset_time: future_reset.clone(),
+                    observed_at: Some((now - 60) * 1000),
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                }],
+            },
+        ]);
+        account.update_quota(initial_quota);
+
+        // Fresh summary removes retired Gemini 4 Argon and only returns active Gemini Models + Neon model
+        let mut fresh_quota = QuotaData::new();
+        fresh_quota.last_updated = now;
+        fresh_quota.models = vec![crate::models::quota::ModelQuota {
+            name: "gemini-4-neon".to_string(),
+            percentage: 90,
+            reset_time: future_reset.clone(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        }];
+        fresh_quota.quota_groups = Some(vec![crate::models::quota::QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![crate::models::quota::QuotaBucket {
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining_fraction: 0.9,
+                reset_time: future_reset,
+                observed_at: Some(now * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        account.update_quota(fresh_quota);
+
+        let groups = account
+            .quota
+            .as_ref()
+            .unwrap()
+            .quota_groups
+            .as_ref()
+            .unwrap();
+        assert_eq!(groups.len(), 1, "retired Gemini 4 Argon must not resurrect");
+        assert_eq!(groups[0].display_name, "Gemini Models");
+        assert_eq!(
+            groups[0].buckets.len(),
+            1,
+            "expired gemini-5h bucket must not be carried over"
+        );
+        assert_eq!(groups[0].buckets[0].bucket_id, "gemini-weekly");
     }
 
     #[test]
@@ -1769,5 +2283,178 @@ mod tests {
 
         account.validation_blocked_until = Some(0);
         assert!(account.is_validation_block_active(999));
+    }
+
+    #[test]
+    fn test_wildcard_match_patterns() {
+        // 精确匹配
+        assert!(wildcard_match("claude-3-7-sonnet", "claude-3-7-sonnet"));
+        assert!(!wildcard_match("claude-3-7-sonnet", "claude-3-5-sonnet"));
+
+        // 大小写不敏感
+        assert!(wildcard_match("Claude-*", "claude-3-7-sonnet"));
+        assert!(wildcard_match("gemini-*", "GEMINI-2.5-PRO"));
+
+        // 单星号全匹配
+        assert!(wildcard_match("*", "anything"));
+        assert!(wildcard_match("*", ""));
+
+        // 前缀通配
+        assert!(wildcard_match("claude*", "claude-3-5-sonnet"));
+        assert!(wildcard_match("claude-*", "claude-3-5-sonnet"));
+        assert!(!wildcard_match("claude-*", "gemini-flash"));
+
+        // 后缀通配
+        assert!(wildcard_match("*-flash", "gemini-2.5-flash"));
+        assert!(wildcard_match("*-flash*", "gemini-2.5-flash-thinking"));
+
+        // 包含通配
+        assert!(wildcard_match("*pro*", "gemini-2.5-pro"));
+        assert!(wildcard_match("*pro*", "claude-3-pro-max"));
+        assert!(!wildcard_match("*pro*", "gemini-flash"));
+
+        // 问号单字符匹配
+        assert!(wildcard_match("gemini-?.?-flash", "gemini-2.5-flash"));
+        assert!(!wildcard_match("gemini-?.?-flash", "gemini-20.5-flash"));
+
+        // 多星号混合
+        assert!(wildcard_match(
+            "gemini-*-flash-*",
+            "gemini-2.5-flash-thinking"
+        ));
+        assert!(!wildcard_match("gemini-*-flash-*", "gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn test_model_access_rules() {
+        // Mode::All 默认允许所有
+        let all_rule = ModelAccessRule {
+            mode: ModelAccessMode::All,
+            patterns: vec!["claude*".into()],
+        };
+        assert!(all_rule.allows("claude-3-7-sonnet"));
+        assert!(all_rule.allows("gemini-2.5-pro"));
+
+        // Mode::Allow 白名单
+        let allow_rule = ModelAccessRule {
+            mode: ModelAccessMode::Allow,
+            patterns: vec!["claude*".into(), "gemini-*-flash*".into()],
+        };
+        assert!(allow_rule.allows("claude-3-5-sonnet"));
+        assert!(allow_rule.allows("gemini-2.5-flash-thinking"));
+        assert!(!allow_rule.allows("gemini-2.5-pro"));
+
+        // Mode::Deny 黑名单
+        let deny_rule = ModelAccessRule {
+            mode: ModelAccessMode::Deny,
+            patterns: vec!["*opus*".into(), "gemini-*-pro*".into()],
+        };
+        assert!(!deny_rule.allows("claude-opus-4-6"));
+        assert!(!deny_rule.allows("gemini-2.5-pro"));
+        assert!(deny_rule.allows("claude-3-5-sonnet"));
+        assert!(deny_rule.allows("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn account_update_quota_rejects_older_expired_snapshot_over_newer_expired_bucket() {
+        let now = chrono::Utc::now().timestamp();
+        let past_reset_newer = chrono::DateTime::from_timestamp(now - 1800, 0)
+            .unwrap()
+            .to_rfc3339();
+        let past_reset_older = chrono::DateTime::from_timestamp(now - 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let future_reset = chrono::DateTime::from_timestamp(now + 7200, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let token = TokenData::new(
+            "test".into(),
+            "test".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new("test".into(), "test@test.invalid".into(), token);
+
+        // 1. Both previous (newer) and incoming (older) have expired reset_time: keep newer previous.
+        let mut newer_expired = QuotaData::new();
+        newer_expired.last_updated = now - 60;
+        newer_expired.quota_groups = Some(vec![crate::models::quota::QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![crate::models::quota::QuotaBucket {
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining_fraction: 0.9,
+                reset_time: past_reset_newer.clone(),
+                observed_at: Some((now - 60) * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        account.update_quota(newer_expired);
+
+        let mut older_expired = QuotaData::new();
+        older_expired.last_updated = now - 120;
+        older_expired.quota_groups = Some(vec![crate::models::quota::QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![crate::models::quota::QuotaBucket {
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining_fraction: 0.2,
+                reset_time: past_reset_older,
+                observed_at: Some((now - 120) * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        account.update_quota(older_expired);
+
+        let retained = &account
+            .quota
+            .as_ref()
+            .unwrap()
+            .quota_groups
+            .as_ref()
+            .unwrap()[0]
+            .buckets[0];
+        assert_eq!(retained.reset_time, past_reset_newer);
+        assert_eq!(retained.observed_at, Some((now - 60) * 1000));
+
+        // 2. Fresh non-expired snapshot still replaces an expired previous bucket (#4048 invariant).
+        let mut fresh_non_expired = QuotaData::new();
+        fresh_non_expired.last_updated = now - 90;
+        fresh_non_expired.quota_groups = Some(vec![crate::models::quota::QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![crate::models::quota::QuotaBucket {
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining_fraction: 1.0,
+                reset_time: future_reset.clone(),
+                observed_at: Some((now - 90) * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        account.update_quota(fresh_non_expired);
+
+        let updated = &account
+            .quota
+            .as_ref()
+            .unwrap()
+            .quota_groups
+            .as_ref()
+            .unwrap()[0]
+            .buckets[0];
+        assert_eq!(updated.reset_time, future_reset);
     }
 }

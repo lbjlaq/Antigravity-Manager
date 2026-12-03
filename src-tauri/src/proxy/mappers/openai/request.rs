@@ -60,13 +60,15 @@ fn should_preserve_tool_output(tool_name: &str, output: &str) -> bool {
         || output.contains("Expected update hunk")
 }
 
-fn qualify_namespace_tool_name(namespace_name: &str, child_name: &str) -> String {
+pub(crate) fn qualify_namespace_tool_name(namespace_name: &str, child_name: &str) -> String {
     let child = child_name.trim();
     let ns = namespace_name.trim();
     if child.is_empty() || ns.is_empty() || child.starts_with("mcp__") {
         return child.to_string();
     }
-    if child.starts_with(ns) {
+    if (ns.ends_with("__") && child.starts_with(ns))
+        || (!ns.ends_with("__") && child.starts_with(&format!("{ns}__")))
+    {
         return child.to_string();
     }
     if ns.ends_with("__") {
@@ -141,6 +143,54 @@ pub fn extract_client_tool_names(tools: &Option<Vec<Value>>) -> std::collections
         }
     }
     names
+}
+
+pub fn collect_custom_tool_names(tools: &Option<Vec<Value>>) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    if let Some(tools_list) = tools {
+        for tool in flatten_tools(tools_list) {
+            if tool.get("type").and_then(|v| v.as_str()) == Some("custom") {
+                if let Some(name) = tool.get("name").and_then(|v| v.as_str()).or_else(|| {
+                    tool.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                }) {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        names.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+pub fn collect_custom_tool_names_from_value(
+    tools_val: Option<&Value>,
+) -> std::collections::HashSet<String> {
+    let tools_vec = tools_val.and_then(|v| v.as_array()).cloned();
+    collect_custom_tool_names(&tools_vec)
+}
+
+pub(crate) fn is_custom_tool_name(
+    full_name: &str,
+    actual_name: &str,
+    custom_tool_names: &std::collections::HashSet<String>,
+) -> bool {
+    custom_tool_names.contains(full_name.trim())
+        || matches!(actual_name, "apply_patch" | "apply_patch_v2" | "shell")
+}
+
+pub(crate) fn extract_custom_tool_input(args_str: &str) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args_str) {
+        if map.len() == 1 {
+            if let Some(Value::String(input)) = map.get("input") {
+                return input.clone();
+            }
+        }
+    }
+    args_str.to_string()
 }
 
 pub fn transform_openai_request(
@@ -251,61 +301,56 @@ pub fn transform_openai_request_with_session(
             || mapped_model_lower.contains("-flash-")
             || mapped_model_lower.contains("-flash-agent"))
         && !mapped_model_lower.contains("claude");
-    // Client thinking flags/budgets are ignored for enablement and fill.
-    // Server authority: model-id heuristics + ThinkingStore hydrate/finalize only.
-    let _user_enabled_thinking = request
-        .thinking
+    let thinking_inputs = request.extract_thinking_inputs();
+    let _user_enabled_thinking = thinking_inputs.thinking_type.as_deref().is_some_and(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "enabled" | "adaptive"
+        )
+    });
+    let _user_thinking_budget = thinking_inputs.raw_budget;
+
+    let official_info = crate::models::OfficialModelCatalog::get(mapped_model);
+    let official_supports_thinking = official_info.as_ref().is_some_and(|info| {
+        info.supports_thinking != Some(false)
+            && (info.thinking_level.is_some() || info.thinking_budget.is_some())
+    });
+    let official_explicitly_no_thinking = official_info
         .as_ref()
-        .map(|t| t.thinking_type.as_deref() == Some("enabled"))
-        .unwrap_or(false);
-    let _user_thinking_budget = request
-        .thinking
-        .as_ref()
-        .and_then(|t| t.budget_tokens)
-        .or_else(|| request.reasoning.as_ref().and_then(|r| r.max_tokens));
+        .is_some_and(|info| info.supports_thinking == Some(false));
 
     let is_claude_model = mapped_model_lower.contains("claude");
     let is_claude_thinking = mapped_model_lower.ends_with("-thinking")
-        || (is_claude_model && mapped_model_lower.contains("thinking"));
+        || (is_claude_model
+            && (mapped_model_lower.contains("thinking")
+                || (!mapped_model_lower.contains("haiku")
+                    && (official_supports_thinking
+                        || mapped_model_lower.contains("opus-4-5")
+                        || mapped_model_lower.contains("opus-4-6")
+                        || mapped_model_lower.contains("sonnet-4-6")
+                        || mapped_model_lower.contains("4-5")
+                        || mapped_model_lower.contains("4-6")
+                        || mapped_model_lower.contains("5-")))));
     let force_server_thinking = !is_under_v3
         && crate::proxy::thinking_store::any_model_forces_server_thinking(&[
             request.model.as_str(),
             mapped_model,
         ]);
-    let is_thinking_model = is_gemini_3_thinking
-        || is_claude_thinking
-        || is_gemini_flash_thinking
-        || force_server_thinking;
 
     // [NEW] 决定是否开启 Thinking 功能（纯服务端权威 vs 客户端直接控制）:
-    // 网关控制模式下：仅按映射后的模型 ID / 强制思考启发式开启，忽略客户端 thinking.type / budget / effort。
-    // 客户端直接控制模式下：若客户端显式关闭思考（type: disabled 或 budget: 0 或 effort: none），尊重客户端设置。
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        request
-            .thinking
-            .as_ref()
-            .and_then(|t| t.thinking_type.as_deref()),
-        request
-            .thinking
-            .as_ref()
-            .and_then(|t| t.budget_tokens.map(|b| b as u64))
-            .or_else(|| {
-                request
-                    .reasoning
-                    .as_ref()
-                    .and_then(|r| r.max_tokens.map(|b| b as u64))
-            }),
-        request
-            .reasoning_effort
-            .as_deref()
-            .or_else(|| request.reasoning.as_ref().and_then(|r| r.effort.as_deref()))
-            .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.as_deref())),
-    );
+    // 网关控制模式下：仅按映射后的模型 ID / 官方目录能力 / 显式思考意图开启，再交由流水线统一规范化。
+    let client_switch = thinking_inputs.client_switch();
 
     let tb_config = crate::proxy::config::get_thinking_budget_config();
+    let is_thinking_model = (is_gemini_3_thinking
+        || is_claude_thinking
+        || is_gemini_flash_thinking
+        || official_supports_thinking
+        || force_server_thinking)
+        && !official_explicitly_no_thinking;
     // 客户端直控模式已下线：思考开关只通过路由层（降档）表达，
     // 传输通道与预算一律由流水线按官方模型结构体决定。
-    let actual_include_thinking = !is_under_v3 && (is_thinking_model || force_server_thinking);
+    let actual_include_thinking = !is_under_v3 && is_thinking_model;
 
     if _user_enabled_thinking || _user_thinking_budget.is_some() {
         tracing::debug!(
@@ -521,22 +566,28 @@ pub fn transform_openai_request_with_session(
                                         parts.push(json!({
                                             "fileData": { "fileUri": &image_url.url, "mimeType": "image/jpeg" }
                                         }));
+                                    } else if !crate::proxy::pipeline::budget::can_read_local_files() {
+                                        tracing::warn!(
+                                            "[OpenAI-Request] Denied local image path outside loopback owner context"
+                                        );
+                                        parts.push(json!({
+                                            "text": "[Image: local file access denied]"
+                                        }));
                                     } else {
                                         // [NEW] 处理本地文件路径 (file:// 或 Windows/Unix 路径)
-                                        let file_path = if image_url.url.starts_with("file://") {
-                                            // 移除 file:// 前缀
-                                            #[cfg(target_os = "windows")]
-                                            { image_url.url.trim_start_matches("file:///").replace('/', "\\") }
-                                            #[cfg(not(target_os = "windows"))]
-                                            { image_url.url.trim_start_matches("file://").to_string() }
-                                        } else {
-                                            image_url.url.clone()
-                                        };
+                                        let file_path = crate::proxy::mappers::common_utils::strip_file_scheme(
+                                            &image_url.url,
+                                        );
 
                                         tracing::debug!("[OpenAI-Request] Reading local image: {}", file_path);
 
-                                        // 读取文件并转换为 base64
-                                        if let Ok(file_bytes) = std::fs::read(&file_path) {
+                                        // 读取文件并转换为 base64（预校验文件类型与大小上限，且强制魔数检查）
+                                        if let Ok(file_bytes) =
+                                            crate::proxy::mappers::common_utils::read_bounded_local_file(
+                                                &file_path,
+                                                crate::proxy::mappers::common_utils::MAX_LOCAL_MEDIA_BYTES,
+                                            )
+                                        {
                                             use base64::Engine as _;
                                             let b64 = base64::engine::general_purpose::STANDARD.encode(&file_bytes);
 
@@ -925,22 +976,8 @@ pub fn transform_openai_request_with_session(
             });
         } else {
             // [CONFIGURABLE] 思考预算与思考配置：全协议统一由 InboundThinkingPipeline 流水线节点权威解析与治理
-            let client_effort = request
-                .reasoning_effort
-                .as_deref()
-                .or_else(|| request.reasoning.as_ref().and_then(|r| r.effort.as_deref()))
-                .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.as_deref()));
-
-            let client_budget = request
-                .thinking
-                .as_ref()
-                .and_then(|t| t.budget_tokens.map(|b| b as u64))
-                .or_else(|| {
-                    request
-                        .reasoning
-                        .as_ref()
-                        .and_then(|r| r.max_tokens.map(|b| b as u64))
-                });
+            let client_effort = thinking_inputs.effort.as_deref();
+            let client_budget = thinking_inputs.pipeline_budget;
 
             // `configure_inbound_thinking` 是唯一写入方：内部已完成
             // 「maxOutputTokens > thinkingBudget」协商与官方硬顶收紧，适配器不再二次改写。
@@ -1025,11 +1062,7 @@ pub fn transform_openai_request_with_session(
         }
 
         // [Fix #3710] 结构化后台短任务（如 thread_title）显式指定 effort: "low" 时约束思考预算，消除 30s 客户端硬超时
-        let client_effort = request
-            .reasoning_effort
-            .as_deref()
-            .or_else(|| request.reasoning.as_ref().and_then(|r| r.effort.as_deref()))
-            .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.as_deref()));
+        let client_effort = thinking_inputs.effort.as_deref();
         if client_effort.is_some_and(|e| e.eq_ignore_ascii_case("low")) {
             gen_config["thinkingConfig"] = json!({
                 "includeThoughts": true,
@@ -1065,7 +1098,7 @@ pub fn transform_openai_request_with_session(
         let raw_json = serde_json::to_string(original_tools).unwrap_or_default();
         if !raw_json.is_empty() {
             let key = crate::proxy::cache_manager::CacheManager::compute_tools_key(&format!(
-                "pure_tools_v3:{raw_json}"
+                "pure_tools_v4:{raw_json}"
             ));
             let cm = crate::proxy::cache_manager::global_cache_manager();
             if let Some(cached_json) = cm.lookup_tools(&key) {
@@ -1091,6 +1124,7 @@ pub fn transform_openai_request_with_session(
         if let Some(original_tools) = &request.tools {
             let tools = flatten_tools(original_tools);
             for tool in tools.iter() {
+                let is_custom_tool = tool.get("type").and_then(|v| v.as_str()) == Some("custom");
                 let mut gemini_func = if let Some(func) = tool.get("function") {
                     func.clone()
                 } else {
@@ -1162,6 +1196,20 @@ pub fn transform_openai_request_with_session(
 
                     // 递归转换 type 为大写 (符合 Protobuf 定义)
                     enforce_uppercase_types(params);
+                } else if is_custom_tool {
+                    gemini_func.as_object_mut().unwrap().insert(
+                        "parameters".to_string(),
+                        json!({
+                            "type": "OBJECT",
+                            "properties": {
+                                "input": {
+                                    "type": "STRING",
+                                    "description": "Raw string input payload for the custom tool"
+                                }
+                            },
+                            "required": ["input"]
+                        }),
+                    );
                 } else {
                     gemini_func.as_object_mut().unwrap().insert(
                         "parameters".to_string(),
@@ -3508,6 +3556,223 @@ mod tests {
 
         crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::update_prompt_rewrite_config(
             &crate::proxy::config::PromptRewriteConfig::default(),
+        );
+    }
+
+    #[tokio::test]
+    async fn test_local_image_path_denied_outside_loopback_context() {
+        let dir = std::env::temp_dir().join(format!("ag_img_sec_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_png = dir.join("secret.png");
+        std::fs::write(&fake_png, b"secret-env-token").unwrap();
+
+        let req = OpenAIRequest {
+            model: "gemini-3.8-flash-high".to_string(),
+            messages: vec![OpenAIMessage {
+                role: "user".to_string(),
+                content: Some(OpenAIContent::Array(vec![OpenAIContentBlock::ImageUrl {
+                    image_url: OpenAIImageUrl {
+                        url: format!("file://{}", fake_png.display()),
+                        detail: None,
+                    },
+                }])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // 1. Outside loopback RequestContext -> denied without reading disk
+        let (result, _, _, _) =
+            transform_openai_request(&req, "test-proj", "gemini-3.8-flash-high", None);
+        let parts = result["request"]["contents"][0]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts[0]["text"], "[Image: local file access denied]");
+
+        // 2. Inside loopback RequestContext -> non-PNG magic bytes rejected by inline validator
+        let ctx = crate::proxy::pipeline::budget::RequestContext::new(
+            crate::proxy::pipeline::budget::deadline_now(),
+        );
+        ctx.set_allow_local_files(true);
+        crate::proxy::pipeline::budget::scope(ctx, async {
+            let (result_loopback, _, _, _) =
+                transform_openai_request(&req, "test-proj", "gemini-3.8-flash-high", None);
+            let parts = result_loopback["request"]["contents"][0]["parts"]
+                .as_array()
+                .unwrap();
+            assert!(parts[0].get("inlineData").is_none());
+            assert!(parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("invalid or corrupted data omitted"));
+        })
+        .await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_custom_tool_synthesizes_input_schema_and_namespace_prefix_guard() {
+        assert_eq!(
+            qualify_namespace_tool_name("functions", "functions_list"),
+            "functions__functions_list"
+        );
+        assert_eq!(
+            qualify_namespace_tool_name("functions", "functions__exec"),
+            "functions__exec"
+        );
+        assert_eq!(
+            qualify_namespace_tool_name("mcp__node_repl", "js"),
+            "mcp__node_repl__js"
+        );
+
+        let req = OpenAIRequest {
+            model: "gemini-3.8-flash-high".to_string(),
+            messages: vec![OpenAIMessage {
+                role: "user".to_string(),
+                content: Some(OpenAIContent::String("run pwd".to_string())),
+                ..Default::default()
+            }],
+            tools: Some(vec![
+                json!({
+                    "type": "custom",
+                    "name": "exec",
+                    "description": "Execute command",
+                    "format": { "type": "text" }
+                }),
+                json!({
+                    "type": "namespace",
+                    "name": "functions",
+                    "tools": [
+                        {
+                            "type": "custom",
+                            "name": "functions_exec",
+                            "description": "Namespaced custom exec"
+                        }
+                    ]
+                }),
+                json!({
+                    "type": "function",
+                    "name": "ping",
+                    "description": "No-arg regular function"
+                }),
+            ]),
+            ..Default::default()
+        };
+
+        let custom_names = collect_custom_tool_names(&req.tools);
+        assert!(custom_names.contains("exec"));
+        assert!(custom_names.contains("functions__functions_exec"));
+        assert!(!custom_names.contains("ping"));
+
+        let (result, _, _, _) =
+            transform_openai_request(&req, "test-proj", "gemini-3.8-flash-high", None);
+        let tools_arr = result["request"]["tools"].as_array().expect("tools array");
+        let decls: Vec<&Value> = tools_arr
+            .iter()
+            .filter_map(|t| t.get("functionDeclarations").and_then(|f| f.as_array()))
+            .flatten()
+            .collect();
+        assert_eq!(decls.len(), 3);
+
+        assert_eq!(decls[0]["name"], "exec");
+        assert_eq!(decls[0]["parameters"]["type"], "OBJECT");
+        assert_eq!(
+            decls[0]["parameters"]["properties"]["input"]["type"],
+            "STRING"
+        );
+        assert_eq!(decls[0]["parameters"]["required"], json!(["input"]));
+
+        assert_eq!(decls[1]["name"], "functions__functions_exec");
+        assert_eq!(
+            decls[1]["parameters"]["properties"]["input"]["type"],
+            "STRING"
+        );
+        assert_eq!(decls[1]["parameters"]["required"], json!(["input"]));
+
+        assert_eq!(decls[2]["name"], "ping");
+        assert_eq!(decls[2]["parameters"]["properties"], json!({}));
+    }
+
+    #[test]
+    fn test_openai_client_compat_negative_budget_extra_body_google_and_gpt_oss() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::proxy::config::update_thinking_budget_config(
+                    crate::proxy::config::ThinkingBudgetConfig::default(),
+                );
+            }
+        }
+        let _guard = ResetGuard;
+        crate::proxy::config::update_thinking_budget_config(
+            crate::proxy::config::ThinkingBudgetConfig::default(),
+        );
+
+        // 1. budget_tokens: -1 与 reasoning.max_tokens: -1 必须能无损反序列化且保持开启
+        let neg_req: OpenAIRequest = serde_json::from_value(json!({
+            "model": "gemini-3.8-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": -1},
+            "reasoning": {"max_tokens": -1}
+        }))
+        .expect("negative thinking budget should deserialize");
+        let neg_inputs = neg_req.extract_thinking_inputs();
+        assert_eq!(
+            neg_inputs.client_switch(),
+            crate::proxy::pipeline::ClientThinkingSwitch::Enabled
+        );
+        let (neg_out, _, _, _) =
+            transform_openai_request(&neg_req, "test-p", "gemini-3.8-flash", None);
+        assert_eq!(
+            neg_out["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+
+        // 2. OpenAI SDK extra_body={"google": {"thinking_config": ...}} 嵌套结构识别
+        let google_extra_req: OpenAIRequest = serde_json::from_value(json!({
+            "model": "gemini-3.8-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "google": {
+                "thinking_config": {
+                    "thinking_level": "LOW",
+                    "include_thoughts": true
+                }
+            }
+        }))
+        .expect("google extra_body should deserialize");
+        let (google_out, _, _, _) =
+            transform_openai_request(&google_extra_req, "test-p", "gemini-3.8-flash", None);
+        assert_eq!(
+            google_out["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+
+        // 3. gpt-oss-120b-medium 等非 gemini/claude/thinking 关键词模型也应走 configure_inbound_thinking 并响应 off 映射
+        let mut off_cfg = crate::proxy::config::ThinkingBudgetConfig::default();
+        off_cfg
+            .mode_mapping
+            .rules
+            .insert("default".to_string(), "off".to_string());
+        crate::proxy::config::update_thinking_budget_config(off_cfg);
+
+        let gpt_oss_req: OpenAIRequest = serde_json::from_value(json!({
+            "model": "gpt-oss-120b-medium",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("gpt-oss request");
+        let (gpt_oss_out, _, _, _) =
+            transform_openai_request(&gpt_oss_req, "test-p", "gpt-oss-120b-medium", None);
+        assert_eq!(
+            gpt_oss_out["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            false
+        );
+        assert_eq!(
+            gpt_oss_out["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
         );
     }
 }

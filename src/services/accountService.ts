@@ -1,7 +1,8 @@
 import i18n from '../i18n';
-import { Account, ActiveClientsStatus, DeviceProfile, DeviceProfileVersion, QuotaData, ImportAccountEntry, BatchImportResult, ModelPriorities } from '../types/account';
+import { Account, ActiveClientsStatus, DeviceProfile, DeviceProfileVersion, QuotaData, ImportAccountEntry, BatchImportResult, ModelPriorities, ModelAccessRule } from '../types/account';
 export type { ImportAccountEntry, BatchImportResult };
 import { request as invoke } from '../utils/request';
+import { normalizeModelPrioritiesPayload } from '../utils/modelPriority';
 
 export async function updateAccountPriority(
     accountId: string,
@@ -12,18 +13,17 @@ export async function updateAccountPriority(
         throw new Error(i18n.t('accounts.priority_invalid'));
     }
     const normalizedModelPriorities: Record<string, number> | undefined =
-        modelPriorities !== undefined ? {} : undefined;
-    if (modelPriorities && normalizedModelPriorities) {
-        for (const key of ['gemini', 'claude'] as const) {
-            const val = modelPriorities[key];
-            if (val !== undefined && val !== null) {
-                if (!Number.isInteger(val) || val < 1 || val > 100) {
-                    throw new Error(i18n.t('accounts.priority_invalid'));
-                }
-                normalizedModelPriorities[key] = val;
-            }
-        }
-    }
+        modelPriorities !== undefined
+            ? normalizeModelPrioritiesPayload(
+                  modelPriorities,
+                  i18n.t('accounts.priority_invalid'),
+                  key =>
+                      i18n.t('accounts.priority_key_invalid', {
+                          defaultValue: 'Invalid model priority key: {{key}}',
+                          key,
+                      })
+              )
+            : undefined;
     await invoke('update_account_priority', {
         accountId,
         priority,
@@ -62,8 +62,32 @@ export async function getActiveClientsStatus(): Promise<ActiveClientsStatus> {
     return res || {};
 }
 
-export async function addAccount(email: string, refreshToken: string): Promise<Account> {
-    return await invoke('add_account', { email, refreshToken });
+export interface AddAccountProxyOptions {
+    proxyId?: string;
+    strictProxy?: boolean;
+}
+
+function buildProxyInvokeArgs(proxyOptions?: AddAccountProxyOptions): Record<string, any> {
+    const args: Record<string, any> = {};
+    if (proxyOptions?.proxyId) {
+        args.proxyId = proxyOptions.proxyId;
+    }
+    if (proxyOptions?.strictProxy !== undefined) {
+        args.strictProxy = proxyOptions.strictProxy;
+    }
+    return args;
+}
+
+export async function addAccount(
+    email: string,
+    refreshToken: string,
+    proxyOptions?: AddAccountProxyOptions
+): Promise<Account> {
+    return await invoke('add_account', {
+        email,
+        refreshToken,
+        ...buildProxyInvokeArgs(proxyOptions),
+    });
 }
 
 export async function deleteAccount(accountId: string): Promise<void> {
@@ -98,11 +122,18 @@ export async function refreshAllQuotas(): Promise<RefreshStats> {
 }
 
 // OAuth
-export async function startOAuthLogin(oauthClientKey?: string): Promise<Account> {
+export async function startOAuthLogin(
+    oauthClientKey?: string,
+    proxyOptions?: AddAccountProxyOptions
+): Promise<Account> {
     ensureTauriEnvironment();
 
     try {
-        return await invoke('start_oauth_login', oauthClientKey ? { oauthClientKey } : undefined);
+        const args = {
+            ...(oauthClientKey ? { oauthClientKey } : {}),
+            ...buildProxyInvokeArgs(proxyOptions),
+        };
+        return await invoke('start_oauth_login', Object.keys(args).length > 0 ? args : undefined);
     } catch (error) {
         // 增强错误信息
         if (typeof error === 'string') {
@@ -146,8 +177,15 @@ export interface OAuthClientInfo {
     is_gcp_tos?: boolean;
 }
 
-export async function prepareOAuthUrl(oauthClientKey?: string): Promise<string> {
-    const res = await invoke<any>('prepare_oauth_url', oauthClientKey ? { oauthClientKey } : undefined);
+export async function prepareOAuthUrl(
+    oauthClientKey?: string,
+    proxyOptions?: AddAccountProxyOptions
+): Promise<string> {
+    const args = {
+        ...(oauthClientKey ? { oauthClientKey } : {}),
+        ...buildProxyInvokeArgs(proxyOptions),
+    };
+    const res = await invoke<any>('prepare_oauth_url', Object.keys(args).length > 0 ? args : undefined);
     const url = typeof res === 'string' ? res : res?.url;
     return url || '';
 }
@@ -276,6 +314,11 @@ export async function exportAccounts(accountIds: string[]): Promise<ExportAccoun
 // 自定义标签相关
 export async function updateAccountLabel(accountId: string, label: string): Promise<void> {
     return await invoke('update_account_label', { accountId, label });
+}
+
+// 账号模型访问规则 (Fixes #4004)
+export async function updateAccountModelAccess(accountId: string, modelAccess: ModelAccessRule | null): Promise<void> {
+    return await invoke('update_account_model_access', { accountId, modelAccess });
 }
 
 // GCP 项目 ID 相关

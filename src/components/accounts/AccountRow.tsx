@@ -1,4 +1,4 @@
-import { ArrowRightLeft, RefreshCw, Trash2, Download, Info, Lock, Ban, Diamond, Gem, Circle, Clock, ToggleLeft, ToggleRight, Fingerprint } from 'lucide-react';
+import { ArrowRightLeft, RefreshCw, Trash2, Download, Info, Lock, Ban, Diamond, Gem, Circle, Clock, ToggleLeft, ToggleRight, Fingerprint, Shield } from 'lucide-react';
 import { Account, getAccountTier } from '../../types/account';
 import { getQuotaColor, formatTimeRemaining, getTimeRemainingColor } from '../../utils/format';
 import { cn } from '../../utils/cn';
@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { formatCompactDuration, getLiveLimitForModel, getLiveLimitState } from '../../utils/liveLimit';
 import { getModelProtectionKey, findQuotaModel, findImageQuotaModel } from '../../config/modelConfig';
 import { QoSStatusBadge } from './QoSStatusBadge';
+import SelectionCheckbox from './SelectionCheckbox';
 
 interface AccountRowProps {
     account: Account;
@@ -78,13 +79,12 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
             (isRefreshing || isDisabled) && "opacity-70"
         )}>
             {/* 序号 */}
-            <td className="pl-6 py-1 w-12">
-                <input
-                    type="checkbox"
-                    className="checkbox checkbox-xs rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
+            <td className="pl-4 py-1.5 w-11 align-middle">
+                <SelectionCheckbox
                     checked={selected}
-                    onChange={() => onSelect()}
-                    onClick={(e) => e.stopPropagation()}
+                    disabled={isRefreshing}
+                    onChange={onSelect}
+                    ariaLabel={t('accounts.select_account', { email: account.email, defaultValue: 'Select {{email}}' })}
                 />
             </td>
 
@@ -144,6 +144,24 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
 
                         <QoSStatusBadge status={account.qos_status} size="md" />
 
+                        {account.model_access && account.model_access.mode !== 'all' && (
+                            <span
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-bold flex items-center gap-1 shadow-sm border cursor-default ${
+                                    account.model_access.mode === 'allow'
+                                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border-emerald-200/50'
+                                        : 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300 border-rose-200/50'
+                                }`}
+                                title={account.model_access.patterns?.join(', ') || ''}
+                            >
+                                <Shield className="w-2.5 h-2.5" />
+                                <span>
+                                    {account.model_access.mode === 'allow'
+                                        ? t('accounts.model_access.badge_allow', '白名单')
+                                        : t('accounts.model_access.badge_deny', '黑名单')}
+                                </span>
+                            </span>
+                        )}
+
                         {/* 订阅类型徽章 */}
                         {(() => {
                             const tier = getAccountTier(account);
@@ -159,6 +177,13 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
                                     <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-gradient-to-r from-blue-600 to-indigo-600 text-white text-[10px] font-bold shadow-sm hover:scale-105 transition-transform cursor-default">
                                         <Diamond className="w-2.5 h-2.5 fill-current" />
                                         PRO
+                                    </span>
+                                );
+                            } else if (tier === 'plus') {
+                                return (
+                                    <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-gradient-to-r from-teal-500 to-cyan-600 text-white text-[10px] font-bold shadow-sm hover:scale-105 transition-transform cursor-default">
+                                        <Diamond className="w-2.5 h-2.5 fill-current" />
+                                        PLUS
                                     </span>
                                 );
                             } else {
