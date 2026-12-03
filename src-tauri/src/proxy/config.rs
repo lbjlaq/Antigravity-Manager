@@ -351,6 +351,7 @@ static GLOBAL_THINKING_STORE_ENABLED: OnceLock<RwLock<bool>> = OnceLock::new();
 static GLOBAL_THINKING_RETENTION_DAYS: OnceLock<RwLock<u32>> = OnceLock::new();
 static GLOBAL_THINKING_MAX_MEMORY_TURNS: OnceLock<RwLock<u32>> = OnceLock::new();
 static GLOBAL_ENABLE_GLOBAL_COMPACTION_STRIP: OnceLock<RwLock<bool>> = OnceLock::new();
+static GLOBAL_REQUEST_TYPE_MODE: OnceLock<RwLock<String>> = OnceLock::new();
 
 fn write_or_init<T: Clone>(slot: &OnceLock<RwLock<T>>, value: T) {
     if let Some(lock) = slot.get() {
@@ -397,6 +398,23 @@ pub fn is_global_compaction_strip_enabled() -> bool {
 
 pub fn set_global_compaction_strip_enabled(enabled: bool) {
     write_or_init(&GLOBAL_ENABLE_GLOBAL_COMPACTION_STRIP, enabled);
+}
+
+/// 非联网请求的默认 requestType 模式：`agent`（现状默认）| `standard` | `none`
+pub fn get_request_type_mode() -> String {
+    GLOBAL_REQUEST_TYPE_MODE
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|v| v.clone())
+        .unwrap_or_else(|| "agent".to_string())
+}
+
+pub fn set_request_type_mode(mode: &str) {
+    let normalized = match mode {
+        "standard" | "none" => mode.to_string(),
+        _ => "agent".to_string(),
+    };
+    write_or_init(&GLOBAL_REQUEST_TYPE_MODE, normalized);
 }
 
 pub fn get_thinking_retention_days() -> u32 {
@@ -754,6 +772,12 @@ pub struct ExperimentalConfig {
     /// 全局压缩剥离签名 (Global Compaction Signature Stripping) (试验性选项，默认 false)
     #[serde(default = "default_false")]
     pub enable_global_compaction_strip: bool,
+
+    /// 非联网请求的默认 requestType: `agent`（默认，保持现状）| `standard` | `none`
+    /// 自 Antigravity CLI 1.5.17 起 custom-agent 请求按 4× 配额计费，
+    /// 用户可切换为 `standard` 或 `none` 以按 1× 计费
+    #[serde(default = "default_request_type_mode")]
+    pub request_type_mode: String,
 }
 
 impl Default for ExperimentalConfig {
@@ -772,8 +796,13 @@ impl Default for ExperimentalConfig {
             cowork_compact_threshold: default_cowork_compact_threshold(),
             enable_cowork_manual_compact: false,
             enable_global_compaction_strip: false,
+            request_type_mode: default_request_type_mode(),
         }
     }
+}
+
+fn default_request_type_mode() -> String {
+    "agent".to_string()
 }
 
 fn default_cowork_compact_threshold() -> u32 {
