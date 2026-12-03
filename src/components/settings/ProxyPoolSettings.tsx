@@ -8,6 +8,7 @@ import ProxyList from './proxy/ProxyList';
 import ProxyEditModal from './proxy/ProxyEditModal';
 import BatchImportModal from './proxy/BatchImportModal';
 import ProxyBindingManager from './proxy/ProxyBindingManager';
+import ProxyLaneSponsorBanner from './proxy/ProxyLaneSponsorBanner';
 import { useAccountStore } from '../../stores/useAccountStore';
 
 interface ProxyPoolSettingsProps {
@@ -171,6 +172,9 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
 
     return (
         <div className="space-y-3">
+            {/* Sponsor: recommended proxy partner */}
+            <ProxyLaneSponsorBanner />
+
             {/* Consolidated Header & Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-4 p-1.5 bg-gray-100/30 dark:bg-gray-800/20 border border-gray-200 dark:border-gray-800/70 rounded-2xl">
                 {/* Left: Component Identity & Feature Toggle */}

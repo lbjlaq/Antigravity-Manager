@@ -730,6 +730,16 @@
             "title": "代理设置"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "推荐代理合作伙伴",
+                "title_pre": "Antigravity 账号专用",
+                "title_highlight": "静态住宅 IP",
+                "title_post": "",
+                "subtitle": "一个账号绑定一个独享 IP，HTTP / SOCKS5，不限流量，$3.90 起",
+                "discount": "8 折",
+                "copy": "复制优惠码",
+                "copied": "优惠码已复制"
+            },
             "title": "代理池",
             "strategy_priority": "按权重随机",
             "strategy_round_robin": "顺序循环",

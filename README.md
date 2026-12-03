@@ -66,6 +66,7 @@ Choose the channel that best fits your workflow (both editions share `~/.antigra
 | <img src="docs/images/APIKEYFUN.png" width="200" alt="APIKEYFUN Logo"> | Thanks to **APIKEY.FUN** for sponsoring this project! APIKEY.FUN is a professional enterprise-grade AI relay station, dedicated to providing stable, efficient, and low-cost AI model API access services for enterprise and individual developers. The platform supports mainstream popular models such as Claude, OpenAI, and Gemini, with prices as low as 7% of the official original price. Register through [this exclusive link](https://apikey.fan/register?aff=AntManager) for this project to enjoy an exclusive offer of up to **permanent 5% off on top-ups**. |
 | <img src="docs/images/claudeapilogo.png" width="200" alt="Claude API Logo"> | Thanks to **Claude API** for supporting this project! claudeapi.com is a **Claude API** relay station built on **official and AWS channels**, focused exclusively on Claude, delivering high stability and low latency with full support for Claude Code. Exclusive offer: register via this [exclusive link](https://console.claudeapi.com/register?source=antigravity) to get **free trial credits — zero setup, get started instantly**; enjoy an extra **5% off** when you top up (Contact Support). |
 | <img src="docs/images/AICodeMirror.jpg" width="200" alt="AICodeMirror Logo"> | Thanks to **AICodeMirror** for sponsoring this project! AICodeMirror provides official high-stability relay services for Claude Code / Codex / Gemini CLI, supporting enterprise-grade concurrency, fast invoicing, and 24/7 dedicated technical support. Claude Code / Codex / Gemini official channels at 38% / 2% / 9% of original price, with extra discounts on top-ups! AICodeMirror offers special benefits for Antigravity-Manager users: register via [this link](https://aicodemirror.ai/register?invitecode=MV5XUM) to enjoy 20% off your first top-up, and enterprise customers can get up to 25% off! |
+| <a href="https://proxylane.dev/go/ag-gh"><img src="docs/images/proxylane_logo.png" width="200" alt="ProxyLane Logo"></a> | Thanks to **ProxyLane** for sponsoring this project! ProxyLane is the recommended proxy partner for the built-in **Proxy Pool**: dedicated static residential (ISP) IPs and rotating residential proxies over HTTP and SOCKS5, so every Antigravity account can run on its own home IP. Static IPs start at $3.90 per IP per month with unlimited traffic; pay by card, PayPal or USDT. Exclusive offer for Antigravity Tools users: register via [this link](https://proxylane.dev/go/ag-gh) and enter the **"ANTIGRAVITY20"** promo code to get **20% off**. Setup guide: [Proxy Pool: one static IP per account](#-proxy-pool-one-static-ip-per-account). |
 
 ### ☕ Support
 
@@ -326,6 +327,31 @@ env WEBKIT_DISABLE_DMABUF_RENDERER=1 ANTIGRAVITY_FORCE_WAYLAND=1 antigravity-too
 4. The app automatically continues the flow and saves the account; if it doesn’t, click “I already authorized, continue” to finish manually.
 
 > Note: the auth URL contains a one-time local callback port. Always use the latest URL shown in the dialog. If the app isn’t running or the dialog is closed during auth, the browser may show `localhost refused connection`.
+
+### 🌐 Proxy Pool: One Static IP per Account
+
+Accounts that share one exit IP, or log in from datacenter IPs, are easier to link together and flag. Antigravity Tools can pin every account to its own proxy in **Settings → Proxy Settings → Proxy Pool**.
+
+1. **Get one proxy per account.** Recommended partner: [ProxyLane](https://proxylane.dev/go/ag-docs) (promo code `ANTIGRAVITY20`, 20% off).
+   - **Static residential (ISP) IP**: the same home IP for the whole rental term, best for long-lived accounts. One IP per account, from $3.90/month, unlimited traffic.
+   - **Rotating residential**: paid per GB; give each account its own sticky session (up to 72 h, a replacement IP stays in the same city).
+2. **Import.** Click **Import** and paste one proxy per line. Supported formats:
+
+   ```text
+   socks5://user:pass@203.0.113.10:1080
+   http://user:pass@203.0.113.11:8080
+   203.0.113.12:8080:user:pass
+   ```
+
+   `host:port:user:pass` lines (the ProxyLane static IP export format) are imported as `http://`. A rotating residential session per account looks like:
+
+   ```text
+   http://USER_c_US_city_Chicago_s_acc01_ttl_72h:PASS@us.gw.proxylane.dev:10000
+   http://USER_c_US_city_Chicago_s_acc02_ttl_72h:PASS@us.gw.proxylane.dev:10000
+   ```
+
+3. **One IP, one account.** Edit each proxy and set **Max Accounts** to `1`, then open **Bindings** (🔗) and bind each account to its proxy. Bindings are saved in `proxy_pool.account_bindings` and survive restarts.
+4. **Enable and test.** Turn on the Proxy Pool switch and click **Test All**; healthy proxies show their latency.
 
 ### How to use with JeikCode? (Recommended)
 [JeikCode](https://github.com/jeikl/JeikCode) is a modern terminal AI Coding Agent crafted by the core maintainer of this project, featuring native deep integration with Antigravity-Manager, delivering **95%+ KV-Cache hit rate** and seamless reasoning level control.

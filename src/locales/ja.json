@@ -643,6 +643,16 @@
             "title": "APIプロキシサービス"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "推奨プロキシパートナー",
+                "title_pre": "Antigravity アカウント専用",
+                "title_highlight": "静的住宅 IP",
+                "title_post": "",
+                "subtitle": "1 アカウントに専用 IP を 1 つ、HTTP / SOCKS5、通信量無制限、$3.90 から",
+                "discount": "20% OFF",
+                "copy": "プロモコードをコピー",
+                "copied": "プロモコードをコピーしました"
+            },
             "title": "プロキシプール",
             "strategy_priority": "優先度順",
             "strategy_round_robin": "ラウンドロビン",

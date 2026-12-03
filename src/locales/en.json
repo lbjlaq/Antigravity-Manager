@@ -732,6 +732,16 @@
             "title": "Proxy Settings"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "Recommended proxy partner",
+                "title_pre": "",
+                "title_highlight": "Static residential IPs",
+                "title_post": " for Antigravity accounts",
+                "subtitle": "One dedicated IP per account, HTTP / SOCKS5, unlimited traffic, from $3.90",
+                "discount": "20% off",
+                "copy": "Copy promo code",
+                "copied": "Promo code copied"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",

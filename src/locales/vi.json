@@ -643,6 +643,16 @@
             "title": "Cài đặt Proxy"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "Đối tác proxy được đề xuất",
+                "title_pre": "",
+                "title_highlight": "IP dân cư tĩnh",
+                "title_post": " cho tài khoản Antigravity",
+                "subtitle": "Mỗi tài khoản một IP riêng, HTTP / SOCKS5, không giới hạn lưu lượng, từ $3.90",
+                "discount": "Giảm 20%",
+                "copy": "Sao chép mã khuyến mãi",
+                "copied": "Đã sao chép mã khuyến mãi"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",
