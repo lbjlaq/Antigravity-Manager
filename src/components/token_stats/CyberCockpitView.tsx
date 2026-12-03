@@ -662,27 +662,27 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
 
                         {/* 2.2 右翼：放大版 J23 智能缓存刻度仪表 */}
                         <div className="bg-white/95 dark:bg-[#0c121e] border border-gray-200/90 dark:border-[#1e2a3f] rounded-2xl p-3.5 flex flex-col justify-between shadow-sm dark:shadow-lg relative overflow-hidden transition-colors">
-                            <div className="shrink-0 flex items-center justify-between pb-1.5 border-b border-gray-100 dark:border-white/[0.06]">
-                                <span className="font-mono text-gray-700 dark:text-gray-300 font-bold flex items-center gap-1.5 text-xs">
-                                    <Flame className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
-                                    {t('token_stats.cockpit_efficiency_index', '效能指数')} · J23
+                            <div className="shrink-0 flex items-center justify-between gap-2 pb-1.5 border-b border-gray-100 dark:border-white/[0.06]">
+                                <span className="font-mono text-gray-700 dark:text-gray-300 font-bold flex items-center gap-1.5 text-[11px] min-w-0 truncate">
+                                    <Flame className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400 shrink-0" />
+                                    <span className="truncate">{t('token_stats.cockpit_efficiency_index', '效能指数')} · J23</span>
                                 </span>
-                                <div className="flex items-center gap-2">
+                                <div className="flex items-center gap-1.5 shrink-0">
                                     {deepMetrics.totalReasoning > 0 && (
-                                        <span className="font-mono text-[10px] text-purple-600 dark:text-purple-400 bg-purple-50 dark:bg-purple-950/40 px-1.5 py-0.2 rounded font-semibold" title={t('token_stats.cockpit_avg_thinking_per_req', '均次思考')}>
+                                        <span className="font-mono text-[10px] whitespace-nowrap text-purple-600 dark:text-purple-400 bg-purple-50 dark:bg-purple-950/40 px-1.5 py-0.2 rounded font-semibold" title={t('token_stats.cockpit_avg_thinking_per_req', '均次思考')}>
                                             ~{formatNumber(deepMetrics.avgReasoningPerReq)} {t('token_stats.reasoning_short', '思')} / req
                                         </span>
                                     )}
                                     {summary?.avg_ttft_ms && summary.avg_ttft_ms > 0 ? (
-                                        <span className="font-mono text-[11px] text-teal-600 dark:text-teal-400 font-semibold flex items-center gap-1" title={t('token_stats.avg_ttft_tip', '全局平均首字延迟')}>
-                                            <Zap className="w-3 h-3" />
+                                        <span className="font-mono text-[10px] whitespace-nowrap text-teal-600 dark:text-teal-400 font-semibold flex items-center gap-1" title={t('token_stats.avg_ttft_tip', '全局平均首字延迟')}>
+                                            <Zap className="w-3 h-3 shrink-0" />
                                             {summary.avg_ttft_ms < 1000
                                                 ? `${summary.avg_ttft_ms.toFixed(0)}ms TTFT`
                                                 : `${(summary.avg_ttft_ms / 1000).toFixed(2)}s TTFT`}
                                         </span>
                                     ) : (
-                                        <span className="font-mono text-[11px] text-teal-600 dark:text-teal-400 font-semibold flex items-center gap-1">
-                                            <Zap className="w-3 h-3" />
+                                        <span className="font-mono text-[10px] whitespace-nowrap text-teal-600 dark:text-teal-400 font-semibold flex items-center gap-1">
+                                            <Zap className="w-3 h-3 shrink-0" />
                                             {t('token_stats.zero_latency', '0 延时吞吐')}
                                         </span>
                                     )}
@@ -690,8 +690,8 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                             </div>
 
                             {/* 舒展半圆发光刻度弧 */}
-                            <div className="flex-1 relative flex items-center justify-center overflow-hidden py-0.5">
-                                <svg width="220" height="96" viewBox="0 0 220 96" className="overflow-visible">
+                            <div className="flex-1 min-h-0 relative flex items-end justify-center overflow-hidden pt-0.5 pb-0.5">
+                                <svg viewBox="0 0 232 108" preserveAspectRatio="xMidYMax meet" className="w-full max-w-[232px] h-full max-h-[108px] overflow-visible">
                                     <defs>
                                         <linearGradient id="arcJ23Grad" x1="0%" y1="0%" x2="100%" y2="0%">
                                             <stop offset="0%" stopColor="#f97316" />
@@ -701,10 +701,10 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                                     </defs>
                                     {Array.from({ length: 41 }).map((_, i) => {
                                         const angle = Math.PI + (i / 40) * Math.PI;
-                                        const cx = 110;
-                                        const cy = 90;
-                                        const rInner = 56;
-                                        const rOuter = i % 5 === 0 ? 82 : 74;
+                                        const cx = 116;
+                                        const cy = 104;
+                                        const rInner = 76;
+                                        const rOuter = i % 5 === 0 ? 96 : 89;
                                         const x1 = cx + rInner * Math.cos(angle);
                                         const y1 = cy + rInner * Math.sin(angle);
                                         const x2 = cx + rOuter * Math.cos(angle);
@@ -726,15 +726,15 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                                         );
                                     })}
                                 </svg>
-                                <div className="absolute bottom-1 flex flex-col items-center text-center">
-                                    <span className="text-[10px] font-mono text-gray-500 dark:text-gray-400">
-                                        {t('token_stats.cockpit_hit_rate', '命中率')}: <strong className="text-teal-600 dark:text-emerald-400 font-mono">{cacheMetrics.hitRate.toFixed(1)}%</strong>
-                                    </span>
-                                    <span className="text-xl font-black font-mono text-gray-900 dark:text-white leading-none mt-0.5">
+                                <div className="absolute inset-x-0 bottom-0.5 flex flex-col items-center text-center leading-tight">
+                                    <span className="text-lg font-black font-mono text-gray-900 dark:text-white leading-none">
                                         {formatNumber(summary?.total_cached_tokens || 0)}
                                     </span>
-                                    <span className="text-[9px] font-mono text-gray-400 dark:text-gray-500 uppercase tracking-widest mt-0.5">
+                                    <span className="text-[8px] leading-none font-mono text-gray-400 dark:text-gray-500 uppercase tracking-wider mt-0.5">
                                         {t('token_stats.cockpit_cached_tokens', '复用 TOKEN 规模')}
+                                    </span>
+                                    <span className="text-[10px] leading-none font-mono text-gray-500 dark:text-gray-400 mt-1">
+                                        {t('token_stats.cockpit_hit_rate', '命中率')}: <strong className="text-teal-600 dark:text-emerald-400 font-mono">{cacheMetrics.hitRate.toFixed(1)}%</strong>
                                     </span>
                                 </div>
                             </div>
@@ -753,10 +753,10 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                 <div className="col-span-3 flex flex-col gap-2.5 min-h-0 bg-white/95 dark:bg-[#0c121e] border border-gray-200/90 dark:border-[#1e2a3f] rounded-2xl p-4 shadow-sm dark:shadow-lg transition-colors">
                     {/* Top: 多视图 Tab 切换器 (强制三等分单行、不折行) */}
                     <div className="shrink-0 flex items-center justify-between pb-1.5 border-b border-gray-100 dark:border-white/[0.06]">
-                        <div className="grid grid-cols-3 gap-1 bg-gray-100 dark:bg-[#121929] border border-gray-200 dark:border-[#1f2b42] rounded-lg p-0.5 w-full">
+                        <div className="flex items-center gap-0.5 bg-gray-100 dark:bg-[#121929] border border-gray-200 dark:border-[#1f2b42] rounded-lg p-0.5 w-full">
                             <button
                                 onClick={() => setRightTab('accounts')}
-                                className={`py-1.5 px-2 text-center rounded-md text-xs font-mono font-medium transition-all min-w-0 truncate ${
+                                className={`flex-1 py-1.5 px-1.5 text-center rounded-md text-[11px] font-mono font-medium transition-all whitespace-nowrap ${
                                     rightTab === 'accounts'
                                         ? 'bg-white dark:bg-[#1e2a40] text-blue-600 dark:text-emerald-400 font-bold shadow-sm'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
@@ -767,7 +767,7 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                             </button>
                             <button
                                 onClick={() => setRightTab('models')}
-                                className={`py-1.5 px-2 text-center rounded-md text-xs font-mono font-medium transition-all min-w-0 truncate ${
+                                className={`flex-1 py-1.5 px-1.5 text-center rounded-md text-[11px] font-mono font-medium transition-all whitespace-nowrap ${
                                     rightTab === 'models'
                                         ? 'bg-white dark:bg-[#1e2a40] text-blue-600 dark:text-blue-400 font-bold shadow-sm'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
@@ -778,7 +778,7 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                             </button>
                             <button
                                 onClick={() => setRightTab('users')}
-                                className={`py-1.5 px-2 text-center rounded-md text-xs font-mono font-medium transition-all min-w-0 truncate ${
+                                className={`flex-1 py-1.5 px-1.5 text-center rounded-md text-[11px] font-mono font-medium transition-all whitespace-nowrap ${
                                     rightTab === 'users'
                                         ? 'bg-white dark:bg-[#1e2a40] text-purple-600 dark:text-purple-400 font-bold shadow-sm'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'

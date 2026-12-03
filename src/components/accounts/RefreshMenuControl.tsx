@@ -35,6 +35,8 @@ export default function RefreshMenuControl({
     // 一级下拉菜单与二级设置菜单开关
     const [isOpen, setIsOpen] = useState(false);
     const [isSubOpen, setIsSubOpen] = useState(false);
+    // 一级下拉菜单对齐方向：右侧空间足够则右对齐（向左展开），换行到最左侧时切换为左对齐防裁切
+    const [menuAlign, setMenuAlign] = useState<'right' | 'left'>('right');
     // 二级菜单展开定位：'left' 为向左浮动（默认），'inline' 为窄屏下在菜单内部手风琴式折叠展开
     const [subPlacement, setSubPlacement] = useState<'left' | 'inline'>('left');
 
@@ -63,8 +65,12 @@ export default function RefreshMenuControl({
         setDelayDraft(String(Number(slideDelay.toFixed(2))));
     }, [slideDelay]);
 
-    // 计算二级菜单是向左展开还是内联手风琴折叠展开（响应式安全防遮蔽）
+    // 计算一级/二级菜单对齐定位（左边缘不足则一级菜单左对齐，二级菜单改用内联折叠防裁切）
     const updatePlacement = useCallback(() => {
+        if (containerRef.current) {
+            const triggerRect = containerRef.current.getBoundingClientRect();
+            setMenuAlign(triggerRect.right < 268 ? 'left' : 'right');
+        }
         if (!primaryMenuRef.current) return;
         const rect = primaryMenuRef.current.getBoundingClientRect();
         // 二级菜单设计宽度约 290px，加上 20px 安全余量，需左侧有至少 310px 空间
@@ -234,7 +240,10 @@ export default function RefreshMenuControl({
                 <div
                     ref={primaryMenuRef}
                     role="menu"
-                    className="absolute right-0 top-full mt-1.5 z-50 w-56 rounded-xl border border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 shadow-xl p-1.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100"
+                    className={cn(
+                        "absolute top-full mt-1.5 z-50 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 shadow-xl p-1.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100",
+                        menuAlign === 'left' ? "left-0" : "right-0"
+                    )}
                 >
                     {/* 项 1：立即刷新 */}
                     <button

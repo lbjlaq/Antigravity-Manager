@@ -85,13 +85,13 @@ interface ColumnWidths {
 }
 
 const DEFAULT_COL_WIDTHS: ColumnWidths = {
-    status: 70,
-    endpoint: 200,
-    model: 240,
-    account: 150,
-    usage: 185,
-    duration: 105,
-    time: 90,
+    status: 64,
+    endpoint: 164,
+    model: 190,
+    account: 124,
+    usage: 164,
+    duration: 120,
+    time: 102,
 };
 
 const MIN_COL_WIDTHS: Record<keyof ColumnWidths, number> = {
@@ -100,8 +100,8 @@ const MIN_COL_WIDTHS: Record<keyof ColumnWidths, number> = {
     model: 140,
     account: 100,
     usage: 160,
-    duration: 85,
-    time: 75,
+    duration: 95,
+    time: 90,
 };
 
 function extractTtft(log: ProxyRequestLog): number | undefined {
@@ -399,8 +399,15 @@ const LogTable: React.FC<LogTableProps> = ({
                         return (
                             <tr
                                 key={log.id}
-                                className="hover:bg-blue-50/70 dark:hover:bg-base-200/70 cursor-pointer transition-colors"
+                                tabIndex={0}
+                                className="hover:bg-blue-50/70 dark:hover:bg-base-200/70 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
                                 onClick={() => onLogClick(log)}
+                                onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        onLogClick(log);
+                                    }
+                                }}
                             >
                                 {/* 1. 状态 */}
                                 <td style={{ width: `${colWidths.status}px`, maxWidth: `${colWidths.status}px` }} className="py-2.5 px-3 align-middle overflow-hidden box-border">
@@ -1163,7 +1170,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
                         </span>
                     </div>
 
-                    <button onClick={() => loadData(currentPage, filter)} className="btn btn-sm btn-ghost text-gray-400 hover:text-gray-600 dark:hover:text-gray-200" title={t('common.refresh')}>
+                    <button onClick={() => loadData(currentPage, filter)} className="btn btn-sm btn-ghost text-gray-400 hover:text-gray-600 dark:hover:text-gray-200" title={t('common.refresh')} aria-label={t('common.refresh', 'Refresh')}>
                         <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
                     </button>
                     <button
@@ -1178,7 +1185,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
                     >
                         <Settings size={16} />
                     </button>
-                    <button onClick={clearLogs} className="btn btn-sm btn-ghost text-gray-400 hover:text-gray-600 dark:hover:text-gray-200" title={t('monitor.actions.clear_all_requests', { defaultValue: '清空请求日志' })}>
+                    <button onClick={clearLogs} className="btn btn-sm btn-ghost text-gray-400 hover:text-gray-600 dark:hover:text-gray-200" title={t('monitor.actions.clear_all_requests', { defaultValue: '清空请求日志' })} aria-label={t('monitor.actions.clear_all_requests', { defaultValue: '清空请求日志' })}>
                         <Trash2 size={16} />
                     </button>
                 </div>
