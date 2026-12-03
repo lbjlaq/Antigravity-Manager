@@ -3,9 +3,11 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
-    *   **v5.0.5-beta.11 (2026-12-03)**:
+    *   **v5.0.6-beta.1 (2026-12-03)**:
         -   **[Upstream Connection Pool] Least-In-Flight HTTP/2 Sharding for `UpstreamClient` (PR #4176)**:
             -   **`ShardedClientPool` & RAII `ClientLease`**: Upgraded `default_client` and `client_cache` from a single `Client` to a least-in-flight sharded pool (default 4 shards, configurable via `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` clamped to `1..=16`); keeps sequential traffic pinned to shard `0` via lock-free `compare_exchange(0, 1)` to preserve warm connection reuse while spilling concurrent bursts across independent TCP/HTTP2 sockets.
+
+    *   **v5.0.5-beta.11 (2026-12-03)**:
         -   **[Scheduler & Rate Limiting] Proactive Per-Account Concurrency & Sliding-Window RPM Limiting for Text Requests (Ref #4174)**:
             -   **Process-Level `TextScheduler` & Hot Reload**: Added `proxy.text_scheduler` (`per_account_concurrency`, `per_account_rpm`, `per_account_model_rpm`, `saturation_wait_seconds`, plus `ABV_TEXT_*` env overrides, all defaulting to `0` unlimited with hot-reload support), performing atomic admission during token selection and returning `429` with `Retry-After` on saturation timeout.
             -   **Sticky Session Protection & Unified Protocol Integration**: Wired across Gemini, Claude, OpenAI Chat, and Responses handlers as well as `RetrySameAccount` retries; rolls back RPM reservations on pre-dispatch cancellation while releasing concurrency slots on SSE stream drop; preserves `CacheFirst` bindings during saturation wait and spills over cleanly under `Balance` / `PerformanceFirst`.

@@ -3,9 +3,11 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
-    *   **v5.0.5-beta.11 (2026-12-03)**:
+    *   **v5.0.6-beta.1 (2026-12-03)**:
         -   **[上游连接池性能优化] `UpstreamClient` HTTP/2 按最小并发分片连接池 (PR #4176)**:
             -   **`ShardedClientPool` 与 RAII `ClientLease`**: 将 `default_client` 与 `client_cache` 从单 `Client` 升级为默认 4 分片（支持 `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` 环境变量调整，范围 `1..=16`）的最小并发分片池；通过无锁 `compare_exchange(0, 1)` 快路径将单流/低并发请求固定在 shard `0` 以保留热连接复用，突发并发自动分散至独立 TCP/HTTP2 连接，显著降低高并发大请求体下的队头阻塞与拥塞等待。
+
+    *   **v5.0.5-beta.11 (2026-12-03)**:
         -   **[调度内核与限流] 文本请求按账号主动并发与滑动窗口 RPM 限流 (Ref #4174)**:
             -   **进程级 `TextScheduler` 与热更新配置**: 新增 `proxy.text_scheduler`（支持 `per_account_concurrency`、`per_account_rpm`、`per_account_model_rpm`、`saturation_wait_seconds` 及 `ABV_TEXT_*` 环境变量覆写，默认 `0` 不限制，配置保存即时热生效），在选号准入阶段原子占位并支持 429 + `Retry-After` 响应。
             -   **粘性会话保护与全协议统一接入**: 统一接入 Gemini / Claude / OpenAI Chat / Responses 四条文本链路及 `RetrySameAccount` 重试路径；未发往上游前取消自动回滚 RPM 计数，已发往上游后 SSE 断流仅释放并发槽位；`CacheFirst` 饱和原地等待不解绑会话，`Balance` / `PerformanceFirst` 自动溢出切换。

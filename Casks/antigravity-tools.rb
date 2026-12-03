@@ -1,5 +1,5 @@
 cask "antigravity-tools" do
-  version "5.0.5-beta.11"
+  version "5.0.6-beta.1"
   sha256 :no_check
 
   name "Antigravity Tools"
