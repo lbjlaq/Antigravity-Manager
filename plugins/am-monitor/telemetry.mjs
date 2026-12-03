@@ -256,7 +256,7 @@ export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit =
   const avgCache = denom > 0 ? totalCache / denom : 0;
   const latestCache = latestTurn ? latestTurn.cache_hit_rate : 0;
   const avgTps = validTps.length ? validTps.reduce((a, b) => a + b, 0) / validTps.length : 0;
-  const peakTps = validTps.length ? Math.max(...validTps) : 0;
+  const peakTps = validTps.reduce((peak, tps) => Math.max(peak, tps), 0);
   const latestTps = validTps.length ? validTps[validTps.length - 1] : 0;
 
   let avgDelta = 0;
@@ -323,6 +323,25 @@ export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit =
   };
 }
 
+// Keep only aggregate counters for the recent sessions shown by the panel.
+const usageCache = new Map();
+function sessionUsage(filePath) {
+  let st;
+  try { st = fs.statSync(filePath); } catch { usageCache.delete(filePath); }
+  const cached = usageCache.get(filePath);
+  if (st && cached && cached.size === st.size && cached.mtime === st.mtimeMs && cached.ctime === st.ctimeMs) {
+    return cached.usage;
+  }
+  const report = analyzeTranscript(filePath, { viewMode: 'full' });
+  const { total_input_tokens, total_cache_read_tokens, total_output_tokens, avg_tps, model_counts } = report;
+  const usage = { total_input_tokens, total_cache_read_tokens, total_output_tokens, avg_tps, model_counts };
+  if (st && report.total_steps > 0) {
+    if (!usageCache.has(filePath) && usageCache.size >= 80) usageCache.delete(usageCache.keys().next().value);
+    usageCache.set(filePath, { size: st.size, mtime: st.mtimeMs, ctime: st.ctimeMs, usage });
+  }
+  return usage;
+}
+
 export function buildUsageAnalytics(sessions, range = 'all') {
   const now = Date.now();
   const cutoff =
@@ -337,7 +356,7 @@ export function buildUsageAnalytics(sessions, range = 'all') {
   const scoped = sessions.filter((s) => !cutoff || s.updated_at_ms >= cutoff).slice(0, 40);
 
   for (const s of scoped) {
-    const rep = analyzeTranscript(s.path, { viewMode: 'full' });
+    const rep = sessionUsage(s.path);
     totalIn += rep.total_input_tokens;
     totalCache += rep.total_cache_read_tokens;
     totalOut += rep.total_output_tokens;

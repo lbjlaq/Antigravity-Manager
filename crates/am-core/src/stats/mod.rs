@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 fn host_id(host: TargetHost) -> &'static str {
@@ -298,7 +298,8 @@ struct CachedTranscriptFile {
     turns: Vec<CachedModelTurn>,
 }
 
-static TRANSCRIPT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTranscriptFile>>> = OnceLock::new();
+static TRANSCRIPT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedTranscriptFile>>>> =
+    OnceLock::new();
 
 struct TranscriptTurn {
     host: TargetHost,
@@ -526,7 +527,7 @@ impl StatsEngine {
         transcript_path: &Path,
         mtime_ms: i64,
         file_len: u64,
-    ) -> Option<(CachedTranscriptFile, bool)> {
+    ) -> Option<(Arc<CachedTranscriptFile>, bool)> {
         let cache = TRANSCRIPT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock() {
             if let Some(entry) = guard.get(transcript_path) {
@@ -540,6 +541,7 @@ impl StatsEngine {
         let reader = BufReader::with_capacity(64 * 1024, file);
         let parsed = Self::parse_transcript_reader(reader, mtime_ms, file_len);
 
+        let parsed = Arc::new(parsed);
         if let Ok(mut guard) = cache.lock() {
             guard.insert(transcript_path.to_path_buf(), parsed.clone());
         }

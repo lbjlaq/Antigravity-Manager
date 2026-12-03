@@ -7,8 +7,8 @@ pub mod types;
 pub use detector::{detect_local_proxies, probe_tcp_latency};
 pub use launcher::{
     build_proxy_env, get_app_runtime_status, get_ide_settings_proxy, ide_user_settings_path,
-    launch_with_proxy, resolve_target_binary, sync_ide_proxy_settings, AppRuntimeStatus,
-    DEFAULT_NO_PROXY,
+    launch_with_proxy, resolve_target_binary, runtime_statuses, sync_ide_proxy_settings,
+    AppRuntimeStatus, DEFAULT_NO_PROXY,
 };
 pub use platform::{detect_system_proxies, install_shell_hook, uninstall_shell_hook};
 pub use relay::{RelayServer, DEFAULT_RELAY_PORT};

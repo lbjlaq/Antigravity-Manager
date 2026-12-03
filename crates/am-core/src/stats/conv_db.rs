@@ -2,7 +2,7 @@ use chrono::{DateTime, Local, Timelike};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 const MIN_MEASURED_DURATION_MS: u64 = 100;
@@ -63,7 +63,8 @@ pub(crate) struct CachedConversationDb {
     pub turns: Vec<DbModelTurn>,
 }
 
-static CONV_DB_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedConversationDb>>> = OnceLock::new();
+static CONV_DB_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedConversationDb>>>> =
+    OnceLock::new();
 
 #[derive(Default, Clone, Debug)]
 struct ProtoUsage {
@@ -792,7 +793,7 @@ fn parse_conversation_connection(
 /// 增量缓存读取单个 `conversations/<id>.db`（同时监控 `.db` 和 `.db-wal` 变更，未变更 0 磁盘 IO）
 pub(crate) fn load_or_parse_conversation_db(
     db_path: &Path,
-) -> Option<(CachedConversationDb, bool)> {
+) -> Option<(Arc<CachedConversationDb>, bool)> {
     let (db_mtime_ms, db_len) = file_mtime_and_len(db_path);
     if db_len == 0 {
         return None;
@@ -816,6 +817,7 @@ pub(crate) fn load_or_parse_conversation_db(
     let conn = open_conversation_db_readonly(db_path)?;
     let parsed = parse_conversation_connection(&conn, db_mtime_ms, db_len, wal_mtime_ms, wal_len)?;
 
+    let parsed = Arc::new(parsed);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(db_path.to_path_buf(), parsed.clone());
     }

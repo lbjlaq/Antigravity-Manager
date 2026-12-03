@@ -800,16 +800,9 @@ async fn proxy_sync_ide_settings(proxy_url: Option<String>) -> Result<(), String
 async fn proxy_runtime_status(
 ) -> std::collections::HashMap<String, am_core::am_proxy::AppRuntimeStatus> {
     tokio::task::spawn_blocking(|| {
-        let mut map = std::collections::HashMap::new();
-        map.insert(
-            "antigravity".to_string(),
-            am_core::am_proxy::get_app_runtime_status(am_core::am_proxy::TargetApp::AntigravityApp),
-        );
-        map.insert(
-            "ide".to_string(),
-            am_core::am_proxy::get_app_runtime_status(am_core::am_proxy::TargetApp::AntigravityIde),
-        );
-        map
+        use am_core::am_proxy::{runtime_statuses, TargetApp};
+        let [app, ide] = runtime_statuses([TargetApp::AntigravityApp, TargetApp::AntigravityIde]);
+        std::collections::HashMap::from([("antigravity".to_owned(), app), ("ide".to_owned(), ide)])
     })
     .await
     .unwrap_or_default()

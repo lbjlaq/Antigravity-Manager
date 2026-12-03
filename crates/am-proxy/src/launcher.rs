@@ -403,7 +403,7 @@ pub fn launch_with_proxy(
 fn graceful_terminate_root_host(target: TargetApp) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let Ok(out) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
+        let Some(out) = snapshot.as_ref() else {
             return;
         };
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -507,186 +507,204 @@ pub struct AppRuntimeStatus {
 
 /// 检测目标应用是否正在运行，以及是否处于免 TUN 代理注入状态
 pub fn get_app_runtime_status(target: TargetApp) -> AppRuntimeStatus {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let needle = match target {
-            TargetApp::AntigravityApp => {
-                if cfg!(target_os = "macos") {
-                    "Antigravity.app/Contents/MacOS/Antigravity"
-                } else {
-                    "antigravity"
-                }
-            }
-            TargetApp::AntigravityIde => {
-                if cfg!(target_os = "macos") {
-                    "Antigravity IDE.app/Contents/MacOS/Electron"
-                } else {
-                    "antigravity-ide"
-                }
-            }
-            TargetApp::AgyCli => return AppRuntimeStatus::default(),
-        };
+    runtime_statuses([target])
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
 
-        let Ok(out) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
-            return AppRuntimeStatus::default();
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut pids = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.contains(needle) && !trimmed.contains("--type=") {
-                // Linux 下排除 antigravity-ide / antigravity-manager / am-gui 误匹配经典版 Antigravity
-                #[cfg(target_os = "linux")]
-                if target == TargetApp::AntigravityApp {
-                    let lower = trimmed.to_ascii_lowercase();
-                    if lower.contains("antigravity-ide")
-                        || lower.contains("antigravity ide")
-                        || lower.contains("antigravity-manager")
-                        || lower.contains("am-gui")
-                    {
-                        continue;
-                    }
-                }
-                if let Some(pid_str) = trimmed.split_whitespace().next() {
-                    if let Ok(pid) = pid_str.parse::<u32>() {
-                        pids.push(pid);
-                    }
-                }
-            }
-        }
-        if pids.is_empty() {
-            return AppRuntimeStatus::default();
-        }
-
-        for pid in pids {
-            #[cfg(target_os = "linux")]
-            if let Ok(raw) = std::fs::read(format!("/proc/{}/environ", pid)) {
-                for entry in raw.split(|&b| b == 0) {
-                    let s = String::from_utf8_lossy(entry);
-                    if let Some(val) = s
-                        .strip_prefix("HTTP_PROXY=")
-                        .or_else(|| s.strip_prefix("HTTPS_PROXY="))
-                        .or_else(|| s.strip_prefix("http_proxy="))
-                    {
-                        if !val.trim().is_empty() {
-                            return AppRuntimeStatus {
-                                running: true,
-                                proxy_active: true,
-                                proxy_url: Some(val.trim().to_string()),
-                            };
-                        }
-                    }
-                }
-            }
-
-            #[cfg(target_os = "macos")]
-            if let Ok(env_out) = Command::new("ps")
-                .args(["eww", "-p", &pid.to_string()])
-                .output()
-            {
-                let env_text = String::from_utf8_lossy(&env_out.stdout);
-                for token in env_text.split_whitespace() {
-                    if let Some(val) = token
-                        .strip_prefix("HTTP_PROXY=")
-                        .or_else(|| token.strip_prefix("HTTPS_PROXY="))
-                        .or_else(|| token.strip_prefix("http_proxy="))
-                    {
-                        if !val.trim().is_empty() {
-                            return AppRuntimeStatus {
-                                running: true,
-                                proxy_active: true,
-                                proxy_url: Some(val.trim().to_string()),
-                            };
-                        }
-                    }
-                }
-            }
-        }
-
-        return AppRuntimeStatus {
-            running: true,
-            proxy_active: false,
-            proxy_url: None,
-        };
-    }
-
+pub fn runtime_statuses<const N: usize>(targets: [TargetApp; N]) -> [AppRuntimeStatus; N] {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let snapshot = Command::new("ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+        .ok();
     #[cfg(target_os = "windows")]
-    {
-        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-
-        let target_names: &[&str] = match target {
-            TargetApp::AntigravityApp => &["Antigravity.exe", "Antigravity"],
-            TargetApp::AntigravityIde => &["Antigravity IDE.exe", "Antigravity IDE"],
-            TargetApp::AgyCli => return AppRuntimeStatus::default(),
-        };
-
-        // 第一阶段：使用 NtQuerySystemInformation 轻量获取全量进程名（零子进程、零控制台弹窗、零多余 OpenProcess）
+    let mut sys = {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
         let mut sys = System::new();
         sys.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
-
-        let matching_pids: Vec<sysinfo::Pid> = sys
-            .processes()
-            .iter()
-            .filter_map(|(&pid, proc_)| {
-                let name = proc_.name().to_string_lossy();
-                if target_names
-                    .iter()
-                    .any(|expected| name.eq_ignore_ascii_case(expected))
-                {
-                    Some(pid)
-                } else {
-                    None
+        sys
+    };
+    targets.map(|target| {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let needle = match target {
+                TargetApp::AntigravityApp => {
+                    if cfg!(target_os = "macos") {
+                        "Antigravity.app/Contents/MacOS/Antigravity"
+                    } else {
+                        "antigravity"
+                    }
                 }
-            })
-            .collect();
-
-        if matching_pids.is_empty() {
-            return AppRuntimeStatus::default();
-        }
-
-        // 第二阶段：仅对命中的宿主进程按需拉取 cmd + environ，探测免 TUN 代理注入状态
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&matching_pids),
-            ProcessRefreshKind::new()
-                .with_cmd(UpdateKind::OnlyIfNotSet)
-                .with_environ(UpdateKind::OnlyIfNotSet),
-        );
-
-        for pid in matching_pids {
-            let Some(proc_) = sys.process(pid) else {
-                continue;
+                TargetApp::AntigravityIde => {
+                    if cfg!(target_os = "macos") {
+                        "Antigravity IDE.app/Contents/MacOS/Electron"
+                    } else {
+                        "antigravity-ide"
+                    }
+                }
+                TargetApp::AgyCli => return AppRuntimeStatus::default(),
             };
-            let is_helper = proc_
-                .cmd()
-                .iter()
-                .any(|arg| arg.to_string_lossy().contains("--type="));
-            if is_helper {
-                continue;
-            }
-            for entry in proc_.environ() {
-                let s = entry.to_string_lossy();
-                if let Some((key, val)) = s.split_once('=') {
-                    if (key.eq_ignore_ascii_case("HTTP_PROXY")
-                        || key.eq_ignore_ascii_case("HTTPS_PROXY"))
-                        && !val.trim().is_empty()
-                    {
-                        return AppRuntimeStatus {
-                            running: true,
-                            proxy_active: true,
-                            proxy_url: Some(val.trim().to_string()),
-                        };
+
+            let Some(out) = snapshot.as_ref() else {
+                return AppRuntimeStatus::default();
+            };
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut pids = Vec::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.contains(needle) && !trimmed.contains("--type=") {
+                    // Linux 下排除 antigravity-ide / antigravity-manager / am-gui 误匹配经典版 Antigravity
+                    #[cfg(target_os = "linux")]
+                    if target == TargetApp::AntigravityApp {
+                        let lower = trimmed.to_ascii_lowercase();
+                        if lower.contains("antigravity-ide")
+                            || lower.contains("antigravity ide")
+                            || lower.contains("antigravity-manager")
+                            || lower.contains("am-gui")
+                        {
+                            continue;
+                        }
+                    }
+                    if let Some(pid_str) = trimmed.split_whitespace().next() {
+                        if let Ok(pid) = pid_str.parse::<u32>() {
+                            pids.push(pid);
+                        }
                     }
                 }
             }
+            if pids.is_empty() {
+                return AppRuntimeStatus::default();
+            }
+
+            for pid in pids {
+                #[cfg(target_os = "linux")]
+                if let Ok(raw) = std::fs::read(format!("/proc/{}/environ", pid)) {
+                    for entry in raw.split(|&b| b == 0) {
+                        let s = String::from_utf8_lossy(entry);
+                        if let Some(val) = s
+                            .strip_prefix("HTTP_PROXY=")
+                            .or_else(|| s.strip_prefix("HTTPS_PROXY="))
+                            .or_else(|| s.strip_prefix("http_proxy="))
+                        {
+                            if !val.trim().is_empty() {
+                                return AppRuntimeStatus {
+                                    running: true,
+                                    proxy_active: true,
+                                    proxy_url: Some(val.trim().to_string()),
+                                };
+                            }
+                        }
+                    }
+                }
+
+                #[cfg(target_os = "macos")]
+                if let Ok(env_out) = Command::new("ps")
+                    .args(["eww", "-p", &pid.to_string()])
+                    .output()
+                {
+                    let env_text = String::from_utf8_lossy(&env_out.stdout);
+                    for token in env_text.split_whitespace() {
+                        if let Some(val) = token
+                            .strip_prefix("HTTP_PROXY=")
+                            .or_else(|| token.strip_prefix("HTTPS_PROXY="))
+                            .or_else(|| token.strip_prefix("http_proxy="))
+                        {
+                            if !val.trim().is_empty() {
+                                return AppRuntimeStatus {
+                                    running: true,
+                                    proxy_active: true,
+                                    proxy_url: Some(val.trim().to_string()),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+
+            return AppRuntimeStatus {
+                running: true,
+                proxy_active: false,
+                proxy_url: None,
+            };
         }
 
-        return AppRuntimeStatus {
-            running: true,
-            proxy_active: false,
-            proxy_url: None,
-        };
-    }
+        #[cfg(target_os = "windows")]
+        {
+            use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    AppRuntimeStatus::default()
+            let target_names: &[&str] = match target {
+                TargetApp::AntigravityApp => &["Antigravity.exe", "Antigravity"],
+                TargetApp::AntigravityIde => &["Antigravity IDE.exe", "Antigravity IDE"],
+                TargetApp::AgyCli => return AppRuntimeStatus::default(),
+            };
+
+            // 第一阶段：使用 NtQuerySystemInformation 轻量获取全量进程名（零子进程、零控制台弹窗、零多余 OpenProcess）
+            let matching_pids: Vec<sysinfo::Pid> = sys
+                .processes()
+                .iter()
+                .filter_map(|(&pid, proc_)| {
+                    let name = proc_.name().to_string_lossy();
+                    if target_names
+                        .iter()
+                        .any(|expected| name.eq_ignore_ascii_case(expected))
+                    {
+                        Some(pid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if matching_pids.is_empty() {
+                return AppRuntimeStatus::default();
+            }
+
+            // 第二阶段：仅对命中的宿主进程按需拉取 cmd + environ，探测免 TUN 代理注入状态
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&matching_pids),
+                ProcessRefreshKind::new()
+                    .with_cmd(UpdateKind::OnlyIfNotSet)
+                    .with_environ(UpdateKind::OnlyIfNotSet),
+            );
+
+            for pid in matching_pids {
+                let Some(proc_) = sys.process(pid) else {
+                    continue;
+                };
+                let is_helper = proc_
+                    .cmd()
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().contains("--type="));
+                if is_helper {
+                    continue;
+                }
+                for entry in proc_.environ() {
+                    let s = entry.to_string_lossy();
+                    if let Some((key, val)) = s.split_once('=') {
+                        if (key.eq_ignore_ascii_case("HTTP_PROXY")
+                            || key.eq_ignore_ascii_case("HTTPS_PROXY"))
+                            && !val.trim().is_empty()
+                        {
+                            return AppRuntimeStatus {
+                                running: true,
+                                proxy_active: true,
+                                proxy_url: Some(val.trim().to_string()),
+                            };
+                        }
+                    }
+                }
+            }
+
+            return AppRuntimeStatus {
+                running: true,
+                proxy_active: false,
+                proxy_url: None,
+            };
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        AppRuntimeStatus::default()
+    })
 }

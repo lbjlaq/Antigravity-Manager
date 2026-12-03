@@ -370,7 +370,13 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
     };
   }, []);
 
-  const loadTodayStats = useCallback(async () => {
+  const todayRequest = useRef<Promise<void> | null>(null);
+  const loadTodayStats = useCallback(() => {
+    if (todayRequest.current) return todayRequest.current;
+    todayRequest.current = refreshTodayStats().finally(() => { todayRequest.current = null; });
+    return todayRequest.current;
+
+    async function refreshTodayStats() {
     try {
       const now = new Date();
       const startOfTodayMs = new Date(
@@ -392,6 +398,7 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
       }
     } catch (e) {
       console.warn('[MiniPopover] today stats failed:', e);
+    }
     }
   }, []);
 
