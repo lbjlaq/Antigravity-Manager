@@ -25,13 +25,12 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
     const fiveHourPercentage = fiveHour?.percentage ?? 0;
     const weeklyPercentage = weekly?.percentage ?? 0;
 
-    const label = summary.dynamicLabel || (
+    const label =
         summary.key === 'gemini'
             ? 'Gemini'
             : summary.key === 'argon'
                 ? (fullWidth ? 'Gemini 4 Neon' : 'G4 Neon')
-                : 'Claude / GPT'
-    );
+                : 'Claude';
     const isMultiBucket = fiveHour !== undefined && weekly !== undefined;
     // 当上方已有 5H 展示完整 label 时，下方周配额条采用紧凑前缀，彻底避免横向截断
     const weeklyLabel = isMultiBucket
@@ -95,11 +94,11 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                     )}
                     title={summary.isWeeklyExhausted ? t('accounts.weekly_exhausted_tooltip') : formatTooltip('5h')}
                 >
-                    {/* Bottom Accent Progress Line */}
-                    <div className="absolute bottom-0 inset-x-0 h-[2.5px] bg-black/[0.05] dark:bg-white/[0.08] overflow-hidden">
+                    {/* Full-height Soft Progress Fill */}
+                    <div className="absolute inset-0 overflow-hidden pointer-events-none">
                         <div
                             className={cn(
-                                "h-full transition-all duration-700 ease-out rounded-r-full",
+                                "h-full transition-all duration-700 ease-out opacity-15 dark:opacity-20",
                                 isUnavailable ? "bg-rose-500" : getBgColorClass(fiveHourPercentage)
                             )}
                             style={{ width: `${fiveHourPercentage}%` }}
@@ -155,11 +154,11 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                     )}
                     title={formatTooltip('weekly')}
                 >
-                    {/* Bottom Accent Progress Line */}
-                    <div className="absolute bottom-0 inset-x-0 h-[2.5px] bg-black/[0.05] dark:bg-white/[0.08] overflow-hidden">
+                    {/* Full-height Soft Progress Fill */}
+                    <div className="absolute inset-0 overflow-hidden pointer-events-none">
                         <div
                             className={cn(
-                                "h-full transition-all duration-700 ease-out rounded-r-full",
+                                "h-full transition-all duration-700 ease-out opacity-15 dark:opacity-20",
                                 summary.isWeeklyExhausted ? "bg-rose-500" : getBgColorClass(weeklyPercentage)
                             )}
                             style={{ width: `${weeklyPercentage}%` }}

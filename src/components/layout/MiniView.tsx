@@ -211,11 +211,21 @@ export default function MiniView() {
 
     const groupSummaries: GroupQuotaSummary[] = useMemo(() => {
         if (!displayedAccount) return [];
+        let hideClaude = false;
+        try {
+            hideClaude = localStorage.getItem('accounts_hide_claude_gpt_quota') === 'true';
+        } catch {
+            hideClaude = false;
+        }
         return getGroupQuotaSummaries(
             displayedAccount.quota?.quota_groups,
             displayedAccount.quota?.models,
             tier
-        );
+        ).filter((s) => {
+            if (s.key !== 'claude') return true;
+            if (hideClaude) return false;
+            return s.fiveHour != null || s.weekly != null;
+        });
     }, [displayedAccount, tier]);
 
     const isGroupProtected = (key: 'gemini' | 'claude' | 'argon') => {

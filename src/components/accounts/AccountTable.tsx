@@ -44,6 +44,8 @@ import {
     Trash2,
     X,
     Shield,
+    Eye,
+    EyeOff,
 } from 'lucide-react';
 import { type Account, type ActiveClientsStatus, getAccountTier, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
 import { formatAccountPriorityBadge, formatAccountPriorityTooltip } from '../../utils/modelPriority';
@@ -128,6 +130,7 @@ interface SortableRowProps {
     onUpdateLabel?: (label: string) => void;
     onViewError: () => void;
     isDragDisabled?: boolean;
+    hideClaudeGptQuota?: boolean;
 }
 
 interface AccountRowContentProps {
@@ -147,6 +150,7 @@ interface AccountRowContentProps {
     onWarmup?: () => void;
     onUpdateLabel?: (label: string) => void;
     onViewError: () => void;
+    hideClaudeGptQuota?: boolean;
 }
 
 // ============================================================================
@@ -196,6 +200,7 @@ function SortableAccountRow({
     onUpdateLabel,
     onViewError,
     isDragDisabled = false,
+    hideClaudeGptQuota = false,
 }: SortableRowProps) {
     const { t } = useTranslation();
     const {
@@ -280,6 +285,7 @@ function SortableAccountRow({
                 onWarmup={onWarmup}
                 onUpdateLabel={onUpdateLabel}
                 onViewError={onViewError}
+                hideClaudeGptQuota={hideClaudeGptQuota}
             />
         </tr>
     );
@@ -306,6 +312,7 @@ function AccountRowContent({
     onWarmup,
     onUpdateLabel,
     onViewError,
+    hideClaudeGptQuota = false,
 }: AccountRowContentProps) {
     const { t } = useTranslation();
     const { config } = useConfigStore();
@@ -368,8 +375,14 @@ function AccountRowContent({
 
     const tier = useMemo(() => getAccountTier(account), [account]);
     const groupSummaries = useMemo(() => {
-        return getGroupQuotaSummaries(account.quota?.quota_groups, account.quota?.models, tier);
-    }, [account.quota?.quota_groups, account.quota?.models, tier]);
+        const summaries = getGroupQuotaSummaries(account.quota?.quota_groups, account.quota?.models, tier);
+        return summaries.filter((s) => {
+            if (s.key !== 'claude') return true;
+            if (hideClaudeGptQuota) return false;
+            // 无 Claude/GPT 配额数据时（如 FREE 账号显示 "-"）不占位显示
+            return s.fiveHour != null || s.weekly != null;
+        });
+    }, [account.quota?.quota_groups, account.quota?.models, tier, hideClaudeGptQuota]);
 
     const modelCapabilities = useMemo(() => {
         const supported = Array.from(new Set(groupSummaries.flatMap(s => s.supportedModels || [])));
@@ -715,17 +728,25 @@ function AccountRowContent({
                     </div>
                 ) : (
                     <div className="flex flex-col gap-1.5 py-0.5">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                            {groupSummaries.filter(s => s.key !== 'argon').map((summary) => (
-                                <GroupQuotaCard
-                                    key={summary.key}
-                                    summary={summary}
-                                    isProtected={Boolean(config?.quota_protection?.enabled && isGroupProtected(account.protected_models, summary.key, groupSummaries.some(s => s.key === 'argon')))}
-                                    liveLimit={summary.key === 'gemini' ? getLiveLimitForModel(account, 'gemini-pro') : getLiveLimitForModel(account, 'claude')}
-                                    compact
-                                />
-                            ))}
-                        </div>
+                        {(() => {
+                            const nonArgonSummaries = groupSummaries.filter(s => s.key !== 'argon');
+                            return (
+                                <div className={cn(
+                                    "grid gap-1.5",
+                                    nonArgonSummaries.length <= 1 ? "grid-cols-1" : "grid-cols-1 sm:grid-cols-2"
+                                )}>
+                                    {nonArgonSummaries.map((summary) => (
+                                        <GroupQuotaCard
+                                            key={summary.key}
+                                            summary={summary}
+                                            isProtected={Boolean(config?.quota_protection?.enabled && isGroupProtected(account.protected_models, summary.key, groupSummaries.some(s => s.key === 'argon')))}
+                                            liveLimit={summary.key === 'gemini' ? getLiveLimitForModel(account, 'gemini-pro') : getLiveLimitForModel(account, 'claude')}
+                                            compact
+                                        />
+                                    ))}
+                                </div>
+                            );
+                        })()}
                         {(() => {
                             const argon = groupSummaries.find(s => s.key === 'argon');
                             if (!argon) return null;
@@ -901,6 +922,24 @@ function AccountTable({
         quotaMetric: 'gemini_5h',
     });
     const [hasUserSorted, setHasUserSorted] = useState(false);
+    const [hideClaudeGptQuota, setHideClaudeGptQuota] = useState<boolean>(() => {
+        try {
+            return localStorage.getItem('accounts_hide_claude_gpt_quota') === 'true';
+        } catch {
+            return false;
+        }
+    });
+    const toggleHideClaudeGptQuota = () => {
+        setHideClaudeGptQuota((prev) => {
+            const next = !prev;
+            try {
+                localStorage.setItem('accounts_hide_claude_gpt_quota', String(next));
+            } catch {
+                // ignore storage errors
+            }
+            return next;
+        });
+    };
 
     const isControlledSort = sortState !== undefined && onSortToggle !== undefined;
     const effectiveSort = sortState ?? internalSortState;
@@ -1087,6 +1126,22 @@ function AccountTable({
                                         )}
                                         <option value="reset_time">{metricLabelMap.reset_time}</option>
                                     </select>
+                                    <button
+                                        type="button"
+                                        onClick={toggleHideClaudeGptQuota}
+                                        title={hideClaudeGptQuota
+                                            ? t('accounts.table.show_claude_gpt_quota', '显示 Claude & GPT 配额')
+                                            : t('accounts.table.hide_claude_gpt_quota', '隐藏 Claude & GPT 配额')}
+                                        className={cn(
+                                            'inline-flex items-center gap-1 h-[24px] px-2 rounded-md text-[11px] normal-case font-medium border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
+                                            hideClaudeGptQuota
+                                                ? 'border-blue-500 dark:border-blue-400 bg-blue-50/80 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                                                : 'border-gray-300 dark:border-gray-600 bg-white dark:bg-base-100 text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-gray-100 hover:border-blue-500 dark:hover:border-blue-400'
+                                        )}
+                                    >
+                                        {hideClaudeGptQuota ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                                        <span>Claude/GPT</span>
+                                    </button>
                                 </div>
                             </th>
                             <th
@@ -1150,6 +1205,7 @@ function AccountTable({
                                     onUpdateLabel={onUpdateLabel ? (label: string) => onUpdateLabel(account.id, label) : undefined}
                                     onViewError={() => onViewError(account.id)}
                                     isDragDisabled={isSortingActive}
+                                    hideClaudeGptQuota={hideClaudeGptQuota}
                                 />
                             ))}
                         </tbody>

@@ -104,12 +104,23 @@ function CurrentAccount({
     );
 
     const tier = displayedAccount ? getAccountTier(displayedAccount) : 'free';
+    const hideClaudeGptQuota = (() => {
+        try {
+            return localStorage.getItem('accounts_hide_claude_gpt_quota') === 'true';
+        } catch {
+            return false;
+        }
+    })();
     const groupSummaries: GroupQuotaSummary[] = displayedAccount
         ? getGroupQuotaSummaries(
               displayedAccount.quota?.quota_groups,
               displayedAccount.quota?.models,
               tier
-          )
+          ).filter((s) => {
+              if (s.key !== 'claude') return true;
+              if (hideClaudeGptQuota) return false;
+              return s.fiveHour != null || s.weekly != null;
+          })
         : [];
 
     const isGroupProtected = (key: 'gemini' | 'claude' | 'argon') => {

@@ -920,7 +920,7 @@ function Accounts() {
       {/* 顶部工具栏:搜索、过滤和操作按钮 */}
       <div className="flex-none flex flex-wrap items-center gap-2">
         {/* 搜索框 - 响应式:大屏显示输入框,小屏显示图标 */}
-        <div className="hidden lg:block flex-none w-40 xl:w-44 relative transition-all focus-within:w-52">
+        <div className="hidden lg:block flex-none w-36 xl:w-44 relative transition-all focus-within:w-48">
           <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
           <input
             type="text"
@@ -1080,6 +1080,7 @@ function Accounts() {
           </button>
 
           {/* PLUS */}
+          {(filterCounts.plus > 0 || filter === 'plus') && (
           <button
             className={cn(
               "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
@@ -1100,8 +1101,10 @@ function Accounts() {
               {filterCounts.plus}
             </span>
           </button>
+          )}
 
           {/* ULTRA */}
+          {(filterCounts.ultra > 0 || filter === 'ultra') && (
           <button
             className={cn(
               "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
@@ -1122,8 +1125,10 @@ function Accounts() {
               {filterCounts.ultra}
             </span>
           </button>
+          )}
 
           {/* ENTERPRISE */}
+          {(filterCounts.enterprise > 0 || filter === 'enterprise') && (
           <button
             className={cn(
               "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
@@ -1144,6 +1149,7 @@ function Accounts() {
               {filterCounts.enterprise}
             </span>
           </button>
+          )}
 
           {/* FREE */}
           <button
