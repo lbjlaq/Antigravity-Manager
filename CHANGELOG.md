@@ -3,6 +3,14 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.5-beta.10 (2026-12-03)**:
+        -   **[账号列表配额筛选与 UI 全面打磨、Hub 更新提示持久化] (Fixes #4166, Fixes #4171, PR #4172, Thanks to @UnnamedPeople-Chin)**:
+            -   **Claude/GPT 配额显隐开关与自适应进度条**: 在账号列表「模型配额」表头新增持久化 `Claude/GPT` 显隐切换（同步作用于首页与 Mini 窗口），自动隐藏无配额数据账号的空占位卡片，并将配额条升级为全高度柔和进度填充与精简分组名称（`Gemini` / `Claude`），同时隐藏 0 数量等级标签使顶部工具栏单行对齐。(Fixes #4166)
+            -   **Hub 更新提示持久化与表格交互优化**: 为 Hub 更新 Toast 新增「不再提示」持久化开关并调整至底部居中避免遮挡工具栏；新增无障碍 `SelectionCheckbox` 替换变形的复选框并同步 12 语种文案。(Fixes #4171, PR #4172, Thanks to @UnnamedPeople-Chin)
+        -   **[Google AI Plus 等级支持、CLI `switch -c` 会话精准续接与上游流水线对齐] (PR #4158, PR #4159, PR #4161, PR #4163, PR #4167, Thanks to @zainulhasan)**:
+            -   **CLI `switch -c` 工作区会话解析与锁加固**: 基于 `workspace_uris` 精准匹配当前目录会话，修复 `Ctrl+Z` 挂起进程残留锁与 `SIGTTOU` 二次挂起问题。(PR #4167, Thanks to @zainulhasan)
+            -   **Plus 订阅识别与核心流水线优化**: 识别 `g1-plus-tier`（Google AI Plus）订阅等级与自动切号门禁；在最终信封构建后执行 Prompt 重写并对齐捕获快照；复用 `token_stats_hourly` 边界切分优化统计查询性能，防止旧配额快照覆盖新桶。(PR #4158, PR #4159, PR #4161, PR #4163)
+
     *   **v5.0.5-beta.9 (2026-12-01)**:
         -   **[Token 统计时间范围统一与跨模块口径对齐、UserToken 今日请求真实统计] (Fixes #4147, PR #4148, PR #4152, Thanks to @Lin-xun1113, @UnnamedPeople-Chin)**:
             -   **统一时间窗语义与精确截止边界**: 将 Token 统计页顶部切换整理为严格单调的时间范围（`分钟 (1h|24h)` → `今日` → `24小时` → `近7天` → `全部历史`），前端刷新时冻结统一 `startTs` 并透传至全部 Tauri 与 HTTP 接口；后端 `hourly/daily/account/summary` 统一查询 `token_usage` 消除 0–59 分钟整点桶偏移与 `daily` 多算 1 天的问题，对齐用户排行并同步全部 12 语种文案。(Fixes #4147, PR #4148, Thanks to @Lin-xun1113)

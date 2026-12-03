@@ -3,6 +3,14 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.5-beta.10 (2026-12-03)**:
+        -   **[Accounts Quota Filter, UI Polish & Persistent Hub Update Notice] (Fixes #4166, Fixes #4171, PR #4172, Thanks to @UnnamedPeople-Chin)**:
+            -   **Claude/GPT Quota Toggle & Adaptive Progress Fill**: Added a persistent `Claude/GPT` visibility toggle in the Accounts table quota header (synced across Dashboard and MiniView), automatically hid empty `Claude / GPT` placeholders on accounts without quota data, upgraded quota bars to full-height soft progress fills with concise `Gemini` / `Claude` labels, and hid zero-count tier pills so the top toolbar stays on a single row. (Fixes #4166)
+            -   **Persistent Hub Update Dismiss & Table Polish**: Added persistent "Don't show again" dismissal for the Hub update toast and repositioned it to `bottom-16` to avoid blocking toolbars; replaced distorted checkboxes with accessible `SelectionCheckbox` across all 12 locales. (Fixes #4171, PR #4172, Thanks to @UnnamedPeople-Chin)
+        -   **[Google AI Plus Tier, CLI `switch -c` Session Resolution & Pipeline Alignment] (PR #4158, PR #4159, PR #4161, PR #4163, PR #4167, Thanks to @zainulhasan)**:
+            -   **CLI `switch -c` Workspace Resolution & Lock Hardening**: Resolved workspace-scoped conversations via `workspace_uris` and hardened `Ctrl+Z` / `SIGTTOU` lock cleanup during CLI account switching. (PR #4167, Thanks to @zainulhasan)
+            -   **Plus Tier & Core Pipeline Improvements**: Added `g1-plus-tier` (Google AI Plus) recognition and auto-switch gating; applied prompt rewrites after final envelope construction with aligned capture snapshots; reused `token_stats_hourly` boundary splits for faster stats queries and prevented stale quota snapshots from clobbering newer buckets. (PR #4158, PR #4159, PR #4161, PR #4163)
+
     *   **v5.0.5-beta.9 (2026-12-01)**:
         -   **[Unified Token Stats Time-Range Semantics & Real UserToken Today Request Count] (Fixes #4147, PR #4148, PR #4152, Thanks to @Lin-xun1113, @UnnamedPeople-Chin)**:
             -   **Monotonic Time Ranges & Exact Cross-Module Cutoffs**: Unified Token Stats filters into strictly monotonic ranges (`Minute (1h|24h)` → `Today` → `24h` → `7d` → `All Time`) with a single frozen `startTs` forwarded across all Tauri and HTTP endpoints; queried `token_usage` directly for hourly/daily/account/summary stats to eliminate 0–59m `hour_bucket` skew and off-by-one daily cutoffs, aligned user-token ranking, and synced all 12 locale files. (Fixes #4147, PR #4148, Thanks to @Lin-xun1113)
