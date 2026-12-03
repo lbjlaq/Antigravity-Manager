@@ -314,6 +314,10 @@ export const api = {
   },
 
   // 6. 刷新单账号配额
+  async probeAccountGeneration(accountId: string) {
+    return invokeTauri<{ status: 'available' | 'verification' | 'suspended' | 'denied' | 'unauthorized' | 'limited' | 'unknown'; model: string; http_status: number; appeal_url?: string; validation_url?: string }>('probe_account_generation', { accountId });
+  },
+
   async refreshAccountQuota(accountId: string): Promise<QuotaSummary> {
     if (!isTauri()) {
       console.warn('[Web Mock] refreshAccountQuota:', accountId);
@@ -520,9 +524,9 @@ export const api = {
   },
 
   // 16. 导出备份包 JSON 字符串
-  async exportAccountsBackup(): Promise<string> {
+  async exportAccountsBackup(accountIds?: string[]): Promise<string> {
     if (!isTauri()) return JSON.stringify([], null, 2);
-    return invokeTauri<string>('export_accounts_backup');
+    return invokeTauri<string>('export_accounts_backup', { accountIds });
   },
 
   // 17. 导入备份包

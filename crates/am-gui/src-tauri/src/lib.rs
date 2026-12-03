@@ -121,6 +121,17 @@ async fn smart_pick_account(
 }
 
 #[tauri::command]
+async fn probe_account_generation(
+    state: tauri::State<'_, AntigravityManager>,
+    account_id: String,
+) -> Result<am_core::quota::probe::AccountProbe, String> {
+    state
+        .probe_account_generation(&account_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn refresh_account_quota(
     state: tauri::State<'_, AntigravityManager>,
     account_id: String,
@@ -173,7 +184,7 @@ fn delete_accounts(
 ) -> Result<usize, String> {
     let mut count = 0;
     for id in account_ids {
-        if state.delete_account(&id).unwrap_or(false) {
+        if state.delete_account(&id).map_err(|e| e.to_string())? {
             count += 1;
         }
     }
@@ -323,13 +334,16 @@ fn enable_account(
 
 #[tauri::command]
 async fn export_accounts_backup(
+    account_ids: Option<Vec<String>>,
     state: tauri::State<'_, AntigravityManager>,
 ) -> Result<String, String> {
     let manager = state.inner().clone();
-    tokio::task::spawn_blocking(move || manager.export_accounts_json())
-        .await
-        .map_err(|e| format!("Task join error: {}", e))?
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        manager.export_selected_accounts_json(account_ids.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1088,6 +1102,7 @@ pub fn run() {
             get_accounts,
             switch_account,
             smart_pick_account,
+            probe_account_generation,
             refresh_account_quota,
             refresh_all_quotas,
             reorder_accounts,

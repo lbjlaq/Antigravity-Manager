@@ -1,0 +1,6 @@
+{
+  "identifier": "main-window-controls",
+  "windows": ["main"],
+  "platforms": ["windows"],
+  "permissions": ["core:window:allow-minimize", "core:window:allow-toggle-maximize"]
+}

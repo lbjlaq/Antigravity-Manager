@@ -46,37 +46,13 @@ pub fn antigravity_brain_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".gemini").join("antigravity").join("brain"))
 }
 
-fn transcript_path_for(brain_dir: &Path, session_id: &str) -> PathBuf {
-    brain_dir
-        .join(session_id)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl")
-}
-
-/// 列出最近活跃的会话（按 transcript.jsonl 修改时间倒序）
 pub fn list_recent_sessions(limit: usize) -> Vec<SessionSummary> {
-    let Some(brain_dir) = antigravity_brain_dir() else {
+    let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(&brain_dir) else {
-        return Vec::new();
-    };
-
     let mut items = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(session_id) = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        let t_path = transcript_path_for(&brain_dir, &session_id);
+    for (session_id, files) in crate::stats::discover_sessions(&home) {
+        let t_path = files.transcript;
         let Ok(meta) = std::fs::metadata(&t_path) else {
             continue;
         };
@@ -141,22 +117,10 @@ pub fn analyze_session(session_id: Option<&str>) -> ContextReport {
         };
     };
 
-    let Some(brain_dir) = antigravity_brain_dir() else {
-        return ContextReport {
-            session_id: Some(id),
-            active_context_tokens: 0,
-            total_input_tokens: 0,
-            total_cache_read_tokens: 0,
-            total_output_tokens: 0,
-            cache_hit_rate: 0.0,
-            turns: Vec::new(),
-            heaviest_steps: Vec::new(),
-            recent_sessions,
-        };
-    };
-
-    let t_path = transcript_path_for(&brain_dir, &id);
-    let Ok(file) = File::open(&t_path) else {
+    let file = dirs::home_dir()
+        .and_then(|home| crate::stats::discover_sessions(&home).remove(&id))
+        .and_then(|files| File::open(files.transcript).ok());
+    let Some(file) = file else {
         return ContextReport {
             session_id: Some(id),
             active_context_tokens: 0,

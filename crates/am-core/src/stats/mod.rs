@@ -19,6 +19,92 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+fn host_id(host: TargetHost) -> &'static str {
+    match host {
+        TargetHost::Agy => "cli",
+        TargetHost::App => "app",
+        TargetHost::Plugin => "plugin",
+        TargetHost::Ide => "ide",
+        TargetHost::All => "all",
+    }
+}
+
+fn session_host(path: &Path, default: TargetHost) -> TargetHost {
+    for root in path
+        .ancestors()
+        .filter(|dir| dir.parent().and_then(Path::file_name) == Some(".gemini".as_ref()))
+    {
+        match root.file_name().and_then(|name| name.to_str()) {
+            Some("antigravity-cli") => return TargetHost::Agy,
+            Some("antigravity-ide") => return TargetHost::Ide,
+            _ => {}
+        }
+    }
+    default
+}
+
+fn session_roots(home: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    ["antigravity", "antigravity-ide", "antigravity-cli"]
+        .into_iter()
+        .map(|name| home.join(".gemini").join(name))
+}
+
+#[derive(Default)]
+pub(crate) struct SessionFiles {
+    pub db: PathBuf,
+    pub transcript: PathBuf,
+}
+
+pub(crate) fn discover_sessions(home: &Path) -> HashMap<String, SessionFiles> {
+    let mut sessions: HashMap<String, SessionFiles> = HashMap::new();
+    for root in session_roots(home) {
+        for entry in root
+            .join("conversations")
+            .read_dir()
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("db") {
+                continue;
+            }
+            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                let files = sessions.entry(id.to_owned()).or_default();
+                if files.db.as_os_str().is_empty()
+                    || conv_db::effective_db_mtime_ms(&path)
+                        > conv_db::effective_db_mtime_ms(&files.db)
+                {
+                    files.db = path;
+                }
+            }
+        }
+        for entry in root
+            .join("brain")
+            .read_dir()
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path().join(".system_generated/logs/transcript.jsonl");
+            if let Ok(time) = path.metadata().and_then(|m| m.modified()) {
+                let files = sessions
+                    .entry(entry.file_name().to_string_lossy().into_owned())
+                    .or_default();
+                if files
+                    .transcript
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map_or(true, |old| time > old)
+                {
+                    files.transcript = path;
+                }
+            }
+        }
+    }
+    sessions
+}
+
 pub struct StatsEngine;
 
 /// 零拷贝/零大对象分配的 `thinking` 字节长度解析器（跳过数 KB 思维链字符串堆分配）
@@ -154,11 +240,13 @@ struct RawTranscriptLine {
     step_index: u64,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "token_usage")]
+    usage: Option<UsageTokens>,
+    #[serde(default, alias = "prompt_tokens")]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, alias = "candidates_token_count")]
     output_tokens: u64,
-    #[serde(default)]
+    #[serde(default, alias = "cached_content_token_count")]
     cache_read_tokens: u64,
     #[serde(default)]
     tool_calls: Option<Vec<RawToolCall>>,
@@ -166,6 +254,16 @@ struct RawTranscriptLine {
     thinking: usize,
     #[serde(default, deserialize_with = "deserialize_model_selection")]
     content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UsageTokens {
+    #[serde(default, alias = "prompt_tokens")]
+    input_tokens: u64,
+    #[serde(default, alias = "candidates_token_count")]
+    output_tokens: u64,
+    #[serde(default, alias = "cached_content_token_count")]
+    cache_read_tokens: u64,
 }
 
 #[derive(Clone)]
@@ -202,8 +300,8 @@ struct CachedTranscriptFile {
 
 static TRANSCRIPT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTranscriptFile>>> = OnceLock::new();
 
-#[derive(Default)]
 struct TranscriptTurn {
+    host: TargetHost,
     conv_id: String,
     step_index: u64,
     created_at_ts: i64,
@@ -291,9 +389,15 @@ impl StatsEngine {
                 continue;
             }
 
-            let Ok(raw) = serde_json::from_str::<RawTranscriptLine>(trimmed) else {
+            let Ok(mut raw) = serde_json::from_str::<RawTranscriptLine>(trimmed) else {
                 continue;
             };
+
+            if let Some(usage) = raw.usage {
+                raw.input_tokens = usage.input_tokens;
+                raw.cache_read_tokens = usage.cache_read_tokens;
+                raw.output_tokens = usage.output_tokens;
+            }
 
             if raw.step_type.as_deref() == Some("USER_INPUT") {
                 if let Some(m_name) = raw.content {
@@ -363,7 +467,8 @@ impl StatsEngine {
                 }
             }
 
-            if raw.source.as_deref() == Some("MODEL")
+            if (raw.source.as_deref() == Some("MODEL")
+                || raw.step_type.as_deref() == Some("PLANNER_RESPONSE"))
                 && step_ts_ms > 0
                 && (raw.input_tokens > 0 || raw.output_tokens > 0 || raw.cache_read_tokens > 0)
             {
@@ -446,42 +551,19 @@ impl StatsEngine {
         let Some(home) = dirs::home_dir() else {
             return 0;
         };
-        let gemini_dir = home.join(".gemini/antigravity");
-        let convs_dir = gemini_dir.join("conversations");
-        let brain_dir = gemini_dir.join("brain");
+        Self::count_requests_in(&home)
+    }
 
-        let mut conv_ids: HashSet<String> = HashSet::new();
-        if let Ok(entries) = std::fs::read_dir(&convs_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("db") {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        if !stem.is_empty() {
-                            conv_ids.insert(stem.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(entries) = std::fs::read_dir(&brain_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                        if !name.is_empty() {
-                            conv_ids.insert(name.to_string());
-                        }
-                    }
-                }
-            }
-        }
-
+    fn count_requests_in(home: &Path) -> u64 {
+        let sessions = discover_sessions(home);
         let mut total = 0u64;
         let mut cold_parsed = 0usize;
-        for conv_id in conv_ids {
-            let db_path = convs_dir.join(format!("{}.db", conv_id));
+        for files in sessions.values() {
+            let db_path = &files.db;
             if db_path.exists() {
-                if let Some((cached, was_cold)) = conv_db::load_or_parse_conversation_db(&db_path) {
+                if let Some((cached, was_cold)) = conv_db::load_or_parse_conversation_db(&db_path)
+                    .filter(|(db, _)| !db.turns.is_empty() || !files.transcript.is_file())
+                {
                     total += cached.turns.len() as u64;
                     if was_cold {
                         cold_parsed += 1;
@@ -489,11 +571,7 @@ impl StatsEngine {
                     continue;
                 }
             }
-            let transcript_path = brain_dir
-                .join(&conv_id)
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
+            let transcript_path = &files.transcript;
             let Ok(meta) = transcript_path.metadata() else {
                 continue;
             };
@@ -535,6 +613,15 @@ impl StatsEngine {
             None => return Ok(MasterAnalyticsReport::default()),
         };
 
+        Self::report_for_home(storage, &home, start_ts_ms, end_ts_ms)
+    }
+
+    fn report_for_home(
+        storage: &StorageManager,
+        home: &Path,
+        start_ts_ms: Option<i64>,
+        end_ts_ms: Option<i64>,
+    ) -> Result<MasterAnalyticsReport> {
         let is_unbounded = start_ts_ms.is_none() && end_ts_ms.is_none();
         let in_range = |ts_ms: i64| -> bool {
             if let Some(s) = start_ts_ms {
@@ -551,10 +638,8 @@ impl StatsEngine {
         };
 
         let gemini_dir = home.join(".gemini/antigravity");
-        let conv_db_path = gemini_dir.join("conversation_summaries.db");
+        let sessions = discover_sessions(&home);
         let active_account_path = gemini_dir.join("active_account.json");
-        let convs_dir = gemini_dir.join("conversations");
-        let brain_dir = gemini_dir.join("brain");
 
         let mut report = MasterAnalyticsReport::default();
 
@@ -624,7 +709,8 @@ impl StatsEngine {
         > = HashMap::new();
         let mut running_sessions_now = 0u64;
 
-        if conv_db_path.exists() {
+        for root in session_roots(&home) {
+            let conv_db_path = root.join("conversation_summaries.db");
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             if let Ok(conn) = Connection::open_with_flags(&conv_db_path, flags) {
                 if let Ok(mut stmt) = conn.prepare(
@@ -654,9 +740,11 @@ impl StatsEngine {
                     });
 
                     if let Ok(mapped_rows) = rows {
-                        for (idx, item) in mapped_rows.flatten().enumerate() {
+                        for item in mapped_rows.flatten() {
                             let (id, title, steps, last_mod, last_input, uris, depth, is_running) =
                                 item;
+                            if conv_meta.get(&id).is_some_and(|old| old.2 >= last_mod) { continue; }
+                            if conv_meta.get(&id).is_some_and(|old| old.7) { running_sessions_now -= 1; }
                             if is_running {
                                 running_sessions_now += 1;
                             }
@@ -664,7 +752,7 @@ impl StatsEngine {
                             let ws_name = Self::extract_workspace_name(&uris);
                             let ws_path = Self::extract_workspace_path(&uris);
 
-                            if idx == 0 {
+                            if active_session_id.is_empty() || last_mod > active_last_mod {
                                 active_session_id = id.clone();
                                 active_session_title = title.clone();
                                 active_workspace = ws_name.clone();
@@ -699,6 +787,7 @@ impl StatsEngine {
         let mut ws_aggs: HashMap<String, WorkspaceAgg> = HashMap::new();
         let mut tool_totals: HashMap<String, (u64, u64)> = HashMap::new();
         let mut active_convs_in_range: HashSet<String> = HashSet::new();
+        let mut host_steps: HashMap<&str, HashMap<String, u64>> = HashMap::new();
         let mut total_steps_in_range = 0u64;
         let mut user_prompt_count_in_range = 0u64;
         let mut checkpoint_count_in_range = 0u64;
@@ -708,48 +797,11 @@ impl StatsEngine {
         let mut hourly_heatmap = vec![0u32; 24];
 
         let mut cold_parsed_files = 0usize;
-        let mut live_db_paths: HashSet<PathBuf> = HashSet::new();
-        let mut live_transcript_paths: HashSet<PathBuf> = HashSet::new();
-        let mut all_conv_ids: HashSet<String> = HashSet::new();
-
-        if convs_dir.exists() {
-            if let Ok(entries) = std::fs::read_dir(&convs_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) == Some("db") {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            if !stem.is_empty() {
-                                all_conv_ids.insert(stem.to_string());
-                                live_db_paths.insert(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if brain_dir.exists() {
-            if let Ok(entries) = std::fs::read_dir(&brain_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                            if !name.is_empty() {
-                                all_conv_ids.insert(name.to_string());
-                                let tp = path
-                                    .join(".system_generated")
-                                    .join("logs")
-                                    .join("transcript.jsonl");
-                                if tp.exists() {
-                                    live_transcript_paths.insert(tp);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for conv_id in all_conv_ids {
+        let live_db_paths = sessions.values().map(|s| s.db.clone()).collect();
+        let live_transcript_paths: HashSet<_> =
+            sessions.values().map(|s| s.transcript.clone()).collect();
+        for (conv_id, files) in &sessions {
+            let conv_id = conv_id.clone();
             let meta_ref = conv_meta.get(&conv_id);
             let ws_name = meta_ref
                 .map(|m| m.4.clone())
@@ -763,7 +815,7 @@ impl StatsEngine {
                 .map(|m| m.0.clone())
                 .unwrap_or_else(|| "IDE 任务会话".to_string());
 
-            let db_path = convs_dir.join(format!("{}.db", conv_id));
+            let db_path = files.db.clone();
             let mut loaded_from_db = false;
 
             if db_path.exists() {
@@ -773,7 +825,9 @@ impl StatsEngine {
                         continue;
                     }
                 }
-                if let Some((cached, was_cold)) = conv_db::load_or_parse_conversation_db(&db_path) {
+                if let Some((cached, was_cold)) = conv_db::load_or_parse_conversation_db(&db_path)
+                    .filter(|(db, _)| !db.turns.is_empty() || !files.transcript.is_file())
+                {
                     loaded_from_db = true;
                     if was_cold {
                         cold_parsed_files += 1;
@@ -781,6 +835,11 @@ impl StatsEngine {
 
                     for &step_ts_ms in &cached.step_timestamps {
                         if in_range(step_ts_ms) {
+                            *host_steps
+                                .entry(host_id(session_host(&db_path, TargetHost::Ide)))
+                                .or_default()
+                                .entry(ws_name.clone())
+                                .or_default() += 1;
                             total_steps_in_range += 1;
                             active_convs_in_range.insert(conv_id.clone());
                         }
@@ -905,6 +964,7 @@ impl StatsEngine {
                             .or_insert(0) += tot;
 
                         turns.push(TranscriptTurn {
+                            host: session_host(&db_path, TargetHost::Ide),
                             conv_id: conv_id.clone(),
                             step_index: t.step_index,
                             created_at_ts: t.created_at_ts,
@@ -958,11 +1018,7 @@ impl StatsEngine {
                 continue;
             }
 
-            let transcript_path = brain_dir
-                .join(&conv_id)
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
+            let transcript_path = &files.transcript;
             let Ok(meta) = transcript_path.metadata() else {
                 continue;
             };
@@ -991,6 +1047,11 @@ impl StatsEngine {
 
             for &step_ts_ms in &cached.step_timestamps {
                 if in_range(step_ts_ms) {
+                    *host_steps
+                        .entry(host_id(session_host(transcript_path, TargetHost::Ide)))
+                        .or_default()
+                        .entry(ws_name.clone())
+                        .or_default() += 1;
                     total_steps_in_range += 1;
                     active_convs_in_range.insert(conv_id.clone());
                 }
@@ -1061,6 +1122,7 @@ impl StatsEngine {
                 *w_agg.model_tokens.entry(t.model.clone()).or_insert(0) += tot;
 
                 turns.push(TranscriptTurn {
+                    host: session_host(transcript_path, TargetHost::Ide),
                     conv_id: conv_id.clone(),
                     step_index: t.step_index,
                     created_at_ts: t.created_at_ts,
@@ -1084,10 +1146,8 @@ impl StatsEngine {
         }
 
         // 自动剔除已被删除的旧会话缓存，杜绝长期内存滞留
-        if convs_dir.exists() {
-            conv_db::retain_live_db_cache(&live_db_paths);
-        }
-        if brain_dir.exists() {
+        conv_db::retain_live_db_cache(&live_db_paths);
+        {
             if let Some(cache) = TRANSCRIPT_CACHE.get() {
                 if let Ok(mut guard) = cache.lock() {
                     guard.retain(|p, _| live_transcript_paths.contains(p));
@@ -1261,6 +1321,11 @@ impl StatsEngine {
         report.session_contexts = session_contexts;
 
         // 5. 模型矩阵 (by_model) - 基于真实耗时计算各模型独立 tok/s、峰值与工作区分布
+        let group_email = if turns.iter().any(|t| t.host == TargetHost::Agy) {
+            "Unattributed"
+        } else {
+            &active_ide_email
+        };
         let mut by_model = Vec::new();
         for (m_name, agg) in &model_aggs {
             let m_tot = agg.input + agg.output + agg.cache;
@@ -1324,7 +1389,7 @@ impl StatsEngine {
                 share_percentage: share,
                 is_downgraded: agg.is_downgraded,
                 top_workspaces: top_ws,
-                top_accounts: vec![(active_ide_email.clone(), 100.0)],
+                top_accounts: vec![(group_email.to_owned(), 100.0)],
             });
         }
         by_model.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
@@ -1367,7 +1432,7 @@ impl StatsEngine {
                 estimated_cost_usd: cost,
                 preferred_model,
                 model_breakdown: m_breakdown,
-                account_attribution: vec![(active_ide_email.clone(), 100.0)],
+                account_attribution: vec![(group_email.to_owned(), 100.0)],
                 last_active_time: w_agg.last_active,
                 session_titles: w_agg.titles,
             });
@@ -1423,12 +1488,57 @@ impl StatsEngine {
             .map(|m| (m.requested_model.clone(), m.share_percentage))
             .collect();
 
-        let acc_info = account_map.get(&active_ide_email);
+        let mut host_ranks = Vec::new();
+        for (id, name) in [
+            ("ide", "Antigravity IDE"),
+            ("cli", "Antigravity CLI (agy)"),
+            ("app", "Antigravity App"),
+        ] {
+            let mut workspaces: Vec<_> = host_steps
+                .remove(id)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let mut sessions = HashSet::new();
+            let mut tokens = 0;
+            let mut requests = 0;
+            for turn in turns.iter().filter(|t| host_id(t.host) == id) {
+                sessions.insert(&turn.conv_id);
+                tokens += turn.input_tokens + turn.cache_tokens + turn.output_tokens;
+                requests += 1;
+            }
+            if workspaces.is_empty() && requests == 0 {
+                continue;
+            }
+            let share = if grand_total_tokens > 0 {
+                100.0 * tokens as f64 / grand_total_tokens as f64
+            } else {
+                0.0
+            };
+            workspaces.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            report.by_host.push(HostWorkspaceGroup {
+                host_name: name.into(),
+                host_id: id.into(),
+                conversation_count: sessions.len(),
+                total_steps: workspaces.iter().map(|w| w.1).sum(),
+                total_tokens: tokens,
+                share_percentage: share,
+                top_workspaces: workspaces,
+            });
+            host_ranks.push(AccountHostRank {
+                host_type: id.into(),
+                host_label: name.into(),
+                share_pct: share,
+                total_tokens: tokens,
+                request_count: requests,
+            });
+        }
+        let acc_info = account_map.get(group_email);
         by_account.push(AccountUsageGroup {
             account_id: acc_info
                 .map(|a| a.id.clone())
                 .unwrap_or_else(|| "ide_active".to_string()),
-            email: active_ide_email.clone(),
+            email: group_email.to_string(),
             tags: acc_info
                 .map(|a| a.tags.clone())
                 .unwrap_or_else(|| vec!["🌟 IDE 主力".to_string()]),
@@ -1457,17 +1567,11 @@ impl StatsEngine {
             hourly_heatmap: hourly_heatmap.clone(),
             project_drains,
             model_routings,
-            host_ranks: vec![AccountHostRank {
-                host_type: "ide".to_string(),
-                host_label: "Antigravity IDE".to_string(),
-                share_pct: 100.0,
-                total_tokens: grand_total_tokens,
-                request_count: total_req,
-            }],
+            host_ranks,
         });
 
         for acc in &accounts {
-            if acc.email != active_ide_email {
+            if acc.email != group_email {
                 by_account.push(AccountUsageGroup {
                     account_id: acc.id.clone(),
                     email: acc.email.clone(),
@@ -1567,9 +1671,17 @@ impl StatsEngine {
                 ),
                 timestamp: turn.created_at_ts,
                 time_str: turn.time_str.clone(),
-                account_id: Some("ide_active".to_string()),
-                account_email: Some(active_ide_email.clone()),
-                host_target: TargetHost::Ide,
+                account_id: if turn.host == TargetHost::Agy {
+                    None
+                } else {
+                    Some("ide_active".to_owned())
+                },
+                account_email: if turn.host == TargetHost::Agy {
+                    None
+                } else {
+                    Some(active_ide_email.clone())
+                },
+                host_target: turn.host,
                 requested_model: turn.model.clone(),
                 physical_model: if !turn.physical_model.is_empty() {
                     turn.physical_model.clone()
@@ -1612,7 +1724,7 @@ impl StatsEngine {
                     )
                 })
                 .or_else(|| {
-                    let db_path = convs_dir.join(format!("{}.db", active_session_id));
+                    let db_path = &sessions.get(&active_session_id)?.db;
                     conv_db::load_or_parse_conversation_db(&db_path).and_then(|(c, _)| {
                         c.turns.last().map(|t| {
                             (
@@ -1688,11 +1800,19 @@ impl StatsEngine {
             };
             let saved_cost = (cached as f64 / 1_000_000.0) * (0.15 - 0.0375);
 
+            let host_target = if turns
+                .iter()
+                .any(|turn| turn.conv_id == active_session_id && turn.host == TargetHost::Agy)
+            {
+                "Antigravity CLI (agy)".to_owned()
+            } else {
+                format!("Antigravity IDE ({})", active_ide_email)
+            };
             report.active_context = Some(ContextWindowSnapshot {
                 session_id: active_session_id,
                 title: active_session_title,
                 workspace: active_workspace,
-                host_target: format!("Antigravity IDE ({})", active_ide_email),
+                host_target,
                 current_used_tokens: used,
                 budget_tokens: budget,
                 remaining_tokens: budget.saturating_sub(used),
@@ -1711,21 +1831,6 @@ impl StatsEngine {
                 last_model_update: Some(active_last_mod),
             });
         }
-
-        // 11. 宿主分流
-        report.by_host = vec![HostWorkspaceGroup {
-            host_name: "Antigravity IDE".to_string(),
-            host_id: "ide".to_string(),
-            conversation_count: active_convs_in_range.len(),
-            total_steps: total_steps_in_range,
-            total_tokens: grand_total_tokens,
-            share_percentage: 100.0,
-            top_workspaces: report
-                .by_project
-                .iter()
-                .map(|p| (p.workspace_name.clone(), p.total_steps))
-                .collect(),
-        }];
 
         // 12. 工具调用遥测 (按所选时间窗口精确过滤)
         let total_tool_calls: u64 = tool_totals.values().map(|(c, _)| *c).sum();
@@ -1877,6 +1982,50 @@ impl StatsEngine {
 mod tests {
     use super::{RawTranscriptLine, StatsEngine};
     use std::io::Cursor;
+
+    #[test]
+    fn counts_cli_sessions_and_deduplicates_shared_ids() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        for (host, id) in [
+            ("antigravity", "shared"),
+            ("antigravity-cli", "shared"),
+            ("antigravity-cli", "cli-only"),
+        ] {
+            let logs = root
+                .join(".gemini")
+                .join(host)
+                .join("brain")
+                .join(id)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join("transcript.jsonl"), r#"{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-26T01:47:54Z","input_tokens":12,"output_tokens":4}"#).unwrap();
+        }
+        assert_eq!(StatsEngine::count_requests_in(&root), 2);
+        let ide_logs = root.join(".gemini/antigravity-ide/brain/ide-only/.system_generated/logs");
+        std::fs::create_dir_all(&ide_logs).unwrap();
+        std::fs::write(ide_logs.join("transcript.jsonl"), r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T01:47:54Z","usage":{"prompt_tokens":6,"cached_content_token_count":3,"candidates_token_count":2}}"#).unwrap();
+        let storage = crate::storage::StorageManager::with_dir(root.join("manager")).unwrap();
+        let report = StatsEngine::report_for_home(&storage, &root, None, None).unwrap();
+        assert_eq!((report.total_requests, report.total_tokens), (3, 43));
+        assert_eq!(
+            report
+                .by_host
+                .iter()
+                .map(|row| row.total_tokens)
+                .sum::<u64>(),
+            43
+        );
+        assert!(report
+            .by_host
+            .iter()
+            .any(|row| row.host_id == "cli" && row.total_tokens >= 16));
+        assert!(report
+            .by_host
+            .iter()
+            .any(|row| row.host_id == "ide" && row.total_tokens >= 11));
+        drop(storage);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn raw_transcript_line_extracts_model_selection_and_thinking_len_without_value_dom() {

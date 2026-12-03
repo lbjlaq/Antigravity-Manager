@@ -1,4 +1,7 @@
 import React from 'react';
+import { isTauri } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { Minus, Square, Copy, X } from 'lucide-react';
 import { NavLogo } from './NavLogo';
 import { NavMenu, TabId } from './NavMenu';
 import { NavActions } from './NavActions';
@@ -16,6 +19,35 @@ interface NavbarProps {
   onUpdatePillClick?: () => void;
 }
 
+function WindowControls({ lang }: { lang: string }) {
+  const [maximized, setMaximized] = React.useState(false);
+  const win = React.useMemo(() => getCurrentWindow(), []);
+  React.useEffect(() => {
+    let active = true;
+    const refresh = async () => {
+      const value = await win.isMaximized();
+      if (active) setMaximized(value);
+    };
+    const sync = () => refresh().catch(error => console.warn('Window state unavailable', error));
+    const listener = win.onResized(sync).catch(error => {
+      console.warn('Window resize listener unavailable', error);
+    });
+    void sync();
+    return () => { active = false; void listener.then(unlisten => unlisten?.()); };
+  }, [win]);
+  const zh = lang.startsWith('zh');
+  const controls = [
+    { title: zh ? '最小化' : 'Minimize', icon: Minus, run: () => win.minimize() },
+    { title: maximized ? (zh ? '还原' : 'Restore') : (zh ? '最大化' : 'Maximize'), icon: maximized ? Copy : Square, run: () => win.toggleMaximize() },
+    { title: zh ? '关闭' : 'Close', icon: X, run: () => win.close() },
+  ];
+  return <div className="flex shrink-0 border-l border-current/10 pl-1">
+    {controls.map(({ title, icon: Icon, run }) => <button key={Icon.displayName} type="button" aria-label={title} title={title}
+      className="grid h-9 w-9 place-items-center rounded hover:bg-black/10 dark:hover:bg-white/10 last:hover:bg-red-600 last:hover:text-white"
+      onClick={() => void run().catch(error => console.warn(title, error))}><Icon size={14} /></button>)}
+  </div>;
+}
+
 export const Navbar: React.FC<NavbarProps> = ({
   currentTab,
   onTabChange,
@@ -28,6 +60,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 }) => {
   const isMac =
     typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
+  const windowsControls = isTauri() && /Windows/i.test(navigator.userAgent);
 
   return (
     <nav
@@ -35,7 +68,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       className={`${isMac ? 'pt-7' : 'pt-2'} transition-colors duration-200 bg-[#F3F4F6] dark:bg-[#09090b] select-none`}
       data-tauri-drag-region
     >
-      <div className="w-full max-w-[1400px] mx-auto px-4 relative" data-tauri-drag-region>
+      <div className={`w-full mx-auto px-4 relative ${windowsControls ? '' : 'max-w-[1400px]'}`} data-tauri-drag-region>
         <div className="flex items-center h-13 gap-3 justify-between" data-tauri-drag-region>
           {/* 左侧 Logo (弹性宽度，900px 窄窗下不挤压中间导航) */}
           <div className="flex-1 min-w-0 flex items-center" data-tauri-drag-region>
@@ -48,7 +81,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
 
           {/* 右侧 语言与主题切换圆钮群 */}
-          <div className="flex-1 min-w-0 flex justify-end" data-tauri-drag-region>
+          <div className="flex-1 min-w-fit flex items-center justify-end gap-2" data-tauri-drag-region>
             <NavActions
               theme={theme}
               onThemeToggle={onThemeToggle}
@@ -57,6 +90,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               updateState={updateState}
               onUpdatePillClick={onUpdatePillClick}
             />
+            {windowsControls && <WindowControls lang={lang} />}
           </div>
         </div>
       </div>
