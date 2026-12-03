@@ -2,7 +2,8 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { DollarSign, X, RotateCcw, Plus, Trash2, Search, Sparkles } from 'lucide-react';
-import { ModelPricingRule, DEFAULT_PRICING } from '../../pages/TokenStats';
+import { ModelPricingRule } from '../../utils/modelFamily';
+import { DEFAULT_PRICING } from './tokenStatsCompute';
 
 interface PricingModalProps {
     isOpen: boolean;
@@ -241,7 +242,9 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                                                 <Trash2 className="w-3.5 h-3.5" />
                                             </button>
                                         ) : (
-                                            <span className="text-[10px] text-gray-400 select-none">默认</span>
+                                            <span className="text-[10px] text-gray-400 select-none">
+                                                {t('token_stats.default_tier', '默认')}
+                                            </span>
                                         )}
                                     </div>
                                 </div>
