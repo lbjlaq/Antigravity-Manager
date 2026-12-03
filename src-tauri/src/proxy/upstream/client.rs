@@ -5,6 +5,8 @@ use dashmap::DashMap;
 use once_cell::sync::Lazy;
 use rquest::{header, Client, Response, StatusCode};
 use serde_json::Value;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::Duration;
@@ -724,10 +726,202 @@ impl Default for EndpointHealthTracker {
     }
 }
 
+/// Default number of independent HTTP/2 client shards per upstream route.
+///
+/// Because `rquest` with `Emulation::Chrome123` negotiates HTTP/2, hyper2
+/// multiplexes every concurrent request inside a single `Client` onto one TCP
+/// connection per host (`pool_max_idle_per_host` only expands HTTP/1.1 pools).
+/// Under concurrent multi-agent load over high-RTT or proxied links, all
+/// requests then contend on a single TCP congestion window. Sharding into a
+/// small pool of independent `Client` instances with least-in-flight selection
+/// keeps sequential traffic pinned to shard 0 (preserving warm connections
+/// inside the 15s `pool_idle_timeout`) while spilling concurrent bursts across
+/// independent TCP/HTTP2 connections.
+///
+/// `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` (clamped to `1..=16`) overrides this
+/// default, but is read **once** at [`UpstreamClient::new`] construction and
+/// cached in `shard_count`; it is **not** hot-reloadable via
+/// [`UpstreamClient::rebuild_default_client`] or [`UpstreamClient::clear_client_cache`]
+/// (a process restart is required for changes to take effect).
+pub const DEFAULT_HTTP2_CLIENT_SHARDS: usize = 4;
+const MIN_HTTP2_CLIENT_SHARDS: usize = 1;
+const MAX_HTTP2_CLIENT_SHARDS: usize = 16;
+
+fn parse_http2_client_shards(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(MIN_HTTP2_CLIENT_SHARDS, MAX_HTTP2_CLIENT_SHARDS))
+        .unwrap_or(DEFAULT_HTTP2_CLIENT_SHARDS)
+}
+
+/// Read `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` once at [`UpstreamClient::new`]
+/// construction (not hot-reloadable; restart required to apply env changes).
+fn configured_http2_client_shards() -> usize {
+    parse_http2_client_shards(
+        std::env::var("ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+struct ClientShard {
+    client: Client,
+    /// Active lease occupancy / load counter with intentional dual semantics
+    /// (behavior contract — do NOT "simplify" to a single mode):
+    ///
+    /// - **Fast path** ([`ShardedClientPool::acquire`]): treated as a binary
+    ///   busy flag via `compare_exchange(0, 1)`, atomically claiming the
+    ///   lowest-index idle shard (`0 -> 1`).
+    /// - **Slow path** ([`ShardedClientPool::acquire`] when every shard is
+    ///   non-zero): treated as an in-flight load counter (`load` to find the
+    ///   minimum + `fetch_add(1)`), paired with `fetch_sub(1)` in
+    ///   [`ClientLease::drop`].
+    ///
+    /// Simplifying to pure boolean flags breaks least-loaded tie-breaking when
+    /// concurrency exceeds `shard_count`; simplifying to unconditional
+    /// `fetch_add` / load-scanning loses the lock-free idle-shard claim on
+    /// bursts and can skew concurrent callers onto the same shard under race.
+    in_flight: AtomicUsize,
+}
+
+/// RAII lease for one shard inside a [`ShardedClientPool`].
+///
+/// Automatically decrements the shard's `in_flight` count on drop, including
+/// early returns, timeouts, cancellations, and panics.
+pub struct ClientLease {
+    shard: Arc<ClientShard>,
+    #[cfg(test)]
+    shard_index: usize,
+}
+
+impl ClientLease {
+    #[cfg(test)]
+    pub(crate) fn shard_index(&self) -> usize {
+        self.shard_index
+    }
+}
+
+impl Deref for ClientLease {
+    type Target = Client;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shard.client
+    }
+}
+
+impl Drop for ClientLease {
+    fn drop(&mut self) {
+        self.shard.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ShardedClientPool {
+    shards: Vec<Arc<ClientShard>>,
+}
+
+impl ShardedClientPool {
+    fn from_clients(clients: Vec<Client>) -> Self {
+        debug_assert!(
+            !clients.is_empty(),
+            "ShardedClientPool requires at least one client"
+        );
+        let shards = if clients.is_empty() {
+            vec![Arc::new(ClientShard {
+                client: Client::new(),
+                in_flight: AtomicUsize::new(0),
+            })]
+        } else {
+            clients
+                .into_iter()
+                .map(|client| {
+                    Arc::new(ClientShard {
+                        client,
+                        in_flight: AtomicUsize::new(0),
+                    })
+                })
+                .collect()
+        };
+        Self { shards }
+    }
+
+    fn build_with<F>(shard_count: usize, mut build_one: F) -> Result<Self, rquest::Error>
+    where
+        F: FnMut() -> Result<Client, rquest::Error>,
+    {
+        let count = shard_count.clamp(MIN_HTTP2_CLIENT_SHARDS, MAX_HTTP2_CLIENT_SHARDS);
+        let mut clients = Vec::with_capacity(count);
+        for _ in 0..count {
+            clients.push(build_one()?);
+        }
+        Ok(Self::from_clients(clients))
+    }
+
+    /// Select the shard with the fewest active requests (lowest index on tie).
+    ///
+    /// Lowest-index tie-breaking keeps single-stream / sequential callers on
+    /// shard 0 so its connection stays warm within `pool_idle_timeout` (15s),
+    /// while concurrent callers spill onto shards 1..N without contending on
+    /// one TCP socket.
+    ///
+    /// Relies on [`ClientShard::in_flight`]'s dual-semantics contract:
+    /// `compare_exchange(0, 1)` claims idle shards as a binary flag on the fast
+    /// path, whereas overflow callers treat `in_flight` as an additive counter.
+    #[cfg_attr(not(test), allow(clippy::unused_enumerate_index))]
+    fn acquire(&self) -> ClientLease {
+        // Fast path: atomically claim the first idle shard (0 -> 1) so
+        // simultaneous burst callers spread cleanly across distinct shards.
+        for (_idx, shard) in self.shards.iter().enumerate() {
+            if shard
+                .in_flight
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return ClientLease {
+                    shard: Arc::clone(shard),
+                    #[cfg(test)]
+                    shard_index: _idx,
+                };
+            }
+        }
+
+        // All shards busy: pick the least-loaded shard (lowest index on tie).
+        let mut best_idx = 0;
+        let mut best_load = usize::MAX;
+        for (idx, shard) in self.shards.iter().enumerate() {
+            let load = shard.in_flight.load(Ordering::Acquire);
+            if load < best_load {
+                best_idx = idx;
+                best_load = load;
+            }
+        }
+        let shard = Arc::clone(&self.shards[best_idx]);
+        shard.in_flight.fetch_add(1, Ordering::AcqRel);
+        ClientLease {
+            shard,
+            #[cfg(test)]
+            shard_index: best_idx,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards.len()
+    }
+
+    #[cfg(test)]
+    fn in_flight_counts(&self) -> Vec<usize> {
+        self.shards
+            .iter()
+            .map(|s| s.in_flight.load(Ordering::Acquire))
+            .collect()
+    }
+}
+
 pub struct UpstreamClient {
-    default_client: RwLock<Client>,
+    default_client: RwLock<Arc<ShardedClientPool>>,
     proxy_pool: Option<Arc<crate::proxy::proxy_pool::ProxyPoolManager>>,
-    client_cache: DashMap<String, Client>, // proxy_id -> Client
+    client_cache: DashMap<String, Arc<ShardedClientPool>>, // proxy_id -> sharded pool
+    /// Fixed at construction from `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` (not hot-reloadable; restart required).
+    shard_count: usize,
     user_agent_override: RwLock<Option<String>>,
     endpoint_health: EndpointHealthTracker,
 }
@@ -737,21 +931,33 @@ impl UpstreamClient {
         proxy_config: Option<crate::proxy::config::UpstreamProxyConfig>,
         proxy_pool: Option<Arc<crate::proxy::proxy_pool::ProxyPoolManager>>,
     ) -> Self {
-        let default_client = match Self::build_client_internal(proxy_config.clone()) {
-            Ok(client) => client,
+        Self::new_with_shards(proxy_config, proxy_pool, configured_http2_client_shards())
+    }
+
+    fn new_with_shards(
+        proxy_config: Option<crate::proxy::config::UpstreamProxyConfig>,
+        proxy_pool: Option<Arc<crate::proxy::proxy_pool::ProxyPoolManager>>,
+        shard_count: usize,
+    ) -> Self {
+        let shard_count = shard_count.clamp(MIN_HTTP2_CLIENT_SHARDS, MAX_HTTP2_CLIENT_SHARDS);
+        let default_client = match Self::build_client_pool_internal(
+            proxy_config.clone(),
+            shard_count,
+        ) {
+            Ok(pool) => pool,
             Err(err_with_proxy) => {
                 tracing::error!(
                     error = %err_with_proxy,
-                    "Failed to create default HTTP client with configured upstream proxy; retrying without proxy"
+                    "Failed to create default HTTP client pool with configured upstream proxy; retrying without proxy"
                 );
-                match Self::build_client_internal(None) {
-                    Ok(client) => client,
+                match Self::build_client_pool_internal(None, shard_count) {
+                    Ok(pool) => pool,
                     Err(err_without_proxy) => {
                         tracing::error!(
                             error = %err_without_proxy,
-                            "Failed to create default HTTP client without proxy; falling back to bare client"
+                            "Failed to create default HTTP client pool without proxy; falling back to bare client"
                         );
-                        Client::new()
+                        Arc::new(ShardedClientPool::from_clients(vec![Client::new()]))
                     }
                 }
             }
@@ -761,31 +967,35 @@ impl UpstreamClient {
             default_client: RwLock::new(default_client),
             proxy_pool,
             client_cache: DashMap::new(),
+            shard_count,
             user_agent_override: RwLock::new(None),
             endpoint_health: get_global_endpoint_health().clone(),
         }
     }
 
-    /// [HOT-RELOAD] Rebuild the default HTTP client using the supplied upstream
+    /// [HOT-RELOAD] Rebuild the default HTTP client pool using the supplied upstream
     /// proxy config. Called from `update_proxy` so changes to the upstream proxy
     /// take effect without restarting the app.
     pub async fn rebuild_default_client(
         &self,
         proxy_config: Option<crate::proxy::config::UpstreamProxyConfig>,
     ) {
-        let new_client = match Self::build_client_internal(proxy_config.clone()) {
-            Ok(c) => c,
+        let new_pool = match Self::build_client_pool_internal(
+            proxy_config.clone(),
+            self.shard_count,
+        ) {
+            Ok(pool) => pool,
             Err(err_with_proxy) => {
                 tracing::error!(
                     error = %err_with_proxy,
-                    "Hot-reload: failed to rebuild default HTTP client with configured upstream proxy; retrying without proxy"
+                    "Hot-reload: failed to rebuild default HTTP client pool with configured upstream proxy; retrying without proxy"
                 );
-                match Self::build_client_internal(None) {
-                    Ok(c) => c,
+                match Self::build_client_pool_internal(None, self.shard_count) {
+                    Ok(pool) => pool,
                     Err(err_without_proxy) => {
                         tracing::error!(
                             error = %err_without_proxy,
-                            "Hot-reload: failed to rebuild default HTTP client without proxy; keeping previous client"
+                            "Hot-reload: failed to rebuild default HTTP client pool without proxy; keeping previous client"
                         );
                         return;
                     }
@@ -793,18 +1003,24 @@ impl UpstreamClient {
             }
         };
         let mut guard = self.default_client.write().await;
-        *guard = new_client;
-        tracing::info!("UpstreamClient default_client rebuilt (upstream proxy hot-reloaded)");
+        *guard = new_pool;
+        tracing::info!(
+            shards = self.shard_count,
+            "UpstreamClient default_client rebuilt (upstream proxy hot-reloaded)"
+        );
     }
 
-    /// [HOT-RELOAD] Drop all per-proxy cached clients. Call after the pool
+    /// [HOT-RELOAD] Drop all per-proxy cached client pools. Call after the pool
     /// configuration changes (proxy URL/credentials edited, proxy removed,
     /// bindings changed) so the next request rebuilds with fresh settings.
     pub fn clear_client_cache(&self) {
         let size = self.client_cache.len();
         self.client_cache.clear();
         if size > 0 {
-            tracing::info!("UpstreamClient cleared {} cached per-proxy clients", size);
+            tracing::info!(
+                "UpstreamClient cleared {} cached per-proxy client pools",
+                size
+            );
         }
     }
 
@@ -848,32 +1064,56 @@ impl UpstreamClient {
         Self::apply_default_user_agent(builder)
     }
 
-    /// Internal helper to build a client with optional upstream proxy config
-    fn build_client_internal(
+    /// Internal helper to build a sharded client pool with optional upstream proxy config
+    fn build_client_pool_internal(
         proxy_config: Option<crate::proxy::config::UpstreamProxyConfig>,
-    ) -> Result<Client, rquest::Error> {
-        let mut builder = Self::base_client_builder();
+        shard_count: usize,
+    ) -> Result<Arc<ShardedClientPool>, rquest::Error> {
+        let mut resolved_proxy: Option<rquest::Proxy> = None;
 
         if let Some(config) = proxy_config {
             if config.enabled && !config.url.is_empty() {
                 let url = crate::proxy::config::normalize_proxy_url(&config.url);
                 if let Ok(proxy) = rquest::Proxy::all(&url) {
-                    builder = builder.proxy(proxy);
                     let redacted =
                         crate::proxy::proxy_pool::ProxyPoolManager::redact_proxy_url(&url);
-                    tracing::info!("UpstreamClient enabled proxy: {}", redacted);
+                    tracing::info!(
+                        shards = shard_count,
+                        "UpstreamClient enabled proxy: {}",
+                        redacted
+                    );
+                    resolved_proxy = Some(proxy);
                 }
             }
         }
 
-        builder.build()
+        let pool = ShardedClientPool::build_with(shard_count, || {
+            let mut builder = Self::base_client_builder();
+            if let Some(proxy) = resolved_proxy.as_ref() {
+                builder = builder.proxy(proxy.clone());
+            }
+            builder.build()
+        })?;
+        Ok(Arc::new(pool))
     }
 
-    /// Build a client with a specific proxy (from ProxyPool)
-    fn build_client_with_proxy(&self, proxy: rquest::Proxy) -> Result<Client, rquest::Error> {
-        // Reuse base settings similar to default client but with specific proxy
-        let builder = Self::base_client_builder().proxy(proxy);
-        builder.build()
+    #[cfg(test)]
+    fn build_client_internal(
+        proxy_config: Option<crate::proxy::config::UpstreamProxyConfig>,
+    ) -> Result<Client, rquest::Error> {
+        let pool = Self::build_client_pool_internal(proxy_config, 1)?;
+        Ok(pool.acquire().shard.client.clone())
+    }
+
+    /// Build a sharded client pool with a specific proxy (from ProxyPool)
+    fn build_client_pool_with_proxy(
+        &self,
+        proxy: rquest::Proxy,
+    ) -> Result<Arc<ShardedClientPool>, rquest::Error> {
+        let pool = ShardedClientPool::build_with(self.shard_count, || {
+            Self::base_client_builder().proxy(proxy.clone()).build()
+        })?;
+        Ok(Arc::new(pool))
     }
 
     fn apply_default_user_agent(builder: rquest::ClientBuilder) -> rquest::ClientBuilder {
@@ -910,14 +1150,18 @@ impl UpstreamClient {
         }
     }
 
-    /// Get client for a specific account and optional active proxy-pool in-flight guard
-    /// (fallible: respects proxy pool strict mode).
-    pub async fn try_acquire_client(
+    /// Acquire a least-in-flight HTTP/2 client shard lease for a specific account
+    /// and optional active proxy-pool in-flight guard (fallible: respects proxy
+    /// pool strict mode).
+    ///
+    /// Hold the returned [`ClientLease`] across the upstream call so concurrent
+    /// requests spread across independent TCP/HTTP2 connections.
+    pub async fn try_acquire_client_lease(
         &self,
         account_id: Option<&str>,
     ) -> Result<
         (
-            Client,
+            ClientLease,
             Option<Arc<crate::proxy::proxy_pool::ProxyInFlightGuard>>,
         ),
         String,
@@ -930,20 +1174,26 @@ impl UpstreamClient {
                     Ok(Some(proxy_cfg)) => {
                         let in_flight_guard = proxy_cfg.in_flight_guard.clone();
                         // Check cache
-                        if let Some(client) = self.client_cache.get(&proxy_cfg.entry_id) {
-                            return Ok((client.clone(), in_flight_guard));
+                        if let Some(sharded) = self.client_cache.get(&proxy_cfg.entry_id) {
+                            return Ok((sharded.acquire(), in_flight_guard));
                         }
-                        // Build new client and cache it
+                        // Build new sharded pool and cache it atomically via entry API
                         let entry_id = proxy_cfg.entry_id.clone();
-                        match self.build_client_with_proxy(proxy_cfg.proxy) {
-                            Ok(client) => {
-                                self.client_cache.insert(entry_id.clone(), client.clone());
-                                tracing::info!(
-                                    "Using ProxyPool proxy ID: {} for account: {}",
-                                    entry_id,
-                                    acc_id
-                                );
-                                return Ok((client, in_flight_guard));
+                        match self.build_client_pool_with_proxy(proxy_cfg.proxy) {
+                            Ok(sharded) => {
+                                let entry = self
+                                    .client_cache
+                                    .entry(entry_id.clone())
+                                    .or_insert_with(|| {
+                                        tracing::info!(
+                                            shards = self.shard_count,
+                                            "Using ProxyPool proxy ID: {} for account: {}",
+                                            entry_id,
+                                            acc_id
+                                        );
+                                        Arc::clone(&sharded)
+                                    });
+                                return Ok((entry.value().acquire(), in_flight_guard));
                             }
                             Err(e) => {
                                 if strict {
@@ -952,7 +1202,11 @@ impl UpstreamClient {
                                         acc_id, entry_id, e
                                     ));
                                 }
-                                tracing::error!("Failed to build client for proxy {}: {}, falling back to default", entry_id, e);
+                                tracing::error!(
+                                    "Failed to build client pool for proxy {}: {}, falling back to default",
+                                    entry_id,
+                                    e
+                                );
                             }
                         }
                     }
@@ -978,8 +1232,29 @@ impl UpstreamClient {
                 }
             }
         }
-        // Fallback to default client
-        Ok((self.default_client.read().await.clone(), None))
+        // Fallback to default sharded pool
+        let default_pool = Arc::clone(&*self.default_client.read().await);
+        Ok((default_pool.acquire(), None))
+    }
+
+    /// Get client for a specific account and optional active proxy-pool in-flight guard
+    /// (fallible: respects proxy pool strict mode).
+    ///
+    /// Prefer [`Self::try_acquire_client_lease`] for in-flight upstream requests so
+    /// least-in-flight sharding tracks active load until the call completes.
+    pub async fn try_acquire_client(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<
+        (
+            Client,
+            Option<Arc<crate::proxy::proxy_pool::ProxyInFlightGuard>>,
+        ),
+        String,
+    > {
+        self.try_acquire_client_lease(account_id)
+            .await
+            .map(|(lease, guard)| (lease.shard.client.clone(), guard))
     }
 
     /// Get client for a specific account (fallible: respects proxy pool strict mode)
@@ -1006,7 +1281,8 @@ impl UpstreamClient {
                     account_id,
                     e
                 );
-                (self.default_client.read().await.clone(), None)
+                let default_pool = Arc::clone(&*self.default_client.read().await);
+                (default_pool.acquire().shard.client.clone(), None)
             }
         }
     }
@@ -1652,8 +1928,8 @@ impl UpstreamClient {
             }
         }
 
-        // [NEW] Get client based on account (cached in proxy pool manager; strict mode rejects silent fallback)
-        let (client, _proxy_in_flight_guard) = self.try_acquire_client(account_id).await?;
+        // [NEW] Acquire a least-in-flight client shard for this account (strict mode rejects silent fallback)
+        let (client, _proxy_in_flight_guard) = self.try_acquire_client_lease(account_id).await?;
 
         // 构建 Headers (所有端点复用)
         let mut headers = header::HeaderMap::new();
@@ -2378,7 +2654,7 @@ impl UpstreamClient {
     /// 在 daily / sandbox / prod 三个 host 上一律返回 HTML 404，导致该功能从未成功过）。
     ///
     /// 这里复用与主请求路径**完全相同**的四个来源，避免再次漂移：
-    /// - 客户端 `self.get_client(account_id)` —— 同一套按账号代理池选择与 `client_cache`，
+    /// - 客户端 `self.try_acquire_client_lease(account_id)` —— 同一套按账号代理池选择与 `client_cache`，
     ///   并随上游代理热更新一并生效（见 `rebuild_default_client` / `clear_client_cache`）。
     ///   账号绑定专属代理时辅助请求同样走它，不会从真实 IP 泄漏出去。
     /// - 端点顺序 `V1_INTERNAL_BASE_URL_FALLBACKS`（Daily → Sandbox → Prod）
@@ -2397,7 +2673,7 @@ impl UpstreamClient {
         timeout_secs: u64,
     ) -> Result<Value, String> {
         Self::finalize_request_body(method, &mut body);
-        let (client, _proxy_in_flight_guard) = self.try_acquire_client(account_id).await?;
+        let (client, _proxy_in_flight_guard) = self.try_acquire_client_lease(account_id).await?;
         let mut last_error = String::new();
 
         let candidate_endpoints = self
@@ -3351,5 +3627,141 @@ mod tests {
             ),
             660
         );
+    }
+
+    #[test]
+    fn test_parse_http2_client_shards_defaults_and_clamps() {
+        assert_eq!(parse_http2_client_shards(None), DEFAULT_HTTP2_CLIENT_SHARDS);
+        assert_eq!(
+            parse_http2_client_shards(Some("")),
+            DEFAULT_HTTP2_CLIENT_SHARDS
+        );
+        assert_eq!(
+            parse_http2_client_shards(Some("invalid")),
+            DEFAULT_HTTP2_CLIENT_SHARDS
+        );
+        assert_eq!(
+            parse_http2_client_shards(Some("0")),
+            MIN_HTTP2_CLIENT_SHARDS
+        );
+        assert_eq!(parse_http2_client_shards(Some("1")), 1);
+        assert_eq!(parse_http2_client_shards(Some(" 6 ")), 6);
+        assert_eq!(
+            parse_http2_client_shards(Some("99")),
+            MAX_HTTP2_CLIENT_SHARDS
+        );
+    }
+
+    #[test]
+    fn test_sharded_client_pool_reuses_shard_zero_when_sequential() {
+        let pool = ShardedClientPool::build_with(4, || Ok(Client::new())).expect("4-shard pool");
+        assert_eq!(pool.len(), 4);
+        assert_eq!(pool.in_flight_counts(), vec![0, 0, 0, 0]);
+
+        for _ in 0..5 {
+            let lease = pool.acquire();
+            assert_eq!(lease.shard_index(), 0);
+            assert_eq!(pool.in_flight_counts(), vec![1, 0, 0, 0]);
+            drop(lease);
+            assert_eq!(pool.in_flight_counts(), vec![0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn test_sharded_client_pool_balances_concurrent_leases_and_reclaims_on_drop() {
+        let pool = ShardedClientPool::build_with(4, || Ok(Client::new())).expect("4-shard pool");
+
+        let l0 = pool.acquire();
+        let l1 = pool.acquire();
+        let l2 = pool.acquire();
+        let l3 = pool.acquire();
+        assert_eq!(
+            [
+                l0.shard_index(),
+                l1.shard_index(),
+                l2.shard_index(),
+                l3.shard_index()
+            ],
+            [0, 1, 2, 3]
+        );
+        assert_eq!(pool.in_flight_counts(), vec![1, 1, 1, 1]);
+
+        let l4 = pool.acquire();
+        let l5 = pool.acquire();
+        let l6 = pool.acquire();
+        let l7 = pool.acquire();
+        assert_eq!(
+            [
+                l4.shard_index(),
+                l5.shard_index(),
+                l6.shard_index(),
+                l7.shard_index()
+            ],
+            [0, 1, 2, 3]
+        );
+        assert_eq!(pool.in_flight_counts(), vec![2, 2, 2, 2]);
+
+        // Release both leases on shard 1; the next acquire must claim freed shard 1.
+        drop(l1);
+        drop(l5);
+        assert_eq!(pool.in_flight_counts(), vec![2, 0, 2, 2]);
+
+        let reused = pool.acquire();
+        assert_eq!(reused.shard_index(), 1);
+        assert_eq!(pool.in_flight_counts(), vec![2, 1, 2, 2]);
+
+        drop((l0, l2, l3, l4, l6, l7, reused));
+        assert_eq!(pool.in_flight_counts(), vec![0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn test_upstream_client_acquire_client_shards_and_survives_hot_reload() {
+        let upstream = UpstreamClient::new_with_shards(None, None, 4);
+
+        let (l0, _) = upstream
+            .try_acquire_client_lease(None)
+            .await
+            .expect("shard 0");
+        let (l1, _) = upstream
+            .try_acquire_client_lease(None)
+            .await
+            .expect("shard 1");
+        let (l2, _) = upstream
+            .try_acquire_client_lease(None)
+            .await
+            .expect("shard 2");
+        let (l3, _) = upstream
+            .try_acquire_client_lease(None)
+            .await
+            .expect("shard 3");
+        assert_eq!(
+            [
+                l0.shard_index(),
+                l1.shard_index(),
+                l2.shard_index(),
+                l3.shard_index()
+            ],
+            [0, 1, 2, 3]
+        );
+
+        // Compatibility get_client/acquire_client must not leak an in-flight lease.
+        let _compat_client = upstream.get_client(None).await;
+        let _compat_acquired = upstream.acquire_client(None).await;
+        {
+            let pool = upstream.default_client.read().await;
+            assert_eq!(pool.in_flight_counts(), vec![1, 1, 1, 1]);
+        }
+
+        // Hot-reload swaps the pool cleanly while existing leases remain valid.
+        upstream.rebuild_default_client(None).await;
+        let (fresh, _) = upstream
+            .try_acquire_client_lease(None)
+            .await
+            .expect("fresh shard 0");
+        assert_eq!(fresh.shard_index(), 0);
+
+        drop((l0, l1, l2, l3, fresh));
+        let pool = upstream.default_client.read().await;
+        assert_eq!(pool.in_flight_counts(), vec![0, 0, 0, 0]);
     }
 }
