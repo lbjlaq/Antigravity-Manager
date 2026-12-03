@@ -3,6 +3,14 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.5 (2026-12-03)**:
+        > Evolving from v5.0.4 through 11 preview releases, v5.0.5 delivers proactive per-account concurrency & sliding-window RPM limiting for text requests, token-level model ACLs & model-account bindings, CLI/Headless hardening, and comprehensive UI polish:
+
+        -   **Scheduler & Rate Limiting**: Added process-level `TextScheduler` with per-account concurrency caps and strict 60s sliding-window RPM limiting (hot-reloadable with `ABV_TEXT_*` env overrides), preserving `CacheFirst` bindings on saturation while spilling over under `Balance`; added model-account bindings (Exclusive/Priority), Google AI Plus tier recognition, and `GET /v1/quota` (Ref #4174, Fixes #4004, #470, PR #4161).
+        -   **Token ACLs & Stats Governance**: Added per-token model allowlist/blocklist with wildcards, alias search, and multi-tag management; unified Token Stats monotonic time-range semantics and `token_stats_hourly` boundary splits with real today request counts (Fixes #1817, #3039, #4147, PR #4145, #4146, #4148, #4152, #4158, Thanks to @Lin-xun1113, @UnnamedPeople-Chin).
+        -   **CLI & Platform Hardening**: Eliminated macOS passive Keychain UI prompts and `changeAcl` deadlocks with isolated ACP credentials; hardened CLI `switch -c` workspace resolution and `Ctrl+Z` / `SIGTTOU` lock cleanup; added standalone Headless artifacts and installers (Fixes #4043, PR #4062, #4091, #4097, #4114, #4167, Thanks to @zainulhasan, @r4p0).
+        -   **UI & Accessibility Polish**: Added persistent `Claude/GPT` quota visibility toggle, adaptive progress fills, single-row toolbar alignment, persistent Hub update dismissal, accessible `SelectionCheckbox`, and 12-locale updates (Fixes #4166, #4171, PR #4100, #4101, #4172, Thanks to @UnnamedPeople-Chin).
+
     *   **v5.0.5-beta.11 (2026-12-03)**:
         -   **[Scheduler & Rate Limiting] Proactive Per-Account Concurrency & Sliding-Window RPM Limiting for Text Requests (Ref #4174)**:
             -   **Process-Level `TextScheduler` & Hot Reload**: Added `proxy.text_scheduler` (`per_account_concurrency`, `per_account_rpm`, `per_account_model_rpm`, `saturation_wait_seconds`, plus `ABV_TEXT_*` env overrides, all defaulting to `0` unlimited with hot-reload support), performing atomic admission during token selection and returning `429` with `Retry-After` on saturation timeout.

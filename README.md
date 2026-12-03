@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> Professional Account Management & Protocol Proxy System for AI Services (v5.0.4)
+> Professional Account Management & Protocol Proxy System for AI Services (v5.0.5)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/v/release/lbjlaq/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/lbjlaq/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.4-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.5-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
@@ -653,7 +653,7 @@ In clients that support OpenAI protocol (e.g., Cherry Studio), you can configure
 
 ## 📝 Changelog
 
-> Latest version **v5.0.4** (2026-11-20): Streaming zero-tampering standards and resilient scheduling evolution — canonical `finishReason: "STOP"` and `[DONE]` frames for thought-only streams with zero content tampering, faithfully preserving accumulated token usage and diagnostics transparency (Fixes #4008); precise streaming truncation semantics preserving `MAX_TOKENS` and adding model-family boundaries for tier promotion (Fixes #4006, PR #4007); injected `[SYSTEM MANDATE]` authority anchor to completely eliminate instruction decay and rule forgetting under large-prompt stealth sideloading (Ref #3997); official Hub baseline upgraded to 2.33.0 (CL 1023160026) with local binary dynamic extraction (Fixes #3998); Antigravity IDE dual-write seamless hot-switch and onboarding terms suppression; Gemini 4+ dynamic codename extraction with Neon quota UI migration (Fixes #3745); enforced `type: array` on nested tool schemas and added discriminated object union merging (Fixes #4001, PR #3878); CacheFirst sticky session deadlock prevention via auto-unbinding and pool failover (Fixes #4002); mutual exclusion between capacity exhaustion and budget degradation (Fixes #4000); cache-settling delay grace window maximizing long-context prefix reuse; 403 recovery authority and transparent probe error surfacing (Ref #3995, PR #4010); dual-track updates with Homebrew switching and instant channel linkage.
+> Latest version **v5.0.5** (2026-12-03): Proactive per-account concurrency & sliding-window RPM limiting for text requests (`TextScheduler`, hot-reloadable with `ABV_TEXT_*` env overrides), model-account bindings (Exclusive/Priority), Google AI Plus tier recognition, and `GET /v1/quota` (Ref #4174, Fixes #4004, #470, PR #4161); per-token model allowlist/blocklist with wildcards, alias search, multi-tag management, and unified monotonic Token Stats time ranges (Fixes #1817, #3039, #4147, PR #4145, #4146, #4148, #4152, #4158); macOS passive Keychain no-UI hardening, CLI `switch -c` workspace resolution, and standalone Headless installers (Fixes #4043, PR #4062, #4091, #4097, #4114, #4167); persistent `Claude/GPT` quota filter, adaptive progress bars, and persistent Hub update dismissal (Fixes #4166, #4171, PR #4172).
 
 👉 **[View Full Changelog → CHANGELOG_EN.md](CHANGELOG_EN.md)**
 

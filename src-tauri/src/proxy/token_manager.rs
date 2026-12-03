@@ -10,8 +10,8 @@ use tokio_util::sync::CancellationToken;
 use crate::models::account::{classify_lock_reason, AccountLockKind};
 use crate::proxy::rate_limit::RateLimitTracker;
 use crate::proxy::server::{ImagePermit, ImageScheduler};
-use crate::proxy::text_scheduler::{TextPermit, TextScheduler};
 use crate::proxy::sticky_config::StickySessionConfig;
+use crate::proxy::text_scheduler::{TextPermit, TextScheduler};
 
 /// 账号 JSON 模型清单的解析缓存快照（模块级，见 `get_available_models_from_json`）
 struct AccountModelFileSnapshot {

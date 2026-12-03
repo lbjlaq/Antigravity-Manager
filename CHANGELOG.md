@@ -3,6 +3,14 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.5 (2026-12-03)**:
+        > 从 v5.0.4 演进至 v5.0.5，历经 11 个预览版持续迭代，系统完成了文本请求按账号主动并发/RPM 限流、Token 级模型权限管控与账号绑定、CLI/Headless 生态加固及 UI 交互全面打磨：
+
+        -   **调度内核与限流**: 新增进程级 `TextScheduler` 实现文本请求按账号主动并发上限与 60s 严格滑动窗口 RPM 限流（支持 `ABV_TEXT_*` 环境变量与热更新），`CacheFirst` 饱和原地等待不解绑、`Balance` 自动溢出；支持模型账号绑定（Exclusive/Priority）、Google AI Plus 订阅识别与 `/v1/quota` 编程接口 (Ref #4174, Fixes #4004, #470, PR #4161)。
+        -   **Token 权限与统计治理**: 支持 UserToken 按模型通配符白名单/黑名单、别名搜索与多标签管理；统一 Token 统计时间窗语义并复用 `token_stats_hourly` 边界切分，修复 0–59 分整点桶偏移与今日真实请求数统计 (Fixes #1817, #3039, #4147, PR #4145, #4146, #4148, #4152, #4158, Thanks to @Lin-xun1113, @UnnamedPeople-Chin)。
+        -   **CLI 与平台安全加固**: 修复 macOS 被动 Keychain 无弹窗与 `changeAcl` 死锁、隔离 ACP 凭据；CLI `switch -c` 基于 `workspace_uris` 精准续接会话并加固 `Ctrl+Z` / `SIGTTOU` 锁清理；支持 Headless 独立产物与双端安装脚本 (Fixes #4043, PR #4062, #4091, #4097, #4114, #4167, Thanks to @zainulhasan, @r4p0)。
+        -   **前端体验与可访问性**: 账号列表新增持久化 `Claude/GPT` 配额显隐开关、自适应进度条与单行工具栏对齐；Hub 更新提示支持持久化关闭，新增无障碍 `SelectionCheckbox` 与 12 语种同步 (Fixes #4166, #4171, PR #4100, #4101, #4172, Thanks to @UnnamedPeople-Chin)。
+
     *   **v5.0.5-beta.11 (2026-12-03)**:
         -   **[调度内核与限流] 文本请求按账号主动并发与滑动窗口 RPM 限流 (Ref #4174)**:
             -   **进程级 `TextScheduler` 与热更新配置**: 新增 `proxy.text_scheduler`（支持 `per_account_concurrency`、`per_account_rpm`、`per_account_model_rpm`、`saturation_wait_seconds` 及 `ABV_TEXT_*` 环境变量覆写，默认 `0` 不限制，配置保存即时热生效），在选号准入阶段原子占位并支持 429 + `Retry-After` 响应。

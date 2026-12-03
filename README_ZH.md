@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> 专业级 AI 账号管理与协议代理系统 (v5.0.4)
+> 专业级 AI 账号管理与协议代理系统 (v5.0.5)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/v/release/lbjlaq/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/lbjlaq/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.4-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.5-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
@@ -653,7 +653,7 @@ response = client.chat.completions.create(
 
 ## 📝 更新日志
 
-> 最新版本 **v5.0.4**（2026-11-20）：流式零篡改规范与调度生态稳态演进——严格遵循零正文篡改规范，彻底移除流式空思考注入假正文行为，输出标准 `finishReason: "STOP"` 与 `[DONE]` 帧并完整保全流式 Token 用量指标与日志透明度 (Fixes #4008)；流式思考截断判定精准收敛至异常中断，透传 `MAX_TOKENS` 等正常终止，增加高容量提档模型系列边界守卫 (Fixes #4006, PR #4007)；引入 `[SYSTEM MANDATE]` 权威执行锚点，消除大型 Prompt 隐身侧载下的模型降智与规则遗忘 (Ref #3997)；官方 Hub 指纹升至最新 2.33.0 (CL 1023160026) 并支持本地 binary 动态同源提取 (Fixes #3998)；Antigravity IDE 扩展无感热切号与条款声明免弹窗；Gemini 4+ 代号（Neon/Argon）动态提取与配额视图平滑迁移 (Fixes #3745)；工具 Schema 补全嵌套数组声明并支持 Object 联合类型智能合并 (Fixes #4001, PR #3878)；CacheFirst 粘性会话原地重试耗尽防死锁自动解绑与池内轮换 (Fixes #4002)；消除容量枯竭与思考降级之间的重试拉扯 (Fixes #4000)；引入长文本 KV 缓存防竞争延迟以最大化前缀命中率；收敛 403 恢复权威与测活错误透出 (Ref #3995, PR #4010)；支持在线更新与 Homebrew 双轨自由切换与通道即时联动。
+> 最新版本 **v5.0.5**（2026-12-03）：文本请求按账号主动并发与 60s 滑动窗口 RPM 限流（`TextScheduler`，支持 `ABV_TEXT_*` 环境变量与热更新）、模型账号绑定（Exclusive/Priority）、Google AI Plus 订阅识别与 `/v1/quota` 接口 (Ref #4174, Fixes #4004, #470, PR #4161)；UserToken 按模型通配符黑白名单、别名搜索与多标签管理，统一 Token 统计单调时间窗与今日真实请求数 (Fixes #1817, #3039, #4147, PR #4145, #4146, #4148, #4152, #4158)；macOS 被动 Keychain 无弹窗加固、CLI `switch -c` 会话续接与 Headless 独立安装脚本 (Fixes #4043, PR #4062, #4091, #4097, #4114, #4167)；账号列表持久化 `Claude/GPT` 配额筛选、自适应进度条与 Hub 更新提示持久化关闭 (Fixes #4166, #4171, PR #4172)。
 
 👉 **[查看完整更新日志 CHANGELOG.md →](CHANGELOG.md)**
 
