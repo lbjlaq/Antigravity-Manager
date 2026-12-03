@@ -5,6 +5,20 @@
 
 ---
 
+## v0.0.9 (2026-12-03)
+
+### English
+
+- **AM Context Monitor (`am-monitor`) Session Turns Count Fix (Fixes #4180, PR #4181, thanks to @cszo)**:
+  - Fixed session turn counts being capped at **80** in long sessions (`> 80` turns) across the Session KPI card (`#k-turns`), Share Report Card (`Current Session`), status bar pill, and hover tooltip.
+  - Added `total_turns: scopedTurns.length` (with `total_turns: 0` fallback) to `analyzeTranscript()` in `plugins/am-monitor/telemetry.mjs` while keeping `turns: scopedTurns.slice(-80)` for the dual-curve sparkline.
+
+### 中文
+
+- **修复 AM Context Monitor（`am-monitor`）长会话轮数上限卡在 80 的问题（Fixes #4180, PR #4181, thanks to @cszo）**：
+  - 修复在超过 80 轮的长会话中，Session KPI 卡片（`#k-turns`）、Share Report Card（`Current Session`）、状态栏胶囊与悬停提示中的轮数始终卡在 **80** 的问题。
+  - 在 `plugins/am-monitor/telemetry.mjs` 的 `analyzeTranscript()` 返回值中新增 `total_turns: scopedTurns.length`（空数据兜底为 `0`），同时保留 `turns: scopedTurns.slice(-80)` 用于双曲线走势图渲染。
+
 ## v0.0.8 (2026-12-03)
 
 ### English
