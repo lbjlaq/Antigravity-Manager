@@ -1,0 +1,57 @@
+/*
+ * Organic Ink-Bleed theme transition using CSS View Transitions and SVG masks.
+ * Inspired by https://github.com/codemure-official/ink-bleed-theme-changer (MIT).
+ */
+
+@keyframes ink-bleed-hold {
+    from {
+        opacity: 1;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
+html.ink-bleed-capturing *,
+html.ink-bleed-capturing *::before,
+html.ink-bleed-capturing *::after {
+    transition: none !important;
+}
+
+html.ink-bleed-transition::view-transition-old(root),
+html.ink-bleed-transition::view-transition-new(root),
+html.ink-bleed-transition.dark::view-transition-old(root),
+html.ink-bleed-transition.dark::view-transition-new(root) {
+    animation: ink-bleed-hold var(--ink-bleed-duration, 560ms) linear forwards;
+    mix-blend-mode: normal;
+}
+
+html.ink-bleed-transition::view-transition-old(root),
+html.ink-bleed-transition.dark::view-transition-old(root) {
+    z-index: 1;
+}
+
+html.ink-bleed-transition::view-transition-new(root),
+html.ink-bleed-transition.dark::view-transition-new(root) {
+    z-index: 10000;
+    will-change: mask-image, -webkit-mask-image;
+    mask-image: var(--ink-bleed-mask);
+    -webkit-mask-image: var(--ink-bleed-mask);
+    mask-size: 100% 100%;
+    -webkit-mask-size: 100% 100%;
+    mask-repeat: no-repeat;
+    -webkit-mask-repeat: no-repeat;
+    mask-position: 0 0;
+    -webkit-mask-position: 0 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html.ink-bleed-transition::view-transition-old(root),
+    html.ink-bleed-transition::view-transition-new(root),
+    html.ink-bleed-transition.dark::view-transition-old(root),
+    html.ink-bleed-transition.dark::view-transition-new(root) {
+        animation: none !important;
+        mask-image: none !important;
+        -webkit-mask-image: none !important;
+    }
+}

@@ -2,6 +2,7 @@ import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settin
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { isTauri, isLinux } from '../../utils/env';
+import { runInkBleedThemeTransition } from '../../utils/inkBleedTransition';
 import { NavLogo } from './NavLogo';
 import { NavMenu } from './NavMenu';
 import { NavSettings } from './NavSettings';
@@ -30,48 +31,30 @@ function Navbar() {
         { path: '/settings', label: t('nav.settings'), icon: Settings, priority: 'high' },
     ];
 
-    // 主题切换逻辑(带 View Transition 动画)
+    // 主题切换逻辑(带 Ink-Bleed View Transition 动画)
     const toggleTheme = async (event: React.MouseEvent<HTMLButtonElement>) => {
         if (!config) return;
 
         const newTheme = config.theme === 'light' ? 'dark' : 'light';
-
-        // Use View Transition API if supported, but skip on Linux (may cause crash)
-        if ('startViewTransition' in document && !isLinux() && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-            const x = event.clientX;
-            const y = event.clientY;
-            const endRadius = Math.hypot(
-                Math.max(x, window.innerWidth - x),
-                Math.max(y, window.innerHeight - y)
-            );
-
-            // @ts-ignore
-            const transition = document.startViewTransition(async () => {
-                await updateTheme(newTheme);
-            });
-
-            transition.ready.then(() => {
-                const isDarkMode = newTheme === 'dark';
-                const clipPath = isDarkMode
-                    ? [`circle(${endRadius}px at ${x}px ${y}px)`, `circle(0px at ${x}px ${y}px)`]
-                    : [`circle(0px at ${x}px ${y}px)`, `circle(${endRadius}px at ${x}px ${y}px)`];
-
-                document.documentElement.animate(
-                    {
-                        clipPath: clipPath
-                    },
-                    {
-                        duration: 500,
-                        easing: 'ease-in-out',
-                        fill: 'forwards',
-                        pseudoElement: isDarkMode ? '::view-transition-old(root)' : '::view-transition-new(root)'
-                    }
-                );
-            });
-        } else {
-            // Fallback: direct switch (Linux or browsers without View Transition)
+        const applyThemeChange = async () => {
+            const root = document.documentElement;
+            const isDark = newTheme === 'dark';
+            root.setAttribute('data-theme', newTheme);
+            root.classList.toggle('dark', isDark);
+            root.style.backgroundColor = isDark ? '#1d232a' : '#FAFBFC';
             await updateTheme(newTheme);
+        };
+
+        // Skip View Transition on Linux (may cause WebKitGTK crash)
+        if (isLinux()) {
+            await applyThemeChange();
+            return;
         }
+
+        await runInkBleedThemeTransition(applyThemeChange, {
+            x: event.clientX,
+            y: event.clientY,
+        });
     };
 
     // 语言切换逻辑 (即时乐观更新 + 串行尾随持久化)
