@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { formatCompactDuration, getLiveLimitForModel, getLiveLimitState } from '../../utils/liveLimit';
 import { getModelProtectionKey, findQuotaModel, findImageQuotaModel } from '../../config/modelConfig';
 import { QoSStatusBadge } from './QoSStatusBadge';
+import SelectionCheckbox from './SelectionCheckbox';
 
 interface AccountRowProps {
     account: Account;
@@ -78,13 +79,12 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
             (isRefreshing || isDisabled) && "opacity-70"
         )}>
             {/* 序号 */}
-            <td className="pl-6 py-1 w-12">
-                <input
-                    type="checkbox"
-                    className="checkbox checkbox-xs rounded border-2 border-gray-400 dark:border-gray-500 checked:border-blue-600 checked:bg-blue-600 [--chkbg:theme(colors.blue.600)] [--chkfg:white]"
+            <td className="pl-4 py-1.5 w-11 align-middle">
+                <SelectionCheckbox
                     checked={selected}
-                    onChange={() => onSelect()}
-                    onClick={(e) => e.stopPropagation()}
+                    disabled={isRefreshing}
+                    onChange={onSelect}
+                    ariaLabel={t('accounts.select_account', { email: account.email, defaultValue: 'Select {{email}}' })}
                 />
             </td>
 

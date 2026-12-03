@@ -5,7 +5,8 @@
         "desc": "İstemci doğrudan kontrolü ve özel token kademeleri kaldırıldı: thinkingLevel sunan modeller seviyeyi kendi kademesinden (low / medium / high) alır, diğerleri resmi thinkingBudget varsayılanını kullanır. İstemciden gelen düşünme gücü yalnızca sonek almayan (çıplak) modellerde kademe modelini seçmek için uygulanır."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — istekler normal çalışıyorsa yok sayın"
+        "available": "antigravity hub latest: {{version}} — istekler normal çalışıyorsa yok sayın",
+        "dont_show_again": "Bir daha gösterme"
     },
     "common": {
         "empty": "Boş",
@@ -544,7 +545,11 @@
         "warmup_success": "Hesap sınaması başarılı! Havuza geri yüklendi.",
         "warmup_failed_warning": "Kilit temizlendi ancak sınama tam geçmedi. Lütfen proxy'nizi kontrol edin.",
         "warmup_failed_warning_with_reason": "Kilit temizlendi ancak yeniden sınama başarısız oldu: {{reason}}",
-        "clear_forbidden_failed": "403 durumu temizlenemedi"
+        "clear_forbidden_failed": "403 durumu temizlenemedi",
+        "selected_count": "{{count}} seçildi",
+        "clear_selection": "Temizle",
+        "select_all": "Tüm hesapları seç",
+        "select_account": "{{email}} hesabını seç"
     },
     "settings": {
         "save": "Ayarları Kaydet",

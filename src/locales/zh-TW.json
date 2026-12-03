@@ -5,7 +5,8 @@
         "desc": "客戶端直控模式與自訂 Token 檔位已下線：具備 thinkingLevel 的模型由模型檔位直接決定等級（low / medium / high），其餘模型沿用官方 thinkingBudget 預設值。客戶端傳入的思考檔位僅在無後綴（裸）模型上生效，用於選擇具體檔位模型。"
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}}，如果請求正常請忽略"
+        "available": "antigravity hub latest: {{version}}，如果請求正常請忽略",
+        "dont_show_again": "不再提示"
     },
     "common": {
         "empty": "空",
@@ -543,7 +544,11 @@
         "warmup_success": "帳號重新測活成功！已恢復正常",
         "warmup_failed_warning": "鎖定已清除，但測活仍未完全通過，請檢查代理節點",
         "warmup_failed_warning_with_reason": "鎖定已清除，但重新測活未通過：{{reason}}",
-        "clear_forbidden_failed": "解除 403 狀態失敗"
+        "clear_forbidden_failed": "解除 403 狀態失敗",
+        "selected_count": "已選 {{count}} 項",
+        "clear_selection": "取消選取",
+        "select_all": "全選帳號",
+        "select_account": "選取 {{email}}"
     },
     "settings": {
         "save": "儲存設定",
