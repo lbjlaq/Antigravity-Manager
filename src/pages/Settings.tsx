@@ -1590,7 +1590,7 @@ function Settings() {
                                             </h4>
                                             <p className={`text-xs mt-0.5 ${formData.antigravity_cli_executable ? 'text-blue-700 dark:text-blue-300/80' : 'text-gray-400 dark:text-gray-500'}`}>
                                                 {t('settings.advanced.patch_eligibility_desc', '新版 agy 二进制强制拦截未授权账号，此操作一键跳过本地准入拦截检查。')}
-                                                {!formData.antigravity_cli_executable && " (需先在上方设置或探测路径)"}
+                                                {!formData.antigravity_cli_executable && ` (${t('settings.advanced.cli_path_required_hint', { defaultValue: 'Set or detect path above first' })})`}
                                             </p>
                                         </div>
                                         <button

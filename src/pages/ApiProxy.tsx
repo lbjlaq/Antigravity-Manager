@@ -1488,18 +1488,22 @@ print(response.choices[0].message.content)`;
 
                             {selectedPreset && !['default', 'performance', 'cost-effective', 'balanced'].includes(selectedPreset) ? (
                                 <button
+                                    type="button"
                                     onClick={() => handleDeletePreset(selectedPreset)}
                                     className="btn btn-sm btn-ghost text-error hover:bg-red-50 dark:hover:bg-red-900/20 h-9 min-h-0 p-2 text-xs"
                                     title={t('proxy.router.delete_preset')}
+                                    aria-label={t('proxy.router.delete_preset')}
                                 >
                                     <Trash2 size={14} />
                                 </button>
                             ) : null}
 
                             <button
+                                type="button"
                                 onClick={handleResetMapping}
                                 className="btn btn-sm btn-ghost text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 h-9 min-h-0 p-2 text-xs"
                                 title={t('proxy.router.reset_mapping')}
+                                aria-label={t('proxy.router.reset_mapping')}
                             >
                                 <RefreshCw size={14} />
                             </button>
@@ -1872,7 +1876,7 @@ print(response.choices[0].message.content)`;
                                 ? 'bg-gray-100/80 text-gray-700 border-gray-200/90 dark:bg-base-200 dark:text-gray-300 dark:border-base-300'
                                 : 'bg-emerald-50 text-emerald-700 border-emerald-200/90 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60'
                         } ${testStatus.logId ? 'cursor-pointer hover:shadow-xs hover:border-emerald-400 dark:hover:border-emerald-600 hover:scale-[1.02] active:scale-95' : ''}`}
-                        title={testStatus.logId ? `${testStatus.accountEmail ? `账号: ${testStatus.accountEmail}\n` : ''}${t('proxy.supported_models.view_detail')}` : undefined}
+                        title={testStatus.logId ? `${testStatus.accountEmail ? `${t('proxy.supported_models.account_label', { email: testStatus.accountEmail, defaultValue: 'Account: {{email}}' })}\n` : ''}${t('proxy.supported_models.view_detail')}` : undefined}
                     >
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"></span>
                         <span>{testStatus.durationMs != null ? `${testStatus.durationMs}ms` : '200 OK'}</span>
@@ -2135,13 +2139,13 @@ print(response.choices[0].message.content)`;
 
                 {/* 系列分类快速切换与全部展开/折叠栏 */}
                 <div className="flex items-center gap-1.5 px-4 py-2 bg-gray-50/80 dark:bg-base-200/60 border-b border-gray-100 dark:border-base-200 text-xs flex-wrap">
-                    <span className="text-[11px] font-medium text-gray-400 dark:text-gray-500 mr-1 select-none">系列:</span>
+                    <span className="text-[11px] font-medium text-gray-400 dark:text-gray-500 mr-1 select-none">{t('proxy.supported_models.series_label', 'Series:')}</span>
                     {[
-                        { id: 'all', label: '全部' },
+                        { id: 'all', label: t('token_stats.all_families', 'All') },
                         { id: 'Gemini 4', label: 'Gemini 4' },
                         { id: 'Gemini 3', label: 'Gemini 3' },
                         { id: 'Claude', label: 'Claude' },
-                        { id: 'Other', label: 'OpenAI / 其他' },
+                        { id: 'Other', label: t('proxy.supported_models.series_other', 'OpenAI / Other') },
                     ].map(tab => (
                         <button
                             key={tab.id}
@@ -2165,7 +2169,7 @@ print(response.choices[0].message.content)`;
                                 className="text-[11px] text-gray-500 hover:text-blue-600 dark:text-gray-400 dark:hover:text-blue-400 flex items-center gap-1 px-2 py-0.5 rounded hover:bg-gray-200/50 dark:hover:bg-base-300/50 transition-colors select-none cursor-pointer"
                             >
                                 <Layers size={12} />
-                                <span>{allExpanded ? '全部折叠' : '全部展开'}</span>
+                                <span>{allExpanded ? t('token_stats.collapse_all', 'Collapse All') : t('token_stats.expand_all', 'Expand All')}</span>
                             </button>
                         </div>
                     )}
@@ -2218,7 +2222,8 @@ print(response.choices[0].message.content)`;
                                                                     toggleFamily(family.familyId);
                                                                 }}
                                                                 className="w-6 h-6 flex items-center justify-center rounded hover:bg-gray-200/70 dark:hover:bg-base-300 text-gray-400 hover:text-blue-600 transition-colors cursor-pointer"
-                                                                title={isExpanded ? '折叠档位' : `展开 ${family.variants.length} 个档位`}
+                                                                title={isExpanded ? t('proxy.supported_models.collapse_variants', 'Collapse variants') : t('proxy.supported_models.expand_variants', { count: family.variants.length, defaultValue: 'Expand {{count}} tiers' })}
+                                                                aria-label={isExpanded ? t('proxy.supported_models.collapse_variants', 'Collapse variants') : t('proxy.supported_models.expand_variants', { count: family.variants.length, defaultValue: 'Expand {{count}} tiers' })}
                                                             >
                                                                 <ChevronRight
                                                                     size={13}
@@ -2252,9 +2257,9 @@ print(response.choices[0].message.content)`;
                                                                         toggleFamily(family.familyId);
                                                                     }}
                                                                     className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-50 hover:bg-blue-100 text-blue-600 dark:bg-blue-950/40 dark:hover:bg-blue-900/50 dark:text-blue-300 border border-blue-200/70 dark:border-blue-800/50 shadow-2xs transition-colors cursor-pointer select-none"
-                                                                    title="点击展开/折叠各个档位"
+                                                                    title={t('proxy.supported_models.toggle_variants_tooltip', 'Click to expand/collapse variants')}
                                                                 >
-                                                                    {family.variants.length} 档位
+                                                                    {t('token_stats.variants_count', { count: family.variants.length, defaultValue: '{{count}} tiers' })}
                                                                 </button>
                                                             )}
                                                         </div>
@@ -2289,7 +2294,7 @@ print(response.choices[0].message.content)`;
                                                                         : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/25 active:scale-95'
                                                                 }`}
                                                                 disabled={baseTestStatus?.loading || testingAll}
-                                                                title={`测活无后缀基准模型 (${family.baseModel.id})`}
+                                                                title={t('proxy.supported_models.test_base_tooltip', { id: family.baseModel.id, defaultValue: 'Test base model ({{id}})' })}
                                                                 onClick={(e) => {
                                                                     e.stopPropagation();
                                                                     handleTestModel(family.baseModel.id);
@@ -2390,7 +2395,7 @@ print(response.choices[0].message.content)`;
                                                                                 : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/25 active:scale-95'
                                                                         }`}
                                                                         disabled={variantTestStatus?.loading || testingAll}
-                                                                        title={`测活档位模型 (${variant.id})`}
+                                                                        title={t('proxy.supported_models.test_variant_tooltip', { id: variant.id, defaultValue: 'Test variant model ({{id}})' })}
                                                                         onClick={(e) => {
                                                                             e.stopPropagation();
                                                                             handleTestModel(variant.id);
@@ -2528,13 +2533,13 @@ print(response.choices[0].message.content)`;
                 {/* 配置区 */}
                 {!configLoading && !configError && appConfig && (
                     <div className="bg-white dark:bg-base-100 rounded-xl shadow-xs border border-gray-200/80 dark:border-base-200">
-                        <div className="px-4 sm:px-5 py-2.5 border-b border-gray-100 dark:border-base-200 bg-gray-50/60 dark:bg-base-200/80 flex flex-wrap items-center justify-between gap-3">
+                        <div className="px-4 sm:px-5 py-2.5 border-b border-gray-100 dark:border-base-200 bg-gray-50/60 dark:bg-base-200/80 flex flex-wrap items-center justify-between gap-2.5">
                             {/* 菜单栏：服务配置、模型配置、模型大全与协议、CLI 一键配置 */}
-                            <div className="flex items-center gap-1.5 bg-gray-200/70 dark:bg-base-300/60 p-1 rounded-xl">
+                            <div className="flex items-center gap-1 bg-gray-200/70 dark:bg-base-300/60 p-1 rounded-xl overflow-x-auto max-w-full scrollbar-none">
                                 <button
                                     type="button"
                                     onClick={() => setActiveMenuTab('settings')}
-                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
                                         activeMenuTab === 'settings'
                                             ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-xs'
                                             : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
@@ -2546,43 +2551,43 @@ print(response.choices[0].message.content)`;
                                 <button
                                     type="button"
                                     onClick={() => setActiveMenuTab('models')}
-                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
                                         activeMenuTab === 'models'
                                             ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-xs'
                                             : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                     }`}
                                 >
                                     <BrainCircuit size={14} className={activeMenuTab === 'models' ? 'text-blue-600 dark:text-blue-400' : 'text-gray-400'} />
-                                    {t('proxy.model_config.title', { defaultValue: '模型配置' })}
+                                    {t('proxy.model_config.title', { defaultValue: 'Model Config' })}
                                 </button>
                                 <button
                                     type="button"
                                     onClick={() => setActiveMenuTab('guard')}
-                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
                                         activeMenuTab === 'guard'
                                             ? 'bg-white dark:bg-base-100 text-amber-600 dark:text-amber-400 shadow-xs'
                                             : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                     }`}
                                 >
                                     <ShieldAlert size={14} className={activeMenuTab === 'guard' ? 'text-amber-600 dark:text-amber-400' : 'text-gray-400'} />
-                                    {t('proxy.prompt_rewrite.title', { defaultValue: '风控提示词清理方案' })}
+                                    {t('proxy.prompt_rewrite.title', { defaultValue: 'WAF Prompt Cleanup Rules' })}
                                 </button>
                                 <button
                                     type="button"
                                     onClick={() => setActiveMenuTab('cli')}
-                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
                                         activeMenuTab === 'cli'
                                             ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-xs'
                                             : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                     }`}
                                 >
                                     <Terminal size={14} className={activeMenuTab === 'cli' ? 'text-blue-600 dark:text-blue-400' : 'text-gray-400'} />
-                                    {t('proxy.cli_sync.title', { defaultValue: 'Agent工具一键配置' })}
+                                    {t('proxy.cli_sync.title', { defaultValue: 'One-Click Agent Tools Configuration' })}
                                 </button>
                                 <button
                                     type="button"
                                     onClick={() => setActiveMenuTab('protocols')}
-                                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
                                         activeMenuTab === 'protocols'
                                             ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-xs'
                                             : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
@@ -2594,7 +2599,7 @@ print(response.choices[0].message.content)`;
                             </div>
 
                             {/* 控制按钮 */}
-                            <div className="flex items-center gap-2.5 ml-auto">
+                            <div className="flex items-center gap-2 ml-auto shrink-0">
                                 <button
                                     onClick={handleSaveProxySettings}
                                     disabled={!appConfig}
@@ -2647,17 +2652,17 @@ print(response.choices[0].message.content)`;
                                     </p>
 
                                     {/* 监听端口下方空位：服务运行状态指示卡片 */}
-                                    <div className="mt-2.5 p-2 rounded-lg border border-gray-200/80 dark:border-base-300/80 bg-gray-50/70 dark:bg-base-200/50 flex items-center justify-between">
+                                    <div className="mt-2.5 p-2 rounded-lg border border-gray-200/80 dark:border-base-300/80 bg-gray-50/70 dark:bg-base-200/50 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                                         <div className="flex items-center gap-2">
-                                            <div className={`w-2.5 h-2.5 rounded-full ${status.running ? 'bg-emerald-500 shadow-xs shadow-emerald-500/50 animate-pulse' : 'bg-gray-400 dark:bg-gray-500'}`} />
-                                            <span className={`text-xs font-semibold ${status.running ? 'text-emerald-600 dark:text-emerald-400' : 'text-gray-500 dark:text-gray-400'}`}>
+                                            <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${status.running ? 'bg-emerald-500 shadow-xs shadow-emerald-500/50 animate-pulse' : 'bg-gray-400 dark:bg-gray-500'}`} />
+                                            <span className={`text-xs font-semibold whitespace-nowrap ${status.running ? 'text-emerald-600 dark:text-emerald-400' : 'text-gray-500 dark:text-gray-400'}`}>
                                                 {status.running
                                                     ? `${t('proxy.status.running')} (${status.active_accounts} ${t('common.accounts')})`
                                                     : t('proxy.status.stopped')}
                                             </span>
                                         </div>
                                         {status.running ? (
-                                            <span className="text-[10px] font-mono text-gray-400 dark:text-gray-500 truncate max-w-[130px]" title={status.base_url || `http://127.0.0.1:${appConfig.proxy.port || 8045}`}>
+                                            <span className="text-[10px] font-mono text-gray-400 dark:text-gray-500 whitespace-nowrap" title={status.base_url || `http://127.0.0.1:${appConfig.proxy.port || 8045}`}>
                                                 {status.base_url || `http://127.0.0.1:${appConfig.proxy.port || 8045}`}
                                             </span>
                                         ) : (
@@ -2850,16 +2855,20 @@ print(response.choices[0].message.content)`;
                                     {isEditingApiKey ? (
                                         <>
                                             <button
+                                                type="button"
                                                 onClick={handleSaveApiKey}
                                                 className="px-2.5 py-1.5 border border-emerald-300 dark:border-emerald-700 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors text-emerald-600 dark:text-emerald-400 shadow-2xs"
                                                 title={t('proxy.config.btn_save')}
+                                                aria-label={t('proxy.config.btn_save')}
                                             >
                                                 <CheckCircle size={15} />
                                             </button>
                                             <button
+                                                type="button"
                                                 onClick={handleCancelEditApiKey}
                                                 className="px-2.5 py-1.5 border border-gray-300 dark:border-base-300 rounded-lg bg-white dark:bg-base-200 hover:bg-gray-50 dark:hover:bg-base-300 transition-colors text-gray-600 dark:text-gray-300 shadow-2xs"
                                                 title={t('common.cancel')}
+                                                aria-label={t('common.cancel')}
                                             >
                                                 <X size={15} />
                                             </button>
@@ -2867,23 +2876,29 @@ print(response.choices[0].message.content)`;
                                     ) : (
                                         <>
                                             <button
+                                                type="button"
                                                 onClick={handleEditApiKey}
                                                 className="px-2.5 py-1.5 border border-gray-300 dark:border-base-300 rounded-lg bg-white dark:bg-base-200 hover:bg-gray-50 dark:hover:bg-base-300 transition-colors text-gray-600 dark:text-gray-300 shadow-2xs"
                                                 title={t('proxy.config.btn_edit')}
+                                                aria-label={t('proxy.config.btn_edit')}
                                             >
                                                 <Edit2 size={15} />
                                             </button>
                                             <button
+                                                type="button"
                                                 onClick={handleGenerateApiKey}
                                                 className="px-2.5 py-1.5 border border-gray-300 dark:border-base-300 rounded-lg bg-white dark:bg-base-200 hover:bg-gray-50 dark:hover:bg-base-300 transition-colors text-gray-600 dark:text-gray-300 shadow-2xs"
                                                 title={t('proxy.config.btn_regenerate')}
+                                                aria-label={t('proxy.config.btn_regenerate')}
                                             >
                                                 <RefreshCw size={15} />
                                             </button>
                                             <button
+                                                type="button"
                                                 onClick={() => copyToClipboardHandler(appConfig.proxy.api_key, 'api_key')}
                                                 className="px-2.5 py-1.5 border border-gray-300 dark:border-base-300 rounded-lg bg-white dark:bg-base-200 hover:bg-gray-50 dark:hover:bg-base-300 transition-colors text-gray-600 dark:text-gray-300 shadow-2xs"
                                                 title={t('proxy.config.btn_copy')}
+                                                aria-label={t('proxy.config.btn_copy')}
                                             >
                                                 {copied === 'api_key' ? (
                                                     <CheckCircle size={15} className="text-emerald-500" />
@@ -2926,16 +2941,20 @@ print(response.choices[0].message.content)`;
                                     {isEditingAdminPassword ? (
                                         <>
                                             <button
+                                                type="button"
                                                 onClick={handleSaveAdminPassword}
                                                 className="px-2.5 py-1.5 border border-emerald-300 dark:border-emerald-700 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors text-emerald-600 dark:text-emerald-400 shadow-2xs"
                                                 title={t('proxy.config.btn_save')}
+                                                aria-label={t('proxy.config.btn_save')}
                                             >
                                                 <CheckCircle size={15} />
                                             </button>
                                             <button
+                                                type="button"
                                                 onClick={handleCancelEditAdminPassword}
                                                 className="px-2.5 py-1.5 border border-gray-300 dark:border-base-300 rounded-lg bg-white dark:bg-base-200 hover:bg-gray-50 dark:hover:bg-base-300 transition-colors text-gray-600 dark:text-gray-300 shadow-2xs"
                                                 title={t('common.cancel')}
+                                                aria-label={t('common.cancel')}
                                             >
                                                 <X size={15} />
                                             </button>
@@ -2943,16 +2962,20 @@ print(response.choices[0].message.content)`;
                                     ) : (
                                         <>
                                             <button
+                                                type="button"
                                                 onClick={handleEditAdminPassword}
                                                 className="px-2.5 py-1.5 border border-gray-300 dark:border-base-300 rounded-lg bg-white dark:bg-base-200 hover:bg-gray-50 dark:hover:bg-base-300 transition-colors text-gray-600 dark:text-gray-300 shadow-2xs"
                                                 title={t('proxy.config.btn_edit')}
+                                                aria-label={t('proxy.config.btn_edit')}
                                             >
                                                 <Edit2 size={15} />
                                             </button>
                                             <button
+                                                type="button"
                                                 onClick={() => copyToClipboardHandler(appConfig.proxy.admin_password || appConfig.proxy.api_key, 'admin_password')}
                                                 className="px-2.5 py-1.5 border border-gray-300 dark:border-base-300 rounded-lg bg-white dark:bg-base-200 hover:bg-gray-50 dark:hover:bg-base-300 transition-colors text-gray-600 dark:text-gray-300 shadow-2xs"
                                                 title={t('proxy.config.btn_copy')}
+                                                aria-label={t('proxy.config.btn_copy')}
                                             >
                                                 {copied === 'admin_password' ? (
                                                     <CheckCircle size={15} className="text-emerald-500" />

@@ -215,6 +215,10 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_account_proxy_binding': { url: '/api/proxy/pool/binding/:accountId', method: 'GET' },
 };
 
+const WEB_MODE_FALLBACKS: Record<string, unknown> = {
+  get_active_clients_status: {},
+};
+
 export async function request<T>(cmd: string, args?: any): Promise<T> {
   // 1. Tauri 环境：直接使用 invoke ...
   if (isTauri) {
@@ -230,6 +234,9 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
   // 2. Web 环境：映射到 HTTP API
   const mapping = COMMAND_MAPPING[cmd];
   if (!mapping) {
+    if (cmd in WEB_MODE_FALLBACKS) {
+      return WEB_MODE_FALLBACKS[cmd] as T;
+    }
     console.error(`Command [${cmd}] is not yet mapped for Web mode. Failing.`);
     throw new Error(`Command [${cmd}] not supported in Web mode.`);
   }

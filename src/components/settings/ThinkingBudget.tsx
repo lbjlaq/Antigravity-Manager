@@ -3,6 +3,7 @@ import { useTranslation, Trans } from "react-i18next";
 import { Save, Check, Layers, HelpCircle, HardDrive, Trash2, AlertTriangle, ArrowRight, RotateCcw, Sliders } from "lucide-react";
 import { request } from "../../utils/request";
 import { showToast } from "../common/ToastContainer";
+import ModalDialog from "../common/ModalDialog";
 import {
     ThinkingBudgetConfig,
     ThinkingModeMappingConfig,
@@ -201,6 +202,7 @@ export default function ThinkingBudget({
     const [isSaved, setIsSaved] = useState(false);
     const [isClearingThinking, setIsClearingThinking] = useState(false);
     const [showClearThinkingConfirm, setShowClearThinkingConfirm] = useState(false);
+    const [showClearSignatureConfirm, setShowClearSignatureConfirm] = useState(false);
     const [signatureCacheStats, setSignatureCacheStats] = useState<{
         profile?: { name?: string; l1_limit?: number; read_pool_size?: number; retention_days?: number; total_memory_mb?: number; cores?: number };
         stats?: { l1_entries?: number; l1_hits?: number; l2_hits?: number; misses?: number; saves_dropped?: number; pending_deletes?: number; batch_calls?: number };
@@ -221,12 +223,12 @@ export default function ThinkingBudget({
         void loadSignatureCacheStats();
     }, []);
 
-    const handleClearSignatureCache = async () => {
-        if (!window.confirm(t("proxy.config.thinking_budget.clear_signature_confirm", {
-            defaultValue: "确定清空工具签名缓存吗？不会影响请求日志与思考块。",
-        }))) {
-            return;
-        }
+    const handleClearSignatureCache = () => {
+        setShowClearSignatureConfirm(true);
+    };
+
+    const executeClearSignatureCache = async () => {
+        setShowClearSignatureConfirm(false);
         setIsClearingSignatureCache(true);
         try {
             const res = await request<number | { cleared?: number }>("clear_signature_cache");
@@ -1012,6 +1014,22 @@ export default function ThinkingBudget({
                     />
                 </div>
             )}
+
+            <ModalDialog
+                isOpen={showClearSignatureConfirm}
+                title={t("proxy.config.thinking_budget.clear_signature_confirm_title", {
+                    defaultValue: "Clear Signature Cache?",
+                })}
+                message={t("proxy.config.thinking_budget.clear_signature_confirm", {
+                    defaultValue: "Clear tool signature cache? This will not affect request logs or thinking blocks.",
+                })}
+                type="confirm"
+                isDestructive={true}
+                confirmText={t("common.confirm", { defaultValue: "Confirm" })}
+                cancelText={t("common.cancel", { defaultValue: "Cancel" })}
+                onConfirm={() => void executeClearSignatureCache()}
+                onCancel={() => setShowClearSignatureConfirm(false)}
+            />
         </div>
     );
 }

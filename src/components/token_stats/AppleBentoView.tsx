@@ -424,8 +424,8 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                                 />
                             </div>
                             <div className="flex items-center justify-between text-[11px] font-mono text-gray-400 dark:text-gray-500">
-                                <span>{inOutRatio.inputPct}% 入</span>
-                                <span>{inOutRatio.outputPct}% 出</span>
+                                <span>{inOutRatio.inputPct}% {t('token_stats.input_short', 'In')}</span>
+                                <span>{inOutRatio.outputPct}% {t('token_stats.output_short', 'Out')}</span>
                             </div>
                         </div>
                     </div>
@@ -558,7 +558,10 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                                     {formatNumber(summary.total_cached_tokens)}
                                 </span>
                                 <span className="text-[11px] font-bold px-1.5 py-0.5 rounded-md bg-[#30b0c7]/10 text-[#30b0c7] border border-[#30b0c7]/20 shrink-0">
-                                    {cacheMetrics.hitRate.toFixed(1)}% 命中
+                                    {t('token_stats.hit_rate_badge', {
+                                        rate: cacheMetrics.hitRate.toFixed(1),
+                                        defaultValue: '{{rate}}% Hit',
+                                    })}
                                 </span>
                             </div>
                             <div className="text-[11px] text-gray-400 dark:text-gray-500 mt-2 font-mono truncate">

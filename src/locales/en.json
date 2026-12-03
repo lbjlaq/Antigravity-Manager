@@ -5,7 +5,7 @@
         "desc": "Client-direct control and custom token tiers are retired: models exposing thinkingLevel take their level from the model tier (low / medium / high), while other models follow the official thinkingBudget default. Client-provided effort only applies to bare (suffix-less) models to pick the concrete tier model."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — ignore if requests are working normally",
+        "available": "antigravity hub latest: {{version}} - ignore if requests are working normally",
         "dont_show_again": "Don't show again"
     },
     "common": {
@@ -815,6 +815,7 @@
             "strategy_round_robin": "Round Robin",
             "strategy_random": "Random",
             "strategy_least_connections": "Least Connections",
+            "strategy_label": "Proxy routing strategy",
             "test_all": "Test All",
             "batch_import": "Import",
             "binding_manager": "Bindings",
@@ -945,7 +946,8 @@
             "http_api_port_placeholder": "Default port 19527",
             "http_api_port_invalid": "Invalid port number (range: 1024-65535)",
             "http_api_settings_saved": "HTTP API settings saved, restart required to apply",
-            "http_api_restart_required": "⚠️ Restart required to apply"
+            "http_api_restart_required": "⚠️ Restart required to apply",
+            "cli_path_required_hint": "Set or detect path above first"
         },
         "debug": {
             "title": "Debug Console",
@@ -1430,6 +1432,7 @@
                 "signature_cache_title": "Tool Signature Cache (Auto)",
                 "signature_cache_clear_btn": "Clear Signature Cache",
                 "signature_cache_desc": "Automatically selects a cache tier based on CPU / memory; SQLite is the cold layer, with batched writes and compaction running in the background.",
+                "clear_signature_confirm_title": "Clear Signature Cache?",
                 "clear_signature_confirm": "Clear the tool signature cache? Request logs and thinking blocks will not be affected.",
                 "clear_signature_success": "Signature cache cleared ({{count}} L1 entries)",
                 "clear_signature_error": "Failed to clear signature cache: {{error}}",
@@ -1887,7 +1890,15 @@
             "untested": "Untested",
             "testing": "Testing...",
             "success": "OK",
-            "rate_limited": "429 Limited"
+            "rate_limited": "429 Limited",
+            "series_label": "Series:",
+            "series_other": "OpenAI / Other",
+            "collapse_variants": "Collapse variants",
+            "expand_variants": "Expand {{count}} tiers",
+            "toggle_variants_tooltip": "Click to expand/collapse variants",
+            "test_base_tooltip": "Test base model ({{id}})",
+            "test_variant_tooltip": "Test variant model ({{id}})",
+            "account_label": "Account: {{email}}"
         },
         "cli_sync": {
             "title": "One-Click Agent Tools Configuration",
@@ -1904,6 +1915,7 @@
             "status": {
                 "not_installed": "Not detected",
                 "installed": "v{{version}}",
+                "installed_no_version": "Installed",
                 "synced": "Pointed to this app",
                 "not_synced": "Not synced",
                 "detecting": "Detecting...",
@@ -2431,7 +2443,7 @@
         "input": "Input",
         "output": "Output",
         "cached": "Cache",
-        "cached_token": "Cached token",
+        "cached_token": "Cached Tokens",
         "total": "Total",
         "percentage": "Share",
         "no_data": "No data available",
@@ -2572,7 +2584,8 @@
         "cockpit_tab_users": "Users",
         "avg_ttft": "TTFT",
         "ttft": "TTFT",
-        "avg_ttft_tip": "Average Time To First Token"
+        "avg_ttft_tip": "Average Time To First Token",
+        "default_badge": "Default"
     },
     "errors": {
         "stream": {
@@ -2607,7 +2620,7 @@
             "rank": "Rank",
             "ip_address": "IP Address",
             "activity_reqs": "Activity (Reqs)",
-            "total_token": "Total Token",
+            "total_token": "Total Tokens",
             "prompt": "Prompt",
             "completion": "Completion",
             "no_data": "No Data"
@@ -2739,6 +2752,7 @@
         "all_accounts": "All Accounts",
         "all_accounts_unlimited": "All Accounts (Unlimited)",
         "specific_accounts": "Specific Accounts",
+        "bound_account_single": "1 Account",
         "bound_accounts_count": "{{count}} Accounts",
         "hint_account_scope": "Leave as All Accounts to allow routing through any available account.",
         "search_accounts_placeholder": "Search by email, name, or label...",

@@ -10,6 +10,7 @@
     },
     "common": {
         "loading": "加载中...",
+        "empty": "暂无",
         "load_more": "加载更多",
         "add": "添加",
         "copy": "复制",
@@ -51,6 +52,7 @@
         "update_success": "更新成功",
         "delete_success": "删除成功",
         "copied": "已复制到剪贴板",
+        "retry": "重试",
         "reason": "原因",
         "show_raw": "显示原始报文",
         "show_parsed": "显示解析后",
@@ -813,6 +815,7 @@
             "strategy_round_robin": "顺序循环",
             "strategy_random": "随机",
             "strategy_least_connections": "最少连接",
+            "strategy_label": "代理路由策略",
             "test_all": "全量检测",
             "batch_import": "导入",
             "binding_manager": "绑定",
@@ -943,7 +946,8 @@
             "http_api_port_placeholder": "默认端口 19527",
             "http_api_port_invalid": "端口号无效（范围：1024-65535）",
             "http_api_settings_saved": "HTTP API 设置已保存，重启应用后生效",
-            "http_api_restart_required": "⚠️ 需要重启应用后生效"
+            "http_api_restart_required": "⚠️ 需要重启应用后生效",
+            "cli_path_required_hint": "需先在上方设置或探测路径"
         },
         "debug": {
             "title": "调试控制台",
@@ -1059,6 +1063,10 @@
             "placeholder": "输入全局系统提示词...\n例如：你是一位资深的全栈开发工程师，擅长 React 和 Rust。请使用简体中文回复。",
             "char_count": "{{count}} 字符",
             "long_prompt_warning": "提示词较长（超过 2000 字符），可能会占用较多的上下文窗口空间。"
+        },
+        "branding": {
+            "title": "Antigravity Tools",
+            "subtitle": "专业账号与代理管理"
         },
         "lightweight_mode_desc": "开启后退出或最小化到托盘将彻底释放 WebView 内存"
     },
@@ -1421,6 +1429,7 @@
                 "signature_cache_title": "工具签名缓存（自动）",
                 "signature_cache_clear_btn": "清空签名缓存",
                 "signature_cache_desc": "按本机 CPU / 内存自动选择缓存档位；SQLite 仅做冷层，批量写入与压缩清理均在后台完成。",
+                "clear_signature_confirm_title": "清空工具签名缓存？",
                 "clear_signature_confirm": "确定清空工具签名缓存吗？不会影响请求日志与思考块。",
                 "clear_signature_success": "已清空签名缓存 ({{count}} 条 L1 记录)",
                 "clear_signature_error": "清空签名缓存失败: {{error}}",
@@ -1878,7 +1887,15 @@
             "untested": "未测试",
             "testing": "测试中...",
             "success": "正常",
-            "rate_limited": "限流"
+            "rate_limited": "限流",
+            "series_label": "系列:",
+            "series_other": "OpenAI / 其他",
+            "collapse_variants": "折叠档位",
+            "expand_variants": "展开 {{count}} 个档位",
+            "toggle_variants_tooltip": "点击展开/折叠各个档位",
+            "test_base_tooltip": "测活无后缀基准模型 ({{id}})",
+            "test_variant_tooltip": "测活档位模型 ({{id}})",
+            "account_label": "账号: {{email}}"
         },
         "cli_sync": {
             "title": "Agent工具一键配置",
@@ -1895,6 +1912,7 @@
             "status": {
                 "not_installed": "未检测到安装",
                 "installed": "v{{version}}",
+                "installed_no_version": "已安装",
                 "synced": "已指向本项目",
                 "not_synced": "未同步",
                 "detecting": "检测中...",
@@ -2308,6 +2326,34 @@
             "clear_title": "清除监控日志",
             "clear_msg": "确定要清除所有监控记录吗？此操作无法撤销。"
         },
+        "network": {
+            "title": "网络监控",
+            "open": "打开网络监控",
+            "requests_count": "{{count}} 条请求",
+            "start_recording": "开始录制",
+            "stop_recording": "停止录制",
+            "clear_requests": "清空请求",
+            "empty": "暂无录制请求",
+            "waiting": "等待响应中...",
+            "badge_error": "错误",
+            "table": {
+                "status": "状态",
+                "command": "指令",
+                "time": "时间",
+                "duration": "耗时"
+            },
+            "sections": {
+                "general": "常规信息",
+                "request_args": "请求参数",
+                "error_details": "错误详情",
+                "response": "响应内容"
+            },
+            "fields": {
+                "status": "状态",
+                "start_time": "开始时间",
+                "duration": "耗时"
+            }
+        },
         "settings": {
             "toggle_button": "日志存储与维护设置",
             "button_text": "日志设置",
@@ -2538,7 +2584,8 @@
         "cockpit_tab_users": "用户",
         "avg_ttft": "首字延迟",
         "ttft": "首字耗时",
-        "avg_ttft_tip": "平均首字响应耗时"
+        "avg_ttft_tip": "平均首字响应耗时",
+        "default_badge": "默认"
     },
     "errors": {
         "stream": {
@@ -2705,6 +2752,7 @@
         "all_accounts": "全部账号",
         "all_accounts_unlimited": "全部账号（不限）",
         "specific_accounts": "指定账号",
+        "bound_account_single": "限定 1 个账号",
         "bound_accounts_count": "限定 {{count}} 个账号",
         "hint_account_scope": "保持为全部账号则允许使用任意可用账号。",
         "search_accounts_placeholder": "搜索邮箱、名称或标签...",

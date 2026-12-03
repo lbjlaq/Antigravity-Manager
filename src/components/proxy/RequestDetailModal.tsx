@@ -748,7 +748,7 @@ export const RequestDetailModal: React.FC<RequestDetailModalProps> = ({ log, onC
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                        <button onClick={onClose} className="btn btn-ghost btn-sm btn-circle text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-base-200" aria-label="关闭"><X size={18} /></button>
+                        <button onClick={onClose} className="btn btn-ghost btn-sm btn-circle text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-base-200" aria-label={t('common.close', 'Close')}><X size={18} /></button>
                     </div>
                 </div>
 
