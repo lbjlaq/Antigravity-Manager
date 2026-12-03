@@ -113,7 +113,7 @@ export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit =
   const empty = {
     active_context_tokens: 0, latest_cache_read_tokens: 0, latest_new_input_tokens: 0,
     total_input_tokens: 0, total_cache_read_tokens: 0, total_output_tokens: 0,
-    cumulative_tokens: 0, total_steps: 0, avg_cache_hit_rate: 0, latest_cache_hit_rate: 0,
+    cumulative_tokens: 0, total_steps: 0, total_turns: 0, avg_cache_hit_rate: 0, latest_cache_hit_rate: 0,
     cache_drop_count: 0, error_count: 0, recent_errors: [],
     estimated_cost_usd: 0, roi_multiplier: 0,
     avg_tps: 0, peak_tps: 0, latest_tps: 0, model_duration_sec: 0, tool_duration_sec: 0,
@@ -296,7 +296,7 @@ export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit =
     latest_cache_read_tokens: latestTurn ? latestTurn.cache_read_tokens : 0,
     latest_new_input_tokens: latestTurn ? latestTurn.input_tokens : 0,
     total_input_tokens: totalIn, total_cache_read_tokens: totalCache, total_output_tokens: totalOut,
-    cumulative_tokens: totalIn + totalCache + totalOut, total_steps: totalSteps,
+    cumulative_tokens: totalIn + totalCache + totalOut, total_steps: totalSteps, total_turns: scopedTurns.length,
     avg_cache_hit_rate: avgCache, latest_cache_hit_rate: latestCache,
     cache_drop_count: cacheDropCount,
     error_count: errors.length,

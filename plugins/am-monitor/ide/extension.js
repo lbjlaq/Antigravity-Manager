@@ -52,7 +52,7 @@ async function updateStatusBar(context) {
     if (pillItems.includes('cache')) parts.push(`Cache ${Math.round(rep.avg_cache_hit_rate * 100)}%`);
     if (pillItems.includes('tps') && rep.avg_tps > 0) parts.push(`${rep.avg_tps} t/s`);
     if (pillItems.includes('cost')) parts.push(`$${rep.estimated_cost_usd.toFixed(2)}`);
-    if (pillItems.includes('turns')) parts.push(`${rep.turns.length}T`);
+    if (pillItems.includes('turns')) parts.push(`${rep.total_turns ?? rep.turns.length}T`);
     const amInfo = await getCachedAmAccounts(t);
     const curAcc = amInfo.current_email ? amInfo.accounts.find(a => String(a.email || '').toLowerCase() === amInfo.current_email) : null;
     if (pillItems.includes('account') && amInfo.current_email) {
@@ -81,7 +81,7 @@ async function updateStatusBar(context) {
     md.appendMarkdown(`| 缓存命中 | **${(rep.avg_cache_hit_rate * 100).toFixed(1)}%** (骤降 ${rep.cache_drop_count}) |\n`);
     md.appendMarkdown(`| 生成速度 | **${rep.avg_tps > 0 ? rep.avg_tps + ' tok/s' : '-'}** (峰值 ${rep.peak_tps || '-'}) |\n`);
     md.appendMarkdown(`| API 价值 | **$${rep.estimated_cost_usd.toFixed(2)}** (${rep.roi_multiplier}x 回本) |\n`);
-    md.appendMarkdown(`| 轮次 / 压缩 | **${rep.turns.length} 轮** · 压缩 ${rep.compaction_count} 次 |\n`);
+    md.appendMarkdown(`| 轮次 / 压缩 | **${rep.total_turns ?? rep.turns.length} 轮** · 压缩 ${rep.compaction_count} 次 |\n`);
     if (rep.error_count > 0) {
       md.appendMarkdown(`| 异常步骤 | **${rep.error_count} 条 ERROR** |\n`);
     }
