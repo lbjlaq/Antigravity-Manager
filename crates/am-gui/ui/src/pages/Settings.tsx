@@ -27,6 +27,7 @@ import { tUi } from '../i18n/ui';
 import { ReleaseNotesView } from '../components/ReleaseNotesView';
 import { ZOOM_LEVELS, DEFAULT_ZOOM, getStoredZoom, applyZoom, snapToClosestZoom } from '../utils/zoom';
 import { saveUiZoom } from '../utils/uiState';
+import { useHideClaudeQuota } from '../utils/quota';
 
 interface SettingsProps {
   lang: string;
@@ -99,6 +100,7 @@ const Toggle: React.FC<{ checked: boolean; onChange: (v: boolean) => void }> = (
 );
 
 export const Settings: React.FC<SettingsProps> = ({ lang }) => {
+  const [hideClaudeQuota, setHideClaudeQuota] = useHideClaudeQuota();
   const [activeSection, setActiveSection] = useState<SettingsSection>('general');
   const [savedNotice, setSavedNotice] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -679,6 +681,22 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* 隐藏 Claude & GPT 配额显示 */}
+              <div className="flex items-center justify-between pt-2 border-t border-gray-100 dark:border-white/5">
+                <div>
+                  <div className="text-[11.5px] font-semibold text-gray-800 dark:text-zinc-200">
+                    {tUi(lang, 'settings_hide_claude_gpt_quota')}
+                  </div>
+                  <div className="text-[10px] text-gray-400">
+                    {tUi(lang, 'settings_hide_claude_gpt_quota_desc')}
+                  </div>
+                </div>
+                <Toggle
+                  checked={hideClaudeQuota}
+                  onChange={(v) => setHideClaudeQuota(v)}
+                />
               </div>
 
               {/* 开机自启动 + 免打扰启动（留在托盘） */}

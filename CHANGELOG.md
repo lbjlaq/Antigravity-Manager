@@ -5,6 +5,26 @@
 
 ---
 
+## v0.0.8 (2026-12-03)
+
+### English
+
+- **Hide Claude & GPT Quota Toggle & Unsupported Slot Sanitization (Fixes #4166)**:
+  - Added a global **Hide Claude & GPT Quota** toggle synced across Dashboard, Accounts (table & card views), Settings, and Mini Popover using the unified `accounts_hide_claude_gpt_quota` storage key (aligned with the `beta` branch), plus a quick toolbar toggle button in Accounts.
+  - Sanitized unsupported Claude/3P quota slots in both frontend (`quota.ts`) and backend (`am-core/src/quota/mod.rs`): when authoritative `quota_groups` omits the Claude group, accounts no longer fall back to `-disabled` placeholder models or stale `claude_percentage` values.
+  - Upgraded `QuotaMatrixBar` with `ResizeObserver`-driven dynamic column calculation (`5px × 5px` tiles with `2px` spacing) so single-pool Gemini bars fill the full width while keeping identical tile dimensions across single- and dual-column layouts.
+- **Windows Tray Popover, Lightweight Wake & Desktop Compatibility Fixes (PR #4162)**:
+  - Fixed Windows tray popover empty border rendering, lightweight mode window wake-up, and desktop compatibility issues.
+
+### 中文
+
+- **新增隐藏 Claude & GPT 配额开关并修复不支持账号的误显（Fixes #4166）**：
+  - 新增全局「隐藏 Claude & GPT 配额显示」开关，与 `beta` 分支对齐使用统一持久化键 `accounts_hide_claude_gpt_quota`，在账号管理页工具栏与设置页双向实时同步，覆盖仪表盘、账号列表/卡片与状态栏迷你悬浮窗。
+  - 修复不支持 Claude 配额的账号误显 `100%` 的问题：前后端（`quota.ts`、`am-core/src/quota/mod.rs`）在权威 `quota_groups` 未包含 Claude/3P 组时不再回退至 `-disabled` 占位模型或残留的 `claude_percentage`，自动隐藏无效 Claude 槽位。
+  - 优化 `QuotaMatrixBar` 晶格渲染：通过 `ResizeObserver` 按实际容器宽度动态计算列数（固定 `5px × 5px` 晶格与 `2px` 间距），单列显示 Gemini 时自动拉长占满整行且保持晶格大小与双列严格一致。
+- **Windows 托盘悬窗、轻量模式唤起与桌面兼容性修复（PR #4162）**：
+  - 修复 Windows 平台托盘悬窗空边框、轻量模式唤起及桌面兼容问题。
+
 ## v0.0.7 (2026-12-01)
 
 ### English

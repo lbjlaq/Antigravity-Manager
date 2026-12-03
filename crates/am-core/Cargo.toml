@@ -1,6 +1,6 @@
 [package]
 name = "am-core"
-version = "0.0.7"
+version = "0.0.8"
 edition = "2021"
 description = "Antigravity Manager Core SDK"
 

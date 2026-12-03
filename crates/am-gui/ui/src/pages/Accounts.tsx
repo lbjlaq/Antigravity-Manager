@@ -10,6 +10,8 @@ import {
   Tag,
   BookCopy,
   CheckCircle2,
+  Eye,
+  EyeOff,
   ArrowUpDown,
   Fingerprint,
   MoreHorizontal,
@@ -34,6 +36,7 @@ import {
   extractAccountPoolQuota,
   formatBucketReset,
   PoolWindowQuota,
+  useHideClaudeQuota,
 } from '../utils/quota';
 import {
   QuotaMatrixBar,
@@ -130,12 +133,14 @@ interface QuotaPoolDisplayProps {
   pool: 'gemini' | 'claude';
   quota?: ModelGroupQuota;
   lang: string;
+  cols?: number;
 }
 
 const QuotaPoolDisplay: React.FC<QuotaPoolDisplayProps> = React.memo(({
   pool,
   quota,
   lang,
+  cols,
 }) => {
   const isGemini = pool === 'gemini';
   const rows: PoolWindowQuota[] = [];
@@ -154,6 +159,10 @@ const QuotaPoolDisplay: React.FC<QuotaPoolDisplayProps> = React.memo(({
     });
   }
 
+  if (!isGemini && rows.length === 0) {
+    return null;
+  }
+
   return (
     <div className="flex flex-col justify-center gap-2 px-2 py-2 min-h-[48px] h-full min-w-0 overflow-hidden rounded-[10px] bg-white/95 dark:bg-[#181920] border border-slate-200/75 dark:border-white/[0.08] shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
       {rows.length === 0 ? (
@@ -164,7 +173,7 @@ const QuotaPoolDisplay: React.FC<QuotaPoolDisplayProps> = React.memo(({
             </span>
             <QuotaWindowBadge window="7d" className="text-[9px] px-1 py-[0.5px] opacity-40" />
           </div>
-          <QuotaMatrixBar pool={pool} window="7d" percentage={0} empty className="flex-1 min-w-[36px] h-[12px]" />
+          <QuotaMatrixBar pool={pool} window="7d" percentage={0} empty cols={cols} className="flex-1 min-w-[36px] h-[12px]" />
           <div className="flex items-center justify-end gap-1 font-mono tabular-nums shrink-0 leading-none">
             <span className="text-[10.5px] font-bold w-[31px] text-right text-slate-400 dark:text-zinc-500">
               --
@@ -208,6 +217,7 @@ const QuotaPoolDisplay: React.FC<QuotaPoolDisplayProps> = React.memo(({
                 pool={pool}
                 window={item.window}
                 percentage={item.percentage}
+                cols={cols}
                 className="flex-1 min-w-[36px] h-[12px]"
               />
 
@@ -233,6 +243,7 @@ interface AccountsProps {
 }
 
 export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
+  const [hideClaudeQuota, setHideClaudeQuota] = useHideClaudeQuota();
   // 1. 检索与分类状态
   const [searchQuery, setSearchQuery] = useState('');
   const [filterTab, setFilterTab] = useState<'all' | 'pro' | 'ultra' | 'enterprise' | 'free' | 'warning'>('all');
@@ -1405,6 +1416,21 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
 
           <div className="w-px h-4 bg-slate-200/90 dark:bg-white/10 mx-0.5 shrink-0" />
 
+          {/* 隐藏/显示 Claude & GPT 配额 */}
+          <button
+            onClick={() => setHideClaudeQuota(!hideClaudeQuota)}
+            className={`h-7 px-2 rounded-lg flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
+              hideClaudeQuota
+                ? 'bg-purple-500/12 text-purple-600 dark:text-purple-300 border border-purple-500/25'
+                : 'text-gray-500 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-100 hover:bg-gray-100/90 dark:hover:bg-white/[0.06]'
+            }`}
+            title={tUi(lang, 'settings_hide_claude_gpt_quota')}
+            aria-label={tUi(lang, 'settings_hide_claude_gpt_quota')}
+          >
+            {hideClaudeQuota ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            <span>Claude</span>
+          </button>
+
           {/* 刷新全量配额（无边框纯图标按钮） */}
           <button
             onClick={handleRefreshAll}
@@ -1842,9 +1868,11 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                           </div>
                         </div>
                       ) : (
-                        <div className="grid grid-cols-2 gap-2 w-full min-w-0 pr-1 items-stretch">
+                        <div className={`grid ${!hideClaudeQuota && acc.claudeQuota ? 'grid-cols-2' : 'grid-cols-1'} gap-2 w-full min-w-0 pr-1 items-stretch`}>
                           <QuotaPoolDisplay pool="gemini" quota={acc.geminiQuota} lang={lang} />
-                          <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} />
+                          {!hideClaudeQuota && acc.claudeQuota && (
+                            <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} />
+                          )}
                         </div>
                       )}
                     </td>
@@ -2176,7 +2204,9 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                   ) : (
                     <div className="flex-1 grid grid-rows-2 gap-1.5">
                       <QuotaPoolDisplay pool="gemini" quota={acc.geminiQuota} lang={lang} />
-                      <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} />
+                      {!hideClaudeQuota && acc.claudeQuota && (
+                        <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} />
+                      )}
                     </div>
                   )}
                 </div>

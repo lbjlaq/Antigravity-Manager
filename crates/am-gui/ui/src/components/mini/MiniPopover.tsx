@@ -26,6 +26,7 @@ import {
   isAccountQuotaStale,
   ParsedPoolQuota,
   PoolWindowQuota,
+  useHideClaudeQuota,
 } from '../../utils/quota';
 import {
   QuotaMatrixBar,
@@ -325,6 +326,7 @@ function parseTodayReport(report: any): TodayStatsState {
 }
 
 export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleTheme }) => {
+  const [hideClaudeQuota] = useHideClaudeQuota();
   useEffect(() => {
     if (isTauri()) {
       void import('@tauri-apps/api/event').then(({ emit }) => emit('tray://mini-ready'));
@@ -881,8 +883,12 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
               {/* Gemini & Claude 双池双轨晶格水位面板 (Gemini 优先在上，与主工作台统一视觉语言) */}
               <div className="rounded-lg bg-slate-50/90 dark:bg-black/25 border border-slate-200/70 dark:border-white/[0.06] px-2 py-1.5 flex flex-col gap-1.5">
                 <MiniPoolRows pool="gemini" quota={geminiQuota} lang={lang} />
-                <div className="h-px bg-slate-200/75 dark:bg-white/[0.06]" />
-                <MiniPoolRows pool="claude" quota={claudeQuota} lang={lang} />
+                {!hideClaudeQuota && claudeQuota?.hasData && (
+                  <>
+                    <div className="h-px bg-slate-200/75 dark:bg-white/[0.06]" />
+                    <MiniPoolRows pool="claude" quota={claudeQuota} lang={lang} />
+                  </>
+                )}
               </div>
 
               {/* 一键智能换号按钮（实时遵循主窗口仪表盘 / 设置选号策略与模型池偏好） */}

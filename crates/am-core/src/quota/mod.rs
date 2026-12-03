@@ -301,12 +301,8 @@ impl QuotaClient {
             let mut probe = combined.clone();
             probe.gemini_percentage = None;
             probe.claude_percentage = None;
-            if let Some(g) = probe.calculate_gemini_percentage() {
-                combined.gemini_percentage = Some(g);
-            }
-            if let Some(c) = probe.calculate_claude_percentage() {
-                combined.claude_percentage = Some(c);
-            }
+            combined.gemini_percentage = probe.calculate_gemini_percentage();
+            combined.claude_percentage = probe.calculate_claude_percentage();
         }
 
         combined.last_updated = Some(chrono::Utc::now().timestamp());

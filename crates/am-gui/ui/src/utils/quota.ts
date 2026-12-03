@@ -1,4 +1,53 @@
+import { useState, useEffect, useCallback } from 'react';
 import { BackendAccount, QuotaBucket } from '../api';
+
+export const HIDE_CLAUDE_QUOTA_KEY = 'accounts_hide_claude_gpt_quota';
+const HIDE_CLAUDE_QUOTA_EVENT = 'hide-claude-quota-changed';
+
+export function getHideClaudeQuota(): boolean {
+  try {
+    return localStorage.getItem(HIDE_CLAUDE_QUOTA_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setHideClaudeQuotaStorage(next: boolean): void {
+  try {
+    localStorage.setItem(HIDE_CLAUDE_QUOTA_KEY, String(next));
+  } catch {}
+  window.dispatchEvent(new CustomEvent(HIDE_CLAUDE_QUOTA_EVENT, { detail: next }));
+}
+
+/** 跨页面与跨窗口实时同步的「隐藏 Claude & GPT 配额」状态 Hook */
+export function useHideClaudeQuota(): [boolean, (next: boolean) => void] {
+  const [hidden, setHidden] = useState<boolean>(getHideClaudeQuota);
+
+  useEffect(() => {
+    const onCustom = (e: Event) => {
+      const detail = (e as CustomEvent<boolean>).detail;
+      setHidden(typeof detail === 'boolean' ? detail : getHideClaudeQuota());
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === HIDE_CLAUDE_QUOTA_KEY) {
+        setHidden(e.newValue === 'true');
+      }
+    };
+    window.addEventListener(HIDE_CLAUDE_QUOTA_EVENT, onCustom);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(HIDE_CLAUDE_QUOTA_EVENT, onCustom);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const update = useCallback((next: boolean) => {
+    setHidden(next);
+    setHideClaudeQuotaStorage(next);
+  }, []);
+
+  return [hidden, update];
+}
 
 export type QuotaWindow = '5h' | '7d';
 
@@ -209,14 +258,23 @@ export function extractAccountPoolQuota(
         hasData: pcts.length > 0,
       };
     }
+
+    // 权威 quota_groups 已存在但未包含目标池（如仅下发 Gemini Models、无 Claude/3P 组）时，
+    // 直接判定无数据，不再回退到旧 models / claude_percentage（避免 -disabled 模型误显为 100%）
+    return { effectivePct: 0, hasData: false };
   }
 
   // Fallback：旧格式账号无 quota_groups 时，从 models 与聚合百分比推导
   const models = acc.quota.models || [];
   const poolModels = models.filter((m) => {
     const lower = m.name.toLowerCase();
+    if (lower.includes('disabled')) return false;
     return pool === 'claude' ? lower.includes('claude') || lower.includes('gpt') : lower.includes('gemini');
   });
+
+  if (pool === 'claude' && poolModels.length === 0) {
+    return { effectivePct: 0, hasData: false };
+  }
 
   const fallbackPct =
     pool === 'claude'

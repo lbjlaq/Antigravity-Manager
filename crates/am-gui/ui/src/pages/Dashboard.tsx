@@ -19,6 +19,7 @@ import {
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { api, HostTarget, BackendAccount } from '../api';
 import { tUi } from '../i18n/ui';
+import { useHideClaudeQuota } from '../utils/quota';
 import {
   readStoredDashboardHost,
   readStoredDashboardPickStrategy,
@@ -75,6 +76,7 @@ function resolveSubscriptionTier(acc: BackendAccount): string {
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
+  const [hideClaudeQuota] = useHideClaudeQuota();
   // 1. 快捷多端切号状态（自动记忆宿主、选号策略与模型池偏好）
   const initialStoredHostRef = useRef<HostTarget | null>(readStoredDashboardHost());
   const initialStoredStrategyRef = useRef<PickStrategy | null>(readStoredDashboardPickStrategy());
@@ -600,6 +602,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
           </span>
         </div>
 
+        {!hideClaudeQuota && (
         <div className="p-3 rounded-2xl bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.10] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] shadow-xs flex flex-col justify-between">
           <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-zinc-400 font-medium">
             <span className="flex items-center gap-1.5">
@@ -622,6 +625,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
               : tUi(lang, 'dash_full_quota')}
           </span>
         </div>
+        )}
 
         <div className="p-3 rounded-2xl bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.10] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] shadow-xs flex flex-col justify-between">
           <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-zinc-400 font-medium">
@@ -772,9 +776,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
                 </div>
 
                 {/* Electrys 发光粒子能量电池槽 (Claude 紫绿粒子 + Gemini 青蓝粒子) */}
-                <div className="grid grid-cols-2 gap-3 text-[9px] font-mono">
+                <div className={`grid ${hideClaudeQuota ? 'grid-cols-1' : 'grid-cols-2'} gap-3 text-[9px] font-mono`}>
                   {[
-                    { name: 'Claude', pct: currentHostAcc.claude, dotColor: '#a855f7', glow: 'rgba(168,85,247,0.65)', textCls: 'text-purple-300' },
+                    ...(!hideClaudeQuota ? [{ name: 'Claude', pct: currentHostAcc.claude, dotColor: '#a855f7', glow: 'rgba(168,85,247,0.65)', textCls: 'text-purple-300' }] : []),
                     { name: 'Gemini', pct: currentHostAcc.gemini, dotColor: '#34d399', glow: 'rgba(52,211,153,0.65)', textCls: 'text-emerald-300' },
                   ].map((b) => {
                     const activeCols = Math.round((b.pct / 100) * 12);
@@ -861,7 +865,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
                             </span>
                           </div>
                           <div className="flex items-center gap-2 text-[9.5px] opacity-75 mt-0.5 font-mono">
-                            <span className="text-purple-500 font-semibold">C:{acc.claude}%</span>
+                            {!hideClaudeQuota && <span className="text-purple-500 font-semibold">C:{acc.claude}%</span>}
                             <span className="text-blue-500 font-semibold">G:{acc.gemini}%</span>
                             <span>{formatResetCountdown(acc.reset)}</span>
                           </div>
@@ -959,9 +963,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
                   </div>
                 </div>
                 <div className="flex items-center gap-2 mt-1.5 text-[9.5px] font-mono">
-                  <span className="px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-600 dark:text-purple-400 font-semibold">
-                    Claude {claudePoolPct}%
-                  </span>
+                  {!hideClaudeQuota && (
+                    <span className="px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-600 dark:text-purple-400 font-semibold">
+                      Claude {claudePoolPct}%
+                    </span>
+                  )}
                   <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold">
                     Gemini {geminiPoolPct}%
                   </span>
@@ -1155,7 +1161,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
                           </span>
                         </div>
                         <div className="text-[9px] font-mono text-gray-400 flex items-center gap-1.5 mt-0.5">
-                          <span className="text-purple-600 dark:text-purple-400 font-semibold">C:{acc.claude}%</span>
+                          {!hideClaudeQuota && <span className="text-purple-600 dark:text-purple-400 font-semibold">C:{acc.claude}%</span>}
                           <span className="text-sky-600 dark:text-sky-400 font-semibold">G:{acc.gemini}%</span>
                           <span className="px-1.5 py-[1px] rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold">
                             {formatResetCountdown(acc.reset)}

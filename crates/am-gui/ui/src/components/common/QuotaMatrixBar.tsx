@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 import { QuotaWindow } from '../../utils/quota';
 
 type RgbTuple = [number, number, number];
@@ -12,40 +12,46 @@ function lerpRgb(a: RgbTuple, b: RgbTuple, t: number): string {
 
 const MATRIX_COLS = 20;
 const MATRIX_ROWS = 2;
-const MATRIX_TOTAL = MATRIX_COLS * MATRIX_ROWS;
 
-// 预生成 2×20 空晶格底轨与缓存彩色填充层 SVG（零 DOM 冗余，120Hz 零开销切换）
-function buildEmptyMatrixUri(fillHex: string, fillOpacity: number): string {
+const EMPTY_MATRIX_CACHE = new Map<string, string>();
+const FILLED_MATRIX_CACHE = new Map<string, string>();
+
+// 预生成 2×N 空晶格底轨与缓存彩色填充层 SVG（零 DOM 冗余，120Hz 零开销切换）
+function getEmptyMatrixUri(fillHex: string, fillOpacity: number, cols = MATRIX_COLS): string {
+  const cacheKey = `${fillHex}_${fillOpacity}_${cols}`;
+  const cached = EMPTY_MATRIX_CACHE.get(cacheKey);
+  if (cached) return cached;
+
   const rects: string[] = [];
-  for (let col = 0; col < MATRIX_COLS; col++) {
+  for (let col = 0; col < cols; col++) {
     for (let row = 0; row < MATRIX_ROWS; row++) {
       rects.push(
         `<rect x='${col * 7}' y='${row * 7}' width='5' height='5' rx='1.35' fill='${fillHex}' fill-opacity='${fillOpacity}'/>`
       );
     }
   }
-  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 138 12' preserveAspectRatio='none'>${rects.join('')}</svg>`;
-  return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+  const viewWidth = cols * 7 - 2;
+  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${viewWidth} 12' preserveAspectRatio='none'>${rects.join('')}</svg>`;
+  const uri = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+  EMPTY_MATRIX_CACHE.set(cacheKey, uri);
+  return uri;
 }
-
-const EMPTY_MATRIX_LIGHT_URI = buildEmptyMatrixUri('#cbd5e1', 0.72);
-const EMPTY_MATRIX_DARK_URI = buildEmptyMatrixUri('#ffffff', 0.08);
-const FILLED_MATRIX_CACHE = new Map<string, string>();
 
 function getFilledMatrixUri(
   paletteKey: string,
   filledTiles: number,
   startRgb: RgbTuple,
   endRgb: RgbTuple,
-  seed: number
+  seed: number,
+  cols = MATRIX_COLS
 ): string {
-  const cacheKey = `${paletteKey}_${filledTiles}_${seed}`;
+  const cacheKey = `${paletteKey}_${filledTiles}_${seed}_${cols}`;
   const cached = FILLED_MATRIX_CACHE.get(cacheKey);
   if (cached) return cached;
 
   const rects: string[] = [];
-  for (let col = 0; col < MATRIX_COLS; col++) {
-    const t = col / (MATRIX_COLS - 1);
+  for (let col = 0; col < cols; col++) {
+    const t = cols > 1 ? col / (cols - 1) : 0;
     const colColor = lerpRgb(startRgb, endRgb, t);
     const baseOpacity = 0.76 + 0.24 * t;
 
@@ -61,7 +67,8 @@ function getFilledMatrixUri(
     }
   }
 
-  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 138 12' preserveAspectRatio='none'>${rects.join('')}</svg>`;
+  const viewWidth = cols * 7 - 2;
+  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${viewWidth} 12' preserveAspectRatio='none'>${rects.join('')}</svg>`;
   const uri = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
   FILLED_MATRIX_CACHE.set(cacheKey, uri);
   return uri;
@@ -101,22 +108,52 @@ interface QuotaMatrixBarProps {
   percentage: number;
   empty?: boolean;
   className?: string;
+  cols?: number;
 }
 
 export const QuotaMatrixBar: React.FC<QuotaMatrixBarProps> = React.memo(
-  ({ pool, window, percentage, empty = false, className = 'h-[12px]' }) => {
+  ({ pool, window, percentage, empty = false, className = 'h-[12px]', cols: fixedCols }) => {
+    const containerRef = useRef<HTMLDivElement | null>(null);
+    const [measuredCols, setMeasuredCols] = useState<number>(fixedCols ?? MATRIX_COLS);
+
+    useEffect(() => {
+      if (fixedCols !== undefined) {
+        setMeasuredCols(fixedCols);
+        return;
+      }
+      const el = containerRef.current;
+      if (!el) return;
+
+      const update = () => {
+        const w = el.clientWidth;
+        if (w > 0) {
+          // 保持每个晶格 5px 宽 + 2px 间距（步长 7px），与 12px 高度（2行×5px + 2px）严格成正方形
+          const next = Math.max(8, Math.floor((w + 2) / 7));
+          setMeasuredCols((prev) => (prev === next ? prev : next));
+        }
+      };
+
+      update();
+      if (typeof ResizeObserver === 'undefined') return;
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, [fixedCols]);
+
+    const cols = fixedCols ?? measuredCols;
     const isGemini = pool === 'gemini';
     const is5h = window === '5h';
     const clamped = empty ? 0 : Math.max(0, Math.min(100, percentage));
+    const totalTiles = cols * MATRIX_ROWS;
 
     const isCritical = clamped <= 20;
     const isWarn = clamped > 20 && clamped < 60;
     const filledTiles =
       clamped >= 100
-        ? MATRIX_TOTAL
+        ? totalTiles
         : clamped <= 0
         ? 0
-        : Math.max(1, Math.min(MATRIX_TOTAL - 1, Math.floor((clamped / 100) * MATRIX_TOTAL)));
+        : Math.max(1, Math.min(totalTiles - 1, Math.floor((clamped / 100) * totalTiles)));
 
     const paletteKey = isCritical
       ? 'crit'
@@ -161,25 +198,27 @@ export const QuotaMatrixBar: React.FC<QuotaMatrixBarProps> = React.memo(
         ];
 
     const seed = isGemini ? (is5h ? 1 : 2) : is5h ? 3 : 4;
+    const emptyLightUri = getEmptyMatrixUri('#cbd5e1', 0.72, cols);
+    const emptyDarkUri = getEmptyMatrixUri('#ffffff', 0.08, cols);
     const filledUri =
       filledTiles > 0
-        ? getFilledMatrixUri(paletteKey, filledTiles, startRgb, endRgb, seed)
+        ? getFilledMatrixUri(paletteKey, filledTiles, startRgb, endRgb, seed, cols)
         : undefined;
 
     return (
-      <div className={`relative flex-1 ${className}`} aria-hidden="true">
+      <div ref={containerRef} className={`relative flex-1 ${className}`} aria-hidden="true">
         <div
-          style={{ backgroundImage: EMPTY_MATRIX_LIGHT_URI, backgroundSize: '100% 100%' }}
-          className="absolute inset-0 bg-no-repeat dark:hidden"
+          style={{ backgroundImage: emptyLightUri, backgroundSize: `${cols * 7 - 2}px 100%` }}
+          className="absolute inset-0 bg-no-repeat bg-left dark:hidden"
         />
         <div
-          style={{ backgroundImage: EMPTY_MATRIX_DARK_URI, backgroundSize: '100% 100%' }}
-          className="absolute inset-0 bg-no-repeat hidden dark:block"
+          style={{ backgroundImage: emptyDarkUri, backgroundSize: `${cols * 7 - 2}px 100%` }}
+          className="absolute inset-0 bg-no-repeat bg-left hidden dark:block"
         />
         {filledUri && (
           <div
-            style={{ backgroundImage: filledUri, backgroundSize: '100% 100%' }}
-            className="absolute inset-0 bg-no-repeat"
+            style={{ backgroundImage: filledUri, backgroundSize: `${cols * 7 - 2}px 100%` }}
+            className="absolute inset-0 bg-no-repeat bg-left"
           />
         )}
       </div>
