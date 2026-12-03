@@ -972,6 +972,7 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content",
             )}
             onClick={() => setViewMode("list")}
+            aria-pressed={viewMode === "list"}
             title={t("accounts.views.list")}
           >
             <List className="w-4 h-4" />
@@ -984,6 +985,7 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content",
             )}
             onClick={() => setViewMode("grid")}
+            aria-pressed={viewMode === "grid"}
             title={t("accounts.views.grid")}
           >
             <LayoutGrid className="w-4 h-4" />
