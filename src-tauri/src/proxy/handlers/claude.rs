@@ -2025,6 +2025,8 @@ pub async fn handle_messages(
 
     let image_scheduler = state.image_scheduler.clone();
     let mut image_permit = None;
+    let text_scheduler = state.text_scheduler.clone();
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
 
     while let Some(attempt) = super::common::next_rotation_attempt(
         &mut used_attempts,
@@ -2095,6 +2097,30 @@ pub async fn handle_messages(
         drop(image_permit.take());
         // [Rotation] GraceRetry 优先复用上一轮的账号凭据，避免重新选号导致粘性丢失
         let token_result = if let Some(creds) = retry_credentials.take() {
+            if config.request_type != "image_gen" {
+                let norm_model = crate::proxy::common::model_mapping::normalize_to_standard_id(
+                    &config.final_model,
+                )
+                .unwrap_or_else(|| config.final_model.clone());
+                if let Err(retry_after) = text_scheduler
+                    .acquire_retry_rpm_ticket(
+                        &creds.3,
+                        &norm_model,
+                        std::time::Duration::from_secs(state.request_timeout),
+                    )
+                    .await
+                {
+                    return crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                        "claude",
+                        mapped_model.as_str(),
+                        &format!(
+                            "All accounts reached text scheduler concurrency/RPM limit. Retry after {}s.",
+                            retry_after
+                        ),
+                        retry_after,
+                    );
+                }
+            }
             Ok(creds)
         } else if config.request_type == "image_gen" {
             match token_manager
@@ -2115,37 +2141,34 @@ pub async fn handle_messages(
                 Err((_status, err)) => Err(err),
             }
         } else {
-            let mut res = token_manager
-                .get_token_scoped(
-                    &config.request_type,
-                    force_rotate,
-                    session_id,
-                    &config.final_model,
-                    &attempted_accounts,
-                    allowed_accounts.as_ref(),
-                )
-                .await;
-
-            if let Err(ref e) = res {
-                if crate::proxy::handlers::common::is_transient_token_error(e) {
-                    tracing::warn!(
-                        "Token acquisition transient error ({}), retrying once with force_rotate...",
-                        e
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    res = token_manager
-                        .get_token_scoped(
-                            &config.request_type,
-                            true,
-                            session_id,
-                            &config.final_model,
-                            &attempted_accounts,
-                            allowed_accounts.as_ref(),
-                        )
-                        .await;
+            drop(text_permit.take());
+            match crate::proxy::handlers::common::acquire_text_token_and_permit(
+                &token_manager,
+                &text_scheduler,
+                &config.request_type,
+                force_rotate,
+                session_id,
+                &config.final_model,
+                &attempted_accounts,
+                allowed_accounts.as_ref(),
+                state.request_timeout,
+            )
+            .await
+            {
+                Ok((access_token, project_id, email, account_id, wait_ms, permit)) => {
+                    text_permit = Some(permit);
+                    Ok((access_token, project_id, email, account_id, wait_ms))
                 }
+                Err((_status, err, Some(retry_after))) => {
+                    return crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                        "claude",
+                        mapped_model.as_str(),
+                        &err,
+                        retry_after,
+                    );
+                }
+                Err((_status, err, None)) => Err(err),
             }
-            res
         };
 
         let (access_token, project_id, email, account_id, _wait_ms) = match token_result {
@@ -2456,6 +2479,9 @@ pub async fn handle_messages(
         );
 
         // 请求级预算硬约束已下沉到 `upstream::client`（谁调谁受约束），此处不再套 timeout。
+        if let Some(ref mut permit) = text_permit {
+            permit.mark_dispatched();
+        }
         let call_result = match upstream
             .call_v1_internal_with_headers(
                 method,
@@ -2736,6 +2762,7 @@ pub async fn handle_messages(
                     });
                     let in_flight_guard_for_stream = Arc::clone(&in_flight_guard);
                     let image_permit_for_stream = image_permit.take();
+                    let text_permit_for_stream = text_permit.take();
                     let track_image_success = config.request_type == "image_gen";
                     let image_success_manager = token_manager.clone();
                     let image_success_account = account_id.clone();
@@ -2744,6 +2771,7 @@ pub async fn handle_messages(
                         claude_stream.map(move |result| -> Result<Bytes, std::io::Error> {
                             let _in_flight = &in_flight_guard_for_stream;
                             let _permit = &image_permit_for_stream;
+                            let _text_permit = &text_permit_for_stream;
                             match result {
                                 Ok(b) => {
                                     if track_image_success

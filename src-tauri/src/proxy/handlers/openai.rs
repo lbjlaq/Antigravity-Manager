@@ -2580,7 +2580,10 @@ pub async fn handle_chat_completions(
 
     // 1. 获取 UpstreamClient (Clone handle)
     let upstream = state.upstream.clone();
+    let text_scheduler = state.text_scheduler.clone();
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
     let image_scheduler = state.image_scheduler.clone();
+    let text_scheduler = state.text_scheduler.clone();
     let request_timeout = state.request_timeout;
     let token_manager = state.token_manager;
     let pool_size = token_manager.len();
@@ -2594,6 +2597,7 @@ pub async fn handle_chat_completions(
     let mut attempted_accounts: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut image_permit = None;
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
     let mut failure_statuses = FailureStatusTracker::default();
     let mut used_attempts = 0;
     let mut retried_without_thinking = false;
@@ -2657,6 +2661,31 @@ pub async fn handle_chat_completions(
         let (access_token, project_id, email, account_id, _wait_ms) = if let Some(credentials) =
             retry_credentials.take()
         {
+            if config.request_type != "image_gen" {
+                let norm_model =
+                    crate::proxy::common::model_mapping::normalize_to_standard_id(&mapped_model)
+                        .unwrap_or_else(|| mapped_model.clone());
+                if let Err(retry_after) = text_scheduler
+                    .acquire_retry_rpm_ticket(
+                        &credentials.3,
+                        &norm_model,
+                        std::time::Duration::from_secs(request_timeout),
+                    )
+                    .await
+                {
+                    return Ok(
+                        crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                            "openai",
+                            mapped_model.as_str(),
+                            &format!(
+                                "All accounts reached text scheduler concurrency/RPM limit. Retry after {}s.",
+                                retry_after
+                            ),
+                            retry_after,
+                        ),
+                    );
+                }
+            }
             credentials
         } else if config.request_type == "image_gen" {
             drop(image_permit.take());
@@ -2682,40 +2711,35 @@ pub async fn handle_chat_completions(
                 }
             }
         } else {
-            let mut token_result = token_manager
-                .get_token_scoped(
-                    &config.request_type,
-                    force_rotate,
-                    Some(&affinity_key),
-                    &mapped_model,
-                    &attempted_accounts,
-                    allowed_accounts.as_ref(),
-                )
-                .await;
-
-            if let Err(ref e) = token_result {
-                if crate::proxy::handlers::common::is_transient_token_error(e) {
-                    tracing::warn!(
-                            "Token acquisition transient error ({}), retrying once with force_rotate...",
-                            e
-                        );
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    token_result = token_manager
-                        .get_token_scoped(
-                            &config.request_type,
-                            true,
-                            Some(&affinity_key),
-                            &mapped_model,
-                            &attempted_accounts,
-                            allowed_accounts.as_ref(),
-                        )
-                        .await;
+            drop(text_permit.take());
+            match crate::proxy::handlers::common::acquire_text_token_and_permit(
+                &token_manager,
+                &text_scheduler,
+                &config.request_type,
+                force_rotate,
+                Some(&affinity_key),
+                &mapped_model,
+                &attempted_accounts,
+                allowed_accounts.as_ref(),
+                request_timeout,
+            )
+            .await
+            {
+                Ok((access_token, project_id, email, account_id, wait_ms, permit)) => {
+                    text_permit = Some(permit);
+                    (access_token, project_id, email, account_id, wait_ms)
                 }
-            }
-
-            match token_result {
-                Ok(t) => t,
-                Err(e) => {
+                Err((_status, e, retry_after)) => {
+                    if let Some(ra) = retry_after {
+                        return Ok(
+                            crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                                "openai",
+                                mapped_model.as_str(),
+                                &e,
+                                ra,
+                            ),
+                        );
+                    }
                     if !failure_statuses.is_empty() {
                         tracing::warn!(
                             "[{}] All available accounts attempted or exhausted for this request, breaking retry loop to return upstream error",
@@ -2877,6 +2901,9 @@ pub async fn handle_chat_completions(
             crate::proxy::thinking_store::compute_causal_anchor(preceding_turn_anchor.as_ref());
 
         let upstream_req_start = std::time::Instant::now();
+        if let Some(ref mut permit) = text_permit {
+            permit.mark_dispatched();
+        }
         let call_result = match upstream
             .call_v1_internal_with_headers(
                 method,
@@ -3222,6 +3249,7 @@ pub async fn handle_chat_completions(
 
                 // [NEW] 针对 OpenAI 流增加 300 秒空闲超时保护
                 let image_permit_for_stream = image_permit.take();
+                let text_permit_for_stream = text_permit.take();
                 let track_image_success = config.request_type == "image_gen";
                 let image_success_manager = token_manager.clone();
                 let image_success_account = account_id.clone();
@@ -3230,6 +3258,7 @@ pub async fn handle_chat_completions(
                 let combined_stream = async_stream::stream! {
                     let _in_flight = in_flight_guard_for_stream;
                     let _image_permit = image_permit_for_stream;
+                    let _text_permit = &text_permit_for_stream;
                     let mut s = Box::pin(combined_stream);
                     let mut saw_image_data = false;
                     let mut stream_failed = false;
@@ -4739,6 +4768,8 @@ pub async fn handle_completions(
         .count();
 
     let upstream = state.upstream.clone();
+    let text_scheduler = state.text_scheduler.clone();
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
     let pool_size = token_manager.len();
     // [FIX #3485] 自适应多账号池与单账号退避最大重试次数 (单账号3次，多账号整池两轮)
     let max_attempts = crate::proxy::handlers::common::calculate_max_retry_attempts(pool_size);
@@ -4816,42 +4847,65 @@ pub async fn handle_completions(
         let (access_token, project_id, email, account_id, _wait_ms) = if let Some(credentials) =
             retry_credentials.take()
         {
+            let norm_model =
+                crate::proxy::common::model_mapping::normalize_to_standard_id(&mapped_model)
+                    .unwrap_or_else(|| mapped_model.clone());
+            if let Err(retry_after) = text_scheduler
+                .acquire_retry_rpm_ticket(
+                    &credentials.3,
+                    &norm_model,
+                    std::time::Duration::from_secs(state.request_timeout),
+                )
+                .await
+            {
+                return crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                    if is_responses_api {
+                        "responses"
+                    } else {
+                        "openai"
+                    },
+                    mapped_model.as_str(),
+                    &format!(
+                        "All accounts reached text scheduler concurrency/RPM limit. Retry after {}s.",
+                        retry_after
+                    ),
+                    retry_after,
+                );
+            }
             credentials
         } else {
-            let mut token_result = token_manager
-                .get_token_scoped(
-                    &config.request_type,
-                    force_rotate,
-                    session_id,
-                    &mapped_model,
-                    &attempted_accounts,
-                    allowed_accounts.as_ref(),
-                )
-                .await;
-
-            if let Err(ref e) = token_result {
-                if crate::proxy::handlers::common::is_transient_token_error(e) {
-                    tracing::warn!(
-                            "Token acquisition transient error ({}), retrying once with force_rotate...",
-                            e
-                        );
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    token_result = token_manager
-                        .get_token_scoped(
-                            &config.request_type,
-                            true,
-                            session_id,
-                            &mapped_model,
-                            &attempted_accounts,
-                            allowed_accounts.as_ref(),
-                        )
-                        .await;
+            drop(text_permit.take());
+            match crate::proxy::handlers::common::acquire_text_token_and_permit(
+                &token_manager,
+                &text_scheduler,
+                &config.request_type,
+                force_rotate,
+                session_id,
+                &mapped_model,
+                &attempted_accounts,
+                allowed_accounts.as_ref(),
+                state.request_timeout,
+            )
+            .await
+            {
+                Ok((access_token, project_id, email, account_id, wait_ms, permit)) => {
+                    text_permit = Some(permit);
+                    (access_token, project_id, email, account_id, wait_ms)
                 }
-            }
-
-            match token_result {
-                Ok(t) => t,
-                Err(e) => {
+                Err((_status, e, retry_after)) => {
+                    let protocol = if is_responses_api {
+                        "responses"
+                    } else {
+                        "openai"
+                    };
+                    if let Some(ra) = retry_after {
+                        return crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                            protocol,
+                            mapped_model.as_str(),
+                            &e,
+                            ra,
+                        );
+                    }
                     if !failure_statuses.is_empty() {
                         tracing::warn!(
                             "[{}] All available accounts attempted or exhausted for this request, breaking retry loop to return upstream error",
@@ -4859,11 +4913,6 @@ pub async fn handle_completions(
                         );
                         break;
                     }
-                    let protocol = if is_responses_api {
-                        "responses"
-                    } else {
-                        "openai"
-                    };
                     return crate::proxy::handlers::common::build_token_error_response(
                         protocol,
                         mapped_model.as_str(),
@@ -5035,6 +5084,9 @@ pub async fn handle_completions(
             crate::proxy::thinking_store::compute_causal_anchor(preceding_turn_anchor.as_ref());
 
         let upstream_req_start = std::time::Instant::now();
+        if let Some(ref mut permit) = text_permit {
+            permit.mark_dispatched();
+        }
         let call_result = match upstream
             .call_v1_internal_with_headers(
                 method,
@@ -6637,8 +6689,11 @@ pub async fn handle_images_generations_internal(
     // 4. 并发发送请求
     // 注意：不再在外部获取 Token，而是移入 Task 内部并在重试时获取
     let upstream = state.upstream.clone();
+    let text_scheduler = state.text_scheduler.clone();
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
     let token_manager = state.token_manager.clone();
     let image_scheduler = state.image_scheduler.clone();
+    let text_scheduler = state.text_scheduler.clone();
     let request_timeout = state.request_timeout;
     let max_pool_size = token_manager.len();
     // [FIX #3485] 自适应多账号池与单账号退避最大重试次数 (单账号3次，多账号整池两轮)
@@ -6670,6 +6725,7 @@ pub async fn handle_images_generations_internal(
 
         tasks.spawn(async move {
             let mut image_permit = None;
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
             let mut last_error = String::new();
             let mut force_rotate = false;
             let mut retry_state = RequestRetryState::default();
@@ -7298,8 +7354,11 @@ pub async fn handle_images_edits(
     // 4. 并发发送请求
     // 注意：不再在外部获取 Token，而是移入 Task 内部
     let upstream = state.upstream.clone();
+    let text_scheduler = state.text_scheduler.clone();
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
     let token_manager = state.token_manager.clone();
     let image_scheduler = state.image_scheduler.clone();
+    let text_scheduler = state.text_scheduler.clone();
     let request_timeout = state.request_timeout;
     let max_pool_size = token_manager.len();
     // [FIX #3485] 自适应多账号池与单账号退避最大重试次数 (单账号3次，多账号整池两轮)
@@ -7322,6 +7381,7 @@ pub async fn handle_images_edits(
 
         tasks.spawn(async move {
             let mut image_permit = None;
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
             let mut last_error = String::new();
             let mut force_rotate = false;
             let mut retry_state = RequestRetryState::default();

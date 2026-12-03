@@ -594,6 +594,88 @@ pub fn build_token_error_response(
     (status, headers, axum::Json(dual_err)).into_response()
 }
 
+/// 文本调度器全员饱和超时时返回带 `Retry-After` 的 429 双轨制响应
+pub fn build_text_scheduler_saturated_response(
+    protocol: &str,
+    mapped_model: &str,
+    error_text: &str,
+    retry_after_secs: u64,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = axum::http::StatusCode::TOO_MANY_REQUESTS;
+    let mut headers =
+        build_token_error_headers_for_protocol(protocol, Some(mapped_model), None, error_text);
+    if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        headers.insert(axum::http::header::RETRY_AFTER, val);
+    }
+    let dual_err = build_dual_track_error(protocol, status.as_u16(), mapped_model, error_text);
+    (status, headers, axum::Json(dual_err)).into_response()
+}
+
+/// 文本请求统一选号与并发/RPM 准入 Helper（含瞬态错误重试）
+#[allow(clippy::too_many_arguments)]
+pub async fn acquire_text_token_and_permit(
+    token_manager: &crate::proxy::token_manager::TokenManager,
+    text_scheduler: &std::sync::Arc<crate::proxy::text_scheduler::TextScheduler>,
+    quota_group: &str,
+    force_rotate: bool,
+    session_id: Option<&str>,
+    target_model: &str,
+    attempted_accounts: &std::collections::HashSet<String>,
+    allowed_accounts: Option<&std::collections::HashSet<String>>,
+    request_timeout: u64,
+) -> Result<
+    (
+        String,
+        String,
+        String,
+        String,
+        u64,
+        crate::proxy::text_scheduler::TextPermit,
+    ),
+    (axum::http::StatusCode, String, Option<u64>),
+> {
+    let mut res = token_manager
+        .get_text_token_scoped(
+            quota_group,
+            force_rotate,
+            session_id,
+            target_model,
+            attempted_accounts,
+            allowed_accounts,
+            text_scheduler,
+            request_timeout,
+        )
+        .await;
+
+    if let Err((status, ref e, retry_after)) = res {
+        if retry_after.is_none()
+            && status != axum::http::StatusCode::TOO_MANY_REQUESTS
+            && is_transient_token_error(e)
+        {
+            tracing::warn!(
+                "Token acquisition transient error ({}), retrying once with force_rotate...",
+                e
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            res = token_manager
+                .get_text_token_scoped(
+                    quota_group,
+                    true,
+                    session_id,
+                    target_model,
+                    attempted_accounts,
+                    allowed_accounts,
+                    text_scheduler,
+                    request_timeout,
+                )
+                .await;
+        }
+    }
+
+    res
+}
+
 fn map_status_code_to_gemini_status(status_code: u16) -> &'static str {
     match status_code {
         400 => "INVALID_ARGUMENT",

@@ -106,6 +106,7 @@ pub struct AppState {
     pub proxy_pool_manager: Arc<crate::proxy::proxy_pool::ProxyPoolManager>, // [FIX Web Mode]
     pub only_raw_quota_models: Arc<tokio::sync::RwLock<bool>>, // [NEW] 是否只暴露真实配额模型
     pub image_scheduler: Arc<ImageScheduler>,
+    pub text_scheduler: Arc<crate::proxy::text_scheduler::TextScheduler>,
 }
 
 #[derive(Default)]
@@ -571,6 +572,7 @@ impl AxumServer {
         proxy_pool_config: crate::proxy::config::ProxyPoolConfig, // [NEW]
         only_raw_quota_models: bool,
         image_scheduler_config: crate::proxy::config::ImageSchedulerConfig,
+        text_scheduler_config: crate::proxy::config::TextSchedulerConfig,
     ) -> Result<(Self, tokio::task::JoinHandle<()>), String> {
         let custom_mapping_state = Arc::new(tokio::sync::RwLock::new(custom_mapping));
         let proxy_state = Arc::new(tokio::sync::RwLock::new(upstream_proxy.clone()));
@@ -599,6 +601,16 @@ impl AxumServer {
             per_account_concurrency = image_scheduler_config.per_account_concurrency,
             capacity = image_scheduler.available_slots(),
             "Image scheduler initialized"
+        );
+
+        let text_scheduler =
+            crate::proxy::text_scheduler::TextScheduler::new(text_scheduler_config);
+        tracing::info!(
+            per_account_concurrency = text_scheduler.config().per_account_concurrency,
+            per_account_rpm = text_scheduler.config().per_account_rpm,
+            per_account_model_rpm = text_scheduler.config().per_account_model_rpm,
+            saturation_wait_seconds = text_scheduler.config().saturation_wait_seconds,
+            "Text scheduler initialized"
         );
 
         let state = AppState {
@@ -633,6 +645,7 @@ impl AxumServer {
             proxy_pool_manager: proxy_pool_manager.clone(),
             only_raw_quota_models: only_raw_quota_models_state.clone(),
             image_scheduler,
+            text_scheduler,
         };
 
         // 构建路由 - 使用新架构的 handlers！
@@ -2481,6 +2494,9 @@ async fn admin_save_config(
         .token_manager
         .update_circuit_breaker_config(new_config.circuit_breaker.clone())
         .await;
+    state
+        .text_scheduler
+        .update_config(new_config.proxy.text_scheduler);
 
     // 同步监控开关与健康检查日志捕获开关
     state.monitor.set_enabled(new_config.proxy.enable_logging);
@@ -6757,6 +6773,7 @@ pub(crate) mod admin_parity_tests {
             proxy_pool_manager,
             only_raw_quota_models: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
             image_scheduler: super::build_image_scheduler(Vec::new(), 1),
+            text_scheduler: crate::proxy::text_scheduler::TextScheduler::new(Default::default()),
         }
     }
 
@@ -6808,6 +6825,7 @@ pub(crate) mod admin_parity_tests {
             proxy_pool_manager,
             only_raw_quota_models: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
             image_scheduler: super::build_image_scheduler(Vec::new(), 1),
+            text_scheduler: crate::proxy::text_scheduler::TextScheduler::new(Default::default()),
         }
     }
 

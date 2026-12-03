@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::models::account::{classify_lock_reason, AccountLockKind};
 use crate::proxy::rate_limit::RateLimitTracker;
 use crate::proxy::server::{ImagePermit, ImageScheduler};
+use crate::proxy::text_scheduler::{TextPermit, TextScheduler};
 use crate::proxy::sticky_config::StickySessionConfig;
 
 /// 账号 JSON 模型清单的解析缓存快照（模块级，见 `get_available_models_from_json`）
@@ -4300,6 +4301,147 @@ impl TokenManager {
         }
     }
 
+    /// 文本请求专用选号：在选号阶段原子校验并获取 `TextPermit`（并发 + 60s 滑动窗口 RPM）
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_text_token_scoped(
+        &self,
+        quota_group: &str,
+        force_rotate: bool,
+        session_id: Option<&str>,
+        target_model: &str,
+        excluded_accounts: &HashSet<String>,
+        allowed_accounts: Option<&HashSet<String>>,
+        scheduler: &Arc<TextScheduler>,
+        request_timeout: u64,
+    ) -> Result<(String, String, String, String, u64, TextPermit), (StatusCode, String, Option<u64>)>
+    {
+        let normalized_model =
+            crate::proxy::common::model_mapping::normalize_to_standard_id(target_model)
+                .unwrap_or_else(|| target_model.to_string());
+
+        let cfg = scheduler.config();
+        if !cfg.is_active() {
+            let (access_token, project_id, email, account_id, wait_ms) = self
+                .get_token_scoped(
+                    quota_group,
+                    force_rotate,
+                    session_id,
+                    target_model,
+                    excluded_accounts,
+                    allowed_accounts,
+                )
+                .await
+                .map_err(|e| {
+                    let status = crate::proxy::handlers::common::resolve_token_error_status(&e);
+                    (status, e, None)
+                })?;
+            let permit = scheduler
+                .try_acquire(&account_id, &normalized_model)
+                .map_err(|_| {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Text scheduler capacity saturated".to_string(),
+                        Some(1),
+                    )
+                })?;
+            return Ok((access_token, project_id, email, account_id, wait_ms, permit));
+        }
+
+        let wait_secs = cfg.saturation_wait_seconds.min(request_timeout);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+        let mut scheduler_changes = scheduler.subscribe_changes();
+
+        loop {
+            scheduler_changes.borrow_and_update();
+            let mut saturated_accounts = HashSet::new();
+            let mut earliest_ready: Option<tokio::time::Instant> = None;
+
+            loop {
+                let selection = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    self.get_token_internal(
+                        quota_group,
+                        force_rotate,
+                        session_id,
+                        target_model,
+                        excluded_accounts,
+                        allowed_accounts,
+                        Some(&saturated_accounts),
+                    ),
+                )
+                .await;
+
+                let selection = match selection {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Token acquisition timeout (15s) - system too busy or deadlock detected"
+                                .to_string(),
+                            None,
+                        ));
+                    }
+                };
+
+                match selection {
+                    Ok((access_token, project_id, email, account_id, wait_ms)) => {
+                        match scheduler.try_acquire(&account_id, &normalized_model) {
+                            Ok(permit) => {
+                                return Ok((
+                                    access_token,
+                                    project_id,
+                                    email,
+                                    account_id,
+                                    wait_ms,
+                                    permit,
+                                ));
+                            }
+                            Err(sat) => {
+                                if let Some(ready_at) = sat.next_ready_at {
+                                    earliest_ready = Some(match earliest_ready {
+                                        Some(prev) => prev.min(ready_at),
+                                        None => ready_at,
+                                    });
+                                }
+                                saturated_accounts.insert(account_id);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if err == "TEXT_SCHEDULER_BOUND_SATURATED" || !saturated_accounts.is_empty()
+                        {
+                            break;
+                        }
+                        let status =
+                            crate::proxy::handlers::common::resolve_token_error_status(&err);
+                        return Err((status, err, None));
+                    }
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let retry_after = earliest_ready
+                    .map(|r| r.saturating_duration_since(now).as_secs().max(1))
+                    .unwrap_or(1);
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!(
+                        "All accounts reached text scheduler concurrency/RPM limit. Retry after {}s.",
+                        retry_after
+                    ),
+                    Some(retry_after),
+                ));
+            }
+
+            let sleep_until = earliest_ready.map(|r| r.min(deadline)).unwrap_or(deadline);
+            tokio::select! {
+                _ = tokio::time::sleep_until(sleep_until) => {}
+                _ = scheduler_changes.changed() => {}
+            }
+        }
+    }
+
     pub async fn get_token_filtered(
         &self,
         quota_group: &str,
@@ -4362,6 +4504,7 @@ impl TokenManager {
                 target_model,
                 excluded_accounts,
                 allowed_accounts,
+                None,
             ),
         )
         .await
@@ -4451,6 +4594,7 @@ impl TokenManager {
     }
 
     /// 内部实现：获取 Token 的核心逻辑
+    #[allow(clippy::too_many_arguments)]
     async fn get_token_internal(
         &self,
         quota_group: &str,
@@ -4459,6 +4603,7 @@ impl TokenManager {
         target_model: &str,
         excluded_accounts: &HashSet<String>,
         allowed_accounts: Option<&HashSet<String>>,
+        scheduler_saturated: Option<&HashSet<String>>,
     ) -> Result<(String, String, String, String, u64), String> {
         let now_ts = chrono::Utc::now().timestamp();
         let mut tokens_snapshot: Vec<ProxyToken> = self
@@ -4964,9 +5109,17 @@ impl TokenManager {
                                         > 0
                             });
 
+                            let is_scheduler_saturated = scheduler_saturated
+                                .is_some_and(|s| s.contains(&preferred_token.account_id));
+
                             if is_validation_blocked {
                                 tracing::warn!(
                                     "🔒 [Validation-Blocked] Preferred account {} is blocked for validation, seamlessly falling back to available account in pool",
+                                    preferred_token.email
+                                );
+                            } else if is_scheduler_saturated {
+                                tracing::debug!(
+                                    "🔒 [TextScheduler] Preferred account {} is saturated, falling back to pool",
                                     preferred_token.email
                                 );
                             } else if has_zero_quota && has_healthy_alternative {
@@ -5146,6 +5299,18 @@ impl TokenManager {
                         {
                             tracing::debug!("Sticky Session: Bound account {} is quota-protected for model {} [{}], unbinding and switching.", bound_token.email, normalized_target, target_model);
                             self.session_accounts.remove(sid);
+                        } else if scheduler_saturated.is_some_and(|s| s.contains(&bound_id)) {
+                            if scheduling.mode == SchedulingMode::CacheFirst {
+                                tracing::debug!(
+                                    "Sticky Session (CacheFirst): Bound account {} is saturated in TextScheduler, waiting in-place without unbinding",
+                                    bound_token.email
+                                );
+                                return Err("TEXT_SCHEDULER_BOUND_SATURATED".to_string());
+                            }
+                            tracing::debug!(
+                                "Sticky Session (Balance): Bound account {} is saturated in TextScheduler, spilling over without unbinding",
+                                bound_token.email
+                            );
                         } else if attempted.contains(&bound_id) {
                             // [FIX] 绑定的账号在当前轮次请求中已尝试失败，立即解绑避免死锁
                             tracing::debug!("Sticky Session: Bound account {} already attempted in current request, unbinding", bound_token.email);
@@ -5271,7 +5436,10 @@ impl TokenManager {
                 if session_id.is_none() {
                     if let Some((account_id, last_time)) = &last_used_account_id {
                         // [FIX #3] 60s 锁定逻辑应检查 `attempted` 集合，避免重复尝试失败的账号
-                        if last_time.elapsed().as_secs() < 60 && !attempted.contains(account_id) {
+                        if last_time.elapsed().as_secs() < 60
+                            && !attempted.contains(account_id)
+                            && !scheduler_saturated.is_some_and(|s| s.contains(account_id))
+                        {
                             if let Some(found) =
                                 tokens_snapshot.iter().find(|t| &t.account_id == account_id)
                             {
@@ -5359,9 +5527,10 @@ impl TokenManager {
                     // 先过滤出未限流且未被 QoS 封禁的账号
                     let mut non_limited: Vec<ProxyToken> = Vec::new();
                     for t in &tokens_snapshot {
-                        if !self
-                            .is_rate_limited(&t.account_id, Some(&normalized_target))
-                            .await
+                        if !scheduler_saturated.is_some_and(|s| s.contains(&t.account_id))
+                            && !self
+                                .is_rate_limited(&t.account_id, Some(&normalized_target))
+                                .await
                             && !self.qos_guardian.is_jailed_or_probing(&t.account_id)
                         {
                             non_limited.push(t.clone());
@@ -5387,9 +5556,10 @@ impl TokenManager {
                 // 先过滤出未限流的账号
                 let mut non_limited: Vec<ProxyToken> = Vec::new();
                 for t in &tokens_snapshot {
-                    if !self
-                        .is_rate_limited(&t.account_id, Some(&normalized_target))
-                        .await
+                    if !scheduler_saturated.is_some_and(|s| s.contains(&t.account_id))
+                        && !self
+                            .is_rate_limited(&t.account_id, Some(&normalized_target))
+                            .await
                     {
                         non_limited.push(t.clone());
                     }

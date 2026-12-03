@@ -3,6 +3,11 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.5-beta.11 (2026-12-03)**:
+        -   **[调度内核与限流] 文本请求按账号主动并发与滑动窗口 RPM 限流 (Ref #4174)**:
+            -   **进程级 `TextScheduler` 与热更新配置**: 新增 `proxy.text_scheduler`（支持 `per_account_concurrency`、`per_account_rpm`、`per_account_model_rpm`、`saturation_wait_seconds` 及 `ABV_TEXT_*` 环境变量覆写，默认 `0` 不限制，配置保存即时热生效），在选号准入阶段原子占位并支持 429 + `Retry-After` 响应。
+            -   **粘性会话保护与全协议统一接入**: 统一接入 Gemini / Claude / OpenAI Chat / Responses 四条文本链路及 `RetrySameAccount` 重试路径；未发往上游前取消自动回滚 RPM 计数，已发往上游后 SSE 断流仅释放并发槽位；`CacheFirst` 饱和原地等待不解绑会话，`Balance` / `PerformanceFirst` 自动溢出切换。
+
     *   **v5.0.5-beta.10 (2026-12-03)**:
         -   **[账号列表配额筛选与 UI 全面打磨、Hub 更新提示持久化] (Fixes #4166, Fixes #4171, PR #4172, Thanks to @UnnamedPeople-Chin)**:
             -   **Claude/GPT 配额显隐开关与自适应进度条**: 在账号列表「模型配额」表头新增持久化 `Claude/GPT` 显隐切换（同步作用于首页与 Mini 窗口），自动隐藏无配额数据账号的空占位卡片，并将配额条升级为全高度柔和进度填充与精简分组名称（`Gemini` / `Claude`），同时隐藏 0 数量等级标签使顶部工具栏单行对齐。(Fixes #4166)

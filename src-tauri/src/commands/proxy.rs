@@ -321,6 +321,7 @@ async fn start_admin_axum_server(
         proxy_pool,
         config.only_raw_quota_models,
         config.image_scheduler.clone(),
+        config.text_scheduler,
     )
     .await
     .map_err(|e| format!("启动管理服务器失败: {}", e))
@@ -1464,6 +1465,7 @@ mod tests {
             config.proxy_pool.clone(),
             config.only_raw_quota_models,
             config.image_scheduler.clone(),
+            config.text_scheduler,
         )
         .await
         .expect("AxumServer::start on ephemeral port");

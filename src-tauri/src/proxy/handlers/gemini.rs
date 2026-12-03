@@ -184,6 +184,7 @@ pub async fn handle_generate(
     // 2. 获取 UpstreamClient 和 TokenManager
     let upstream = state.upstream.clone();
     let image_scheduler = state.image_scheduler.clone();
+    let text_scheduler = state.text_scheduler.clone();
     let request_timeout = state.request_timeout;
     let token_manager = state.token_manager;
     let pool_size = token_manager.len();
@@ -198,6 +199,7 @@ pub async fn handle_generate(
     let mut attempted_accounts: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut image_permit = None;
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
     let mut failure_statuses = FailureStatusTracker::default();
     let mut used_attempts = 0;
     let mut retried_without_thinking = false;
@@ -284,6 +286,30 @@ pub async fn handle_generate(
         let (access_token, project_id, email, account_id, _wait_ms) = if let Some(credentials) =
             retry_credentials.take()
         {
+            if config.request_type != "image_gen" {
+                let norm_model = crate::proxy::common::model_mapping::normalize_to_standard_id(
+                    &config.final_model,
+                )
+                .unwrap_or_else(|| config.final_model.clone());
+                if let Err(retry_after) = text_scheduler
+                    .acquire_retry_rpm_ticket(
+                        &credentials.3,
+                        &norm_model,
+                        std::time::Duration::from_secs(request_timeout),
+                    )
+                    .await
+                {
+                    return Ok(crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                        "gemini",
+                        mapped_model.as_str(),
+                        &format!(
+                            "All accounts reached text scheduler concurrency/RPM limit. Retry after {}s.",
+                            retry_after
+                        ),
+                        retry_after,
+                    ));
+                }
+            }
             credentials
         } else if config.request_type == "image_gen" {
             drop(image_permit.take());
@@ -309,40 +335,35 @@ pub async fn handle_generate(
                 }
             }
         } else {
-            let mut token_result = token_manager
-                .get_token_scoped(
-                    &config.request_type,
-                    force_rotate,
-                    Some(&affinity_key),
-                    &config.final_model,
-                    &attempted_accounts,
-                    allowed_accounts.as_ref(),
-                )
-                .await;
-
-            if let Err(ref e) = token_result {
-                if is_transient_token_error(e) {
-                    tracing::warn!(
-                            "Token acquisition transient error ({}), retrying once with force_rotate...",
-                            e
-                        );
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    token_result = token_manager
-                        .get_token_scoped(
-                            &config.request_type,
-                            true,
-                            Some(&affinity_key),
-                            &config.final_model,
-                            &attempted_accounts,
-                            allowed_accounts.as_ref(),
-                        )
-                        .await;
+            drop(text_permit.take());
+            match crate::proxy::handlers::common::acquire_text_token_and_permit(
+                &token_manager,
+                &text_scheduler,
+                &config.request_type,
+                force_rotate,
+                Some(&affinity_key),
+                &config.final_model,
+                &attempted_accounts,
+                allowed_accounts.as_ref(),
+                request_timeout,
+            )
+            .await
+            {
+                Ok((access_token, project_id, email, account_id, wait_ms, permit)) => {
+                    text_permit = Some(permit);
+                    (access_token, project_id, email, account_id, wait_ms)
                 }
-            }
-
-            match token_result {
-                Ok(t) => t,
-                Err(e) => {
+                Err((_status, e, retry_after)) => {
+                    if let Some(ra) = retry_after {
+                        return Ok(
+                            crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                                "gemini",
+                                mapped_model.as_str(),
+                                &e,
+                                ra,
+                            ),
+                        );
+                    }
                     if !failure_statuses.is_empty() {
                         tracing::warn!(
                             "[{}] All available accounts attempted or exhausted for this request, breaking retry loop to return upstream error",
@@ -478,6 +499,9 @@ pub async fn handle_generate(
             crate::proxy::thinking_store::compute_causal_anchor(preceding_turn_anchor.as_ref());
 
         let upstream_req_start = std::time::Instant::now();
+        if let Some(ref mut permit) = text_permit {
+            permit.mark_dispatched();
+        }
         let call_result = match upstream
             .call_v1_internal_with_headers(
                 upstream_method,
@@ -719,6 +743,7 @@ pub async fn handle_generate(
                     holder.set_attempts(fallback_attempts.clone());
                 });
                 let image_permit_for_stream = image_permit.take();
+                let text_permit_for_stream = text_permit.take();
                 let track_image_success = config.request_type == "image_gen";
                 let in_flight_guard_for_stream = Arc::clone(&in_flight_guard);
                 let lifecycle_cfg = crate::proxy::pipeline::StreamLifecycleConfig::new(
@@ -750,6 +775,7 @@ pub async fn handle_generate(
                 let stream = async_stream::stream! {
                     let _in_flight = in_flight_guard_for_stream;
                     let _image_permit = image_permit_for_stream;
+                    let _text_permit = &text_permit_for_stream;
                     let mut inner = lifecycle_stream;
                     while let Some(item) = inner.next().await {
                         yield item;

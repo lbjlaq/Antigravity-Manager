@@ -3,6 +3,11 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.5-beta.11 (2026-12-03)**:
+        -   **[Scheduler & Rate Limiting] Proactive Per-Account Concurrency & Sliding-Window RPM Limiting for Text Requests (Ref #4174)**:
+            -   **Process-Level `TextScheduler` & Hot Reload**: Added `proxy.text_scheduler` (`per_account_concurrency`, `per_account_rpm`, `per_account_model_rpm`, `saturation_wait_seconds`, plus `ABV_TEXT_*` env overrides, all defaulting to `0` unlimited with hot-reload support), performing atomic admission during token selection and returning `429` with `Retry-After` on saturation timeout.
+            -   **Sticky Session Protection & Unified Protocol Integration**: Wired across Gemini, Claude, OpenAI Chat, and Responses handlers as well as `RetrySameAccount` retries; rolls back RPM reservations on pre-dispatch cancellation while releasing concurrency slots on SSE stream drop; preserves `CacheFirst` bindings during saturation wait and spills over cleanly under `Balance` / `PerformanceFirst`.
+
     *   **v5.0.5-beta.10 (2026-12-03)**:
         -   **[Accounts Quota Filter, UI Polish & Persistent Hub Update Notice] (Fixes #4166, Fixes #4171, PR #4172, Thanks to @UnnamedPeople-Chin)**:
             -   **Claude/GPT Quota Toggle & Adaptive Progress Fill**: Added a persistent `Claude/GPT` visibility toggle in the Accounts table quota header (synced across Dashboard and MiniView), automatically hid empty `Claude / GPT` placeholders on accounts without quota data, upgraded quota bars to full-height soft progress fills with concise `Gemini` / `Claude` labels, and hid zero-count tier pills so the top toolbar stays on a single row. (Fixes #4166)

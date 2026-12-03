@@ -1498,6 +1498,61 @@ fn default_image_per_account_concurrency() -> usize {
     4
 }
 
+/// 文本上游任务调度配置（每账号主动并发与 RPM 限流，0 = 不限制）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TextSchedulerConfig {
+    /// 每账号在途并发上限（0 = 不限制）
+    #[serde(default)]
+    pub per_account_concurrency: usize,
+    /// 每账号严格 60s 滑动窗口 RPM 上限（0 = 不限制）
+    #[serde(default)]
+    pub per_account_rpm: usize,
+    /// 每账号+归一化模型 60s 滑动窗口 RPM 上限（0 = 不限制）
+    #[serde(default)]
+    pub per_account_model_rpm: usize,
+    /// 所有账号均达到上限时的最大等待秒数（0 = 立即返回 429）
+    #[serde(default)]
+    pub saturation_wait_seconds: u64,
+}
+
+impl TextSchedulerConfig {
+    /// 读取生效配置（支持环境变量覆写，便于 Headless / Docker / CLI 使用）
+    pub fn resolve_effective(&self) -> Self {
+        let mut resolved = *self;
+        if let Some(v) = std::env::var("ABV_TEXT_PER_ACCOUNT_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            resolved.per_account_concurrency = v;
+        }
+        if let Some(v) = std::env::var("ABV_TEXT_PER_ACCOUNT_RPM")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            resolved.per_account_rpm = v;
+        }
+        if let Some(v) = std::env::var("ABV_TEXT_PER_ACCOUNT_MODEL_RPM")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            resolved.per_account_model_rpm = v;
+        }
+        if let Some(v) = std::env::var("ABV_TEXT_SATURATION_WAIT_SECONDS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            resolved.saturation_wait_seconds = v;
+        }
+        resolved
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.per_account_concurrency > 0
+            || self.per_account_rpm > 0
+            || self.per_account_model_rpm > 0
+    }
+}
+
 /// 模型账号绑定调度策略 (Fixes #4004)
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -1678,6 +1733,10 @@ pub struct ProxyConfig {
     /// 图片上游任务的单账号并发数（重启后生效）
     #[serde(default)]
     pub image_scheduler: ImageSchedulerConfig,
+
+    /// 文本上游任务的主动并发与 RPM 限流配置（0 = 不限制，支持热更新）
+    #[serde(default)]
+    pub text_scheduler: TextSchedulerConfig,
 
     /// 代理池配置
     #[serde(default)]
@@ -1877,6 +1936,7 @@ impl Default for ProxyConfig {
             upload_timeouts: UploadTimeoutConfig::default(),
             image_thinking_mode: None,
             image_scheduler: ImageSchedulerConfig::default(),
+            text_scheduler: TextSchedulerConfig::default(),
             qos_auto_jail: false,
         }
     }
