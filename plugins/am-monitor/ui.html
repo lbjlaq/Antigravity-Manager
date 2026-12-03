@@ -589,7 +589,7 @@
     document.getElementById('k-peak').textContent = isEn() ? `Peak ${r.peak_tps || '-'}` : `峰值 ${r.peak_tps || '-'}`;
     document.getElementById('k-dur').textContent = isEn() ? `Model ${fmtDur(r.model_duration_sec)}` : `模型 ${fmtDur(r.model_duration_sec)}`;
 
-    document.getElementById('k-turns').textContent = String(r.turns.length);
+    document.getElementById('k-turns').textContent = String(r.total_turns ?? r.turns.length);
     document.getElementById('k-calls').textContent = `${totalCalls} calls`;
     document.getElementById('k-steps').textContent = isEn() ? `${r.total_steps} steps` : `${r.total_steps} 步`;
     document.getElementById('k-out').textContent = isEn() ? `Out ${fmtK(r.total_output_tokens)}` : `输出 ${fmtK(r.total_output_tokens)}`;
@@ -657,9 +657,10 @@
     const cache = useSummary ? fmtK(state.analytics.total_cache_read_tokens || 0) : fmtK(state.snapshot?.report?.total_cache_read_tokens || 0);
     const cost = useSummary ? (state.analytics.total_cost_usd || 0).toFixed(2) : (state.snapshot?.report?.estimated_cost_usd || 0).toFixed(2);
     const roi = useSummary ? (state.analytics.roi_multiplier || 0) : (state.snapshot?.report?.roi_multiplier || 0);
+    const sessionTurns = state.snapshot?.report?.total_turns ?? state.snapshot?.report?.turns?.length ?? 0;
     const sub = useSummary
       ? (isEn() ? `${state.analytics.session_count || 0} Sessions` : `${state.analytics.session_count || 0} 会话`)
-      : (isEn() ? `${state.snapshot?.report?.turns?.length || 0} Turns` : `${state.snapshot?.report?.turns?.length || 0} 轮`);
+      : (isEn() ? `${sessionTurns} Turns` : `${sessionTurns} 轮`);
     const models = useSummary ? (state.analytics.top_models || []) : (state.snapshot?.report?.model_counts || []).map(m => ({ name: m.name, pct: m.turns }));
     const cols = ['#10b981', '#8b5cf6', '#0ea5e9', '#f59e0b'];
 
@@ -905,7 +906,7 @@
     if (state.pillItems.includes('cache')) p.push(`Cache ${r ? Math.round(r.avg_cache_hit_rate*100) : 88}%`);
     if (state.pillItems.includes('tps')) p.push(`${r?.avg_tps || 71} t/s`);
     if (state.pillItems.includes('cost')) p.push(`$${(r?.estimated_cost_usd || 12.3).toFixed(2)}`);
-    if (state.pillItems.includes('turns')) p.push(`${r?.turns?.length || 120}T`);
+    if (state.pillItems.includes('turns')) p.push(`${r?.total_turns ?? r?.turns?.length ?? 120}T`);
     if (state.pillItems.includes('account')) p.push((state.amData?.current_email || 'user@gmail.com').split('@')[0]);
     if (state.pillItems.includes('quota')) p.push('G100% C100%');
     el.textContent = p.join(' | ') || 'AM Monitor';
