@@ -925,6 +925,40 @@ fn write_to_file_credentials_to_dir(
         }
     }
 
+    // 1.5 同步写入 Hub 桌面端（Antigravity App 2.x）自身数据目录内的文件回退凭据:
+    //     ~/.gemini/antigravity/antigravity-oauth-token
+    // Hub 桌面端的 language_server 在系统 Keyring 不可用或读取失败时，会回退到其自身数据目录
+    // (~/.gemini/antigravity/) 下的 antigravity-oauth-token 文件。此前切号流程仅写
+    // ~/.gemini/jetski-standalone-oauth-token，未覆盖该路径，Windows 上 Keyring 读取失败时
+    // 客户端会在切号后仍停留在欢迎页 /onboarding（issue #4149）。
+    // 仅当该数据目录已存在（即用户已安装/运行过 Hub 桌面端）时才同步，避免凭空创建目录；
+    // 内容与 jetski-standalone-oauth-token 一致，均为当前账号凭据，保证两处不产生账号分叉。
+    let hub_app_dir = gemini_dir.join("antigravity");
+    if hub_app_dir.is_dir() {
+        if let Ok(hub_json_str) = serde_json::to_string_pretty(&agy_token) {
+            let hub_token_path = hub_app_dir.join("antigravity-oauth-token");
+            if let Err(e) = std::fs::write(&hub_token_path, hub_json_str) {
+                crate::modules::logger::log_warn(&format!(
+                    "[Desktop] Failed to write ~/.gemini/antigravity/antigravity-oauth-token: {}",
+                    e
+                ));
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &hub_token_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+                crate::modules::logger::log_info(&format!(
+                    "[Desktop] Successfully synced fallback credentials to ~/.gemini/antigravity/antigravity-oauth-token for: {}",
+                    account.email
+                ));
+            }
+        }
+    }
+
     // 2. 同步写入 Antigravity CLI (agy) 原生文件凭据: ~/.gemini/antigravity-cli/antigravity-oauth-token
     // 兼容 SSH 会话、tmux、Docker 容器以及无 D-Bus 桌面环境
     // [FIX #3728] 仅在切换 agy CLI 时同步写入该专属凭证，严禁经典款切号盲目覆盖破坏多端账号隔离
