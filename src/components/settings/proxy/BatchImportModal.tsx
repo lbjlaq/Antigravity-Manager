@@ -120,6 +120,7 @@ export default function BatchImportModal({ isOpen, onClose, onImport }: BatchImp
                     </h3>
                     <button
                         onClick={onClose}
+                        aria-label={t('common.close', 'Close')}
                         className="p-2 hover:bg-gray-100 dark:hover:bg-base-200 rounded-full transition-colors text-gray-500"
                     >
                         <X size={20} />

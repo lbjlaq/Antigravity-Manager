@@ -531,7 +531,7 @@ export const ApiKeyFun: React.FC = () => {
             </div>
 
             {/* Stats Grid - Full Width Dashboard Metrics */}
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 w-full">
+            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4 w-full">
                 {/* Remaining */}
                 <motion.div
                     whileHover={{ y: -2 }}
@@ -709,28 +709,34 @@ export const ApiKeyFun: React.FC = () => {
                                             </span>
                                         </div>
                                         
-                                        {/* Hover Actions */}
-                                        <div className="flex flex-row items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                                        {/* Card Actions (visible at reduced opacity at rest for touch/keyboard discoverability) */}
+                                        <div className="flex flex-row items-center gap-0.5 opacity-70 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
                                             <button
+                                                type="button"
                                                 onClick={e => { e.stopPropagation(); handleCopy(item.key); }}
-                                                className="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-white/10 rounded-lg transition-colors"
-                                                title="Copy Key"
+                                                className="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-white/10 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                                title={t('common.copy', { defaultValue: 'Copy Key' })}
+                                                aria-label={t('common.copy', { defaultValue: 'Copy Key' })}
                                             >
                                                 <Copy size={15} />
                                             </button>
                                             {!isEditing && (
                                                 <button
+                                                    type="button"
                                                     onClick={e => startRename(item, e)}
-                                                    className="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-white/10 rounded-lg transition-colors"
-                                                    title="Edit Name"
+                                                    className="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-white/10 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                                    title={t('common.edit', { defaultValue: 'Edit Name' })}
+                                                    aria-label={t('common.edit', { defaultValue: 'Edit Name' })}
                                                 >
                                                     <Pencil size={14} />
                                                 </button>
                                             )}
                                             <button
+                                                type="button"
                                                 onClick={e => handleDeleteKey(item.id, e)}
-                                                className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors"
-                                                title="Delete"
+                                                className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+                                                title={t('common.delete', { defaultValue: 'Delete' })}
+                                                aria-label={t('common.delete', { defaultValue: 'Delete' })}
                                             >
                                                 <Trash2 size={15} />
                                             </button>

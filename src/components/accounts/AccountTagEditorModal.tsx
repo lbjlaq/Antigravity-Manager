@@ -150,6 +150,7 @@ export default function AccountTagEditorModal({
                     <button
                         onClick={onClose}
                         className="btn btn-ghost btn-sm btn-circle text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                        aria-label={t('common.close', 'Close')}
                     >
                         <X className="w-5 h-5" />
                     </button>

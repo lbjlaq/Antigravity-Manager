@@ -166,6 +166,7 @@ export default function DeviceFingerprintDialog({ account, onClose }: DeviceFing
                     <button
                         onClick={onClose}
                         className="btn btn-sm btn-circle btn-ghost text-gray-400 hover:bg-gray-100 dark:hover:bg-base-200 hover:text-gray-600 dark:hover:text-base-content transition-colors"
+                        aria-label={t('common.close', 'Close')}
                     >
                         <X size={18} />
                     </button>
@@ -287,7 +288,7 @@ function HistoryRow({ id, label, createdAt, profile, onRestore, onDelete, isCurr
             <div className="flex gap-2 ml-2">
                 <button className="btn btn-xs btn-outline" disabled={loadingKey === `restore-${key}` || isCurrent} onClick={onRestore} title={t('accounts.device_fingerprint_dialog.restore')}>{t('accounts.device_fingerprint_dialog.restore')}</button>
                 {!isCurrent && onDelete && (
-                    <button className="btn btn-xs btn-outline btn-error" disabled={loadingKey === `delete-${key}`} onClick={onDelete} title={t('accounts.device_fingerprint_dialog.delete_version')}>
+                    <button className="btn btn-xs btn-outline btn-error" disabled={loadingKey === `delete-${key}`} onClick={onDelete} title={t('accounts.device_fingerprint_dialog.delete_version')} aria-label={t('accounts.device_fingerprint_dialog.delete_version')}>
                         <Trash2 size={14} />
                     </button>
                 )}

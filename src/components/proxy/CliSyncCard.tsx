@@ -19,6 +19,7 @@ import { copyToClipboard } from '../../utils/clipboard';
 import { request as invoke } from '../../utils/request';
 import { showToast } from '../common/ToastContainer';
 import ModalDialog from '../common/ModalDialog';
+import { Checkbox } from '../common/Checkbox';
 import { cn } from '../../utils/cn';
 import { DroidSyncModal } from './DroidSyncModal';
 import { OpenCodeSyncModal } from './OpenCodeSyncModal';
@@ -376,7 +377,9 @@ export const CliSyncCard = ({ proxyUrl, apiKey, className }: CliSyncCardProps) =
                                     </div>
                                 ) : status?.installed ? (
                                     <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400 font-bold whitespace-nowrap">
-                                        {t('proxy.cli_sync.status.installed', { version: status.version })}
+                                        {status.version?.trim()
+                                            ? t('proxy.cli_sync.status.installed', { version: status.version })
+                                            : t('proxy.cli_sync.status.installed_no_version', { defaultValue: 'Installed' })}
                                     </span>
                                 ) : (
                                     <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-gray-100 dark:bg-gray-800 text-gray-400 font-medium whitespace-nowrap">
@@ -490,12 +493,12 @@ export const CliSyncCard = ({ proxyUrl, apiKey, className }: CliSyncCardProps) =
                     {/* OpenCode 独有的账号同步选项 - Allow even if not installed */}
                     {app === 'OpenCode' && (
                         <div className="flex items-center gap-2 p-2 bg-gray-50/50 dark:bg-gray-900/20 rounded-lg">
-                            <input
-                                type="checkbox"
+                            <Checkbox
                                 id="opencode-sync-accounts"
                                 checked={syncAccounts}
-                                onChange={(e) => setSyncAccounts(e.target.checked)}
-                                className="checkbox checkbox-xs checkbox-primary"
+                                onChange={setSyncAccounts}
+                                size="xs"
+                                tone="primary"
                             />
                             <label htmlFor="opencode-sync-accounts" className="text-[10px] text-gray-600 dark:text-gray-400 cursor-pointer select-none">
                                 {t('proxy.opencode_sync.sync_accounts', { defaultValue: 'Sync accounts to antigravity-accounts.json' })}
@@ -510,6 +513,7 @@ export const CliSyncCard = ({ proxyUrl, apiKey, className }: CliSyncCardProps) =
                                 onClick={() => handleViewConfig(app)}
                                 className="p-1 text-gray-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded transition-colors"
                                 title={t(app === 'OpenCode' ? 'proxy.opencode_sync.btn_view' : app === 'Hermes' ? 'proxy.hermes_sync.btn_view' : app === 'OpenClaw' ? 'proxy.openclaw_sync.btn_view' : 'proxy.cli_sync.btn_view', { defaultValue: 'View Config' })}
+                                aria-label={t(app === 'OpenCode' ? 'proxy.opencode_sync.btn_view' : app === 'Hermes' ? 'proxy.hermes_sync.btn_view' : app === 'OpenClaw' ? 'proxy.openclaw_sync.btn_view' : 'proxy.cli_sync.btn_view', { defaultValue: 'View Config' })}
                             >
                                 <Eye size={14} />
                             </button>
@@ -518,6 +522,7 @@ export const CliSyncCard = ({ proxyUrl, apiKey, className }: CliSyncCardProps) =
                             onClick={() => handleRestore(app)}
                             className="p-1 text-gray-400 hover:text-orange-500 hover:bg-orange-50 dark:hover:bg-orange-900/20 rounded transition-colors"
                             title={t(app === 'OpenCode' ? 'proxy.opencode_sync.btn_restore' : app === 'Hermes' ? 'proxy.hermes_sync.btn_restore' : app === 'OpenClaw' ? 'proxy.openclaw_sync.btn_restore' : 'proxy.cli_sync.btn_restore', { defaultValue: 'Restore' })}
+                            aria-label={t(app === 'OpenCode' ? 'proxy.opencode_sync.btn_restore' : app === 'Hermes' ? 'proxy.hermes_sync.btn_restore' : app === 'OpenClaw' ? 'proxy.openclaw_sync.btn_restore' : 'proxy.cli_sync.btn_restore', { defaultValue: 'Restore' })}
                         >
                             <RotateCcw size={14} />
                         </button>
@@ -527,6 +532,7 @@ export const CliSyncCard = ({ proxyUrl, apiKey, className }: CliSyncCardProps) =
                                 onClick={() => handleClear(app)}
                                 className="p-1 text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded transition-colors"
                                 title={t(app === 'Hermes' ? 'proxy.hermes_sync.btn_clear' : app === 'OpenClaw' ? 'proxy.openclaw_sync.btn_clear' : 'proxy.opencode_sync.btn_clear', { defaultValue: 'Clear' })}
+                                aria-label={t(app === 'Hermes' ? 'proxy.hermes_sync.btn_clear' : app === 'OpenClaw' ? 'proxy.openclaw_sync.btn_clear' : 'proxy.opencode_sync.btn_clear', { defaultValue: 'Clear' })}
                             >
                                 <Trash2 size={14} />
                             </button>

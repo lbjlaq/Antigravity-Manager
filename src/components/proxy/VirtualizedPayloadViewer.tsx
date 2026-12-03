@@ -832,6 +832,7 @@ export const VirtualizedPayloadViewer: React.FC<VirtualizedPayloadViewerProps> =
                                 disabled={matchesCount <= 1}
                                 className="btn btn-ghost btn-xs p-0.5 h-5 min-h-0 text-gray-500 dark:text-gray-400 disabled:opacity-30"
                                 title={t('monitor.details.prev_match', '上一处 (Shift+Enter)')}
+                                aria-label={t('monitor.details.prev_match', 'Previous match')}
                             >
                                 <ChevronUp size={12} />
                             </button>
@@ -841,6 +842,7 @@ export const VirtualizedPayloadViewer: React.FC<VirtualizedPayloadViewerProps> =
                                 disabled={matchesCount <= 1}
                                 className="btn btn-ghost btn-xs p-0.5 h-5 min-h-0 text-gray-500 dark:text-gray-400 disabled:opacity-30"
                                 title={t('monitor.details.next_match', '下一处 (Enter)')}
+                                aria-label={t('monitor.details.next_match', 'Next match')}
                             >
                                 <ChevronDown size={12} />
                             </button>
