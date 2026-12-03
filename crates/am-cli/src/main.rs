@@ -280,6 +280,36 @@ enum Commands {
         #[command(subcommand)]
         action: PluginAction,
     },
+
+    /// 🧰 Local project toolbox: inspect files and manage explicit backups
+    Toolbox {
+        #[command(subcommand)]
+        action: ToolboxAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolboxAction {
+    /// Read file metadata without modifying it
+    Inspect { path: String },
+    /// Create a timestamped, non-overwriting copy of a regular file
+    Backup {
+        path: String,
+        /// Existing destination directory inside the current workspace (defaults beside the source)
+        #[arg(long)]
+        destination: Option<String>,
+        /// Must exactly match the source path to authorize writing a backup
+        #[arg(long)]
+        confirm: String,
+    },
+    /// Restore a backup over a regular target file
+    Restore {
+        backup: String,
+        target: String,
+        /// Must exactly match the target path to authorize overwriting it
+        #[arg(long)]
+        confirm: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -355,9 +385,16 @@ enum TagAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let command = match cli.command {
+        Some(Commands::Toolbox { action }) => {
+            handle_toolbox(action)?;
+            return Ok(());
+        }
+        other => other,
+    };
     let manager = AntigravityManager::new()?;
 
-    match cli.command {
+    match command {
         None => {
             handle_list(&manager, None, false, None, false)?;
         }
@@ -378,6 +415,9 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Current) => {
             handle_current(&manager)?;
+        }
+        Some(Commands::Toolbox { action }) => {
+            handle_toolbox(action)?;
         }
         Some(Commands::Fingerprint) => {
             handle_fingerprint().await?;
@@ -903,6 +943,205 @@ fn handle_list(
     }
 
     println!("{table}");
+    Ok(())
+}
+
+fn toolbox_files_equal(left: &std::path::Path, right: &std::path::Path) -> Result<bool> {
+    use std::io::Read;
+
+    let mut left = std::fs::File::open(left)?;
+    let mut right = std::fs::File::open(right)?;
+    let mut left_buf = [0u8; 16 * 1024];
+    let mut right_buf = [0u8; 16 * 1024];
+    loop {
+        let left_len = left.read(&mut left_buf)?;
+        let right_len = right.read(&mut right_buf)?;
+        if left_len != right_len || left_buf[..left_len] != right_buf[..right_len] {
+            return Ok(false);
+        }
+        if left_len == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn handle_toolbox(action: ToolboxAction) -> Result<()> {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn checked_regular_file(path: &Path) -> Result<PathBuf> {
+        let original_metadata =
+            fs::symlink_metadata(path).map_err(|e| anyhow!("无法读取路径 {:?}: {}", path, e))?;
+        if original_metadata.file_type().is_symlink() || !original_metadata.is_file() {
+            return Err(anyhow!("只接受普通文件，不跟随符号链接: {:?}", path));
+        }
+        let canonical =
+            fs::canonicalize(path).map_err(|e| anyhow!("无法解析路径 {:?}: {}", path, e))?;
+        let workspace = fs::canonicalize(std::env::current_dir()?)?;
+        if !canonical.starts_with(&workspace) {
+            return Err(anyhow!(
+                "工具箱仅处理当前项目工作目录中的文件: {:?}",
+                canonical
+            ));
+        }
+        Ok(canonical)
+    }
+
+    match action {
+        ToolboxAction::Inspect { path } => {
+            let canonical = checked_regular_file(Path::new(&path))?;
+            let metadata = fs::metadata(&canonical)?;
+            println!("路径: {}", canonical.display());
+            println!("大小: {} bytes", metadata.len());
+            println!("修改时间: {:?}", metadata.modified().ok());
+            println!("类型: 普通文件（只读检查）");
+        }
+        ToolboxAction::Backup {
+            path,
+            destination,
+            confirm,
+        } => {
+            if confirm != path {
+                return Err(anyhow!("确认值与源路径不完全一致；未执行写入"));
+            }
+            let source = checked_regular_file(Path::new(&path))?;
+            let parent = destination
+                .map(PathBuf::from)
+                .or_else(|| source.parent().map(Path::to_path_buf))
+                .ok_or_else(|| anyhow!("无法确定备份目录"))?;
+            let parent = fs::canonicalize(&parent)
+                .map_err(|e| anyhow!("备份目录必须预先存在且可访问: {}", e))?;
+            let workspace = fs::canonicalize(std::env::current_dir()?)?;
+            if !parent.starts_with(&workspace) {
+                return Err(anyhow!("备份目录必须位于当前项目工作目录内: {:?}", parent));
+            }
+            let filename = source
+                .file_name()
+                .ok_or_else(|| anyhow!("源文件名缺失"))?
+                .to_string_lossy();
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let backup = parent.join(format!("{}.{}.bak", filename, stamp));
+            let mut input = fs::File::open(&source)?;
+            #[cfg(unix)]
+            let mut output = {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&backup)
+            }
+            .map_err(|e| anyhow!("无法创建唯一备份文件 {:?}: {}", backup, e))?;
+            #[cfg(not(unix))]
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&backup)
+                .map_err(|e| anyhow!("无法创建唯一备份文件 {:?}: {}", backup, e))?;
+            if let Err(error) = std::io::copy(&mut input, &mut output) {
+                drop(output);
+                let _ = fs::remove_file(&backup);
+                return Err(anyhow!("备份写入失败，已清理不完整文件: {}", error));
+            }
+            if let Err(error) = output.sync_all() {
+                drop(output);
+                let _ = fs::remove_file(&backup);
+                return Err(anyhow!("备份落盘失败，已清理不完整文件: {}", error));
+            }
+            println!("备份完成: {}", backup.display());
+            println!("源文件保留不变；请妥善保存该备份并核对大小。使用 restore 可显式覆盖恢复。 ");
+        }
+        ToolboxAction::Restore {
+            backup,
+            target,
+            confirm,
+        } => {
+            if confirm != target {
+                return Err(anyhow!("确认值与目标路径不完全一致；未执行覆盖"));
+            }
+            let backup_path = checked_regular_file(Path::new(&backup))?;
+            let target_path = checked_regular_file(Path::new(&target))?;
+            if backup_path == target_path {
+                return Err(anyhow!("备份与目标解析为同一文件"));
+            }
+            let backup_meta = fs::metadata(&backup_path)?;
+            let target_permissions = fs::metadata(&target_path)?.permissions();
+            if backup_meta.len() == 0 {
+                return Err(anyhow!("拒绝恢复空备份文件"));
+            }
+            let staging = target_path
+                .with_extension(format!("restore-{}.tmp", uuid::Uuid::new_v4().simple()));
+            let mut input = fs::File::open(&backup_path)?;
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging)
+                .map_err(|e| anyhow!("无法创建恢复暂存文件: {}", e))?;
+            let copied = match std::io::copy(&mut input, &mut output) {
+                Ok(copied) => copied,
+                Err(error) => {
+                    drop(output);
+                    let _ = fs::remove_file(&staging);
+                    return Err(anyhow!("备份暂存失败，目标未变更: {}", error));
+                }
+            };
+            if let Err(error) = output.sync_all() {
+                drop(output);
+                let _ = fs::remove_file(&staging);
+                return Err(anyhow!("恢复暂存落盘失败，目标未变更: {}", error));
+            }
+            drop(output);
+            let staged_size = fs::metadata(&staging)?.len();
+            if staged_size != backup_meta.len() || copied != backup_meta.len() {
+                let _ = fs::remove_file(&staging);
+                return Err(anyhow!("暂存校验失败，目标文件未变更"));
+            }
+            let content_matches = match toolbox_files_equal(&backup_path, &staging) {
+                Ok(matches) => matches,
+                Err(error) => {
+                    let _ = fs::remove_file(&staging);
+                    return Err(anyhow!("读取暂存文件失败，目标未变更: {}", error));
+                }
+            };
+            if !content_matches {
+                let _ = fs::remove_file(&staging);
+                return Err(anyhow!("暂存内容校验失败，目标文件未变更"));
+            }
+            if let Err(error) = fs::set_permissions(&staging, target_permissions) {
+                let _ = fs::remove_file(&staging);
+                return Err(anyhow!("无法保留目标权限，目标文件未变更: {}", error));
+            }
+            let displaced = target_path
+                .with_extension(format!("restore-{}.old", uuid::Uuid::new_v4().simple()));
+            fs::rename(&target_path, &displaced)
+                .map_err(|e| anyhow!("无法安全暂存原目标；未替换目标: {}", e))?;
+            if let Err(error) = fs::rename(&staging, &target_path) {
+                let _ = fs::remove_file(&staging);
+                if let Err(rollback_error) = fs::rename(&displaced, &target_path) {
+                    return Err(anyhow!(
+                        "恢复替换失败: {}; 原文件仍保存在 {:?}，回滚错误: {}",
+                        error,
+                        displaced,
+                        rollback_error
+                    ));
+                }
+                return Err(anyhow!("替换失败，原目标已恢复: {}", error));
+            }
+            if let Err(error) = fs::remove_file(&displaced) {
+                eprintln!(
+                    "警告：恢复成功，但旧目标副本仍保留在 {}: {}",
+                    displaced.display(),
+                    error
+                );
+            }
+            println!(
+                "已从 {} 恢复到 {}",
+                backup_path.display(),
+                target_path.display()
+            );
+        }
+    }
     Ok(())
 }
 

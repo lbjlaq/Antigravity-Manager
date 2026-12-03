@@ -300,6 +300,18 @@ cargo tauri build
 
 Antigravity Manager includes a native cross-platform Rust CLI (`am` / `am.exe`) sharing the exact same `am-core` database, device fingerprint profiles, and zero-proxy host switcher as the GUI.
 
+### Rust Project Toolbox & High-Impact Operation Warnings
+
+`am toolbox` is a Rust CLI for local project files: `inspect` is read-only, `backup` creates a non-overwriting timestamped copy, and `restore` explicitly overwrites from a backup. It is limited to regular files under the current project working directory and does not modify binaries or authorization logic. Account deletion, overwrite import, fingerprint reset, host restart, Shell Hook removal, plugin uninstall, and update installation can affect local data or application state; verify the target and prepare a restorable backup first.
+
+```bash
+am toolbox inspect ./settings.json
+am toolbox backup ./settings.json --confirm ./settings.json
+am toolbox restore ./settings.json.1730000000.bak ./settings.json --confirm ./settings.json
+```
+
+See [Toolbox Operations](docs/TOOLBOX_OPERATIONS.md) for usage, boundaries, recovery, and Rust migration notes, and [Operation Warnings](docs/OPERATION_WARNINGS.md) for the general notice.
+
 ### Register Global `am` Command (`macOS` · `Windows` · `Linux`)
 
 ```bash
@@ -360,7 +372,7 @@ am update                                         # Check for updates on the ant
 ```
 
 <details>
-<summary><b>📖 Complete <code>am</code> Subcommands Reference Table (22 Commands) — Click to expand</b></summary>
+<summary><b>📖 Complete <code>am</code> Subcommands Reference Table (23 Commands) — Click to expand</b></summary>
 
 | Command | Alias | Key Flags / Arguments | Description |
 | :--- | :---: | :--- | :--- |
@@ -386,6 +398,9 @@ am update                                         # Check for updates on the ant
 | `am import <file>` | — | `-o/--overwrite` | Import accounts from a JSON backup file. |
 | `am update` | — | — | Check the `antigravity-manager` release channel for newer versions. |
 | `am doctor` | — | — | Inspect system diagnostics, SQLite health, and 4-host installation paths. |
+| `am toolbox inspect <path>` | — | `<path>` | Read-only metadata for a regular file inside the current working tree. |
+| `am toolbox backup <path>` | — | `--confirm <path>`, optional `--destination <dir>` | Create a non-overwriting timestamped backup inside the current working tree. |
+| `am toolbox restore <backup> <target>` | — | `--confirm <target>` | Restore a non-empty backup over an existing regular file; check paths carefully. |
 
 </details>
 

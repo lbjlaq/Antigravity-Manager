@@ -320,6 +320,18 @@ $p = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($p -notlike "*$d*") { [Environment]::SetEnvironmentVariable("Path", $(if ($p) { "$p;$d" } else { $d }), "User") }
 ```
 
+### Rust 项目工具箱与高影响操作警示
+
+`am toolbox` 是 Rust CLI 内置的本地文件工具：`inspect` 只读查看，`backup` 创建不覆盖的时间戳备份，`restore` 显式覆盖恢复。它限定在当前项目工作目录的普通文件，不提供二进制或授权逻辑修改。删除账号、覆盖导入、重置指纹、宿主重启、Shell Hook 移除、插件卸载与更新安装均可能影响本地数据或应用状态；操作前先核对目标并准备可验证备份。
+
+```bash
+am toolbox inspect ./settings.json
+am toolbox backup ./settings.json --confirm ./settings.json
+am toolbox restore ./settings.json.1730000000.bak ./settings.json --confirm ./settings.json
+```
+
+参数细节、边界、恢复步骤与 Rust 迁移计划见 [工具箱操作说明](docs/TOOLBOX_OPERATIONS_ZH.md)；通用安全操作提示见 [操作警示](docs/OPERATION_WARNINGS.md)。
+
 ### 高频实战命令示例
 
 ```bash
@@ -360,7 +372,7 @@ am update                                         # 检查 antigravity-manager �
 ```
 
 <details>
-<summary><b>📖 展开查看完整 22 个 <code>am</code> 子命令参数速查表</b></summary>
+<summary><b>📖 展开查看完整 23 个 <code>am</code> 子命令参数速查表</b></summary>
 
 | 子命令 | 别名 | 核心参数 / 选项 | 功能说明 |
 | :--- | :---: | :--- | :--- |
@@ -386,6 +398,9 @@ am update                                         # 检查 antigravity-manager �
 | `am import <file>` | — | `-o/--overwrite` | 从 JSON 备份文件批量导入账号。 |
 | `am update` | — | — | 检查 `antigravity-manager` 专属 Release 通道更新。 |
 | `am doctor` | — | — | 检查系统运行环境、SQLite 数据库及四大宿主路径状态。 |
+| `am toolbox inspect <path>` | — | `<path>` | 只读检查当前工作目录内普通文件的元信息。 |
+| `am toolbox backup <path>` | — | `--confirm <path>`、可选 `--destination <dir>` | 在当前工作目录内创建不覆盖的时间戳备份。 |
+| `am toolbox restore <backup> <target>` | — | `--confirm <target>` | 将非空备份恢复覆盖至现有普通文件；执行前仔细核对路径。 |
 
 </details>
 
