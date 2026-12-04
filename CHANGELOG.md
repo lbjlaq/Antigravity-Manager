@@ -5,6 +5,30 @@
 
 ---
 
+## v0.0.10 (2026-12-04)
+
+### English
+
+- **AM Context Monitor (`am-monitor`) Local Calendar Day & Per-Turn Analytics Alignment (PR #4194, thanks to @cszo)**:
+  - Aligned `Today` / `7 Days` / `30 Days` range cutoffs in `plugins/am-monitor/telemetry.mjs` (`buildUsageAnalytics`) with local calendar day boundaries (`00:00:00`, `today - 6`, `today - 29`) instead of rolling 24h windows.
+  - Filtered and bucketed cross-day sessions per turn using each turn's `created_at` timestamp (falling back to `s.updated_at_ms`), counting only sessions with at least one matched turn.
+  - Switched the 26-week activity heatmap and `dayMap` keys from UTC (`toISOString().slice(0, 10)`) to DST-safe local `YYYY-MM-DD` via `localDateKey()`.
+- **Guarded Rust Project Toolbox (`am toolbox`) (PR #4191, thanks to @Cans518)**:
+  - Added `am toolbox inspect|backup|restore` in `crates/am-cli/src/main.rs` scoped strictly to regular files inside the current working directory (rejecting directories, symlinks, and out-of-workspace paths).
+  - Implemented non-overwriting timestamped backups (`create_new`, Unix `0600`, `sync_all`) and explicit `--confirm <target>` restores with staging, chunked comparison, and rollback on failure.
+  - Added CLI integration tests (`crates/am-cli/tests/toolbox.rs`), bilingual operation guides (`docs/TOOLBOX_OPERATIONS.md`, `docs/TOOLBOX_OPERATIONS_ZH.md`), `docs/OPERATION_WARNINGS.md`, and README command table updates.
+
+### 中文
+
+- **对齐 AM Context Monitor（`am-monitor`）本地日历天范围与按轮次统计（PR #4194, thanks to @cszo）**：
+  - 将 `plugins/am-monitor/telemetry.mjs`（`buildUsageAnalytics`）中的 `Today` / `7 Days` / `30 Days` 时间边界从滚动 24 小时对齐为本地日历天（`00:00:00`、`today - 6`、`today - 29`）。
+  - 对跨天会话改为按每条 turn 的 `created_at` 时间戳（缺失时回退到 `s.updated_at_ms`）单独过滤与分桶，`session_count` 仅统计包含匹配轮次的会话。
+  - 将 26 周活动热力图与 `dayMap` 的日期键从 UTC（`toISOString().slice(0, 10)`）改为基于 `localDateKey()` 的本地 `YYYY-MM-DD`。
+- **新增受限 Rust 项目工具箱（`am toolbox`）（PR #4191, thanks to @Cans518）**：
+  - 在 `crates/am-cli/src/main.rs` 新增 `am toolbox inspect|backup|restore`，仅允许操作当前工作目录内的普通文件，拒绝目录、符号链接与工作区外路径。
+  - 备份使用 `create_new`、Unix `0600` 权限与 `sync_all`；恢复需显式传入 `--confirm <target>`，先暂存并逐块比较再替换，失败时尝试回滚旧目标。
+  - 补充 CLI 集成测试（`crates/am-cli/tests/toolbox.rs`）、中英文操作手册（`docs/TOOLBOX_OPERATIONS.md`、`docs/TOOLBOX_OPERATIONS_ZH.md`）、`docs/OPERATION_WARNINGS.md` 及 README 命令速查表。
+
 ## v0.0.9 (2026-12-03)
 
 ### English
