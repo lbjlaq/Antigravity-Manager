@@ -75,7 +75,7 @@ export default function ProxyLaneSponsorBanner() {
                     {t('settings.proxy_pool.sponsor.title_post', ' for Antigravity accounts')}
                 </div>
                 <div className="mt-1 text-[13px] text-gray-500 dark:text-gray-400">
-                    {t('settings.proxy_pool.sponsor.subtitle', 'One dedicated IP per account, HTTP / SOCKS5, unlimited traffic, from $3.90')}
+                    {t('settings.proxy_pool.sponsor.subtitle', 'One dedicated IP per account, HTTP / SOCKS5, unlimited traffic, from $4.90')}
                 </div>
             </div>
 
