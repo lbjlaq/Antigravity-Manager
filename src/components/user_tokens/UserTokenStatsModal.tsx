@@ -253,6 +253,7 @@ export const UserTokenStatsModal: React.FC<UserTokenStatsModalProps> = ({
 
                         <button
                             onClick={onClose}
+                            aria-label={t('common.close', 'Close')}
                             className="p-2 rounded-xl text-gray-400 hover:text-gray-700 dark:text-gray-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/10 transition-colors shrink-0"
                         >
                             <X className="w-5 h-5" />

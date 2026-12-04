@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Save, Check, Image as ImageIcon, ShieldAlert, Layers, Sparkles, HardDrive } from "lucide-react";
 import { MultimodalConfig } from "../../types/config";
 import { showToast } from "../common/ToastContainer";
+import { Checkbox } from "../common/Checkbox";
 
 interface MultimodalSettingsProps {
     config?: MultimodalConfig;
@@ -236,13 +237,14 @@ export const MultimodalSettings: React.FC<MultimodalSettingsProps> = ({
 
                         {/* 剥离 OSS / 远程 URL 直链子开关（两种策略均可自由决定） */}
                         <div className="pt-2.5 border-t border-gray-100 dark:border-base-300 flex items-start gap-3">
-                            <input
-                                type="checkbox"
+                            <Checkbox
                                 id="strip_remote_urls"
-                                checked={localConfig.strip_remote_urls}
-                                onChange={(e) => updateConfig({ strip_remote_urls: e.target.checked })}
+                                checked={Boolean(localConfig.strip_remote_urls)}
+                                onChange={(checked) => updateConfig({ strip_remote_urls: checked })}
                                 disabled={!localConfig.enable_sliding_window}
-                                className="mt-0.5 checkbox checkbox-sm checkbox-primary rounded"
+                                size="sm"
+                                tone="primary"
+                                className="mt-0.5"
                             />
                             <label htmlFor="strip_remote_urls" className="cursor-pointer space-y-0.5 select-none">
                                 <div className="text-xs font-semibold text-gray-800 dark:text-gray-200">

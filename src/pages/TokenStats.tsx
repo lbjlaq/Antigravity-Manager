@@ -909,6 +909,7 @@ const TokenStats: React.FC = () => {
                             <button
                                 onClick={() => setShowPricingModal(true)}
                                 title={t('token_stats.custom_pricing', '自定义单价')}
+                                aria-label={t('token_stats.custom_pricing', 'Custom Pricing')}
                                 className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-white dark:hover:bg-base-100 transition-all shadow-none hover:shadow-xs"
                             >
                                 <Settings2 className="w-4 h-4" />
@@ -917,6 +918,7 @@ const TokenStats: React.FC = () => {
                                 onClick={fetchData}
                                 disabled={loading}
                                 title={t('common.refresh', '刷新数据')}
+                                aria-label={t('common.refresh', 'Refresh data')}
                                 className="p-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-all disabled:opacity-50 shadow-xs"
                             >
                                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />

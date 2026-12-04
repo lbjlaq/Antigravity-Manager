@@ -199,6 +199,7 @@ export default function AccountActionsModal({
                             <button
                                 onClick={onClose}
                                 className="btn btn-sm btn-circle btn-ghost text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                                aria-label={t('common.close', 'Close')}
                             >
                                 <X size={18} />
                             </button>
@@ -515,6 +516,7 @@ export default function AccountActionsModal({
                             <button
                                 onClick={onClose}
                                 className="btn btn-sm btn-circle btn-ghost text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                                aria-label={t('common.close', 'Close')}
                             >
                                 <X size={18} />
                             </button>

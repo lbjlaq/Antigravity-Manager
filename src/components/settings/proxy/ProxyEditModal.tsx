@@ -95,7 +95,7 @@ export default function ProxyEditModal({ isOpen, onClose, onSave, initialData, i
                     <h3 className="text-lg font-semibold text-gray-900 dark:text-white">
                         {isEditing ? t('settings.proxy_pool.edit_proxy', 'Edit Proxy') : t('settings.proxy_pool.add_proxy', 'Add Proxy')}
                     </h3>
-                    <button onClick={onClose} className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200">
+                    <button onClick={onClose} aria-label={t('common.close', 'Close')} className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200">
                         <X size={20} />
                     </button>
                 </div>
@@ -213,7 +213,7 @@ export default function ProxyEditModal({ isOpen, onClose, onSave, initialData, i
                                 className="flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                                 placeholder={t('settings.proxy_pool.add_tag_placeholder', 'Add tag...')}
                             />
-                            <button onClick={addTag} className="p-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">
+                            <button onClick={addTag} aria-label={t('common.add', 'Add tag')} className="p-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">
                                 <Plus size={20} />
                             </button>
                         </div>
@@ -221,7 +221,7 @@ export default function ProxyEditModal({ isOpen, onClose, onSave, initialData, i
                             {formData.tags.map(tag => (
                                 <span key={tag} className="px-2 py-1 bg-gray-100 dark:bg-gray-700 rounded-md text-sm flex items-center gap-1">
                                     {tag}
-                                    <button onClick={() => removeTag(tag)} className="text-red-500 hover:text-red-700"><X size={14} /></button>
+                                    <button onClick={() => removeTag(tag)} aria-label={`${t('common.delete', 'Remove')} ${tag}`} className="text-red-500 hover:text-red-700"><X size={14} /></button>
                                 </span>
                             ))}
                         </div>

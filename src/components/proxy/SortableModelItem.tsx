@@ -38,18 +38,18 @@ export function SortableModelItem({ entry, collapsed, onToggle, onRemove }: {
                 : "border-gray-200 dark:border-base-300 bg-white dark:bg-base-100"
         )}>
             <div className="flex items-center gap-1.5 px-2.5 py-1.5">
-                <button {...attributes} {...listeners} className="cursor-grab active:cursor-grabbing p-0.5 text-gray-300 hover:text-gray-500 dark:text-gray-600 dark:hover:text-gray-400 touch-none">
+                <button {...attributes} {...listeners} aria-label={`Drag to reorder ${entry.displayName}`} className="cursor-grab active:cursor-grabbing p-0.5 text-gray-300 hover:text-gray-500 dark:text-gray-600 dark:hover:text-gray-400 touch-none">
                     <GripVertical size={14} />
                 </button>
                 <span className="text-[10px] font-mono font-bold text-gray-400 w-5 text-center shrink-0">{entry.index}</span>
-                <button onClick={onToggle} className="p-0.5 text-gray-400 hover:text-gray-600">
+                <button onClick={onToggle} aria-expanded={!collapsed} aria-label={`Toggle details for ${entry.displayName}`} className="p-0.5 text-gray-400 hover:text-gray-600">
                     {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                 </button>
                 <span className="text-xs font-medium text-gray-800 dark:text-gray-200 flex-1 truncate">{entry.displayName}</span>
                 {entry.isAg && <img src="/icon.png" alt="AG" className="w-4 h-4 rounded shrink-0" />}
                 <span className="text-[9px] font-mono text-gray-400 shrink-0 hidden sm:block">{entry.provider}</span>
                 {onRemove && (
-                    <button onClick={onRemove} className="p-0.5 text-gray-300 hover:text-red-500 transition-colors" title="Remove">
+                    <button onClick={onRemove} className="p-0.5 text-gray-300 hover:text-red-500 transition-colors" title="Remove" aria-label={`Remove ${entry.displayName}`}>
                         <Trash2 size={12} />
                     </button>
                 )}
