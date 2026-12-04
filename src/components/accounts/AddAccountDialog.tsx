@@ -67,6 +67,9 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
     const isOpenRef = useRef(isOpen);
     const manualInputRef = useRef<HTMLInputElement>(null);
     const webOAuthCleanupRef = useRef<(() => void) | null>(null);
+    // Snapshot of account ids taken when a web OAuth flow starts, so a late manual
+    // code submission can detect that the callback already completed the login.
+    const oauthPrevAccountIdsRef = useRef<Set<string> | null>(null);
 
     useEffect(() => {
         oauthUrlRef.current = oauthUrl;
@@ -374,6 +377,7 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
 
             const clientKey = accountType === 'enterprise' ? 'antigravity_gcp' : 'antigravity_enterprise';
             const prevAccountIds = new Set(useAccountStore.getState().accounts.map((acc) => acc.id));
+            oauthPrevAccountIdsRef.current = prevAccountIds;
 
             // 1. 获取 URL (复用已有 URL，避免重复触发 prepare_oauth_url 导致后端 Flow 状态被覆盖重置)
             let url = oauthUrl;
@@ -580,6 +584,26 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
             setOauthUrl('');
             let errStr = String(error);
             if (errStr.includes("No active OAuth flow")) {
+                // The callback handler exchanges the token, saves the account and clears the
+                // flow server-side. If the dialog missed the oauth-success message (popup
+                // closed early, COOP, browser retry) a late manual submission lands here
+                // even though the login already succeeded. Refresh accounts first: if the
+                // login did land a new account, finish as success instead of showing an error.
+                const baseline = oauthPrevAccountIdsRef.current;
+                if (baseline && baseline.size > 0) {
+                    await fetchAccounts();
+                    const latest = useAccountStore.getState().accounts;
+                    if (latest.some((acc) => !baseline.has(acc.id))) {
+                        setStatus('success');
+                        setMessage(t('accounts.add.oauth_success') || t('common.success'));
+                        setManualCode('');
+                        setTimeout(() => {
+                            setIsOpen(false);
+                            resetState();
+                        }, 1500);
+                        return;
+                    }
+                }
                 setMessage(t('accounts.add.oauth.error_no_flow'));
                 setStatus('error');
             } else {
