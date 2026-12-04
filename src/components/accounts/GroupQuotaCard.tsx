@@ -106,7 +106,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                     </div>
 
                     {/* Content */}
-                    <div className="relative z-10 w-full flex items-center text-[11px] font-mono tabular-nums leading-none gap-1.5">
+                    <div className="relative z-10 w-full flex items-center text-[11px] font-mono tabular-nums leading-none gap-1">
                         {/* Title + Icon */}
                         <span className={cn(
                             "flex-1 min-w-0 text-gray-700 dark:text-gray-200 font-bold truncate text-left flex items-center gap-1",
@@ -118,9 +118,9 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                         </span>
 
                         {/* Reset Time */}
-                        <div className="min-w-[60px] flex justify-start shrink-0">
+                        <div className="min-w-[46px] flex justify-start shrink-0 whitespace-nowrap">
                             {fiveHour.resetTime ? (
-                                <span className={cn("flex items-center gap-0.5 font-medium transition-colors truncate", getTimeColorClass(fiveHour.resetTime))}>
+                                <span className={cn("flex items-center gap-0.5 font-medium transition-colors whitespace-nowrap", getTimeColorClass(fiveHour.resetTime))}>
                                     <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                                     {formatTimeRemaining(fiveHour.resetTime)}
                                 </span>
@@ -131,7 +131,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
 
                         {/* Percentage */}
                         <span className={cn(
-                            "text-right font-bold tabular-nums transition-colors flex items-center justify-end gap-0.5 shrink-0 min-w-[34px]",
+                            "text-right font-bold tabular-nums transition-colors flex items-center justify-end gap-0.5 shrink-0 min-w-[30px]",
                             isUnavailable ? "text-rose-700 dark:text-rose-300" : getTextColorClass(fiveHourPercentage)
                         )}>
                             {isProtected && (
@@ -166,7 +166,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                     </div>
 
                     {/* Content */}
-                    <div className="relative z-10 w-full flex items-center text-[11px] font-mono tabular-nums leading-none gap-1.5">
+                    <div className="relative z-10 w-full flex items-center text-[11px] font-mono tabular-nums leading-none gap-1">
                         <span className={cn(
                             "flex-1 min-w-0 text-gray-700 dark:text-gray-200 font-bold truncate text-left flex items-center gap-1",
                             (summary.isWeeklyExhausted || (fiveHour === undefined && isUnavailable)) && "text-rose-700 dark:text-rose-300"
@@ -193,9 +193,9 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                         </span>
 
                         {/* Weekly Reset Time */}
-                        <div className="min-w-[60px] flex justify-start shrink-0">
+                        <div className="min-w-[46px] flex justify-start shrink-0 whitespace-nowrap">
                             {weekly.resetTime ? (
-                                <span className={cn("flex items-center gap-0.5 font-medium transition-colors truncate", getTimeColorClass(weekly.resetTime))}>
+                                <span className={cn("flex items-center gap-0.5 font-medium transition-colors whitespace-nowrap", getTimeColorClass(weekly.resetTime))}>
                                     <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                                     {formatTimeRemaining(weekly.resetTime)}
                                 </span>
@@ -206,7 +206,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
 
                         {/* Percentage */}
                         <span className={cn(
-                            "text-right font-bold tabular-nums transition-colors flex items-center justify-end gap-0.5 shrink-0 min-w-[34px]",
+                            "text-right font-bold tabular-nums transition-colors flex items-center justify-end gap-0.5 shrink-0 min-w-[30px]",
                             summary.isWeeklyExhausted ? "text-rose-700 dark:text-rose-300" : getTextColorClass(weeklyPercentage)
                         )}>
                             {fiveHour === undefined && isProtected && (
