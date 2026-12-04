@@ -38,6 +38,8 @@ import {
   DashboardPickStrategy,
   DashboardPoolPreference,
   readStoredAccountsSortMode,
+  readMiniHost,
+  saveMiniHost,
   readStoredDashboardPickStrategy,
   readStoredDashboardPoolPreference,
 } from '../../utils/uiState';
@@ -160,7 +162,7 @@ function modelDotColor(name: string): string {
   return 'bg-emerald-500';
 }
 
-function resolveTier(acc: BackendAccount): 'ULTRA' | 'PRO' | 'ENTERPRISE' | 'FREE' {
+function resolveTier(acc: BackendAccount) {
   return getAccountTier(acc);
 }
 
@@ -335,7 +337,7 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
   const [viewMode, setViewMode] = useState<MiniViewMode>('switch');
   const viewModeRef = useRef<MiniViewMode>(viewMode);
   viewModeRef.current = viewMode;
-  const [selectedHost, setSelectedHost] = useState<HostTarget>('ide');
+  const [selectedHost, setSelectedHost] = useState<HostTarget>(readMiniHost);
   const [accounts, setAccounts] = useState<BackendAccount[]>([]);
   const [hosts, setHosts] = useState<ActiveHostStatus | null>(null);
   const [pinned, setPinned] = useState(false);
@@ -368,7 +370,13 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
     };
   }, []);
 
-  const loadTodayStats = useCallback(async () => {
+  const todayRequest = useRef<Promise<void> | null>(null);
+  const loadTodayStats = useCallback(() => {
+    if (todayRequest.current) return todayRequest.current;
+    todayRequest.current = refreshTodayStats().finally(() => { todayRequest.current = null; });
+    return todayRequest.current;
+
+    async function refreshTodayStats() {
     try {
       const now = new Date();
       const startOfTodayMs = new Date(
@@ -390,6 +398,7 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
       }
     } catch (e) {
       console.warn('[MiniPopover] today stats failed:', e);
+    }
     }
   }, []);
 
@@ -834,7 +843,10 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
                 return (
                   <button
                     key={h.id}
-                    onClick={() => setSelectedHost(h.id)}
+                    onClick={() => {
+                      saveMiniHost(h.id);
+                      setSelectedHost(h.id);
+                    }}
                     className={`py-1 px-1.5 rounded-lg text-[10.5px] font-semibold flex items-center justify-center gap-1 transition-all cursor-pointer ${
                       active
                         ? 'bg-white dark:bg-[#22242d] text-blue-600 dark:text-blue-400 shadow-sm'

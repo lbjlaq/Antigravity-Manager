@@ -121,6 +121,17 @@ async fn smart_pick_account(
 }
 
 #[tauri::command]
+async fn probe_account_generation(
+    state: tauri::State<'_, AntigravityManager>,
+    account_id: String,
+) -> Result<am_core::quota::probe::AccountProbe, String> {
+    state
+        .probe_account_generation(&account_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn refresh_account_quota(
     state: tauri::State<'_, AntigravityManager>,
     account_id: String,
@@ -173,7 +184,7 @@ fn delete_accounts(
 ) -> Result<usize, String> {
     let mut count = 0;
     for id in account_ids {
-        if state.delete_account(&id).unwrap_or(false) {
+        if state.delete_account(&id).map_err(|e| e.to_string())? {
             count += 1;
         }
     }
@@ -323,13 +334,16 @@ fn enable_account(
 
 #[tauri::command]
 async fn export_accounts_backup(
+    account_ids: Option<Vec<String>>,
     state: tauri::State<'_, AntigravityManager>,
 ) -> Result<String, String> {
     let manager = state.inner().clone();
-    tokio::task::spawn_blocking(move || manager.export_accounts_json())
-        .await
-        .map_err(|e| format!("Task join error: {}", e))?
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        manager.export_selected_accounts_json(account_ids.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -786,16 +800,9 @@ async fn proxy_sync_ide_settings(proxy_url: Option<String>) -> Result<(), String
 async fn proxy_runtime_status(
 ) -> std::collections::HashMap<String, am_core::am_proxy::AppRuntimeStatus> {
     tokio::task::spawn_blocking(|| {
-        let mut map = std::collections::HashMap::new();
-        map.insert(
-            "antigravity".to_string(),
-            am_core::am_proxy::get_app_runtime_status(am_core::am_proxy::TargetApp::AntigravityApp),
-        );
-        map.insert(
-            "ide".to_string(),
-            am_core::am_proxy::get_app_runtime_status(am_core::am_proxy::TargetApp::AntigravityIde),
-        );
-        map
+        use am_core::am_proxy::{runtime_statuses, TargetApp};
+        let [app, ide] = runtime_statuses([TargetApp::AntigravityApp, TargetApp::AntigravityIde]);
+        std::collections::HashMap::from([("antigravity".to_owned(), app), ("ide".to_owned(), ide)])
     })
     .await
     .unwrap_or_default()
@@ -1088,6 +1095,7 @@ pub fn run() {
             get_accounts,
             switch_account,
             smart_pick_account,
+            probe_account_generation,
             refresh_account_quota,
             refresh_all_quotas,
             reorder_accounts,

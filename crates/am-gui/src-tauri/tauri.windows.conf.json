@@ -1,0 +1,9 @@
+{
+  "app": {
+    "windows": [{
+      "label": "main", "title": "Antigravity Manager",
+      "width": 1200, "height": 780, "minWidth": 900, "minHeight": 600,
+      "decorations": false, "resizable": true, "visible": false, "dragDropEnabled": false
+    }]
+  }
+}

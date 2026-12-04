@@ -83,7 +83,7 @@ impl BackupManager {
         let mut report = ImportReport::default();
 
         // 获取现有账号的 email/rt 映射以支持覆盖/跳过判定（随循环实时同步，防止同批次内重复创建）
-        let mut existing_accounts = storage.list_full_accounts().unwrap_or_default();
+        let mut existing_accounts = storage.list_full_accounts()?;
 
         // 1. 尝试按全量 Account 结构快照解析
         if let Ok(bundle) = serde_json::from_str::<AccountsBackupBundle>(content) {
@@ -149,7 +149,7 @@ impl BackupManager {
                 // 新增账号：构建基础 Account 实体落盘
                 let id = uuid::Uuid::new_v4().to_string();
                 let email = if !email_hint.is_empty() {
-                    entry.email.unwrap()
+                    email_hint
                 } else {
                     format!("account_{}@imported", &id[..8])
                 };

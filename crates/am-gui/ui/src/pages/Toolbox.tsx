@@ -95,7 +95,14 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
       inFlight = true;
       void api
         .proxyRuntimeStatus()
-        .then(setRuntimeStatus)
+        .then(next => setRuntimeStatus(prev => {
+          const keys = Object.keys(next);
+          const unchanged = keys.length === Object.keys(prev).length && keys.every(key =>
+            prev[key]?.running === next[key].running &&
+            prev[key]?.proxy_active === next[key].proxy_active &&
+            prev[key]?.proxy_url === next[key].proxy_url);
+          return unchanged ? prev : next;
+        }))
         .catch(() => {})
         .finally(() => {
           inFlight = false;

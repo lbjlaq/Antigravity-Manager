@@ -27,6 +27,7 @@ const STORAGE_KEYS = {
   pendingTab: 'am_pending_tab',
   lastTab: 'am_last_tab',
   dashboardHost: 'am_dashboard_host',
+  miniHost: 'am_mini_host',
   dashboardPickStrategy: 'am_dashboard_pick_strategy',
   dashboardPoolPreference: 'am_dashboard_pool_preference',
   accountsSortMode: 'am_accounts_sort_mode',
@@ -125,6 +126,15 @@ export function saveLastTab(tab: TabId): void {
 export function readStoredDashboardHost(): HostTarget | null {
   const saved = readLs(STORAGE_KEYS.dashboardHost);
   return saved && VALID_HOSTS.includes(saved as HostTarget) ? (saved as HostTarget) : null;
+}
+
+export function readMiniHost(): HostTarget {
+  const saved = readLs(STORAGE_KEYS.miniHost);
+  return VALID_HOSTS.find(host => host === saved) ?? 'ide';
+}
+
+export function saveMiniHost(host: HostTarget): void {
+  writeLs(STORAGE_KEYS.miniHost, host);
 }
 
 export function saveDashboardHost(host: HostTarget): void {

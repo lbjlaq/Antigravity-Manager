@@ -155,7 +155,7 @@ impl StorageManager {
         })
     }
 
-    fn index_path(&self) -> PathBuf {
+    pub(crate) fn index_path(&self) -> PathBuf {
         self.base_dir.join("accounts.json")
     }
 

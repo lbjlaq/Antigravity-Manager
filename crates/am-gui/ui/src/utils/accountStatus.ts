@@ -1,6 +1,6 @@
 import type { BackendAccount, QuotaSummary } from '../api';
 
-export type AccountTier = 'ULTRA' | 'ENTERPRISE' | 'PRO' | 'FREE';
+export type AccountTier = 'ULTRA' | 'ENTERPRISE' | 'PRO' | 'PLUS' | 'FREE';
 
 /**
  * 复用 Antigravity Tools (`src/types/account.ts#getAccountTier`) 的权威订阅等级判定逻辑：
@@ -25,6 +25,7 @@ export function getAccountTier(account: {
     return 'ENTERPRISE';
   }
 
+  if (rawTier?.includes('plus') || ((!rawTier || rawTier === 'free') && account.quota?.raw_tier?.toLowerCase().includes('plus'))) return 'PLUS';
   if (!rawTier) return 'FREE';
 
   if (rawTier.includes('ultra') || rawTier.includes('helium')) return 'ULTRA';
@@ -45,6 +46,7 @@ export function tierSortWeight(tier: string): number {
   if (t === 'ENTERPRISE') return 4;
   if (t === 'ULTRA') return 3;
   if (t === 'PRO') return 2;
+  if (t === 'PLUS') return 1.5;
   return 1;
 }
 

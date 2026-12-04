@@ -1,3 +1,4 @@
+import { Activity } from 'lucide-react';
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   Search,
@@ -70,7 +71,7 @@ export interface AccountItem {
   id: string;
   email: string;
   alias: string;
-  tier: 'PRO' | 'FREE' | 'ULTRA' | 'ENTERPRISE';
+  tier: 'PLUS' | 'PRO' | 'FREE' | 'ULTRA' | 'ENTERPRISE';
   tags: string[];
   activeHosts: HostTarget[];
   geminiQuota?: ModelGroupQuota;
@@ -246,7 +247,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
   const [hideClaudeQuota, setHideClaudeQuota] = useHideClaudeQuota();
   // 1. 检索与分类状态
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterTab, setFilterTab] = useState<'all' | 'pro' | 'ultra' | 'enterprise' | 'free' | 'warning'>('all');
+  const [filterTab, setFilterTab] = useState<'all' | 'plus' | 'pro' | 'ultra' | 'enterprise' | 'free' | 'warning'>('all');
   const [selectedTag, setSelectedTag] = useState<string>('all');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -308,9 +309,30 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
 
   // 弹窗状态 (指纹、标签管理、JSON导入导出、添加账号/重新授权、异常详情/申诉、删除确认)
   const [activeModal, setActiveModal] = useState<{
-    type: 'fingerprint' | 'tags' | 'export' | 'import' | 'oauth' | 'error' | 'deleteConfirm';
+    type: 'fingerprint' | 'tags' | 'export' | 'import' | 'oauth' | 'error' | 'probe' | 'deleteConfirm';
     account?: AccountItem;
   } | null>(null);
+  const [probePending, setProbePending] = useState(false);
+  const [probeResult, setProbeResult] = useState<Awaited<ReturnType<typeof api.probeAccountGeneration>> | null>(null);
+  const [probeError, setProbeError] = useState('');
+  const zhProbe = lang.startsWith('zh');
+  const probeTitle = zhProbe ? '检查模型可用性' : 'Check model availability';
+  const openProbe = (account: AccountItem) => {
+    setProbeResult(null);
+    setProbeError('');
+    setActiveModal({ type: 'probe', account });
+  };
+  const runProbe = async (account: AccountItem) => {
+    setProbePending(true);
+    setProbeError('');
+    setProbeResult(null);
+    try { setProbeResult(await api.probeAccountGeneration(account.id)); }
+    catch (error) { setProbeError(String(error)); }
+    finally { setProbePending(false); }
+  };
+  const probeLabels = zhProbe
+    ? { available: '模型生成可用', verification: '需要验证账号', suspended: '上游报告账号停用', denied: '请求被拒绝，封禁状态未确认', limited: '限流或额度不足', unauthorized: '授权失败', unknown: '无法确认' }
+    : { available: 'Generation available', verification: 'Verification required', suspended: 'Account suspended', denied: 'Access denied, suspension unconfirmed', limited: 'Rate or quota limit', unauthorized: 'Authorization failed', unknown: 'Inconclusive' };
   const [tempTagInput, setTempTagInput] = useState('');
   const [importJsonInput, setImportJsonInput] = useState('');
 
@@ -542,6 +564,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
     return {
       all: accounts.length,
       pro: accounts.filter((a) => a.tier === 'PRO').length,
+      plus: accounts.filter((a) => a.tier === 'PLUS').length,
       ultra: accounts.filter((a) => a.tier === 'ULTRA').length,
       enterprise: accounts.filter((a) => a.tier === 'ENTERPRISE').length,
       free: accounts.filter((a) => a.tier === 'FREE').length,
@@ -560,6 +583,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
 
       // Tab 过滤
       if (filterTab === 'pro' && acc.tier !== 'PRO') return false;
+      if (filterTab === 'plus' && acc.tier !== 'PLUS') return false;
       if (filterTab === 'ultra' && acc.tier !== 'ULTRA') return false;
       if (filterTab === 'enterprise' && acc.tier !== 'ENTERPRISE') return false;
       if (filterTab === 'free' && acc.tier !== 'FREE') return false;
@@ -758,12 +782,13 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]));
   };
 
+  const visibleSelectedCount = filteredAccounts.filter(a => selectedIds.includes(a.id)).length;
+  const exportAccounts = selectedIds.length ? accounts.filter(a => selectedIds.includes(a.id)) : accounts;
   const handleSelectAll = () => {
-    if (selectedIds.length === filteredAccounts.length) {
-      setSelectedIds([]);
-    } else {
-      setSelectedIds(filteredAccounts.map((a) => a.id));
-    }
+    const visible = new Set(filteredAccounts.map(a => a.id));
+    setSelectedIds(prev => visibleSelectedCount === visible.size
+      ? prev.filter(id => !visible.has(id))
+      : [...new Set([...prev, ...visible])]);
   };
 
   // 切换宿主加载与通知状态
@@ -901,7 +926,6 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
       });
     } catch (e: any) {
       console.error('Failed to delete account:', e);
-      setAccounts((prev) => prev.filter((a) => a.id !== id));
       setActiveModal(null);
       await loadAccountsData();
       setSwitchToast({
@@ -943,14 +967,17 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
       type: 'success',
     });
     try {
-      await api.refreshAllQuotas();
+      const results = await api.refreshAllQuotas();
       await loadAccountsData();
+      const failed = results.filter(([, ok]) => !ok);
+      if (failed.length) throw new Error(failed.map(([email]) => email).join(', '));
       setSwitchToast({
         message: tUi(lang, 'toast_all_refreshed'),
         type: 'success',
       });
     } catch (e) {
       console.warn('Batch refresh error:', e);
+      setSwitchToast({ type: 'error', message: tUi(lang, 'toast_refresh_failed') + String(e) });
     } finally {
       setTimeout(() => setIsRefreshing(false), 800);
       setTimeout(() => setSwitchToast(null), 2000);
@@ -994,9 +1021,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
       setSelectedIds([]);
       await loadAccountsData();
     } catch (e) {
-      console.error('Failed to batch delete:', e);
-      setAccounts((prev) => prev.filter((a) => !selectedIds.includes(a.id)));
-      setSelectedIds([]);
+      setSwitchToast({ type: 'error', message: String(e) });
       await loadAccountsData();
     }
   };
@@ -1015,10 +1040,8 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
         prev.map((acc) => (acc.id === accountId ? { ...acc, tags: newTags } : acc))
       );
     } catch (e) {
-      console.error('Failed to set tags:', e);
-      setAccounts((prev) =>
-        prev.map((acc) => (acc.id === accountId ? { ...acc, tags: newTags } : acc))
-      );
+      setSwitchToast({ type: 'error', message: String(e) });
+      return;
     }
     setTempTagInput('');
   };
@@ -1034,10 +1057,8 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
         prev.map((acc) => (acc.id === accountId ? { ...acc, tags: newTags } : acc))
       );
     } catch (e) {
-      console.error('Failed to remove tag:', e);
-      setAccounts((prev) =>
-        prev.map((acc) => (acc.id === accountId ? { ...acc, tags: newTags } : acc))
-      );
+      setSwitchToast({ type: 'error', message: String(e) });
+      return;
     }
   };
 
@@ -1047,6 +1068,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
     if (!tag || !tag.trim()) return;
     const clean = tag.trim();
 
+    const failed: string[] = [];
     for (const id of selectedIds) {
       const acc = accounts.find((a) => a.id === id);
       if (acc && !acc.tags.includes(clean)) {
@@ -1054,11 +1076,12 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
         try {
           await api.setAccountTags(id, nextTags);
         } catch {
-          // ignore
+          failed.push(acc.email);
         }
       }
     }
     await loadAccountsData();
+    if (failed.length) setSwitchToast({ type: 'error', message: failed.join(', ') });
   };
 
   // 重新生成独立设备指纹
@@ -1099,7 +1122,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
   // 导出全量账号备份包 (对齐主分支 antigravity_accounts_YYYY-MM-DD.json 命名与 {"accounts": [...]} 格式)
   const handleExportBackup = async () => {
     try {
-      const json = await api.exportAccountsBackup();
+      const json = await api.exportAccountsBackup(selectedIds.length ? selectedIds : undefined);
       const fileName = `antigravity_accounts_${new Date().toISOString().split('T')[0]}.json`;
       const blob = new Blob([json], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -1178,6 +1201,17 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
             >
               <span>{tUi(lang, 'all')}</span>
               <span className="tabular-nums opacity-55 text-[10px]">{tabCounts.all}</span>
+            </button>
+            <button
+              onClick={() => setFilterTab('plus')}
+              className={`h-6 px-2 rounded-md font-medium transition-all cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                filterTab === 'plus'
+                  ? 'bg-blue-600 text-white shadow-2xs font-semibold'
+                  : 'text-gray-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400'
+              }`}
+            >
+              <span>PLUS</span>
+              <span className="tabular-nums opacity-75 text-[10px]">{tabCounts.plus}</span>
             </button>
             <button
               onClick={() => setFilterTab('pro')}
@@ -1506,8 +1540,8 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                 <th className="pl-[30px] pr-1.5 py-2.5 align-middle">
                   <div className="flex items-center">
                     <AccountCheckbox
-                      checked={selectedIds.length === filteredAccounts.length && filteredAccounts.length > 0}
-                      indeterminate={selectedIds.length > 0 && selectedIds.length < filteredAccounts.length}
+                      checked={visibleSelectedCount === filteredAccounts.length && filteredAccounts.length > 0}
+                      indeterminate={visibleSelectedCount > 0 && visibleSelectedCount < filteredAccounts.length}
                       onChange={handleSelectAll}
                     />
                   </div>
@@ -1928,6 +1962,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
 
                         {/* 第二行：操作工具条 (横向 5 个图标按钮并排平铺) */}
                         <div className="flex items-center justify-between w-full px-0.5 pt-0.5 border-t border-gray-200/40 dark:border-white/5">
+                          <button disabled={probePending} onClick={() => openProbe(acc)} title={probeTitle} aria-label={probeTitle} className="p-1 rounded hover:bg-blue-100"><Activity className="w-3 h-3" /></button>
                           <button
                             onClick={() => handleRefreshOne(acc.id)}
                             className="w-5 h-5 rounded hover:bg-white dark:hover:bg-[#202126] text-gray-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 transition-colors flex items-center justify-center cursor-pointer"
@@ -2261,6 +2296,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
 
                   {/* 第二行：操作工具条 (横向 5 个图标按钮并排平铺，100% 对齐列表快捷控制台) */}
                   <div className="flex items-center justify-between w-full px-1 pt-0.5 border-t border-gray-200/40 dark:border-white/5">
+                    <button disabled={probePending} onClick={() => openProbe(acc)} title={probeTitle} aria-label={probeTitle} className="p-1 rounded hover:bg-blue-100"><Activity className="w-3 h-3" /></button>
                     <button
                       onClick={() => handleRefreshOne(acc.id)}
                       className="w-5 h-5 rounded hover:bg-white dark:hover:bg-[#202126] text-gray-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 transition-colors flex items-center justify-center cursor-pointer"
@@ -2485,12 +2521,12 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                     <h3 className="text-sm font-bold text-gray-900 dark:text-zinc-100">
                       {tUi(lang, 'acc_export_title')}
                     </h3>
-                    <p className="text-xs text-gray-400">{tUi(lang, 'acc_export_ready_count', { count: accounts.length })}</p>
+                    <p className="text-xs text-gray-400">{tUi(lang, 'acc_export_ready_count', { count: exportAccounts.length })}</p>
                   </div>
                 </div>
 
                 <div className="mini-scroll p-3 bg-gray-50 dark:bg-zinc-900 rounded-xl text-xs font-mono text-gray-600 dark:text-zinc-400 max-h-40 overflow-y-auto">
-                  {JSON.stringify(accounts.map((a) => ({ id: a.id, email: a.email, alias: a.alias, tier: a.tier, tags: a.tags })), null, 2)}
+                  {JSON.stringify(exportAccounts.map((a) => ({ id: a.id, email: a.email, alias: a.alias, tier: a.tier, tags: a.tags })), null, 2)}
                 </div>
 
                 <div className="flex justify-end gap-2 pt-2">
@@ -2539,6 +2575,23 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
             )}
 
             {/* 6. 异常诊断与官方申诉模态 */}
+            {activeModal.type === 'probe' && activeModal.account && (
+              <div className="space-y-3 text-sm">
+                <h3 className="font-semibold">{probeTitle}</h3>
+                <p>{activeModal.account.email}</p>
+                <p>{zhProbe ? '向 Gemini Flash 发送一条短生成请求，可能计入用量。' : 'Send a short Gemini Flash generation request. Usage may apply.'}</p>
+                <button disabled={probePending} className="rounded bg-blue-600 px-3 py-1.5 text-white" onClick={() => runProbe(activeModal.account!)}>
+                  {probePending ? '…' : (zhProbe ? '开始检查' : 'Run check')}
+                </button>
+                {probeError && <p role="alert">{probeError}</p>}
+                {probeResult && <div role="status" className="space-y-2">
+                  <p>{probeLabels[probeResult.status]} · {probeResult.model} · HTTP {probeResult.http_status}</p>
+                  {probeResult.validation_url && <button className="block underline break-all text-left" onClick={() => api.openExternalUrl(probeResult.validation_url!)}>{zhProbe ? '账号验证' : 'Verify account'} · {probeResult.validation_url}</button>}
+                  {probeResult.appeal_url && <button className="block underline break-all text-left" onClick={() => api.openExternalUrl(probeResult.appeal_url!)}>{zhProbe ? '上游申诉地址' : 'Upstream appeal link'} · {probeResult.appeal_url}</button>}
+                  {probeResult.status === 'suspended' && !probeResult.appeal_url && <button className="underline" onClick={() => api.openExternalUrl('https://forms.gle/hGzM9MEUv2azZsrb9')}>{zhProbe ? '通用申诉表单' : 'General appeal form'}</button>}
+                </div>}
+              </div>
+            )}
             {activeModal.type === 'error' && activeModal.account && (
               <div className="space-y-4">
                 <div className="flex items-center gap-2.5">

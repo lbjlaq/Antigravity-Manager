@@ -303,11 +303,19 @@ impl AntigravityManager {
             .and_then(|q| q.subscription_tier.as_deref())
             .unwrap_or("")
             .to_ascii_uppercase();
+        let cached_plus = sub == "FREE"
+            && acc
+                .quota
+                .as_ref()
+                .and_then(|q| q.raw_tier.as_deref())
+                .is_some_and(|tier| tier.to_ascii_uppercase().contains("PLUS"));
         if sub.contains("ULTRA") || sub.contains("HELIUM") {
-            4
+            5
         } else if sub.contains("PRO") || sub.contains("PREMIUM") {
-            3
+            4
         } else if sub.contains("ENTERPRISE") {
+            3
+        } else if sub.contains("PLUS") || cached_plus {
             2
         } else {
             1
@@ -449,6 +457,27 @@ impl AntigravityManager {
     /// 刷新单个账号配额 (支持失败模式智能诊断与自愈标记)
     /// 智能优化：仅当 access_token 缺失、已过期或剩余有效期低于 5 分钟 (300s) 时才触发 OAuth 刷新，
     /// 既极大提升刷新速率（秒级响应），又大幅降低被 Google OAuth 端点触发限流风控的风险。
+    pub async fn probe_account_generation(&self, id: &str) -> Result<quota::probe::AccountProbe> {
+        let mut account = self
+            .storage
+            .get_account(id)?
+            .ok_or_else(|| anyhow!("Account not found"))?;
+        service::CoreDaemonService::ensure_valid_token(&mut account, &self.storage, &self.oauth)
+            .await?;
+        let project = match account.token.project_id.filter(|p| !p.trim().is_empty()) {
+            Some(project) => project,
+            None => self
+                .quota
+                .fetch_project_and_tier(&account.token.access_token)
+                .await
+                .0
+                .ok_or_else(|| anyhow!("Unable to resolve account project"))?,
+        };
+        self.quota
+            .probe_generation(&account.token.access_token, &project)
+            .await
+    }
+
     pub async fn refresh_account_quota(&self, account_id: &str) -> Result<QuotaSummary> {
         let mut account = self
             .storage
@@ -1128,7 +1157,19 @@ impl AntigravityManager {
 
     /// 导出账号备份 JSON（对齐主分支格式：{"accounts": [{"email": "...", "refresh_token": "..."}]}）
     pub fn export_accounts_json(&self) -> Result<String> {
-        let accounts = self.list_full_accounts()?;
+        self.export_selected_accounts_json(None)
+    }
+
+    pub fn export_selected_accounts_json(&self, ids: Option<&[String]>) -> Result<String> {
+        let mut accounts = self.list_full_accounts()?;
+        if let Some(ids) = ids {
+            let selected: std::collections::HashSet<_> = ids.iter().collect();
+            accounts.retain(|account| selected.contains(&account.id));
+            anyhow::ensure!(
+                accounts.len() == selected.len(),
+                "Selection includes a missing account"
+            );
+        }
         let items: Vec<storage::backup::AccountExportItem> = accounts
             .into_iter()
             .map(|a| storage::backup::AccountExportItem {
@@ -1555,6 +1596,48 @@ struct HostCredentialSignals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_export_respects_selection_and_cached_plus() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let manager = AntigravityManager {
+            storage: Arc::new(storage::StorageManager::with_dir(root.clone()).unwrap()),
+            oauth: Arc::new(auth::OAuthClient::new()),
+            quota: Arc::new(quota::QuotaClient::new()),
+        };
+        manager.import_accounts_json(r#"[{"email":" A@Example.test ","refresh_token":"fixture-a"},{"email":"b@example.test","refresh_token":"fixture-b"}]"#, false).unwrap();
+        let mut accounts = manager.list_full_accounts().unwrap();
+        let a = accounts
+            .iter_mut()
+            .find(|a| a.email == "a@example.test")
+            .unwrap();
+        let json = manager
+            .export_selected_accounts_json(Some(std::slice::from_ref(&a.id)))
+            .unwrap();
+        let selected: storage::backup::AccountExportResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(selected.accounts.len(), 1);
+        assert_eq!(selected.accounts[0].refresh_token, "fixture-a");
+        assert!(manager
+            .export_selected_accounts_json(Some(&["missing".into()]))
+            .is_err());
+        assert!(
+            serde_json::from_str::<storage::backup::AccountExportResponse>(
+                &manager.export_selected_accounts_json(Some(&[])).unwrap()
+            )
+            .unwrap()
+            .accounts
+            .is_empty()
+        );
+        assert_eq!(
+            quota::QuotaClient::normalize_subscription_tier("g1-plus-tier"),
+            "PLUS"
+        );
+        let q = a.quota.get_or_insert_with(Default::default);
+        q.subscription_tier = Some("FREE".into());
+        q.raw_tier = Some("g1-plus-tier".into());
+        assert_eq!(AntigravityManager::account_tier_rank(a), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn empty_status() -> ActiveHostStatus {
         ActiveHostStatus {

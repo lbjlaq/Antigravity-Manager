@@ -1,4 +1,5 @@
 pub mod fingerprint;
+pub mod probe;
 
 use crate::types::{ModelQuota, QuotaGroup, QuotaSummary};
 use serde_json::Value;
@@ -100,6 +101,8 @@ impl QuotaClient {
             "ULTRA".to_string()
         } else if upper.contains("ENTERPRISE") || upper.contains("PAYGO") {
             "ENTERPRISE".to_string()
+        } else if upper.contains("PLUS") {
+            "PLUS".to_string()
         } else if upper.contains("PRO") || upper.contains("PREMIUM") || upper.contains("STANDARD") {
             "PRO".to_string()
         } else {

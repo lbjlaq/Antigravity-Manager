@@ -360,41 +360,51 @@ impl CoreDaemonService {
     async fn poll_quotas_internal(&self, force_active_only: bool) -> Result<()> {
         let cfg = AppConfig::load();
         let active_only = force_active_only || cfg.quota_polling.active_only;
-        let full_accounts = self.storage.list_full_accounts()?;
-        let active_hosts = if active_only {
-            let storage_for_hosts = Arc::clone(&self.storage);
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    crate::AntigravityManager::resolve_active_hosts_with_storage(&storage_for_hosts)
-                })
-                .await
-                .unwrap_or_else(|_| SwitchEngine::detect_active_hosts()),
-            )
-        } else {
-            None
-        };
+        let storage = Arc::clone(&self.storage);
+        let full_accounts = tokio::task::spawn_blocking(move || -> Result<Vec<Account>> {
+            if !active_only {
+                return storage.list_full_accounts();
+            }
+            let hosts = crate::AntigravityManager::resolve_active_hosts_with_storage(&storage);
+            let emails = [
+                hosts.app_account,
+                hosts.ide_account,
+                hosts.plugin_account,
+                hosts.agy_account,
+            ];
+            let mut active = Vec::new();
+            // Unindexed legacy stores are discovered by list_full_accounts.
+            if !storage.index_path().is_file() {
+                return Ok(storage
+                    .list_full_accounts()?
+                    .into_iter()
+                    .filter(|a| {
+                        emails
+                            .iter()
+                            .flatten()
+                            .any(|e| e.eq_ignore_ascii_case(&a.email))
+                    })
+                    .collect());
+            }
+            for summary in storage.list_account_summaries()? {
+                if emails
+                    .iter()
+                    .flatten()
+                    .any(|e| e.eq_ignore_ascii_case(&summary.email))
+                {
+                    if let Some(account) = storage.get_account(&summary.id)? {
+                        active.push(account);
+                    }
+                }
+            }
+            Ok(active)
+        })
+        .await??;
 
         let mut polled_idx = 0usize;
         for mut acc in full_accounts {
             if acc.disabled || acc.banned {
                 continue;
-            }
-
-            // 如果设置了 active_only，且不在当前宿主激活账号中，则跳过
-            if let Some(ref hosts) = active_hosts {
-                let is_active = [
-                    hosts.app_account.as_deref(),
-                    hosts.ide_account.as_deref(),
-                    hosts.plugin_account.as_deref(),
-                    hosts.agy_account.as_deref(),
-                ]
-                .iter()
-                .filter_map(|x| *x)
-                .any(|email| email.eq_ignore_ascii_case(&acc.email));
-
-                if !is_active {
-                    continue;
-                }
             }
 
             if polled_idx > 0 {
@@ -410,17 +420,27 @@ impl CoreDaemonService {
                 continue;
             }
 
-            let (fetched_pid, fetched_tier, fetched_raw_tier) = self
-                .quota_client
-                .fetch_project_and_tier(&acc.token.access_token)
-                .await;
-            let pid = acc.token.project_id.clone().or(fetched_pid);
-
-            if let crate::quota::QuotaFetchResult::Success(mut summary) = self
-                .quota_client
-                .fetch_quota_safe(&acc.token.access_token, pid.as_deref())
-                .await
-            {
+            let token = &acc.token.access_token;
+            let metadata = self.quota_client.fetch_project_and_tier(token);
+            let (pid, fetched_tier, fetched_raw_tier, result) =
+                match acc.token.project_id.as_deref().filter(|p| !p.is_empty()) {
+                    Some(project) => {
+                        let ((_, tier, raw), quota) = tokio::join!(
+                            metadata,
+                            self.quota_client.fetch_quota_safe(token, Some(project))
+                        );
+                        (Some(project.to_owned()), tier, raw, quota)
+                    }
+                    None => {
+                        let (project, tier, raw) = metadata.await;
+                        let quota = self
+                            .quota_client
+                            .fetch_quota_safe(token, project.as_deref())
+                            .await;
+                        (project, tier, raw, quota)
+                    }
+                };
+            if let crate::quota::QuotaFetchResult::Success(mut summary) = result {
                 if summary.subscription_tier.is_none() {
                     summary.subscription_tier = fetched_tier
                         .or_else(|| acc.quota.as_ref().and_then(|q| q.subscription_tier.clone()));
