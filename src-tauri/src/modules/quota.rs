@@ -168,10 +168,11 @@ const BAN_PROBE_ENDPOINTS: [&str; 2] = [
     "https://cloudcode-pa.googleapis.com/v1internal:generateContent",
 ];
 
-/// 探针模型：使用官方最新基准轻量级模型 gemini-3.8-flash-low，彻底淘汰 gemini-2.5-flash，
+/// 探针模型：使用官方最新基准轻量级模型 gemini-3.8-flash-medium，彻底淘汰 gemini-2.5-flash，
+/// 并脱离官方目录标注 Leaving Soon 的 gemini-3.8-flash-low（#4201），
 /// 结合完整的 Antigravity 正式转出请求体（含 systemInstruction 与 thinkingConfig），
 /// 确保与真实客户端出站报文 100% 结构一致，杜绝因报文残缺/模型废弃被上游 WAF 误限流 (429 RESOURCE_EXHAUSTED)。
-const BAN_PROBE_MODEL: &str = "gemini-3.8-flash-low";
+const BAN_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
 
 /// 纯函数：把一次探针响应归类为封禁 / 未封禁 / 未知。
 ///
