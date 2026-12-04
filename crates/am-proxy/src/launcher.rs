@@ -403,6 +403,10 @@ pub fn launch_with_proxy(
 fn graceful_terminate_root_host(target: TargetApp) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        let snapshot = Command::new("ps")
+            .args(["-eo", "pid=,command="])
+            .output()
+            .ok();
         let Some(out) = snapshot.as_ref() else {
             return;
         };

@@ -17,6 +17,10 @@
   - Added `am toolbox inspect|backup|restore` in `crates/am-cli/src/main.rs` scoped strictly to regular files inside the current working directory (rejecting directories, symlinks, and out-of-workspace paths).
   - Implemented non-overwriting timestamped backups (`create_new`, Unix `0600`, `sync_all`) and explicit `--confirm <target>` restores with staging, chunked comparison, and rollback on failure.
   - Added CLI integration tests (`crates/am-cli/tests/toolbox.rs`), bilingual operation guides (`docs/TOOLBOX_OPERATIONS.md`, `docs/TOOLBOX_OPERATIONS_ZH.md`), `docs/OPERATION_WARNINGS.md`, and README command table updates.
+- **AGY Usage Stats, Account Probe, Desktop Window & Background Polling Optimization (PR #4189)**:
+  - Scanned CLI session directories with cross-host deduplication and transcript fallback when DB usage is missing.
+  - Added PLUS tier display, selection-based export, batch error feedback, and manual Gemini generation probe (distinguishing verification, appeal, and rate-limit states) on the Accounts page.
+  - Integrated Windows main window controls, remembered last selected host in the tray popover, and reduced redundant work in `am-monitor` caching, Rust stats parsing, and background polling.
 
 ### 中文
 
@@ -28,6 +32,10 @@
   - 在 `crates/am-cli/src/main.rs` 新增 `am toolbox inspect|backup|restore`，仅允许操作当前工作目录内的普通文件，拒绝目录、符号链接与工作区外路径。
   - 备份使用 `create_new`、Unix `0600` 权限与 `sync_all`；恢复需显式传入 `--confirm <target>`，先暂存并逐块比较再替换，失败时尝试回滚旧目标。
   - 补充 CLI 集成测试（`crates/am-cli/tests/toolbox.rs`）、中英文操作手册（`docs/TOOLBOX_OPERATIONS.md`、`docs/TOOLBOX_OPERATIONS_ZH.md`）、`docs/OPERATION_WARNINGS.md` 及 README 命令速查表。
+- **修复 `agy` 用量统计与账号检查，优化桌面窗口与后台轮询（PR #4189）**：
+  - 支持扫描 CLI 会话目录并跨宿主去重，在数据库缺少用量时回退到会话日志。
+  - 账号页新增 PLUS 等级显示、按选择导出、批量操作错误反馈及手动 Gemini 生成检查（区分验证、申诉与限流状态）。
+  - 整合 Windows 主窗口控制键、托盘小窗记住上次选择的宿主，并复用会话汇总与解析结果以减少后台轮询重复工作。
 
 ## v0.0.9 (2026-12-03)
 

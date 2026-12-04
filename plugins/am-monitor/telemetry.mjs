@@ -348,9 +348,8 @@ function sessionUsage(filePath) {
   if (st && cached && cached.size === st.size && cached.mtime === st.mtimeMs && cached.ctime === st.ctimeMs) {
     return cached.usage;
   }
-  const report = analyzeTranscript(filePath, { viewMode: 'full' });
-  const { total_input_tokens, total_cache_read_tokens, total_output_tokens, avg_tps, model_counts } = report;
-  const usage = { total_input_tokens, total_cache_read_tokens, total_output_tokens, avg_tps, model_counts };
+  const report = analyzeTranscript(filePath, { viewMode: 'full', includeAllTurns: true });
+  const usage = { model: report.model, _turns: report._turns || [] };
   if (st && report.total_steps > 0) {
     if (!usageCache.has(filePath) && usageCache.size >= 80) usageCache.delete(usageCache.keys().next().value);
     usageCache.set(filePath, { size: st.size, mtime: st.mtimeMs, ctime: st.ctimeMs, usage });
@@ -373,7 +372,7 @@ export function buildUsageAnalytics(sessions, range = 'all') {
   const scoped = sessions.filter((s) => !cutoff || s.updated_at_ms >= cutoff).slice(0, 40);
 
   for (const s of scoped) {
-    const rep = analyzeTranscript(s.path, { viewMode: 'full', includeAllTurns: true });
+    const rep = sessionUsage(s.path);
     const turns = rep._turns || [];
     const matched = cutoff ? turns.filter((t) => (t.ts ?? s.updated_at_ms) >= cutoff) : turns;
     if (matched.length === 0) continue;
