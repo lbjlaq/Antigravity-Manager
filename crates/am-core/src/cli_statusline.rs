@@ -322,7 +322,14 @@ pub fn render_statusline(stdin_json: &str) -> String {
         });
 
     // 5. 本地 am-core 账号与额度缓存（零网络调用）
-    let (active_email, claude_pct, gemini_pct) = read_local_account_quota();
+    let active_email = payload
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|email| !email.is_empty() && !email.chars().any(char::is_control));
+    let (claude_pct, gemini_pct) = active_email
+        .and_then(read_local_account_quota)
+        .unwrap_or_default();
 
     // 第一行：目录 (分支) · PX 端口 │ 模型 │ 速率 · 费用
     let mut line1 = format!("\x1b[38;5;75m{}\x1b[0m", short_dir);
@@ -461,27 +468,17 @@ fn detect_env_proxy_port() -> Option<u16> {
     None
 }
 
-fn read_local_account_quota() -> (Option<String>, Option<i32>, Option<i32>) {
-    let Ok(mgr) = AntigravityManager::new() else {
-        return (None, None, None);
-    };
-    let active_id = mgr
-        .storage
-        .get_active_account_ids()
-        .ok()
-        .and_then(|(app, ide, _acp, agy)| agy.or(app).or(ide));
-    let account_id = active_id.or_else(|| {
-        mgr.list_accounts()
-            .ok()
-            .and_then(|list| list.into_iter().next().map(|a| a.id))
-    });
-
-    let Some(id) = account_id else {
-        return (None, None, None);
-    };
-    let Ok(Some(acc)) = mgr.get_account(&id) else {
-        return (None, None, None);
-    };
+fn read_local_account_quota(email: &str) -> Option<(Option<i32>, Option<i32>)> {
+    let mgr = AntigravityManager::new().ok()?;
+    let summary = mgr
+        .list_accounts()
+        .ok()?
+        .into_iter()
+        .find(|account| account.email.eq_ignore_ascii_case(email))?;
+    let acc = mgr.get_account(&summary.id).ok()??;
+    if !acc.email.eq_ignore_ascii_case(email) {
+        return None;
+    }
 
     let mut claude_pct: Option<i32> = None;
     let mut gemini_pct: Option<i32> = None;
@@ -497,7 +494,7 @@ fn read_local_account_quota() -> (Option<String>, Option<i32>, Option<i32>) {
         }
     }
 
-    (Some(acc.email), claude_pct, gemini_pct)
+    Some((claude_pct, gemini_pct))
 }
 
 fn render_bar(pct: f64, width: usize, high_is_warn: bool) -> String {
