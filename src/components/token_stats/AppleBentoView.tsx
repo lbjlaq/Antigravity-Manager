@@ -330,17 +330,18 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
             : hourBuckets.map(b => b.data);
 
         const tokensSeries = sourceData.map((d: any) => d.total_tokens || 0);
-        const inputSeries = sourceData.map((d: any) => d.total_input_tokens || d.input_tokens || 0);
+        const avgCostPerToken = summary && summary.total_tokens > 0 ? totalEstimatedCost / summary.total_tokens : 0;
+        const costSeries = sourceData.map((d: any) => (d.total_tokens || 0) * avgCostPerToken);
         const cacheSeries = sourceData.map((d: any) => d.total_cached_tokens || d.cached_tokens || 0);
         const requestSeries = sourceData.map((d: any) => d.request_count || 0);
 
         return {
             tokens: createSmoothPath(tokensSeries, 96, 32),
-            cost: createSmoothPath(inputSeries, 96, 32),
+            cost: createSmoothPath(costSeries, 96, 32),
             cache: createSmoothPath(cacheSeries, 96, 32),
             network: createSmoothPath(requestSeries, 96, 32),
         };
-    }, [timelineData, dailyData, hourBuckets]);
+    }, [timelineData, dailyData, hourBuckets, summary, totalEstimatedCost]);
 
     return (
         <div className="space-y-4 font-sans text-gray-900 dark:text-[#f5f5f7]">

@@ -1,7 +1,7 @@
 import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
-import { isTauri, isLinux } from '../../utils/env';
+import { isTauri } from '../../utils/env';
 import { NavLogo } from './NavLogo';
 import { NavMenu } from './NavMenu';
 import { NavSettings } from './NavSettings';
@@ -31,7 +31,7 @@ function Navbar() {
     ];
 
     // 主题切换逻辑(带 View Transition 动画)
-    const toggleTheme = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    const toggleTheme = async () => {
         if (!config) return;
 
         const newTheme = config.theme === 'light' ? 'dark' : 'light';
