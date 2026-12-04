@@ -3,6 +3,16 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.2 (2026-12-04)**:
+        -   **[UI/UX & Accessibility Polish, i18n Backfill] Responsive Layout, Control Consistency, In-App Dialogs & Lightweight Theme Switch (Ref #4186, PR #4187, PR #4188, PR #4190, Thanks to @UnnamedPeople-Chin)**:
+            -   **Responsive Layout & Navbar Fit**: Fixed navbar overflow at `1280px` / `1440px`, Tauri drag-region modal stacking, `1024px` layout & quota pill readability across Dashboard, Accounts, ProxyMonitor, and Token Stats, and expanded `prefers-reduced-motion` support. (PR #4187)
+            -   **Controls & Accessibility**: Replaced remaining DaisyUI `.checkbox` inputs with unified `<Checkbox />`, revealed hover-only row/card actions, fixed `UserToken` table overflow/modal clipping, and added `aria-label` on icon-only buttons. (PR #4188)
+            -   **i18n & Web Runtime**: Backfilled missing `zh.json` keys, localized visible CJK leaks, replaced native `alert()`/`confirm()` with in-app toasts / `ModalDialog`, and handled Web mode gracefully. (PR #4190)
+            -   **Lightweight Theme Switch**: Removed full-screen View Transitions clip-path animation in favor of zero-overhead instant switching while freezing child transitions during the switch frame. (Ref #4186)
+        -   **[Accounts Accessibility & OAuth Fallback] Page-Size Label, View-Mode Pressed State & Docker/Web OAuth Recovery (Fixes #4193, PR #4182, PR #4183, PR #4196)**:
+            -   **Accounts Accessibility**: Associated native `<label>` with the pagination page-size selector (PR #4182) and added `aria-pressed` to list/grid view-mode buttons (PR #4183). (Thanks to @chenxiaokeng666-prog)
+            -   **Docker/Web OAuth Callback Fallback**: When the backend callback already saved the account but the dialog missed `oauth-success`, late manual code submission encountering `No active OAuth flow` now refreshes accounts and finishes as success if a new account landed. (Fixes #4193, PR #4196, Thanks to @koeria)
+
     *   **v5.0.6-beta.1 (2026-12-03)**:
         -   **[Upstream Connection Pool] Least-In-Flight HTTP/2 Sharding for `UpstreamClient` (PR #4176)**:
             -   **`ShardedClientPool` & RAII `ClientLease`**: Upgraded `default_client` and `client_cache` from a single `Client` to a least-in-flight sharded pool (default 4 shards, configurable via `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` clamped to `1..=16`); keeps sequential traffic pinned to shard `0` via lock-free `compare_exchange(0, 1)` to preserve warm connection reuse while spilling concurrent bursts across independent TCP/HTTP2 sockets.

@@ -3,6 +3,16 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.6-beta.2 (2026-12-04)**:
+        -   **[UI/UX 与无障碍全面打磨、i18n 补全] 响应式布局、控件一致性、弹窗提示与主题切换轻量化 (Ref #4186, PR #4187, PR #4188, PR #4190, Thanks to @UnnamedPeople-Chin)**:
+            -   **响应式布局与导航栏适配**: 修复 `1280px` / `1440px` 导航栏溢出、Tauri 拖拽区域遮挡弹窗问题，以及 `1024px` 下 Dashboard、Accounts、流量监控与 Token Stats 的排版与配额胶囊可读性，并完善 `prefers-reduced-motion` 支持。(PR #4187)
+            -   **控件一致性与无障碍**: 统一替换剩余 DaisyUI `.checkbox` 为 `<Checkbox />`，让行/卡片操作按钮常驻可见，修复 `UserToken` 表格溢出与弹窗裁剪，补全图标按钮 `aria-label`。(PR #4188)
+            -   **i18n 与 Web 运行时体验**: 补全 `zh.json` 缺失翻译、清理硬编码中文，将原生 `alert()`/`confirm()` 替换为应用内 Toast / `ModalDialog`，并优化 Web 模式兼容性。(PR #4190)
+            -   **主题切换轻量化**: 移除全屏 View Transitions 扩散动画，改回零额外内存与重绘开销的瞬时切换并冻结切换瞬间子元素 `transition`。(Ref #4186)
+        -   **[账号页无障碍与 OAuth 登录兜底] 分页标签、视图选中态与 Docker/Web OAuth 回调容错 (Fixes #4193, PR #4182, PR #4183, PR #4196)**:
+            -   **账号页无障碍增强**: 为分页每页条数选择器关联原生 `<label>`（PR #4182），为列表/网格视图切换按钮补充 `aria-pressed` 选中状态（PR #4183）。(Thanks to @chenxiaokeng666-prog)
+            -   **Docker/Web OAuth 回调容错**: 当回调已成功保存账号但前端错过 `oauth-success` 消息时，手动提交 code 触发 `No active OAuth flow` 后自动刷新账号列表并识别为成功。(Fixes #4193, PR #4196, Thanks to @koeria)
+
     *   **v5.0.6-beta.1 (2026-12-03)**:
         -   **[上游连接池性能优化] `UpstreamClient` HTTP/2 按最小并发分片连接池 (PR #4176)**:
             -   **`ShardedClientPool` 与 RAII `ClientLease`**: 将 `default_client` 与 `client_cache` 从单 `Client` 升级为默认 4 分片（支持 `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` 环境变量调整，范围 `1..=16`）的最小并发分片池；通过无锁 `compare_exchange(0, 1)` 快路径将单流/低并发请求固定在 shard `0` 以保留热连接复用，突发并发自动分散至独立 TCP/HTTP2 连接，显著降低高并发大请求体下的队头阻塞与拥塞等待。
