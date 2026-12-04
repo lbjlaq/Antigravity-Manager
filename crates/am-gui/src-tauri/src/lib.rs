@@ -984,8 +984,25 @@ async fn install_update(
 }
 
 fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static MAIN_MINIMIZED: AtomicBool = AtomicBool::new(false);
     let label = window.label();
     match event {
+        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_) if label == "main" => {
+            if let Ok(minimized) = window.is_minimized() {
+                let was_minimized = MAIN_MINIMIZED.swap(minimized, Ordering::Relaxed);
+                if was_minimized
+                    && !minimized
+                    && !window.is_maximized().unwrap_or(false)
+                    && !window.is_fullscreen().unwrap_or(false)
+                {
+                    let _ = window.center();
+                }
+            }
+        }
+        tauri::WindowEvent::Destroyed if label == "main" => {
+            MAIN_MINIMIZED.store(false, Ordering::Relaxed);
+        }
         tauri::WindowEvent::Focused(false) if label == "mini" => {
             tray::dispatch(window.app_handle(), |app| {
                 if !tray::is_mini_pinned()

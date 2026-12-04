@@ -820,12 +820,12 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
               <Pin className="w-3.5 h-3.5" />
             </button>
             <button
-              tabIndex={-1}
-              onClick={() => api.showMainWindow(viewMode === 'stats' ? 'stats' : undefined)}
+              onClick={() => api.showMainWindow('dashboard')}
               title={tUi(lang, 'mini_open_studio')}
-              className="p-1 rounded-lg text-gray-500 hover:text-gray-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-gray-200/60 dark:hover:bg-white/[0.08] transition-colors cursor-pointer focus:outline-none"
+              className="inline-flex items-center gap-1 p-1 rounded-lg text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 transition-colors cursor-pointer"
             >
               <Maximize2 className="w-3.5 h-3.5" />
+              <span className="text-[10px]">{tUi(lang, 'mini_open_studio')}</span>
             </button>
           </div>
         </div>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import {
   AppWindow,
   Code2,
@@ -76,6 +76,26 @@ function resolveSubscriptionTier(acc: BackendAccount): string {
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    const content = contentRef.current;
+    if (!viewport || !content) return;
+    const fit = () => {
+      // Measure in layout pixels so the user's WebView zoom is accounted for once.
+      const width = Math.max(900, Math.min(1400, viewport.clientWidth));
+      content.style.width = width + 'px';
+      const scale = Math.min(1, viewport.clientWidth / width,
+        viewport.clientHeight / Math.max(1, content.offsetHeight));
+      content.style.zoom = String(scale);
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(viewport);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, []);
   const [hideClaudeQuota] = useHideClaudeQuota();
   // 1. 快捷多端切号状态（自动记忆宿主、选号策略与模型池偏好）
   const initialStoredHostRef = useRef<HostTarget | null>(readStoredDashboardHost());
@@ -577,11 +597,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
 
 
   return (
-    <div className="w-full max-w-[1400px] mx-auto px-4 py-3 flex flex-col gap-3 select-none animate-in fade-in-30 duration-200">
+    <div ref={viewportRef} className="h-full w-full">
+    <div ref={contentRef} className="mx-auto px-2 py-1 flex flex-col gap-2 select-none animate-in fade-in-30 duration-200">
       {/* ============================================================== */}
       {/* 【第一层：4 列首页专属运维 KPI（账号资产 / 双池余量 / 实时遥测）】 */}
       {/* ============================================================== */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-4 gap-2.5">
         {/* 1. 账号资产总览 */}
         <div className="p-3 rounded-2xl bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.10] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] shadow-xs flex flex-col justify-between">
           <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-zinc-400 font-medium">
@@ -674,9 +695,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
       {/* 左 7 列：深空黑多端切号中心 + Electrys 粒子能量电池               */}
       {/* 右 5 列：08 FinPoint 风格 180° 半圆弧形分段仪表盘                */}
       {/* ============================================================== */}
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-stretch">
+      <div className="grid grid-cols-12 gap-3 items-stretch">
         {/* 左卡 (7 cols)：缎面石墨/深邃 OLED 黑曜石快捷多端切号中心 Hero 卡 */}
-        <section className="md:col-span-7 bg-gradient-to-br from-[#232734] via-[#1a1d27] to-[#141720] dark:from-[#07090e] dark:via-[#05070b] dark:to-[#030407] border border-slate-900/15 dark:border-white/[0.14] rounded-2xl p-4 flex flex-col justify-between shadow-[inset_0_1px_0_rgba(255,255,255,0.10),0_14px_34px_-14px_rgba(15,23,42,0.28)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_18px_40px_-14px_rgba(0,0,0,0.85)] relative overflow-hidden text-white">
+        <section className="col-span-7 bg-gradient-to-br from-[#232734] via-[#1a1d27] to-[#141720] dark:from-[#07090e] dark:via-[#05070b] dark:to-[#030407] border border-slate-900/15 dark:border-white/[0.14] rounded-2xl p-4 flex flex-col justify-between shadow-[inset_0_1px_0_rgba(255,255,255,0.10),0_14px_34px_-14px_rgba(15,23,42,0.28)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_18px_40px_-14px_rgba(0,0,0,0.85)] relative overflow-hidden text-white">
           <div
             style={{
               background:
@@ -890,7 +911,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
         </section>
 
         {/* 右卡 (5 cols)：08 FinPoint 风格 180° 半圆弧形分段仪表盘 */}
-        <section className="md:col-span-5 bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.10] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] rounded-2xl p-4 flex flex-col justify-between shadow-xs relative overflow-hidden">
+        <section className="col-span-5 bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.10] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] rounded-2xl p-4 flex flex-col justify-between shadow-xs relative overflow-hidden">
           <div className="flex items-center justify-between pb-1.5 border-b border-gray-100 dark:border-white/5">
             <span className="text-xs font-bold text-gray-900 dark:text-zinc-100 flex items-center gap-1.5">
               <Gauge className="w-3.5 h-3.5 text-purple-500" />
@@ -1002,9 +1023,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
       {/* 【第三层：6 + 6 底部态势感知区】                                 */}
       {/* 左 6 列：16 柱真实等化器脉冲频谱 | 右 6 列：倒计时格式化与切入    */}
       {/* ============================================================== */}
-      <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-stretch">
+      <div className="grid grid-cols-12 gap-3 items-stretch">
         {/* 左卡 (6 cols)：16 根真实等化器脉冲频谱柱 (支持悬停看单笔详情) */}
-        <section className="md:col-span-6 bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.10] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] rounded-2xl p-3.5 shadow-xs flex flex-col justify-between gap-2">
+        <section className="col-span-6 bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.10] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] rounded-2xl p-3.5 shadow-xs flex flex-col justify-between gap-2">
           <div className="flex items-center justify-between pb-1.5 border-b border-gray-100 dark:border-white/5">
             <span className="text-[11px] font-semibold text-gray-900 dark:text-zinc-100 flex items-center gap-1.5">
               <TrendingUp className="w-3.5 h-3.5 text-indigo-500" />
@@ -1077,7 +1098,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
         </section>
 
         {/* 右卡 (6 cols)：备用账号配额池（客观呈现各账号当前可用配额） */}
-        <section className="md:col-span-6 bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.10] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] rounded-2xl p-3.5 shadow-xs flex flex-col justify-between gap-2">
+        <section className="col-span-6 bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.10] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] rounded-2xl p-3.5 shadow-xs flex flex-col justify-between gap-2">
           <div className="flex flex-wrap items-center justify-between gap-1.5 pb-1.5 border-b border-gray-100 dark:border-white/5">
             <span className="text-[11px] font-semibold text-gray-900 dark:text-zinc-100 flex items-center gap-1.5 shrink-0">
               <Clock className="w-3.5 h-3.5 text-emerald-500" />
@@ -1183,6 +1204,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
           </div>
         </section>
       </div>
+    </div>
     </div>
   );
 };
