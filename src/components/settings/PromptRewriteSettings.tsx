@@ -2,6 +2,7 @@ import { useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { Maximize2, Plus, Sparkles, Trash2, X } from "lucide-react";
+import ModalDialog from "../common/ModalDialog";
 import {
     PromptRewriteConfig,
     PromptRewriteRule,
@@ -33,6 +34,7 @@ export default function PromptRewriteSettings({
 }: PromptRewriteSettingsProps) {
     const { t } = useTranslation();
     const [editing, setEditing] = useState<PromptRewriteRule | null>(null);
+    const [showRestoreConfirm, setShowRestoreConfirm] = useState(false);
     const rules = config.rules || [];
     const normalizeIdentity = config.normalize_identity !== false;
 
@@ -78,12 +80,11 @@ export default function PromptRewriteSettings({
     };
 
     const restoreDefaultPresets = () => {
-        const confirmed = window.confirm(
-            t("proxy.prompt_rewrite.restore_presets_confirm", {
-                defaultValue: "这将把风控清理规则恢复为官方最新的默认预设（共 11 条），是否确定继续？",
-            })
-        );
-        if (!confirmed) return;
+        setShowRestoreConfirm(true);
+    };
+
+    const executeRestoreDefaultPresets = () => {
+        setShowRestoreConfirm(false);
         onChange({
             ...config,
             rules: [...RECOMMENDED_PROMPT_REWRITE_PRESETS],
@@ -187,6 +188,7 @@ export default function PromptRewriteSettings({
                 </div>
                 <div className="shrink-0 flex items-center">
                     <select
+                        aria-label={t("proxy.prompt_rewrite.sideload_mode_title", { defaultValue: "Rule Sideload Mode" })}
                         value={config.sideload_mode || 'auto'}
                         onChange={(e) =>
                             onChange({
@@ -194,7 +196,7 @@ export default function PromptRewriteSettings({
                                 sideload_mode: e.target.value as 'auto' | 'always' | 'off',
                             })
                         }
-                        className="select select-xs border-gray-300 dark:border-base-300 bg-gray-50 dark:bg-base-200 text-xs rounded-md font-medium text-gray-800 dark:text-gray-200 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                        className="select select-xs border-gray-300 dark:border-base-300 bg-gray-50 dark:bg-base-200 text-xs rounded-md font-medium text-gray-800 dark:text-gray-200 pl-2.5 pr-8 h-8 leading-normal focus:outline-none focus:ring-2 focus:ring-amber-500/20"
                     >
                         <option value="auto">
                             {t("proxy.prompt_rewrite.sideload_mode_auto", { defaultValue: "智能侧载 (推荐)" })}
@@ -521,6 +523,19 @@ export default function PromptRewriteSettings({
                     </div>,
                     document.body
                 )}
+
+            <ModalDialog
+                isOpen={showRestoreConfirm}
+                title={t("proxy.prompt_rewrite.restore_presets", { defaultValue: "Restore Official Presets" })}
+                message={t("proxy.prompt_rewrite.restore_presets_confirm", {
+                    defaultValue: "This will restore the rules to the latest official presets (11 rules in total). Continue?",
+                })}
+                type="confirm"
+                confirmText={t("common.confirm", { defaultValue: "Confirm" })}
+                cancelText={t("common.cancel", { defaultValue: "Cancel" })}
+                onConfirm={executeRestoreDefaultPresets}
+                onCancel={() => setShowRestoreConfirm(false)}
+            />
         </div>
     );
 }

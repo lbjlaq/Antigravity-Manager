@@ -8,6 +8,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { request as invoke } from '../../utils/request';
 import { isTauri } from '../../utils/env';
 import { copyToClipboard } from '../../utils/clipboard';
+import { showToast } from '../common/ToastContainer';
 import * as accountService from '../../services/accountService';
 import type { ProxyEntry, ProxyPoolConfig } from '../../types/config';
 
@@ -601,7 +602,10 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
     const handleImportCustomDb = async () => {
         try {
             if (!isTauri()) {
-                alert(t('common.tauri_api_not_loaded') || 'Storage import only works in desktop app.');
+                showToast(
+                    t('common.tauri_api_not_loaded', 'Storage import only works in desktop app.'),
+                    'warning'
+                );
                 return;
             }
             const selected = await open({
