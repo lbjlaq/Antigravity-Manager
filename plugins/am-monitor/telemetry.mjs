@@ -109,7 +109,7 @@ function estimateCostUsd(input, cacheRead, output) {
   );
 }
 
-export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit = 1_000_000 } = {}) {
+export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit = 1_000_000, includeAllTurns = false } = {}) {
   const empty = {
     active_context_tokens: 0, latest_cache_read_tokens: 0, latest_new_input_tokens: 0,
     total_input_tokens: 0, total_cache_read_tokens: 0, total_output_tokens: 0,
@@ -120,6 +120,7 @@ export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit =
     avg_delta_per_turn: 0, turns_remaining_to_80: null, compaction_count: 0,
     model: '', model_counts: [], tool_counts: [], breakdown: [], turns: [], heaviest_steps: [],
   };
+  if (includeAllTurns) empty._turns = [];
   if (!filePath || !fs.existsSync(filePath)) return empty;
 
   let raw = '';
@@ -215,11 +216,16 @@ export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit =
       ms.cache += cache;
       if (tps > 0) { ms.tpsSum += tps; ms.tpsCnt += 1; }
       modelStats.set(mName, ms);
-      allTurns.push({
+      const turn = {
         step_index: stepIndex, input_tokens: inp, cache_read_tokens: cache,
         output_tokens: out, total: ctx, cache_hit_rate: hitRate,
         tps: Number(tps.toFixed(1)), compacted: isCompactDrop,
-      });
+      };
+      if (includeAllTurns) {
+        turn.ts = Number.isFinite(ts) ? ts : null;
+        turn.model = mName;
+      }
+      allTurns.push(turn);
     }
 
     if (contentLen > 60 && stepType !== 'SYSTEM_MESSAGE') {
@@ -291,7 +297,7 @@ export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit =
   ];
 
   const costUsd = estimateCostUsd(totalIn, totalCache, totalOut);
-  return {
+  const result = {
     active_context_tokens: activeCtx,
     latest_cache_read_tokens: latestTurn ? latestTurn.cache_read_tokens : 0,
     latest_new_input_tokens: latestTurn ? latestTurn.input_tokens : 0,
@@ -321,38 +327,57 @@ export function analyzeTranscript(filePath, { viewMode = 'window', targetLimit =
     turns: scopedTurns.slice(-80),
     heaviest_steps: scopedSteps.sort((a, b) => b.approx_tokens - a.approx_tokens).slice(0, 6),
   };
+  if (includeAllTurns) result._turns = allTurns;
+  return result;
+}
+
+function localDateKey(ms) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 export function buildUsageAnalytics(sessions, range = 'all') {
-  const now = Date.now();
+  const nowDate = new Date();
+  const y = nowDate.getFullYear(), m = nowDate.getMonth(), d = nowDate.getDate();
   const cutoff =
-    range === 'today' ? now - 86_400_000
-    : range === '7d' ? now - 7 * 86_400_000
-    : range === '30d' ? now - 30 * 86_400_000
+    range === 'today' ? new Date(y, m, d).getTime()
+    : range === '7d' ? new Date(y, m, d - 6).getTime()
+    : range === '30d' ? new Date(y, m, d - 29).getTime()
     : 0;
 
   const dayMap = new Map();
   const modelMap = new Map();
-  let totalIn = 0, totalCache = 0, totalOut = 0, tpsSum = 0, tpsCnt = 0;
+  let totalIn = 0, totalCache = 0, totalOut = 0, tpsSum = 0, tpsCnt = 0, sessionCount = 0;
   const scoped = sessions.filter((s) => !cutoff || s.updated_at_ms >= cutoff).slice(0, 40);
 
   for (const s of scoped) {
-    const rep = analyzeTranscript(s.path, { viewMode: 'full' });
-    totalIn += rep.total_input_tokens;
-    totalCache += rep.total_cache_read_tokens;
-    totalOut += rep.total_output_tokens;
-    if (rep.avg_tps > 0) { tpsSum += rep.avg_tps; tpsCnt += 1; }
-    for (const m of rep.model_counts || []) {
-      modelMap.set(m.name, (modelMap.get(m.name) || 0) + m.turns);
+    const rep = analyzeTranscript(s.path, { viewMode: 'full', includeAllTurns: true });
+    const turns = rep._turns || [];
+    const matched = cutoff ? turns.filter((t) => (t.ts ?? s.updated_at_ms) >= cutoff) : turns;
+    if (matched.length === 0) continue;
+
+    sessionCount += 1;
+    let sTpsSum = 0, sTpsCnt = 0;
+    for (const t of matched) {
+      totalIn += t.input_tokens;
+      totalCache += t.cache_read_tokens;
+      totalOut += t.output_tokens;
+      if (t.tps > 0) { sTpsSum += t.tps; sTpsCnt += 1; }
+      const mName = t.model || rep.model || 'unknown';
+      modelMap.set(mName, (modelMap.get(mName) || 0) + 1);
+      const dayKey = localDateKey(t.ts ?? s.updated_at_ms);
+      dayMap.set(dayKey, (dayMap.get(dayKey) || 0) + t.input_tokens + t.output_tokens);
     }
-    const dayKey = new Date(s.updated_at_ms).toISOString().slice(0, 10);
-    dayMap.set(dayKey, (dayMap.get(dayKey) || 0) + rep.total_input_tokens + rep.total_output_tokens);
+    if (sTpsCnt > 0) { tpsSum += sTpsSum / sTpsCnt; tpsCnt += 1; }
   }
 
   const days = [];
   for (let i = 181; i >= 0; i--) {
-    const d = new Date(now - i * 86_400_000).toISOString().slice(0, 10);
-    days.push({ date: d, tokens: dayMap.get(d) || 0 });
+    const key = localDateKey(new Date(y, m, d - i).getTime());
+    days.push({ date: key, tokens: dayMap.get(key) || 0 });
   }
 
   const totalCostUsd = estimateCostUsd(totalIn, totalCache, totalOut);
@@ -373,7 +398,7 @@ export function buildUsageAnalytics(sessions, range = 'all') {
     avg_tps: tpsCnt > 0 ? Number((tpsSum / tpsCnt).toFixed(1)) : 0,
     total_cost_usd: Number(totalCostUsd.toFixed(2)),
     roi_multiplier: Number((totalCostUsd / PRICING.monthlyPlanUsd).toFixed(2)),
-    session_count: scoped.length,
+    session_count: sessionCount,
     top_models: topModels,
     heatmap: days,
   };
