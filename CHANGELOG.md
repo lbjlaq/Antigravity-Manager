@@ -12,6 +12,7 @@
         -   **[账号页无障碍与 OAuth 登录兜底] 分页标签、视图选中态与 Docker/Web OAuth 回调容错 (Fixes #4193, PR #4182, PR #4183, PR #4196)**:
             -   **账号页无障碍增强**: 为分页每页条数选择器关联原生 `<label>`（PR #4182），为列表/网格视图切换按钮补充 `aria-pressed` 选中状态（PR #4183）。(Thanks to @chenxiaokeng666-prog)
             -   **Docker/Web OAuth 回调容错**: 当回调已成功保存账号但前端错过 `oauth-success` 消息时，手动提交 code 触发 `No active OAuth flow` 后自动刷新账号列表并识别为成功。(Fixes #4193, PR #4196, Thanks to @koeria)
+            -   **Token 统计金额趋势修正**: 修复 `AppleBentoView` 金额趋势曲线误用 `inputSeries` 的问题，改为按加权平均单价计算 `costSeries`。(Ref #4184, Thanks to @cubelikeplayDaniel)
 
     *   **v5.0.6-beta.1 (2026-12-03)**:
         -   **[上游连接池性能优化] `UpstreamClient` HTTP/2 按最小并发分片连接池 (PR #4176)**:

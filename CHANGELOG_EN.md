@@ -12,6 +12,7 @@
         -   **[Accounts Accessibility & OAuth Fallback] Page-Size Label, View-Mode Pressed State & Docker/Web OAuth Recovery (Fixes #4193, PR #4182, PR #4183, PR #4196)**:
             -   **Accounts Accessibility**: Associated native `<label>` with the pagination page-size selector (PR #4182) and added `aria-pressed` to list/grid view-mode buttons (PR #4183). (Thanks to @chenxiaokeng666-prog)
             -   **Docker/Web OAuth Callback Fallback**: When the backend callback already saved the account but the dialog missed `oauth-success`, late manual code submission encountering `No active OAuth flow` now refreshes accounts and finishes as success if a new account landed. (Fixes #4193, PR #4196, Thanks to @koeria)
+            -   **Token Stats Cost Trend Fix**: Fixed `AppleBentoView` cost sparkline reusing raw `inputSeries` by computing weighted `costSeries` from effective per-token cost. (Ref #4184, Thanks to @cubelikeplayDaniel)
 
     *   **v5.0.6-beta.1 (2026-12-03)**:
         -   **[Upstream Connection Pool] Least-In-Flight HTTP/2 Sharding for `UpstreamClient` (PR #4176)**:
