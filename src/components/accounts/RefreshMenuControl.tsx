@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useId, useRef, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronLeft, Clock, RefreshCw, Zap } from 'lucide-react';
 import { useConfigStore } from '../../stores/useConfigStore';
@@ -31,6 +31,7 @@ export default function RefreshMenuControl({
 }: RefreshMenuControlProps) {
     const { t } = useTranslation();
     const { config, saveConfig } = useConfigStore();
+    const settingsId = useId();
 
     // 一级下拉菜单与二级设置菜单开关
     const [isOpen, setIsOpen] = useState(false);
@@ -342,7 +343,7 @@ export default function RefreshMenuControl({
                                 <div>
                                     <div className="flex items-start justify-between gap-3">
                                         <div className="min-w-0">
-                                            <div className="text-xs font-bold text-gray-900 dark:text-gray-100">
+                                            <div id={`${settingsId}-startup`} className="text-xs font-bold text-gray-900 dark:text-gray-100">
                                                 {t('settings.account.startup_refresh', '启动时刷新配额')}
                                             </div>
                                             <p className="mt-0.5 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
@@ -353,6 +354,7 @@ export default function RefreshMenuControl({
                                             <input
                                                 type="checkbox"
                                                 className="sr-only peer"
+                                                aria-labelledby={`${settingsId}-startup`}
                                                 checked={startupEnabled}
                                                 onChange={() => void persist({ startup_refresh: !startupEnabled })}
                                             />
@@ -363,7 +365,7 @@ export default function RefreshMenuControl({
                                     {/* 同时探测账号数输入 */}
                                     <div className="mt-3 pt-3 border-t border-gray-100 dark:border-base-300">
                                         <div className="flex items-center justify-between gap-2">
-                                            <label className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
+                                            <label htmlFor={`${settingsId}-concurrency`} className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
                                                 {t('settings.account.refresh_concurrency', '同时探测账号数')}
                                             </label>
                                             <input
@@ -371,6 +373,7 @@ export default function RefreshMenuControl({
                                                 className="w-16 px-2 py-1 bg-gray-50 dark:bg-base-200 border border-gray-200 dark:border-base-300 rounded-md focus:ring-2 focus:ring-blue-500 outline-none text-xs font-bold text-blue-600 dark:text-blue-400 text-center"
                                                 min="1"
                                                 max="20"
+                                                id={`${settingsId}-concurrency`}
                                                 value={concurrencyDraft}
                                                 onChange={(e) => setConcurrencyDraft(e.target.value)}
                                                 onBlur={commitConcurrency}
@@ -389,7 +392,7 @@ export default function RefreshMenuControl({
                                     {/* 滑动窗口延迟输入 */}
                                     <div className="mt-3 pt-3 border-t border-gray-100 dark:border-base-300">
                                         <div className="flex items-center justify-between gap-2">
-                                            <label className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
+                                            <label htmlFor={`${settingsId}-delay`} className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
                                                 {t('settings.account.refresh_slide_delay', '滑动窗口延迟（秒）')}
                                             </label>
                                             <input
@@ -398,6 +401,7 @@ export default function RefreshMenuControl({
                                                 min="0"
                                                 max="10"
                                                 step="0.1"
+                                                id={`${settingsId}-delay`}
                                                 value={delayDraft}
                                                 onChange={(e) => setDelayDraft(e.target.value)}
                                                 onBlur={commitDelay}
@@ -417,7 +421,7 @@ export default function RefreshMenuControl({
                                     <div className="mt-3 pt-3 border-t border-gray-100 dark:border-base-300">
                                         <div className="flex items-start justify-between gap-3">
                                             <div className="min-w-0">
-                                                <div className="text-xs font-bold text-gray-900 dark:text-gray-100">
+                                                <div id={`${settingsId}-background`} className="text-xs font-bold text-gray-900 dark:text-gray-100">
                                                     {t('settings.account.auto_refresh', '后台自动刷新')}
                                                 </div>
                                                 <p className="mt-0.5 text-[10px] leading-relaxed text-gray-400 dark:text-gray-500">
@@ -433,6 +437,7 @@ export default function RefreshMenuControl({
                                                 <input
                                                     type="checkbox"
                                                     className="sr-only peer"
+                                                    aria-labelledby={`${settingsId}-background`}
                                                     checked={autoRefreshEnabled}
                                                     disabled={isQuotaProtectionLocked}
                                                     onChange={() => void persist({ auto_refresh: !autoRefreshEnabled })}
