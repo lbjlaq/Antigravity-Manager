@@ -66,7 +66,7 @@
 | <img src="docs/images/APIKEYFUN.png" width="200" alt="APIKEYFUN Logo"> | 感谢 APIKEY.FUN 赞助本项目！APIKEY.FUN 是一家专业的企业级 AI 中转站，致力于为企业和个人开发者提供稳定、高效、低成本的 AI 模型 API 接入服务。平台支持 Claude、OpenAI、Gemini 等主流热门模型，价格低至官方原价的 7%。通过本项目[专属链接](https://apikey.fan/register?aff=AntManager)注册，还可享受最高 **充值永久 95 折** 专属优惠。 |
 | <img src="docs/images/claudeapilogo.png" width="200" alt="Claude API Logo"> | 感谢 **Claude API** 对本项目的支持！claudeapi.com 是一家走**官方与 AWS 渠道**接入的 **Claude API** 中转站，专注 Claude，主打高稳定、低延迟，完整支持 Claude Code。为本项目用户提供专属福利：通过[专属链接](https://console.claudeapi.com/register?source=antigravity)注册即送**免费测试额度，零门槛跑通**；充值再享 **95 折**专属优惠（联系客服）。 |
 | <img src="docs/images/AICodeMirror.jpg" width="200" alt="AICodeMirror Logo"> | 感谢 AICodeMirror 赞助了本项目！AICodeMirror 提供 Claude Code / Codex / Gemini CLI 官方高稳定中转服务，支持企业级高并发、极速开票、7×24 专属技术支持。 Claude Code / Codex / Gemini 官方渠道低至 3.8 / 0.2 / 0.9 折，充值更有折上折！AICodeMirror 为 Antigravity-Manager 的用户提供了特别福利，通过[此链接](https://aicodemirror.ai/register?invitecode=MV5XUM)注册的用户，可享受首充8折，企业客户最高可享 7.5 折！ |
-| <a href="https://proxylane.dev/go/ag-gh-zh"><img src="docs/images/proxylane_logo.png" width="200" alt="ProxyLane Logo"></a> | 感谢 **ProxyLane** 对本项目的赞助！ProxyLane 是内置 **代理池** 的推荐代理合作伙伴：提供独享静态住宅（ISP）IP 和动态住宅代理，支持 HTTP 与 SOCKS5，让每个 Antigravity 账号都用上自己的住宅 IP。静态 IP 每个每月 $3.90 起，不限流量，支持银行卡、PayPal 和 USDT 付款。Antigravity Tools 用户专属优惠：通过[此链接](https://proxylane.dev/go/ag-gh-zh)注册，下单时输入 **“ANTIGRAVITY20”** 优惠码即可享受 **8 折**。配置教程：[代理池：一个账号一个静态 IP](#-代理池一个账号一个静态-ip)。 |
+| <a href="https://proxylane.dev/go/ag-gh-zh"><img src="docs/images/proxylane_logo.png" width="200" alt="ProxyLane Logo"></a> | 感谢 **ProxyLane** 对本项目的赞助！ProxyLane 是内置 **代理池** 的推荐代理合作伙伴：提供独享静态住宅（ISP）IP 和动态住宅代理，支持 HTTP 与 SOCKS5，让每个 Antigravity 账号都用上自己的住宅 IP。静态 IP 每个每月 $4.90 起，不限流量，支持银行卡、PayPal 和 USDT 付款。Antigravity Tools 用户专属优惠：通过[此链接](https://proxylane.dev/go/ag-gh-zh)注册，下单时输入 **“ANTIGRAVITY20”** 优惠码即可享受 **8 折**。配置教程：[代理池：一个账号一个静态 IP](#-代理池一个账号一个静态-ip)。 |
 
 ### ☕ 支持项目 (Support)
 
@@ -409,7 +409,7 @@ env WEBKIT_DISABLE_DMABUF_RENDERER=1 ANTIGRAVITY_FORCE_WAYLAND=1 antigravity-too
 多个账号共用同一个出口 IP，或从机房 IP 登录，更容易被关联和风控。Antigravity Tools 可以在 **设置 → 代理设置 → 代理池** 中为每个账号绑定独立代理。
 
 1. **为每个账号准备一个代理。** 推荐合作伙伴：[ProxyLane](https://proxylane.dev/go/ag-docs-zh)（优惠码 `ANTIGRAVITY20`，8 折）。
-   - **静态住宅（ISP）IP**：租期内始终是同一个住宅 IP，适合长期养号。一个账号一个 IP，每月 $3.90 起，不限流量。
+   - **静态住宅（ISP）IP**：租期内始终是同一个住宅 IP，适合长期养号。一个账号一个 IP，每月 $4.90 起，不限流量。
    - **动态住宅**：按 GB 计费；为每个账号使用独立的粘性会话（最长 72 小时，会话到期或 IP 掉线后换来的新 IP 仍在同一城市）。
 2. **导入。** 点击 **导入**，每行粘贴一个代理。支持的格式：
 
