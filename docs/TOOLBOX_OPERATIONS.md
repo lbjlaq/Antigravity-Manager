@@ -7,7 +7,7 @@ This guide documents the local project toolbox. The upstream project supplied by
 - The application, CLI, and Tauri backend are already built around the Rust workspace. The toolbox uses the existing `am` binary and adds no Python or Node runtime dependency.
 - `am toolbox inspect PATH` reads file metadata only and rejects directories and symbolic links.
 - `am toolbox backup PATH --confirm PATH` copies a regular file to `filename.UNIX_TIMESTAMP.bak`. Use optional `--destination DIR` to select an existing backup directory. The source remains unchanged; an existing destination filename causes a failure.
-- `am toolbox restore BACKUP TARGET --confirm TARGET` stages the backup next to the target, checks the staged size, then replaces the target. The target must already be a regular file; the backup must be non-empty; source and target cannot resolve to the same file. If replacement fails, the original target is restored where possible.
+- `am toolbox restore BACKUP TARGET --confirm TARGET` stages a nonempty backup beside a different existing regular file, verifies it byte for byte, applies the target permissions, then replaces the target.
 - This version does not modify binary/JS bundles, IDE/CLI executables, region, license, or eligibility checks, inject into processes, or silently update software.
 
 ## Examples
@@ -35,7 +35,7 @@ Existing CLI commands retain their current semantics; `toolbox` does not automat
 
 1. Do not repeat restore commands blindly; each restore overwrites the current target.
 2. Check backup and target paths, sizes, and timestamps. The command rejects empty backups and symbolic-link targets.
-3. If restore fails, the staging file is cleaned up where possible and the original target is retained. Check file locks, permissions, and the destination volume before retrying.
+3. If replacement fails after moving the original aside, restore attempts to move it back. If rollback also fails, recover the original from the reported `.old` path. A cleanup warning after success also identifies the retained original.
 4. Preserve command output, `am --version`, operation time, and target path for diagnosis. Do not include Refresh Tokens or other secrets in logs.
 
 ## Rust migration strategy

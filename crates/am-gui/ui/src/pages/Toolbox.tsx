@@ -22,7 +22,20 @@ interface ToolboxProps {
   lang: string;
 }
 
-type ToolboxSection = 'all' | 'proxy' | 'plugins';
+type ToolboxSection = 'all' | 'proxy' | 'plugins' | 'operations';
+
+const operationExamples = [
+  ['inspect', 'am toolbox inspect ./settings.json'],
+  ['backup', 'am toolbox backup ./settings.json --confirm ./settings.json'],
+  ['restore', 'am toolbox restore ./settings.json.TIMESTAMP.bak ./settings.json --confirm ./settings.json'],
+  ['delete', 'am delete'],
+  ['import', 'am import --overwrite'],
+  ['device', 'am device-reset'],
+  ['restart', 'am switch --restart'],
+  ['hook', 'am proxy hook --remove'],
+  ['plugin', 'am plugin uninstall'],
+  ['update', 'am update --install'],
+];
 
 function formatProxyUrl(node: ProxyNode): string {
   return `${node.protocol}://${node.host}:${node.port}`;
@@ -232,6 +245,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
     { id: 'all', label: tUi(lang, 'toolbox_tab_all'), icon: Layers },
     { id: 'proxy', label: tUi(lang, 'toolbox_tab_proxy'), icon: ShieldCheck },
     { id: 'plugins', label: tUi(lang, 'toolbox_tab_plugins'), icon: Puzzle },
+    { id: 'operations', label: tUi(lang, 'toolbox_operations'), icon: Terminal },
   ];
 
   return (
@@ -920,6 +934,18 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
                 </div>
               </div>
             </div>
+          </section>
+        )}
+        {(activeSection === 'all' || activeSection === 'operations') && (
+          <section className="col-span-full min-w-0 rounded-xl border border-slate-200 dark:border-white/10 p-4">
+            <h2 className="font-semibold">{tUi(lang, 'toolbox_operations')}</h2>
+            <p className="my-2 text-sm">{tUi(lang, 'toolbox_operations_intro')}</p>
+            {operationExamples.map(([key, command]) => (
+              <details key={key} className="border-t border-slate-200 dark:border-white/10 py-2 text-sm">
+                <summary className="cursor-pointer"><code className="break-all select-text">{command}</code></summary>
+                <p className="mt-2 select-text">{tUi(lang, 'toolbox_operation_' + key)}</p>
+              </details>
+            ))}
           </section>
         )}
       </div>
