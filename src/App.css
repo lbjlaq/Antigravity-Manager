@@ -173,27 +173,11 @@ a {
   height: 0 !important;
 }
 
-/* View Transitions API 主题切换动画 */
-::view-transition-old(root),
-::view-transition-new(root) {
-  animation: none;
-  mix-blend-mode: normal;
-}
-
-::view-transition-old(root) {
-  z-index: 1;
-}
-
-::view-transition-new(root) {
-  z-index: 9999;
-}
-
-.dark::view-transition-old(root) {
-  z-index: 9999;
-}
-
-.dark::view-transition-new(root) {
-  z-index: 1;
+/* 主题切换瞬间冻结子元素 transition，避免异步渐变闪烁与重绘开销 */
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
 }
 
 /* 暗色模式下 select 下拉菜单样式 */
