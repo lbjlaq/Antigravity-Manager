@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "am-cli"
-version = "0.0.8"
+version = "0.0.11"
 dependencies = [
  "am-core",
  "anyhow",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "am-core"
-version = "0.0.8"
+version = "0.0.11"
 dependencies = [
  "am-proxy",
  "anyhow",
@@ -85,11 +85,12 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "am-gui"
-version = "0.0.8"
+version = "0.0.11"
 dependencies = [
  "am-core",
  "auto-launch",

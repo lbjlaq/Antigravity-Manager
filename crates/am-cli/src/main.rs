@@ -411,9 +411,39 @@ where
         .collect()
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse_from(normalize_help_typos(std::env::args_os()));
+    if matches!(cli.command, Some(Commands::Statusline)) {
+        use std::io::{IsTerminal, Read, Write};
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            let payload = if stdin.is_terminal() {
+                serde_json::Value::Null
+            } else {
+                // The hook receives one JSON object. Its producer can keep the pipe open.
+                serde_json::Deserializer::from_reader(stdin.lock().take(1024 * 1024))
+                    .into_iter::<serde_json::Value>()
+                    .next()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            };
+            let _ = sender.send(am_core::cli_statusline::render_statusline_payload(&payload));
+        });
+        // A stalled pipe or workspace filesystem must not hold up the host's UI.
+        let line = receiver
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .unwrap_or_else(|_| "Antigravity".into());
+        return match std::io::stdout().lock().write_all(line.as_bytes()) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            result => Ok(result?),
+        };
+    }
+    run(cli)
+}
+
+#[tokio::main]
+async fn run(cli: Cli) -> Result<()> {
     let command = match cli.command {
         Some(Commands::Toolbox { action }) => {
             handle_toolbox(action)?;
@@ -704,14 +734,7 @@ async fn main() -> Result<()> {
         Some(Commands::Proxy { action }) => {
             handle_proxy(action).await?;
         }
-        Some(Commands::Statusline) => {
-            use std::io::{IsTerminal, Read};
-            let mut input = String::new();
-            if !std::io::stdin().is_terminal() {
-                let _ = std::io::stdin().read_to_string(&mut input);
-            }
-            print!("{}", am_core::cli_statusline::render_statusline(&input));
-        }
+        Some(Commands::Statusline) => unreachable!("handled before runtime startup"),
         Some(Commands::Plugin { action }) => match action {
             PluginAction::Install { bin } => {
                 let path = am_core::cli_statusline::install_cli_statusline(bin.as_deref())?;
@@ -951,10 +974,8 @@ fn handle_list(
         } else if acc.validation_blocked {
             "⚠️ Validation Blocked".red().to_string()
         } else if acc.disabled {
-            let reason = summarize_status_reason(
-                acc.disabled_reason.as_deref().unwrap_or(""),
-                "Disabled",
-            );
+            let reason =
+                summarize_status_reason(acc.disabled_reason.as_deref().unwrap_or(""), "Disabled");
             format!("🔴 {}", reason).red().to_string()
         } else {
             "🟢 Healthy".green().to_string()
@@ -991,10 +1012,7 @@ fn summarize_status_reason(raw: &str, fallback: &str) -> String {
     }
 
     let extracted = extract_rpc_error_summary(trimmed).unwrap_or_else(|| trimmed.to_string());
-    let single_line = extracted
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
 
     if single_line.is_empty() {
         return fallback.to_string();
