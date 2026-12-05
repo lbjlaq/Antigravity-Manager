@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "am-cli"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "am-core",
  "anyhow",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "am-core"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "am-proxy",
  "anyhow",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "am-gui"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "am-core",
  "auto-launch",

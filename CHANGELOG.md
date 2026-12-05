@@ -5,6 +5,36 @@
 
 ---
 
+## v0.0.11 (2026-12-05)
+
+### English
+
+- **CLI Usability & Error Display Polish**:
+  - Summarized multi-line / raw Google RPC JSON error reasons (`banned_reason`, `forbidden_reason`, `disabled_reason`) into concise single-line text in `am list` so terminal tables stay aligned.
+  - Added `--email` alias to `am switch` (alongside positional `ACCOUNT`), fixed the CLI cheatsheet in `Settings.tsx` (`am switch --target ide/app <email>`), and normalized `-help` / `-hlep` / `--hlep` to `--help`.
+- **CLI Statusline Session Email Matching (PR #4205, thanks to @Cans518)**:
+  - Matched `agy` statusline account and quota display against the `email` field from the CLI session payload instead of the global active manager account, avoiding stale or mismatched quota after switching accounts.
+  - Prioritized the active `agy` account when multiple local accounts share the same email, hid account/quota when `email` is omitted or invalid, and added unit tests in `crates/am-core/src/cli_statusline.rs`.
+- **Toolbox High-Impact Operations & Recovery Reference (PR #4204, thanks to @Cans518)**:
+  - Added a dedicated "File tools and high-impact operations" tab in the GUI Toolbox (`crates/am-gui/ui/src/pages/Toolbox.tsx`) with expandable bilingual explanations and one-click copy buttons for 10 CLI commands.
+  - Updated `docs/TOOLBOX_OPERATIONS.md` and `docs/TOOLBOX_OPERATIONS_ZH.md` with byte-for-byte staging verification and `.old` rollback recovery details.
+- **Initial Main Window Centering (PR #4203, thanks to @Cans518)**:
+  - Enabled `"center": true` for the main window in `tauri.conf.json` and `tauri.windows.conf.json` so fresh launches open centered without overriding user-positioned or multi-monitor window placement on restore.
+
+### 中文
+
+- **CLI 易用性与报错展示优化**：
+  - 优化 `am list` 状态列对多行 / 原始 Google RPC JSON 报错（`banned_reason`、`forbidden_reason`、`disabled_reason`）的解析与单行截断，防止撑破终端表格排版。
+  - 为 `am switch` 补充 `--email` 兼容参数并同步修正设置页 CLI 速查表（`am switch --target ide/app <email>`），同时支持 `-help` / `-hlep` / `--hlep` 快捷触发帮助输出。
+- **按 `agy` 会话邮箱匹配 CLI 状态栏账号与额度（PR #4205, thanks to @Cans518）**：
+  - 状态栏改为读取 `agy` 会话输入中的 `email` 并精确匹配本地账号额度，避免在管理器切号后已打开的 CLI 会话显示错账号与额度。
+  - 同邮箱多账号场景下优先命中当前 `agy` 活跃账号；宿主省略或传入非法邮箱时自动隐藏，并在 `crates/am-core/src/cli_statusline.rs` 补充单元测试。
+- **工具箱新增高影响操作与恢复说明页签（PR #4204, thanks to @Cans518）**：
+  - 在桌面端工具箱（`crates/am-gui/ui/src/pages/Toolbox.tsx`）新增独立的「文件工具与危险操作」Tab，提供 10 项高影响 CLI 命令的中英文展开说明与一键复制按钮。
+  - 同步更新 `docs/TOOLBOX_OPERATIONS.md` 与 `docs/TOOLBOX_OPERATIONS_ZH.md` 中的逐字节校验与 `.old` 回滚失败找回说明。
+- **主窗口首次启动默认居中（PR #4203, thanks to @Cans518）**：
+  - 在 `tauri.conf.json` 与 `tauri.windows.conf.json` 中为 `main` 窗口启用 `"center": true`，保证首次启动居中显示，同时保留多屏及用户自定义窗口位置。
+
 ## v0.0.10 (2026-12-04)
 
 ### English
