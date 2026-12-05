@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "am-cli"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "am-core",
  "anyhow",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "am-core"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "am-local-usage",
  "am-proxy",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "am-gui"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "am-core",
  "auto-launch",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "am-proxy"
-version = "0.0.5"
+version = "0.0.12"
 dependencies = [
  "dirs 5.0.1",
  "jsonc-parser",

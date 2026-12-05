@@ -5,6 +5,18 @@
 
 ---
 
+## am-v0.0.12 (2026-12-05)
+
+### English
+
+- **Locally recorded token usage** ([PR #4210](https://github.com/lbjlaq/Antigravity-Manager/pull/4210), thanks to `cubelikeplayDaniel`): Open **Statistics → Recorded usage** or run `am stats --source local --range 7d --json` to see Antigravity desktop/IDE, `agy`, and Gemini CLI history. The collector reads local records without changing them or contacting an upstream service. Existing account analytics remain unchanged.
+- **Gemini CLI history compatibility**: Count valid records that omit the message type and derive missing totals from input and output when optional thinking and tool counts are absent. Missing breakdowns are still shown as unknown, not zero.
+
+### 中文
+
+- **本地 Token 用量**（[PR #4210](https://github.com/lbjlaq/Antigravity-Manager/pull/4210)，感谢 `cubelikeplayDaniel`）：在 **统计 → 本地用量** 中查看 Antigravity 桌面端 / IDE、`agy` 和 Gemini CLI 的历史记录，也可使用 `am stats --source local --range 7d --json`。采集器只读本地记录，不修改历史、不访问上游，原有账号统计保持不变。
+- **兼容 Gemini CLI 旧记录**：计入未标记消息类型的有效用量记录；缺少可选的思考、工具计数时，仍可根据已有计数推导总量，缺失分项继续显示为未知而非零。
+
 ## v0.0.11 (2026-12-05)
 
 ### English
