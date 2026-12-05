@@ -147,8 +147,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
     avgTtftMs: 0,
   });
 
-  const [, setRawAccounts] = useState<BackendAccount[]>([]);
-
   const [hostAccounts, setHostAccounts] = useState<Record<HostTarget, HostAccountItem>>(() => ({
     app: { id: '', email: '-', name: tUi(lang, 'dash_syncing'), tag: tUi(lang, 'dash_not_linked'), claude: 0, gemini: 0, active: false },
     ide: { id: '', email: '-', name: tUi(lang, 'dash_syncing'), tag: tUi(lang, 'dash_not_linked'), claude: 0, gemini: 0, active: false },
@@ -193,12 +191,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
     return tUi(lang, 'dash_reset_mins', { mins });
   };
 
-  // 加载全量数据
-  const loadDashboardData = useCallback(async () => {
+  const reportSequence = useRef(0);
+  const loadReport = useCallback(async () => {
+    const sequence = ++reportSequence.current;
     try {
-      // 1. KPI 报告
       const report = await api.getStatsReport();
-      if (report) {
+      if (sequence === reportSequence.current && report) {
         setKpi((prev) => ({
           totalTokens: report.totalTokens ?? prev.totalTokens,
           totalRequests: report.totalRequests ?? prev.totalRequests,
@@ -208,8 +206,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
           avgTtftMs: report.avgTtftMs ?? prev.avgTtftMs,
         }));
         const traffic = (report as any).recentTraffic;
-        if (Array.isArray(traffic) && traffic.length > 0) {
-          const mapped = [...traffic]
+        if (Array.isArray(traffic)) {
+          const mapped = traffic
             .slice(0, 16)
             .reverse()
             .map((r: any) => {
@@ -224,13 +222,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
         }
       }
 
-      // 2. 宿主与账号绑定关联 (免活跃状态检测)
-      const hosts = await api.getActiveHosts();
+    } catch (error) {
+      console.warn('Dashboard statistics failed:', error);
+    }
+  }, []);
 
-      // 3. 账号列表
-      const accounts = await api.getAccounts();
+  const accountSequence = useRef(0);
+  const loadDashboardData = useCallback(async () => {
+    const sequence = ++accountSequence.current;
+    try {
+      const [hosts, accounts] = await Promise.all([api.getActiveHosts(), api.getAccounts()]);
+      if (sequence !== accountSequence.current) return;
       if (accounts && accounts.length > 0) {
-        setRawAccounts(accounts);
 
         // 映射候选账号列表
         const candidates: CandidateAccount[] = accounts.map((acc) => {
@@ -389,7 +392,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
           disabledCount: disabled,
         });
       } else if (accounts) {
-        setRawAccounts([]);
         setAvailableAccounts([]);
         setPoolStats({
           claudePct: 0,
@@ -412,6 +414,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
   }, [lang]);
 
   useEffect(() => {
+    void loadReport();
     loadDashboardData();
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -445,9 +448,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
     }).catch(() => {});
     return () => {
       disposed = true;
+      ++accountSequence.current;
+      ++reportSequence.current;
       unlisten?.();
     };
-  }, [loadDashboardData]);
+  }, [loadDashboardData, loadReport]);
 
   const currentHostAcc = hostAccounts[selectedHost];
 
@@ -563,7 +568,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
       } else {
         await api.refreshAllQuotas();
       }
-      await loadDashboardData();
+      await Promise.all([loadDashboardData(), loadReport()]);
     } catch {
       // 降级
     } finally {

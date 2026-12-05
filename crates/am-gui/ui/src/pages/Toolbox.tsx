@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ShieldCheck,
   RefreshCw,
@@ -18,12 +18,13 @@ import {
 } from 'lucide-react';
 import { api, ProxyNode, ProxyIntegrations } from '../api';
 import { tUi } from '../i18n/ui';
+import { ProductInstallers } from '../components/ProductInstallers';
 
 interface ToolboxProps {
   lang: string;
 }
 
-type ToolboxSection = 'all' | 'proxy' | 'plugins' | 'operations';
+type ToolboxSection = 'all' | 'proxy' | 'plugins' | 'operations' | 'install';
 
 const OPERATION_EXAMPLES: ReadonlyArray<{
   key: string;
@@ -80,18 +81,34 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
     window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  const runtimeRequest = useRef<Promise<void> | null>(null);
+  const refreshRuntime = useCallback(() => {
+    if (!runtimeRequest.current) {
+      runtimeRequest.current = api.proxyRuntimeStatus().then(next => {
+        setRuntimeStatus(prev => {
+          const keys = Object.keys(next);
+          const unchanged = keys.length === Object.keys(prev).length && keys.every(key =>
+            prev[key]?.running === next[key].running &&
+            prev[key]?.proxy_active === next[key].proxy_active &&
+            prev[key]?.proxy_url === next[key].proxy_url);
+          return unchanged ? prev : next;
+        });
+      }).finally(() => { runtimeRequest.current = null; });
+    }
+    return runtimeRequest.current;
+  }, []);
+
   const refreshAll = useCallback(async () => {
     setDetecting(true);
     try {
-      const [detected, integ, rtSt, plSt] = await Promise.all([
+      const [detected, integ, plSt] = await Promise.all([
         api.proxyDetectNodes(),
         api.proxyGetIntegrations(),
-        api.proxyRuntimeStatus(),
         api.contextPluginStatus(),
+        refreshRuntime(),
       ]);
       setNodes(detected);
       setIntegrations(integ);
-      setRuntimeStatus(rtSt);
       setPluginStatus(plSt);
       setSelectedNode((prev) => {
         if (prev && detected.some((n) => n.host === prev.host && n.port === prev.port)) {
@@ -104,28 +121,12 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
     } finally {
       setDetecting(false);
     }
-  }, [showToast]);
+  }, [showToast, refreshRuntime]);
 
   useEffect(() => {
     void refreshAll();
-    let inFlight = false;
     const pollRuntime = () => {
-      if (document.hidden || inFlight) return;
-      inFlight = true;
-      void api
-        .proxyRuntimeStatus()
-        .then(next => setRuntimeStatus(prev => {
-          const keys = Object.keys(next);
-          const unchanged = keys.length === Object.keys(prev).length && keys.every(key =>
-            prev[key]?.running === next[key].running &&
-            prev[key]?.proxy_active === next[key].proxy_active &&
-            prev[key]?.proxy_url === next[key].proxy_url);
-          return unchanged ? prev : next;
-        }))
-        .catch(() => {})
-        .finally(() => {
-          inFlight = false;
-        });
+      if (!document.hidden) void refreshRuntime().catch(() => {});
     };
     const timer = window.setInterval(pollRuntime, 5000);
     const onVisibility = () => {
@@ -136,7 +137,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [refreshAll]);
+  }, [refreshAll, refreshRuntime]);
 
   const activeProxyUrl = selectedNode ? formatProxyUrl(selectedNode) : undefined;
 
@@ -194,7 +195,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
       const integ = await api.proxyGetIntegrations();
       setIntegrations(integ);
       window.setTimeout(() => {
-        void api.proxyRuntimeStatus().then(setRuntimeStatus).catch(() => {});
+        void refreshRuntime().catch(() => {});
       }, 1000);
       showToast(
         tUi(lang, 'toolbox_toast_launched', {
@@ -252,6 +253,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
     { id: 'proxy', label: tUi(lang, 'toolbox_tab_proxy'), icon: ShieldCheck },
     { id: 'plugins', label: tUi(lang, 'toolbox_tab_plugins'), icon: Puzzle },
     { id: 'operations', label: tUi(lang, 'toolbox_operations'), icon: Terminal },
+    { id: 'install', label: lang.startsWith('zh') ? '安装与更新' : 'Install & update', icon: AppWindow },
   ];
 
   return (
@@ -942,6 +944,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
             </div>
           </section>
         )}
+        {(activeSection === 'install' || activeSection === 'all') && <ProductInstallers lang={lang} />}
         {activeSection === 'operations' && (
           <section className="col-span-full min-w-0 rounded-2xl bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.08] p-5 shadow-xs">
             <div className="flex items-center gap-2 mb-1.5">

@@ -17,6 +17,29 @@ use updater::{UpdateController, UpdateSnapshot};
 struct DaemonWakeup(Arc<tokio::sync::Notify>);
 
 #[tauri::command]
+async fn product_versions(
+    product: am_core::product_releases::Product,
+) -> Result<Vec<String>, String> {
+    let releases = product.releases().await.map_err(|e| e.to_string())?;
+    Ok(releases.into_iter().map(|r| r.version).collect())
+}
+
+#[tauri::command]
+async fn installed_product_version(
+    product: am_core::product_releases::Product,
+) -> Result<Option<String>, String> {
+    product.installed().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_product_version(
+    product: am_core::product_releases::Product,
+    version: String,
+) -> Result<(), String> {
+    product.install(&version).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn get_stats_report(
     state: tauri::State<'_, AntigravityManager>,
     start_ts_ms: Option<i64>,
@@ -1090,6 +1113,9 @@ pub fn run() {
         })
         .on_window_event(handle_window_event)
         .invoke_handler(tauri::generate_handler![
+            product_versions,
+            installed_product_version,
+            install_product_version,
             get_stats_report,
             get_active_hosts,
             get_accounts,

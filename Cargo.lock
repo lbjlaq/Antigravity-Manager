@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "am-cli"
-version = "0.0.8"
+version = "0.0.11"
 dependencies = [
  "am-core",
  "anyhow",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "am-core"
-version = "0.0.8"
+version = "0.0.11"
 dependencies = [
  "am-proxy",
  "anyhow",
@@ -78,7 +78,9 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -89,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "am-gui"
-version = "0.0.8"
+version = "0.0.11"
 dependencies = [
  "am-core",
  "auto-launch",
