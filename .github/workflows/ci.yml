@@ -67,6 +67,28 @@ jobs:
           workspaces: "src-tauri"
           save-if: ${{ github.event_name == 'push' }}
 
+      - name: Node.js setup for vendoring checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Verify the pinned local usage crate
+        run: |
+          node --test scripts/sync-local-usage.test.mjs
+          node scripts/sync-local-usage.mjs --check
+
+      - name: Test the verified local usage crate outside the checkout
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $copy = Join-Path $env:RUNNER_TEMP "am-local-usage-$([guid]::NewGuid())"
+          Copy-Item -Path src-tauri/vendor/am-local-usage -Destination $copy -Recurse
+          try {
+            cargo test --manifest-path (Join-Path $copy 'Cargo.toml') -- --test-threads=1
+          } finally {
+            Remove-Item -LiteralPath $copy -Recurse -Force
+          }
+
       - name: Ensure frontend dist directory exists
         shell: pwsh
         run: |

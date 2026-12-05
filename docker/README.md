@@ -152,6 +152,20 @@ docker build --build-arg USE_MIRROR=true -t antigravity-manager:latest -f docker
 | `LOG_LEVEL` | `info` | 日志等級 (debug, info, warn, error) |
 | `ABV_DIST_PATH` | `/app/dist` | 前端靜態資源託管路徑 (Dockerfile 已內置) |
 | `ABV_PUBLIC_URL` | - | 用於遠程 OAuth 回調的公網 URL (可選) |
+| `ABV_LOCAL_USAGE_HOME` | 未設定 | 啟用 Web 本地歷史用量；設為容器內專用歷史目錄的絕對路徑 |
+| `ABV_LOCAL_USAGE_GEMINI_HOME` | 同上 | 可另設 Gemini CLI 歷史根目錄的絕對路徑；僅在主目錄已明確設定時生效 |
+
+### 可選：唯讀本地歷史用量
+
+Web 預設停用本地歷史掃描，不會改用程序的 Home。只在需要時啟用：準備一個專用目錄，按客戶端原有的 Home 相對路徑放置歷史檔案（例如 `.gemini/tmp/<project>/chats`）。不要掛載整個 Home、憑證或網關資料目錄。若另設 Gemini 根目錄，`.gemini` 須位於該根目錄之下。
+
+從 `docker/` 執行下列指令。先在 `.env` 設定 `ABV_LOCAL_USAGE_HISTORY_DIR` 為**專用宿主機目錄的絕對路徑**；[範例 override](docker-compose.local-usage.example.yml) 會將它唯讀掛載到 `/local-history`，並將容器內路徑傳給應用。若需要獨立的 Gemini 根目錄，可取消範例中的對應設定註解。
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local-usage.example.yml up -d
+```
+
+登入管理介面後，在 **Token 統計 → 本地記錄用量** 查看。`GET /api/stats/token/local` 使用原有的嚴格管理鑑權；可傳 `startTsMs`、`endTsMs` 兩個包含邊界的 Unix 毫秒時間戳，不能透過請求指定目錄。每日分組使用執行掃描的主機（容器）時區。本地歷史不影響網關流量、費用、帳單或配額。要停用，移除此 Compose override（或取消設定 `ABV_LOCAL_USAGE_HOME`）並重建容器。
 
 ## 📂 數據持久化
 請務必將宿主機目錄掛載至容器內的 `/root/.antigravity_tools`，否則賬號和配置在容器重啟後會丟失。

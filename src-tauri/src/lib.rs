@@ -1074,6 +1074,7 @@ pub fn run() {
             commands::update_account_project_id,
             commands::auto_fetch_account_project_id,
             // Token 统计命令
+            commands::get_local_recorded_usage,
             commands::get_token_stats_minute,
             commands::get_token_stats_hourly,
             commands::get_token_stats_daily,

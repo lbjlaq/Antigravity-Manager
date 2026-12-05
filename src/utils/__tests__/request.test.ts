@@ -112,6 +112,19 @@ async function runTests() {
     assertEqual(captured[3].body, JSON.stringify({ force: true }), 'droid sync body');
   });
 
+  await test('sends local usage millisecond bounds without serializing open endpoints', async () => {
+    mockJsonResponse = { sources: [] };
+    const report = await request('get_local_recorded_usage', {
+      startTsMs: 1796428800000,
+      endTsMs: null,
+    });
+    assertEqual(captured.length, 1, 'local usage request count');
+    assertEqual(captured[0].method, 'GET', 'local usage method');
+    assertEqual(captured[0].url, '/api/stats/token/local?startTsMs=1796428800000', 'local usage URL');
+    assertEqual(captured[0].body, undefined, 'local usage has no body');
+    assertDeepEqual(report, { sources: [] }, 'report');
+  });
+
   await test('substitutes accountId into remove_account_forbidden_model path without duplicating in body', async () => {
     mockJsonResponse = { removed: true };
     await request('remove_account_forbidden_model', {

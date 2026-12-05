@@ -12,6 +12,7 @@ pub mod hub_version;
 pub mod i18n;
 pub mod integration;
 pub mod lightweight;
+pub mod local_usage;
 pub mod log_bridge;
 pub mod logger;
 pub mod memory_stats;

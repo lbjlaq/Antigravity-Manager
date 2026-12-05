@@ -1951,6 +1951,20 @@ pub async fn update_account_model_access(
 pub use crate::modules::token_stats::{AccountTokenStats, TokenStatsAggregated, TokenStatsSummary};
 
 #[tauri::command]
+pub async fn get_local_recorded_usage(
+    start_ts_ms: Option<i64>,
+    end_ts_ms: Option<i64>,
+) -> Result<am_local_usage::LocalUsageReport, String> {
+    use crate::modules::local_usage::{get_report_async, LocalUsageAccess};
+    get_report_async(
+        LocalUsageAccess::Desktop,
+        am_local_usage::UsageRange { start_ts_ms, end_ts_ms },
+    )
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 pub async fn get_token_stats_minute(
     minutes: i64,
     step_minutes: i64,
