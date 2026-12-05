@@ -526,6 +526,8 @@ impl AxumServer {
     pub async fn update_experimental(&self, config: &crate::proxy::config::ProxyConfig) {
         let mut exp = self.experimental.write().await;
         *exp = config.experimental.clone();
+        drop(exp);
+        crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
         tracing::info!("实验性配置已热更新");
     }
 
@@ -584,6 +586,7 @@ impl AxumServer {
         proxy_pool_manager.clone().start_health_check_loop();
 
         let security_state = Arc::new(RwLock::new(security_config));
+        crate::proxy::config::set_request_type_mode(&experimental_config.request_type_mode);
         let experimental_state = Arc::new(RwLock::new(experimental_config));
         let debug_logging_state = Arc::new(RwLock::new(debug_logging));
         let is_running_state = Arc::new(RwLock::new(false));

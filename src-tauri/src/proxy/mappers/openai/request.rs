@@ -1360,8 +1360,8 @@ pub fn transform_openai_request_with_session(
 
     if config.request_type == "image_gen" {
         final_body["requestType"] = json!("image_gen");
-    } else if is_agent_request {
-        final_body["requestType"] = json!("agent");
+    } else if is_agent_request && config.request_type != "none" {
+        final_body["requestType"] = json!(&config.request_type);
     }
 
     if let Some(tok) = token {
@@ -2929,6 +2929,56 @@ mod tests {
         assert!(
             res_val.get("requestType").is_none(),
             "Plain text request should not have requestType: 'agent'"
+        );
+    }
+
+    #[test]
+    fn test_tool_request_respects_request_type_mode() {
+        struct ResetGuard(String);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                crate::proxy::config::set_request_type_mode(&self.0);
+            }
+        }
+        let _guard = ResetGuard(crate::proxy::config::get_request_type_mode());
+
+        let raw_json = json!({
+            "model": "gemini-2.5-flash",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Check weather"
+                }
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "parameters": { "type": "object", "properties": {} }
+                    }
+                }
+            ]
+        });
+        let request: OpenAIRequest = serde_json::from_value(raw_json).unwrap();
+
+        crate::proxy::config::set_request_type_mode("agent");
+        let (res_agent, _, _, _) =
+            transform_openai_request(&request, "test-v", "gemini-2.5-flash", None);
+        assert_eq!(res_agent.get("requestType"), Some(&json!("agent")));
+
+        crate::proxy::config::set_request_type_mode("standard");
+        let (res_standard, _, _, _) =
+            transform_openai_request(&request, "test-v", "gemini-2.5-flash", None);
+        assert_eq!(res_standard.get("requestType"), Some(&json!("standard")));
+
+        crate::proxy::config::set_request_type_mode("none");
+        let (res_none, _, _, _) =
+            transform_openai_request(&request, "test-v", "gemini-2.5-flash", None);
+        assert!(
+            res_none.get("requestType").is_none(),
+            "request_type_mode=none should omit requestType even with tools"
         );
     }
 

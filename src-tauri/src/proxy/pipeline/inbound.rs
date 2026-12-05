@@ -4052,18 +4052,22 @@ impl InboundThinkingPipeline {
             top_rid_str.as_deref(),
         );
 
-        // 若 requestType 缺失，根据 tools 或 contents 判定是否为 agent 请求
+        // 若 requestType 缺失，根据 tools 或 contents 及全局 request_type_mode 判定是否补充 requestType
+        // 当 request_type_mode == "none" 时尊重用户配置，不兜底注入 "agent"
         if request_type.is_none() {
-            let has_tools = inner_req
-                .get("tools")
-                .and_then(|t| t.as_array())
-                .is_some_and(|a| !a.is_empty());
-            let has_tool_interactions = inner_req
-                .get("contents")
-                .map(crate::proxy::mappers::common_utils::contents_has_tool_interactions)
-                .unwrap_or(false);
-            if has_tools || has_tool_interactions {
-                request_type = Some(json!("agent"));
+            let mode = crate::proxy::config::get_request_type_mode();
+            if mode != "none" {
+                let has_tools = inner_req
+                    .get("tools")
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let has_tool_interactions = inner_req
+                    .get("contents")
+                    .map(crate::proxy::mappers::common_utils::contents_has_tool_interactions)
+                    .unwrap_or(false);
+                if has_tools || has_tool_interactions {
+                    request_type = Some(json!(mode));
+                }
             }
         }
 
