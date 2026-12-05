@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "am-cli"
-version = "0.0.12"
+version = "0.0.13"
 dependencies = [
  "am-core",
  "anyhow",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "am-core"
-version = "0.0.12"
+version = "0.0.13"
 dependencies = [
  "am-local-usage",
  "am-proxy",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "am-gui"
-version = "0.0.12"
+version = "0.0.13"
 dependencies = [
  "am-core",
  "auto-launch",
@@ -122,6 +122,7 @@ dependencies = [
  "cap-std",
  "chrono",
  "chrono-tz",
+ "dirs 6.0.0",
  "libc",
  "rusqlite",
  "serde",
@@ -131,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "am-proxy"
-version = "0.0.12"
+version = "0.0.13"
 dependencies = [
  "dirs 5.0.1",
  "jsonc-parser",

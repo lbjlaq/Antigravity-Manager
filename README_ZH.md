@@ -475,7 +475,7 @@ Antigravity-Manager/           # (所在分支: antigravity-manager)
 
 首页仅保留最新版本摘要，完整中英双语变更记录请查阅 **[CHANGELOG.md](CHANGELOG.md)**，安装包下载请前往 **[`antigravity-manager` 专属 Release 页面](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/antigravity-manager)**。
 
-- **v0.0.12**：在 **统计 → 本地用量** 和 `am stats --source local` 新增只读 Token 用量报告，覆盖 Antigravity 桌面端 / IDE、`agy` 和 Gemini CLI，原有账号统计保持不变。（[PR #4210](https://github.com/lbjlaq/Antigravity-Manager/pull/4210)）
+- **v0.0.13**：在 **统计 → 本地用量** 和 `am stats --source local` 新增只读 Token 用量报告，覆盖 Antigravity 桌面端 / IDE、`agy` 和 Gemini CLI，原有账号统计保持不变。（[PR #4210](https://github.com/lbjlaq/Antigravity-Manager/pull/4210)）
 - **v0.0.7**：修复双击应用图标无法唤起已隐藏或被轻量模式回收的主窗口的问题（Fixes #4155，PR #4156，感谢 @mkbk13067）——将 `127.0.0.1:49271` 单实例锁升级为锁 + 激活通道，支持 UI 线程自动重建并拉起主窗口、回执校验以及对端无响应时的 Windows 原生 `MessageBoxW` 错误弹窗提示。
 - **v0.0.6**：复用三标签页添加账号流程（OAuth 登录、Refresh Token 批量导入、本机/自定义 `state.vscdb` 数据库导入）并在 `am-core` 中补齐双 OAuth 客户端与按邮箱幂等入库（#4123）；新增支持配置持久化的等比界面缩放控制（设置项与 `Cmd/Ctrl + =/-/0` 快捷键）；统一 Accounts、Dashboard 与 MiniPopover 三端的订阅等级徽章（`FREE` / `PRO` / `ULTRA`）、异常账号状态判定与响应式配额条布局。
 - **v0.0.5**：彻底修复 Windows 下打开「工具箱」标签页无限弹出命令行窗口的问题（Fixes #4118）——将定时 PowerShell 进程探测替换为零子进程原生两阶段 `sysinfo` 扫描，并为全仓库 Windows 辅助子进程统一补齐 `CREATE_NO_WINDOW` / `windowsHide: true`；同时补齐 Windows 无黑窗 `.lnk`（`wscript.exe`）与 Linux `.desktop` 免 TUN 桌面快捷图标、Windows 代理进程监听端口自动探测与 `reg query` 严格解析、自定义盘符安装路径反查、`cli_statusline` Windows `.exe` 适配、工具箱后台静默轮询以及 `AM Monitor` 插件缓存减负与跨平台唤醒主程序。
