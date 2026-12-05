@@ -528,6 +528,9 @@ impl AxumServer {
         *exp = config.experimental.clone();
         drop(exp);
         crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
+        crate::proxy::config::set_auto_ban_probe_on_quota(
+            config.experimental.auto_ban_probe_on_quota,
+        );
         tracing::info!("实验性配置已热更新");
     }
 
@@ -587,6 +590,9 @@ impl AxumServer {
 
         let security_state = Arc::new(RwLock::new(security_config));
         crate::proxy::config::set_request_type_mode(&experimental_config.request_type_mode);
+        crate::proxy::config::set_auto_ban_probe_on_quota(
+            experimental_config.auto_ban_probe_on_quota,
+        );
         let experimental_state = Arc::new(RwLock::new(experimental_config));
         let debug_logging_state = Arc::new(RwLock::new(debug_logging));
         let is_running_state = Arc::new(RwLock::new(false));
@@ -2532,6 +2538,9 @@ async fn admin_save_config(
         Some(new_config.proxy.experimental.enable_global_compaction_strip),
     );
     crate::proxy::config::set_request_type_mode(&new_config.proxy.experimental.request_type_mode);
+    crate::proxy::config::set_auto_ban_probe_on_quota(
+        new_config.proxy.experimental.auto_ban_probe_on_quota,
+    );
 
     Ok(Json(new_config))
 }

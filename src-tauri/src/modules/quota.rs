@@ -223,7 +223,8 @@ pub async fn probe_account_ban(
     account_id: Option<&str>,
     _account_email: Option<&str>,
 ) -> BanProbeOutcome {
-    let client = create_standard_client(account_id).await;
+    // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
+    let client = create_chrome_client(account_id).await;
     // 使用官方 wrap_request 生成 100% 完整的 Antigravity 正式出站报文（含 sessionId,
     // systemInstruction, generationConfig.thinkingConfig, 官方 requestId 与 userAgent），
     // 彻底解决报文结构不完整被 Google WAF 判定为异常流量导致 429 RESOURCE_EXHAUSTED 的缺陷。
@@ -311,6 +312,15 @@ pub async fn probe_account_ban(
     }
 
     last_outcome
+}
+
+/// Get shared HTTP Client (15s timeout) with Chrome TLS/JA3 emulation for inference probes
+async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
+    if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
+        pool.get_effective_client(account_id, 15).await
+    } else {
+        crate::utils::http::get_client()
+    }
 }
 
 /// Get shared HTTP Client (15s timeout) for pure info fetching (No JA3)

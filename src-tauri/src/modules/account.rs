@@ -6451,10 +6451,16 @@ pub async fn fetch_quota_with_retry_ext(
         account
             .last_ban_probed_at
             .map_or(true, |ts| now.saturating_sub(ts) >= 3600)
-    } else {
+    } else if has_non_model_forbidden_lock(account) {
         account
             .last_ban_probed_at
             .map_or(true, |ts| now.saturating_sub(ts) >= 21600)
+    } else if crate::proxy::config::get_auto_ban_probe_on_quota() {
+        account
+            .last_ban_probed_at
+            .map_or(true, |ts| now.saturating_sub(ts) >= 21600)
+    } else {
+        false
     };
 
     if should_probe {

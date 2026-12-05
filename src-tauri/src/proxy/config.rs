@@ -440,6 +440,7 @@ static GLOBAL_THINKING_RETENTION_DAYS: OnceLock<RwLock<u32>> = OnceLock::new();
 static GLOBAL_THINKING_MAX_MEMORY_TURNS: OnceLock<RwLock<u32>> = OnceLock::new();
 static GLOBAL_ENABLE_GLOBAL_COMPACTION_STRIP: OnceLock<RwLock<bool>> = OnceLock::new();
 static GLOBAL_REQUEST_TYPE_MODE: OnceLock<RwLock<String>> = OnceLock::new();
+static GLOBAL_AUTO_BAN_PROBE_ON_QUOTA: OnceLock<RwLock<bool>> = OnceLock::new();
 
 fn write_or_init<T: Clone>(slot: &OnceLock<RwLock<T>>, value: T) {
     if let Some(lock) = slot.get() {
@@ -503,6 +504,19 @@ pub fn set_request_type_mode(mode: &str) {
         _ => "agent".to_string(),
     };
     write_or_init(&GLOBAL_REQUEST_TYPE_MODE, normalized);
+}
+
+/// 刷新额度时是否对正常账号自动发起封禁探针（默认 true，6 小时冷却）
+pub fn get_auto_ban_probe_on_quota() -> bool {
+    GLOBAL_AUTO_BAN_PROBE_ON_QUOTA
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|v| *v)
+        .unwrap_or(true)
+}
+
+pub fn set_auto_ban_probe_on_quota(enabled: bool) {
+    write_or_init(&GLOBAL_AUTO_BAN_PROBE_ON_QUOTA, enabled);
 }
 
 pub fn get_thinking_retention_days() -> u32 {
@@ -866,6 +880,11 @@ pub struct ExperimentalConfig {
     /// 用户可切换为 `standard` 或 `none` 以按 1× 计费
     #[serde(default = "default_request_type_mode")]
     pub request_type_mode: String,
+
+    /// 刷新额度时是否对正常账号自动发起封禁探针（默认 true，每 6 小时最多一次）。
+    /// 关闭后仅在手动探测或已封禁/403 锁定账号复检时触发探针。
+    #[serde(default = "default_true")]
+    pub auto_ban_probe_on_quota: bool,
 }
 
 impl Default for ExperimentalConfig {
@@ -885,6 +904,7 @@ impl Default for ExperimentalConfig {
             enable_cowork_manual_compact: false,
             enable_global_compaction_strip: false,
             request_type_mode: default_request_type_mode(),
+            auto_ban_probe_on_quota: true,
         }
     }
 }
