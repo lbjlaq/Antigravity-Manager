@@ -11,6 +11,7 @@
     "windows": [
       {
         "label": "main",
+        "center": true,
         "title": "Antigravity Manager",
         "width": 1200,
         "height": 780,
