@@ -115,6 +115,7 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_droid_config_content': { url: '/api/proxy/droid/config', method: 'POST' },
 
   // Stats
+  'get_local_recorded_usage': { url: '/api/stats/token/local', method: 'GET' },
   'get_token_stats_minute': { url: '/api/stats/token/minute', method: 'GET' },
   'get_token_stats_hourly': { url: '/api/stats/token/hourly', method: 'GET' },
   'get_token_stats_daily': { url: '/api/stats/token/daily', method: 'GET' },

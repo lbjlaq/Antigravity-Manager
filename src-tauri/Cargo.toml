@@ -28,6 +28,7 @@ path = "src/bin/server.rs"
 tauri-build = { version = "^2.2.5", features = [] }
 
 [dependencies]
+am-local-usage = { path = "vendor/am-local-usage" }
 tauri = { version = "^2.2.5", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }

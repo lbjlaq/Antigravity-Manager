@@ -41,6 +41,7 @@ import type { ModelShareItem } from '../components/token_stats/TopModelsShareCar
 import { AppleBentoView } from '../components/token_stats/AppleBentoView';
 import { CyberCockpitView } from '../components/token_stats/CyberCockpitView';
 import { PricingModal } from '../components/token_stats/PricingModal';
+import { LocalUsagePanel } from '../components/token_stats/LocalUsagePanel';
 import {
     resolvePricingRule,
     groupModelTokenStatsByFamily,
@@ -161,6 +162,8 @@ const formatCurrency = (val: number): string => {
 
 const TokenStats: React.FC = () => {
     const { t } = useTranslation();
+    const [statsSource, setStatsSource] = useState<'gateway' | 'local'>('gateway');
+    const isGateway = statsSource === 'gateway';
 
     const [timeRange, setTimeRange] = useState<TimeRange>(() => {
         try {
@@ -533,8 +536,8 @@ const TokenStats: React.FC = () => {
     };
 
     useEffect(() => {
-        fetchData();
-    }, [timeRange, minuteSpan, modelPerspective]);
+        if (isGateway) fetchData();
+    }, [isGateway, timeRange, minuteSpan, modelPerspective]);
 
     // 计算单个模型家族的有效单价 ($ / Token)
     const getModelEffectiveRate = useCallback((modelKey: string): number => {
@@ -727,18 +730,32 @@ const TokenStats: React.FC = () => {
     };
 
     return (
-        <div className={`h-full w-full text-gray-800 dark:text-base-content [scrollbar-gutter:stable] ${dashboardMode === 'cockpit' ? 'overflow-hidden flex flex-col' : 'overflow-y-auto'
+        <div className={`h-full w-full text-gray-800 dark:text-base-content [scrollbar-gutter:stable] ${isGateway && dashboardMode === 'cockpit' ? 'overflow-hidden flex flex-col' : 'overflow-y-auto'
             }`}>
             <motion.div
                 initial={{ opacity: 0, y: 4 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
                 style={{ willChange: 'opacity, transform' }}
-                className={`w-full max-w-7xl mx-auto p-4 sm:p-5 ${dashboardMode === 'cockpit'
+                className={`w-full max-w-7xl mx-auto p-4 sm:p-5 ${isGateway && dashboardMode === 'cockpit'
                         ? 'h-full flex flex-col gap-3 overflow-hidden'
                         : 'space-y-4'
                     }`}
             >
+                <div className="flex shrink-0">
+                    <div className="inline-flex flex-wrap rounded-xl border border-gray-200/80 bg-gray-100/90 p-0.5 dark:border-base-300/80 dark:bg-base-200/90" role="group" aria-label={t('token_stats.local_usage.source')}>
+                        {(['gateway', 'local'] as const).map(source => (
+                            <button key={source} type="button" aria-pressed={statsSource === source}
+                                onClick={() => setStatsSource(source)}
+                                className={`rounded-lg px-2.5 py-1.5 text-xs font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500 ${statsSource === source
+                                    ? 'bg-white font-semibold text-blue-700 shadow-sm dark:bg-base-100 dark:text-blue-400'
+                                    : 'text-gray-600 hover:text-gray-900 dark:text-base-content/70 dark:hover:text-base-content'}`}>
+                                {t(source === 'gateway' ? 'token_stats.local_usage.gateway' : 'token_stats.local_usage.title')}
+                            </button>
+                        ))}
+                    </div>
+                </div>
+                {!isGateway ? <LocalUsagePanel /> : <>
                 {/* 顶部多功能紧凑控制栏 (已精简冗余大标题，留出更多垂直空间) */}
                 <div className="flex flex-wrap items-center justify-between gap-2.5 py-0.5">
                     {/* 左侧组：三看板模式切换器 + 模型视角切换器 */}
@@ -1672,6 +1689,7 @@ const TokenStats: React.FC = () => {
                         setShowPricingModal(false);
                     }}
                 />
+                </>}
             </motion.div>
         </div>
     );

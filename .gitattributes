@@ -37,3 +37,6 @@
 *.dll binary
 *.so binary
 *.dylib binary
+
+# Preserve the Manager snapshot's exact bytes on every platform.
+src-tauri/vendor/am-local-usage/** -text !eol
