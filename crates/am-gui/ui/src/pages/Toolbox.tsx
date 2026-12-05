@@ -14,6 +14,7 @@ import {
   Globe,
   Sparkles,
   Check,
+  Copy,
 } from 'lucide-react';
 import { api, ProxyNode, ProxyIntegrations } from '../api';
 import { tUi } from '../i18n/ui';
@@ -24,17 +25,21 @@ interface ToolboxProps {
 
 type ToolboxSection = 'all' | 'proxy' | 'plugins' | 'operations';
 
-const operationExamples = [
-  ['inspect', 'am toolbox inspect ./settings.json'],
-  ['backup', 'am toolbox backup ./settings.json --confirm ./settings.json'],
-  ['restore', 'am toolbox restore ./settings.json.TIMESTAMP.bak ./settings.json --confirm ./settings.json'],
-  ['delete', 'am delete'],
-  ['import', 'am import --overwrite'],
-  ['device', 'am device-reset'],
-  ['restart', 'am switch --restart'],
-  ['hook', 'am proxy hook --remove'],
-  ['plugin', 'am plugin uninstall'],
-  ['update', 'am update --install'],
+const OPERATION_EXAMPLES: ReadonlyArray<{
+  key: string;
+  i18nKey: string;
+  command: string;
+}> = [
+  { key: 'inspect', i18nKey: 'toolbox_operation_inspect', command: 'am toolbox inspect ./settings.json' },
+  { key: 'backup', i18nKey: 'toolbox_operation_backup', command: 'am toolbox backup ./settings.json --confirm ./settings.json' },
+  { key: 'restore', i18nKey: 'toolbox_operation_restore', command: 'am toolbox restore ./settings.json.TIMESTAMP.bak ./settings.json --confirm ./settings.json' },
+  { key: 'delete', i18nKey: 'toolbox_operation_delete', command: 'am delete' },
+  { key: 'import', i18nKey: 'toolbox_operation_import', command: 'am import --overwrite' },
+  { key: 'device', i18nKey: 'toolbox_operation_device', command: 'am device-reset' },
+  { key: 'restart', i18nKey: 'toolbox_operation_restart', command: 'am switch --restart' },
+  { key: 'hook', i18nKey: 'toolbox_operation_hook', command: 'am proxy hook --remove' },
+  { key: 'plugin', i18nKey: 'toolbox_operation_plugin', command: 'am plugin uninstall' },
+  { key: 'update', i18nKey: 'toolbox_operation_update', command: 'am update --install' },
 ];
 
 function formatProxyUrl(node: ProxyNode): string {
@@ -43,6 +48,7 @@ function formatProxyUrl(node: ProxyNode): string {
 
 export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
   const [activeSection, setActiveSection] = useState<ToolboxSection>('all');
+  const [copiedOp, setCopiedOp] = useState<string | null>(null);
   const [nodes, setNodes] = useState<ProxyNode[]>([]);
   const [selectedNode, setSelectedNode] = useState<ProxyNode | null>(null);
   const [integrations, setIntegrations] = useState<
@@ -936,16 +942,51 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
             </div>
           </section>
         )}
-        {(activeSection === 'all' || activeSection === 'operations') && (
-          <section className="col-span-full min-w-0 rounded-xl border border-slate-200 dark:border-white/10 p-4">
-            <h2 className="font-semibold">{tUi(lang, 'toolbox_operations')}</h2>
-            <p className="my-2 text-sm">{tUi(lang, 'toolbox_operations_intro')}</p>
-            {operationExamples.map(([key, command]) => (
-              <details key={key} className="border-t border-slate-200 dark:border-white/10 py-2 text-sm">
-                <summary className="cursor-pointer"><code className="break-all select-text">{command}</code></summary>
-                <p className="mt-2 select-text">{tUi(lang, 'toolbox_operation_' + key)}</p>
-              </details>
-            ))}
+        {activeSection === 'operations' && (
+          <section className="col-span-full min-w-0 rounded-2xl bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.08] p-5 shadow-xs">
+            <div className="flex items-center gap-2 mb-1.5">
+              <Terminal className="w-4 h-4 text-slate-600 dark:text-zinc-300 shrink-0" />
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                {tUi(lang, 'toolbox_operations')}
+              </h2>
+            </div>
+            <p className="mb-3 text-xs text-slate-500 dark:text-zinc-400">
+              {tUi(lang, 'toolbox_operations_intro')}
+            </p>
+            <div className="divide-y divide-slate-200/80 dark:divide-white/[0.06]">
+              {OPERATION_EXAMPLES.map(({ key, i18nKey, command }) => (
+                <details key={key} className="py-2.5 text-xs group">
+                  <summary className="cursor-pointer list-none flex items-center justify-between gap-2">
+                    <code className="break-all select-text font-mono text-[11.5px] text-slate-800 dark:text-zinc-200">
+                      {command}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        void navigator.clipboard?.writeText(command).then(() => {
+                          setCopiedOp(key);
+                          window.setTimeout(() => {
+                            setCopiedOp((cur) => (cur === key ? null : cur));
+                          }, 1500);
+                        });
+                      }}
+                      className="shrink-0 p-1 rounded-md text-slate-400 hover:text-slate-700 dark:text-zinc-500 dark:hover:text-zinc-200 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+                      title={command}
+                    >
+                      {copiedOp === key ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </summary>
+                  <p className="mt-2 leading-relaxed text-slate-600 dark:text-zinc-400 select-text">
+                    {tUi(lang, i18nKey)}
+                  </p>
+                </details>
+              ))}
+            </div>
           </section>
         )}
       </div>
