@@ -5,10 +5,13 @@
 
 ---
 
-## v0.0.11 (Unreleased)
+## v0.0.11 (2026-12-05)
 
 ### English
 
+- **CLI Usability & Error Display Polish**:
+  - Summarized multi-line / raw Google RPC JSON error reasons (`banned_reason`, `forbidden_reason`, `disabled_reason`) into concise single-line text in `am list` so terminal tables stay aligned.
+  - Added `--email` alias to `am switch` (alongside positional `ACCOUNT`), fixed the CLI cheatsheet in `Settings.tsx` (`am switch --target ide/app <email>`), and normalized `-help` / `-hlep` / `--hlep` to `--help`.
 - **CLI Statusline Session Email Matching (PR #4205, thanks to @Cans518)**:
   - Matched `agy` statusline account and quota display against the `email` field from the CLI session payload instead of the global active manager account, avoiding stale or mismatched quota after switching accounts.
   - Prioritized the active `agy` account when multiple local accounts share the same email, hid account/quota when `email` is omitted or invalid, and added unit tests in `crates/am-core/src/cli_statusline.rs`.
@@ -20,6 +23,9 @@
 
 ### 中文
 
+- **CLI 易用性与报错展示优化**：
+  - 优化 `am list` 状态列对多行 / 原始 Google RPC JSON 报错（`banned_reason`、`forbidden_reason`、`disabled_reason`）的解析与单行截断，防止撑破终端表格排版。
+  - 为 `am switch` 补充 `--email` 兼容参数并同步修正设置页 CLI 速查表（`am switch --target ide/app <email>`），同时支持 `-help` / `-hlep` / `--hlep` 快捷触发帮助输出。
 - **按 `agy` 会话邮箱匹配 CLI 状态栏账号与额度（PR #4205, thanks to @Cans518）**：
   - 状态栏改为读取 `agy` 会话输入中的 `email` 并精确匹配本地账号额度，避免在管理器切号后已打开的 CLI 会话显示错账号与额度。
   - 同邮箱多账号场景下优先命中当前 `agy` 活跃账号；宿主省略或传入非法邮箱时自动隐藏，并在 `crates/am-core/src/cli_statusline.rs` 补充单元测试。

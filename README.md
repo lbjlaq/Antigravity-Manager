@@ -378,7 +378,7 @@ am update                                         # Check for updates on the ant
 | :--- | :---: | :--- | :--- |
 | `am list` | `ls` | `--tag`, `--healthy`, `--sort`, `--json` | List all accounts with `5h/7d` Gemini &amp; Claude quota pools (`--sort quota\|priority\|last-used\|recent\|created\|email`). |
 | `am current` | `whoami` | — | Display currently active accounts across `App`, `IDE`, `ACP Plugin`, and `CLI`. |
-| `am switch [acc]` | `use` | `-t/--target`, `--auto`, `--strategy`, `--prefer`, `--tag`, `--restart` | Switch account for `ide`, `app`, `plugin`, `cli`, or `all` (`--strategy max-quota\|least-used\|priority\|random`). |
+| `am switch [acc]` | `use` | `-t/--target`, `--email`, `--auto`, `--strategy`, `--prefer`, `--tag`, `--restart` | Switch account for `ide`, `app`, `plugin`, `cli`, or `all` (`--strategy max-quota\|least-used\|priority\|random`). |
 | `am login` | — | `-m/--manual` | Add account via official Google OAuth (`--manual` for headless/SSH servers). |
 | `am add` | — | `-t/--token <rt>`, `--tags a,b` | Add account directly using an existing Google OAuth Refresh Token. |
 | `am refresh [acc]` | `sync` | `[account]` | Refresh quota for a single account or omit argument to sync all accounts. |

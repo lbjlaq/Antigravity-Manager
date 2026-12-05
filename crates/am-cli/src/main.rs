@@ -55,6 +55,10 @@ enum Commands {
         /// Target account ID, email, or prefix (optional if --auto is specified)
         account: Option<String>,
 
+        /// Alias for positional ACCOUNT when specifying by email/ID
+        #[arg(long = "email", conflicts_with = "account")]
+        email: Option<String>,
+
         /// Target host (MANDATORY): ide, app, cli, plugin, or all
         #[arg(short = 't', long = "target")]
         target: String,
@@ -382,9 +386,34 @@ enum TagAction {
     List,
 }
 
+fn normalize_help_typos<I, T>(args: I) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let mut after_double_dash = false;
+    args.into_iter()
+        .map(|arg| {
+            let os = arg.into();
+            if after_double_dash {
+                return os;
+            }
+            if os == "--" {
+                after_double_dash = true;
+                return os;
+            }
+            if matches!(os.to_str(), Some("-help" | "-hlep" | "--hlep")) {
+                std::ffi::OsString::from("--help")
+            } else {
+                os
+            }
+        })
+        .collect()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_help_typos(std::env::args_os()));
     let command = match cli.command {
         Some(Commands::Toolbox { action }) => {
             handle_toolbox(action)?;
@@ -611,6 +640,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Switch {
             account,
+            email,
             target,
             auto,
             strategy,
@@ -621,7 +651,7 @@ async fn main() -> Result<()> {
             let target_host: TargetHost = target.parse().map_err(|e| anyhow!("{}", e))?;
             handle_switch_command(
                 &manager,
-                account.as_deref(),
+                account.as_deref().or(email.as_deref()),
                 auto,
                 &strategy,
                 &prefer,
@@ -899,10 +929,10 @@ fn handle_list(
             .unwrap_or_else(|| "Never".to_string());
 
         let status_str = if acc.banned {
-            let reason = acc
-                .banned_reason
-                .as_deref()
-                .unwrap_or("Banned (TOS Violation)");
+            let reason = summarize_status_reason(
+                acc.banned_reason.as_deref().unwrap_or(""),
+                "Banned (TOS Violation)",
+            );
             format!("🚫 {}", reason).red().bold().to_string()
         } else if acc
             .quota
@@ -910,16 +940,21 @@ fn handle_list(
             .and_then(|q| q.is_forbidden)
             .unwrap_or(false)
         {
-            let reason = acc
-                .quota
-                .as_ref()
-                .and_then(|q| q.forbidden_reason.as_deref())
-                .unwrap_or("Forbidden (403)");
+            let reason = summarize_status_reason(
+                acc.quota
+                    .as_ref()
+                    .and_then(|q| q.forbidden_reason.as_deref())
+                    .unwrap_or(""),
+                "Forbidden (403)",
+            );
             format!("⚠️ {}", reason).red().to_string()
         } else if acc.validation_blocked {
             "⚠️ Validation Blocked".red().to_string()
         } else if acc.disabled {
-            let reason = acc.disabled_reason.as_deref().unwrap_or("Disabled");
+            let reason = summarize_status_reason(
+                acc.disabled_reason.as_deref().unwrap_or(""),
+                "Disabled",
+            );
             format!("🔴 {}", reason).red().to_string()
         } else {
             "🟢 Healthy".green().to_string()
@@ -944,6 +979,62 @@ fn handle_list(
 
     println!("{table}");
     Ok(())
+}
+
+/// 将多行/原始 JSON 的上游错误原因压缩为单行简短摘要，防止撑破 `am list` 表格布局。
+fn summarize_status_reason(raw: &str, fallback: &str) -> String {
+    const MAX_CHARS: usize = 48;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+
+    let extracted = extract_rpc_error_summary(trimmed).unwrap_or_else(|| trimmed.to_string());
+    let single_line = extracted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if single_line.is_empty() {
+        return fallback.to_string();
+    }
+
+    let mut chars = single_line.chars();
+    let truncated: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{}…", truncated.trim_end())
+    } else {
+        truncated
+    }
+}
+
+fn extract_rpc_error_summary(raw: &str) -> Option<String> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    let err = val.get("error").unwrap_or(&val);
+
+    let detail_reason = err
+        .get("details")
+        .and_then(|d| d.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|item| item.get("reason").and_then(|r| r.as_str()))
+        });
+    let status = err.get("status").and_then(|s| s.as_str());
+    let message = err.get("message").and_then(|m| m.as_str());
+
+    let tag = detail_reason.or(status);
+    match (tag, message) {
+        (Some(t), Some(m)) if !t.is_empty() && !m.is_empty() => Some(format!("{}: {}", t, m)),
+        (Some(t), _) if !t.is_empty() => Some(t.to_string()),
+        (_, Some(m)) if !m.is_empty() => Some(m.to_string()),
+        _ => None,
+    }
 }
 
 fn toolbox_files_equal(left: &std::path::Path, right: &std::path::Path) -> Result<bool> {

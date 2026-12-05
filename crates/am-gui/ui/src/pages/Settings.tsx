@@ -1090,8 +1090,8 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                     items: [
                       { cmd: 'am list', desc: tUi(lang, 'settings_cli_list_desc') },
                       { cmd: 'am current', desc: tUi(lang, 'settings_cli_current_desc') },
-                      { cmd: 'am switch --target ide --email <email>', desc: tUi(lang, 'settings_cli_switch_ide_desc') },
-                      { cmd: 'am switch --target app --email <email>', desc: tUi(lang, 'settings_cli_switch_app_desc') },
+                      { cmd: 'am switch --target ide <email>', desc: tUi(lang, 'settings_cli_switch_ide_desc') },
+                      { cmd: 'am switch --target app <email>', desc: tUi(lang, 'settings_cli_switch_app_desc') },
                     ],
                   },
                   {
