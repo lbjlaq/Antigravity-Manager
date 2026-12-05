@@ -3,6 +3,14 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.6-beta.3 (2026-12-05)**:
+        -   **[配额计费与风控优化] `requestType` 全链路可配置、封禁探针 6h 冷却落盘与分级自动刷新 (Fixes #4160, Fixes #4201, Fixes #4206, PR #4170, PR #4202, Thanks to @koeria)**:
+            -   **非联网请求 `requestType` 模式全链路生效**: 新增 `experimental.request_type_mode`（`agent` | `standard` | `none`，默认 `agent`），并修复 OpenAI / Claude / Gemini 出站信封组装、`inbound.rs` 兜底及 Headless/Docker 冷启动未读取该配置导致带工具请求仍被覆写为 `agent`（4× 计费）的问题。(Fixes #4160, PR #4170, Thanks to @koeria)
+            -   **封禁探针 6h 冷却持久化、模型升级与 Chrome TLS 对齐**: 持久化 `NotBanned` 后的 `last_ban_probed_at` 修复每次查额度重复触发探针的问题，将 `BAN_PROBE_MODEL` 从即将下线的 `gemini-3.8-flash-low` 切换为 `gemini-3.8-flash-medium`，对齐常规代理的 Chrome TLS 仿真客户端，并新增实验性开关 `experimental.auto_ban_probe_on_quota`（默认开启，关闭后正常账号查额度跳过自动探针）。(Fixes #4201, PR #4202, Thanks to @koeria)
+            -   **后台自动刷新分级间隔**: 新增 `idle_refresh_interval` 配置，支持区分「当前/活跃账号」与「其余闲置账号」的后台刷新周期（留空跟随主间隔，设为 `0` 仅刷新当前/活跃账号），在保证热切换灵敏度的同时降低全池轮询频率。(Fixes #4206)
+        -   **[账号页无障碍增强] 筛选按钮语义与刷新设置控件标签 (PR #4198, PR #4199, Thanks to @chenxiaokeng666-prog)**:
+            -   **筛选与刷新控件无障碍**: 为账号页筛选按钮补充本地化 `aria-label` 与 `aria-pressed` 选中状态（PR #4198）；为刷新菜单的 2 个开关和 2 个数字输入框关联原生 `<label>` / `aria-labelledby`（PR #4199）。(Thanks to @chenxiaokeng666-prog)
+
     *   **v5.0.6-beta.2 (2026-12-04)**:
         -   **[UI/UX 与无障碍全面打磨、i18n 补全] 响应式布局、控件一致性、弹窗提示与主题切换轻量化 (Ref #4186, PR #4187, PR #4188, PR #4190, Thanks to @UnnamedPeople-Chin)**:
             -   **响应式布局与导航栏适配**: 修复 `1280px` / `1440px` 导航栏溢出、Tauri 拖拽区域遮挡弹窗问题，以及 `1024px` 下 Dashboard、Accounts、流量监控与 Token Stats 的排版与配额胶囊可读性，并完善 `prefers-reduced-motion` 支持。(PR #4187)

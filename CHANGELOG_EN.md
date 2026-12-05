@@ -3,6 +3,14 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.3 (2026-12-05)**:
+        -   **[Quota Billing & Risk-Control Hardening] End-to-End `requestType` Mode, Persistent 6h Ban-Probe Cooldown & Split Auto-Refresh Intervals (Fixes #4160, Fixes #4201, Fixes #4206, PR #4170, PR #4202, Thanks to @koeria)**:
+            -   **End-to-End Configurable `requestType`**: Added `experimental.request_type_mode` (`agent` | `standard` | `none`, default `agent`) and fixed hardcoded `"agent"` overrides in OpenAI / Claude / Gemini envelope builders, `inbound.rs` fallback, and Headless/Docker startup so tool-bearing requests properly honor `standard` / `none` (1× billing). (Fixes #4160, PR #4170, Thanks to @koeria)
+            -   **Persistent Ban-Probe Cooldown, Model Update & Chrome TLS Alignment**: Persisted `last_ban_probed_at` after `NotBanned` so the 6-hour probe cooldown works across quota refreshes, moved `BAN_PROBE_MODEL` from leaving-soon `gemini-3.8-flash-low` to `gemini-3.8-flash-medium`, switched `probe_account_ban` to Chrome TLS emulation, and added `experimental.auto_ban_probe_on_quota` (default `true`; when off, normal accounts skip auto-probing on quota refresh). (Fixes #4201, PR #4202, Thanks to @koeria)
+            -   **Split Auto-Refresh Intervals**: Added `idle_refresh_interval` so active/current accounts and idle accounts can refresh on independent intervals (blank follows the primary interval; `0` refreshes active accounts only). (Fixes #4206)
+        -   **[Accounts Accessibility] Filter Semantics & Refresh Control Labels (PR #4198, PR #4199, Thanks to @chenxiaokeng666-prog)**:
+            -   **Filter & Refresh Menu Accessibility**: Added localized `aria-label` and `aria-pressed` states to Accounts filter buttons (PR #4198) and associated native `<label>` / `aria-labelledby` with all four refresh settings controls (PR #4199). (Thanks to @chenxiaokeng666-prog)
+
     *   **v5.0.6-beta.2 (2026-12-04)**:
         -   **[UI/UX & Accessibility Polish, i18n Backfill] Responsive Layout, Control Consistency, In-App Dialogs & Lightweight Theme Switch (Ref #4186, PR #4187, PR #4188, PR #4190, Thanks to @UnnamedPeople-Chin)**:
             -   **Responsive Layout & Navbar Fit**: Fixed navbar overflow at `1280px` / `1440px`, Tauri drag-region modal stacking, `1024px` layout & quota pill readability across Dashboard, Accounts, ProxyMonitor, and Token Stats, and expanded `prefers-reduced-motion` support. (PR #4187)

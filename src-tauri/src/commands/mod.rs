@@ -746,9 +746,9 @@ pub async fn save_config(
             Some(config.proxy.experimental.enable_global_compaction_strip),
         );
         crate::proxy::config::set_request_type_mode(&config.proxy.experimental.request_type_mode);
-    crate::proxy::config::set_auto_ban_probe_on_quota(
-        config.proxy.experimental.auto_ban_probe_on_quota,
-    );
+        crate::proxy::config::set_auto_ban_probe_on_quota(
+            config.proxy.experimental.auto_ban_probe_on_quota,
+        );
         // 更新代理池配置
         instance
             .axum_server
