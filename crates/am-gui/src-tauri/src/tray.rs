@@ -385,15 +385,7 @@ pub fn show_main_window(app: &tauri::AppHandle) {
     }
     match ensure_main_window(app) {
         Ok(main) => {
-            let restoring =
-                !main.is_visible().unwrap_or(true) || main.is_minimized().unwrap_or(false);
             let _ = main.unminimize();
-            if restoring
-                && !main.is_maximized().unwrap_or(false)
-                && !main.is_fullscreen().unwrap_or(false)
-            {
-                let _ = main.center();
-            }
             let _ = main.show();
             let _ = main.set_focus();
         }

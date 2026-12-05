@@ -10,6 +10,7 @@ import { ZoomManager } from './components/common/ZoomManager';
 import {
   VALID_TABS,
   consumeFreshPendingTab,
+  readStoredLastTab,
   saveLastTab,
   hydrateUiStateFromConfig,
 } from './utils/uiState';
@@ -34,11 +35,29 @@ function detectInitialTheme(): 'light' | 'dark' {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
-const initialTab = (!isMiniWindow && consumeFreshPendingTab()) || 'dashboard';
+function resolveInitialTab(): { tab: TabId; resolvedFromLocal: boolean } {
+  if (typeof window !== 'undefined' && !isMiniWindow) {
+    const pending = consumeFreshPendingTab();
+    if (pending) {
+      return { tab: pending, resolvedFromLocal: true };
+    }
+    const last = readStoredLastTab();
+    if (last) {
+      return { tab: last, resolvedFromLocal: true };
+    }
+  }
+  return { tab: 'dashboard', resolvedFromLocal: false };
+}
 
 export function App() {
-  const [currentTab, setCurrentTab] = useState<TabId>(initialTab);
+  const initialTabRef = useRef<{ tab: TabId; resolvedFromLocal: boolean } | null>(null);
+  if (initialTabRef.current === null) {
+    initialTabRef.current = resolveInitialTab();
+  }
+  const [currentTab, setCurrentTab] = useState<TabId>(initialTabRef.current.tab);
+  const userChangedTabRef = useRef(false);
   const handleTabChange = useCallback((tab: TabId) => {
+    userChangedTabRef.current = true;
     setCurrentTab(tab);
     saveLastTab(tab);
   }, []);
@@ -156,6 +175,7 @@ export function App() {
           const offNav = await listen<string>('tray://navigate-tab', (evt) => {
             const target = evt.payload as TabId;
             if (VALID_TABS.includes(target)) {
+              userChangedTabRef.current = true;
               setCurrentTab(target);
               saveLastTab(target);
               try {
@@ -190,7 +210,16 @@ export function App() {
         }
       }).catch(() => {});
 
-      void hydrateUiStateFromConfig();
+      void hydrateUiStateFromConfig().then((hydrated) => {
+        if (
+          !disposed &&
+          hydrated?.lastTab &&
+          !initialTabRef.current?.resolvedFromLocal &&
+          !userChangedTabRef.current
+        ) {
+          setCurrentTab(hydrated.lastTab);
+        }
+      });
     }
 
     const syncVisibility = () => {
@@ -350,7 +379,7 @@ export function App() {
   }
 
   return (
-    <div className="fixed inset-0 flex flex-col bg-[#F3F4F6] dark:bg-[#09090b] text-slate-900 dark:text-zinc-100">
+    <div className="w-full h-screen flex flex-col bg-[#F3F4F6] dark:bg-[#09090b] text-slate-900 dark:text-zinc-100">
       <ZoomManager />
       {/* 顶部主分支风格 Navbar (带 pt-9 与 macOS 交通灯留白) */}
       <Navbar
