@@ -390,7 +390,7 @@ am update                                         # Check for updates on the ant
 | `am reorder <ids...>` | — | `<id1> <id2> ...` | Persist custom account ordering by ID sequence. |
 | `am fingerprint` | — | — | Inspect active host client device fingerprint and local/remote alignment. |
 | `am device-reset <acc>` | — | — | Regenerate and bind a fresh isolated device profile for an account. |
-| `am stats` | — | `-v/--view`, `-r/--range`, `--date`, `--json` | Local token telemetry across `all`, `account`, `model`, `app`, or `timeline` (`today\|7d\|30d\|all`). |
+| `am stats` | — | `--source <legacy\|local>`, `-v/--view`, `-r/--range`, `--date`, `--json` | Existing analytics by default; `--source local` reads recorded usage without account attribution. |
 | `am context` | — | — | Inspect active conversation context window breakdown &amp; cache health. |
 | `am watch` | — | `-i/--interval <secs>` | Real-time live TPS &amp; telemetry monitor for the active host. |
 | `am config` | — | `--show`, `--auto-switch`, `--quota-polling`, `--interval-minutes`, `--tray`, `--tray-click`, `--close-to-tray`, `--quiet-autostart`, `--lightweight` | Read or update daemon, polling, system tray, and WebView lightweight settings from CLI. |
@@ -403,6 +403,14 @@ am update                                         # Check for updates on the ant
 | `am toolbox restore <backup> <target>` | — | `--confirm <target>` | Restore a non-empty backup over an existing regular file; check paths carefully. |
 
 </details>
+
+### Locally recorded token usage
+
+```bash
+am stats --source local --range 7d --json
+```
+
+Use **Statistics → Recorded usage** on desktop, or `--source local` on the CLI, to read history from Antigravity desktop/IDE, Antigravity CLI (`agy`), and Gemini CLI. The reader uses your home directory and honors `GEMINI_CLI_HOME` for Gemini CLI. It does not modify history or contact an upstream service. `--date YYYY-MM-DD` uses the local calendar day. Local text views are `all`, `app`, `model`, and `timeline`; JSON always includes the complete report. Missing counters are `null`, not zero. This data is not attributed to accounts and does not represent billing or quotas.
 
 ---
 

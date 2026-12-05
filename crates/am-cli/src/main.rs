@@ -4,11 +4,19 @@ use am_core::{
     SwitchStrategy, DEFAULT_QUOTA_TTL_SECS,
 };
 use anyhow::{anyhow, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use colored::*;
 use comfy_table::modifiers::UTF8_ROUND_CORNERS;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Cell, Color, Row, Table};
+
+mod local_usage;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum StatsSource {
+    Legacy,
+    Local,
+}
 
 #[derive(Parser)]
 #[command(name = "am")]
@@ -140,6 +148,10 @@ enum Commands {
 
     /// 📊 View local token usage & activity statistics across 4 hosts (Zero-Proxy Local DB)
     Stats {
+        /// Report source: existing analytics (legacy), or read-only recorded usage (local)
+        #[arg(long, value_enum, default_value = "legacy")]
+        source: StatsSource,
+
         /// Projection perspective: all (default), account, model, app, or timeline
         #[arg(short, long, default_value = "all")]
         view: String,
@@ -419,6 +431,13 @@ async fn main() -> Result<()> {
             handle_toolbox(action)?;
             return Ok(());
         }
+        Some(Commands::Stats {
+            source: StatsSource::Local,
+            view,
+            range,
+            date,
+            json,
+        }) => return local_usage::run(&view, &range, date.as_deref(), json),
         other => other,
     };
     let manager = AntigravityManager::new()?;
@@ -456,6 +475,7 @@ async fn main() -> Result<()> {
             range,
             date,
             json,
+            ..
         }) => {
             handle_stats(&manager, &view, &range, date.as_deref(), json)?;
         }
@@ -951,10 +971,8 @@ fn handle_list(
         } else if acc.validation_blocked {
             "⚠️ Validation Blocked".red().to_string()
         } else if acc.disabled {
-            let reason = summarize_status_reason(
-                acc.disabled_reason.as_deref().unwrap_or(""),
-                "Disabled",
-            );
+            let reason =
+                summarize_status_reason(acc.disabled_reason.as_deref().unwrap_or(""), "Disabled");
             format!("🔴 {}", reason).red().to_string()
         } else {
             "🟢 Healthy".green().to_string()
@@ -991,10 +1009,7 @@ fn summarize_status_reason(raw: &str, fallback: &str) -> String {
     }
 
     let extracted = extract_rpc_error_summary(trimmed).unwrap_or_else(|| trimmed.to_string());
-    let single_line = extracted
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
 
     if single_line.is_empty() {
         return fallback.to_string();

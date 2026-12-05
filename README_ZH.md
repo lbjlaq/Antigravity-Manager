@@ -390,7 +390,7 @@ am update                                         # 检查 antigravity-manager �
 | `am reorder <ids...>` | — | `<id1> <id2> ...` | 按传入 ID 顺序持久化调整账号排列优先级。 |
 | `am fingerprint` | — | — | 检测当前活跃宿主的设备指纹及本地/远端一致性状态。 |
 | `am device-reset <acc>` | — | — | 为指定账号重新生成一套全新的隔离设备特征档案。 |
-| `am stats` | — | `-v/--view`, `-r/--range`, `--date`, `--json` | 查看本地零反代 Token 统计（视角：`all\|account\|model\|app\|timeline`，范围：`today\|7d\|30d\|all`）。 |
+| `am stats` | — | `--source <legacy\|local>`、`-v/--view`、`-r/--range`、`--date`、`--json` | 默认保留原有统计；`--source local` 读取本地记录，不归属到账号。 |
 | `am context` | — | — | 检查当前活跃对话上下文窗口的 Token 构成与缓存健康状况。 |
 | `am watch` | — | `-i/--interval <secs>` | 实时滚动监控当前活跃宿主的生成速率（TPS）与请求动态。 |
 | `am config` | — | `--show`, `--auto-switch`, `--quota-polling`, `--interval-minutes`, `--tray`, `--tray-click`, `--close-to-tray`, `--quiet-autostart`, `--lightweight` | 在终端读取或修改后台自动切号、静默轮询、托盘行为与轻量模式开关。 |
@@ -403,6 +403,14 @@ am update                                         # 检查 antigravity-manager �
 | `am toolbox restore <backup> <target>` | — | `--confirm <target>` | 将非空备份恢复覆盖至现有普通文件；执行前仔细核对路径。 |
 
 </details>
+
+### 本地记录的 Token 用量
+
+```bash
+am stats --source local --range 7d --json
+```
+
+桌面端打开 **统计 → 本地用量**，或在 CLI 使用 `--source local`，即可读取 Antigravity 桌面端 / IDE、Antigravity CLI（`agy`）和 Gemini CLI 的历史记录。默认使用系统用户目录；Gemini CLI 支持 `GEMINI_CLI_HOME`。读取不会修改历史或访问上游。`--date YYYY-MM-DD` 按本地日历日筛选。文本视图支持 `all`、`app`、`model` 和 `timeline`，JSON 始终输出完整报告。未记录的计数为 `null`，不是零。用量不归属到账号，也不代表计费或配额。
 
 ---
 

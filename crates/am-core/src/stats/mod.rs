@@ -1,22 +1,19 @@
 mod conv_db;
+mod local_report;
 pub mod models;
 pub mod realtime;
 
+pub use local_report::*;
 pub use models::*;
 pub use realtime::*;
 
 use crate::storage::StorageManager;
 use crate::types::TargetHost;
+use am_local_usage::antigravity::{map_physical_model, transcript};
 use anyhow::Result;
-use chrono::{DateTime, Timelike};
 use rusqlite::{Connection, OpenFlags};
-use serde::de::{self, Deserializer, Visitor};
-use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 fn host_id(host: TargetHost) -> &'static str {
@@ -107,200 +104,6 @@ pub(crate) fn discover_sessions(home: &Path) -> HashMap<String, SessionFiles> {
 
 pub struct StatsEngine;
 
-/// 零拷贝/零大对象分配的 `thinking` 字节长度解析器（跳过数 KB 思维链字符串堆分配）
-fn deserialize_str_len<'de, D>(deserializer: D) -> std::result::Result<usize, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct StrLenVisitor;
-    impl<'de> Visitor<'de> for StrLenVisitor {
-        type Value = usize;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("optional string")
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<usize, E> {
-            Ok(v.len())
-        }
-        fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<usize, E> {
-            Ok(v.len())
-        }
-        fn visit_none<E: de::Error>(self) -> std::result::Result<usize, E> {
-            Ok(0)
-        }
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<usize, E> {
-            Ok(0)
-        }
-        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> std::result::Result<usize, D2::Error> {
-            d.deserialize_any(self)
-        }
-        fn visit_seq<A: de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> std::result::Result<usize, A::Error> {
-            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-            Ok(0)
-        }
-        fn visit_map<A: de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<usize, A::Error> {
-            while map
-                .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(0)
-        }
-    }
-    deserializer.deserialize_any(StrLenVisitor)
-}
-
-/// 仅当 `content` 包含模型切换标记时提取模型名，其余 99.9% 的长文本直接流式丢弃（0 String 分配）
-fn deserialize_model_selection<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    fn extract_model(content: &str) -> Option<String> {
-        let pos = content.find("Model Selection` from")?;
-        let sub = &content[pos..];
-        let to_pos = sub.find(" to ")?;
-        let after = &sub[to_pos + 4..];
-        let m_name = after.split('.').next().unwrap_or("").trim();
-        if m_name.is_empty() {
-            None
-        } else {
-            Some(m_name.to_string())
-        }
-    }
-
-    struct ModelSelVisitor;
-    impl<'de> Visitor<'de> for ModelSelVisitor {
-        type Value = Option<String>;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("optional string")
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Option<String>, E> {
-            Ok(extract_model(v))
-        }
-        fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Option<String>, E> {
-            Ok(extract_model(&v))
-        }
-        fn visit_none<E: de::Error>(self) -> std::result::Result<Option<String>, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<String>, E> {
-            Ok(None)
-        }
-        fn visit_some<D2: Deserializer<'de>>(
-            self,
-            d: D2,
-        ) -> std::result::Result<Option<String>, D2::Error> {
-            d.deserialize_any(self)
-        }
-        fn visit_seq<A: de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> std::result::Result<Option<String>, A::Error> {
-            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-        fn visit_map<A: de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Option<String>, A::Error> {
-            while map
-                .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(None)
-        }
-    }
-    deserializer.deserialize_any(ModelSelVisitor)
-}
-
-#[derive(Deserialize)]
-struct RawToolCall {
-    #[serde(default)]
-    name: Option<String>,
-}
-
-/// 精简强类型日志行：反序列化时直接忽略大字段，替代整行 `serde_json::Value` 构造
-#[derive(Deserialize)]
-struct RawTranscriptLine {
-    #[serde(rename = "type", default)]
-    step_type: Option<String>,
-    #[serde(default)]
-    source: Option<String>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    created_at: Option<String>,
-    #[serde(default)]
-    step_index: u64,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default, alias = "token_usage")]
-    usage: Option<UsageTokens>,
-    #[serde(default, alias = "prompt_tokens")]
-    input_tokens: u64,
-    #[serde(default, alias = "candidates_token_count")]
-    output_tokens: u64,
-    #[serde(default, alias = "cached_content_token_count")]
-    cache_read_tokens: u64,
-    #[serde(default)]
-    tool_calls: Option<Vec<RawToolCall>>,
-    #[serde(default, deserialize_with = "deserialize_str_len")]
-    thinking: usize,
-    #[serde(default, deserialize_with = "deserialize_model_selection")]
-    content: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct UsageTokens {
-    #[serde(default, alias = "prompt_tokens")]
-    input_tokens: u64,
-    #[serde(default, alias = "candidates_token_count")]
-    output_tokens: u64,
-    #[serde(default, alias = "cached_content_token_count")]
-    cache_read_tokens: u64,
-}
-
-#[derive(Clone)]
-struct CachedToolStep {
-    step_ts_ms: i64,
-    is_err: bool,
-    tools: Vec<String>,
-}
-
-#[derive(Clone)]
-struct CachedModelTurn {
-    step_index: u64,
-    created_at_ts: i64,
-    hour: u8,
-    time_str: String,
-    model: String,
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_tokens: u64,
-    thinking_tokens: u64,
-    duration_ms: u64,
-    ttft_ms: u64,
-    tps: f64,
-}
-
-#[derive(Clone)]
-struct CachedTranscriptFile {
-    mtime_ms: i64,
-    file_len: u64,
-    step_timestamps: Vec<i64>,
-    tool_steps: Vec<CachedToolStep>,
-    turns: Vec<CachedModelTurn>,
-}
-
-static TRANSCRIPT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedTranscriptFile>>>> =
-    OnceLock::new();
-
 struct TranscriptTurn {
     host: TargetHost,
     conv_id: String,
@@ -353,201 +156,7 @@ struct WorkspaceAgg {
     model_tokens: HashMap<String, u64>,
 }
 
-const MIN_MEASURED_DURATION_MS: i64 = 1_000;
-const MAX_MEASURED_DURATION_MS: i64 = 600_000;
-
 impl StatsEngine {
-    /// 流式解析 transcript.jsonl：使用向后匹配本轮工具 `GENERIC` step 的结束时间测算真实生成耗时与 tok/s
-    ///
-    /// 说明：`transcript.jsonl` 的 `created_at` 为各 step 的开始创建时间（秒级），不记录原生 TTFT 或纯文本响应结束时间。
-    /// 当模型响应携带 `tool_calls` 时，Antigravity 会在每个工具调用流式输出完成后立即创建对应 `GENERIC` step，
-    /// 因此本轮最后一个 `GENERIC` step 的 `created_at` 减去当前 `PLANNER_RESPONSE` 的 `created_at` 即为该轮真实生成耗时；
-    /// 无工具调用或无法测算的轮次不再用硬编码经验公式伪造速度和 TTFT（保持 0 / 未测算）。
-    fn parse_transcript_reader<R: BufRead>(
-        mut reader: R,
-        mtime_ms: i64,
-        file_len: u64,
-    ) -> CachedTranscriptFile {
-        let mut line_buf = String::with_capacity(4096);
-
-        let mut current_model = "Gemini 3.8 Flash High".to_string();
-        let mut prev_step_ts_ms: Option<i64> = None;
-        // (turn_idx, expected_tool_count, matched_generic_count)
-        let mut pending_turn: Option<(usize, usize, usize)> = None;
-        let mut step_timestamps = Vec::new();
-        let mut tool_steps = Vec::new();
-        let mut turns: Vec<CachedModelTurn> = Vec::new();
-
-        loop {
-            line_buf.clear();
-            match reader.read_line(&mut line_buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => break,
-            }
-            let trimmed = line_buf.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let Ok(mut raw) = serde_json::from_str::<RawTranscriptLine>(trimmed) else {
-                continue;
-            };
-
-            if let Some(usage) = raw.usage {
-                raw.input_tokens = usage.input_tokens;
-                raw.cache_read_tokens = usage.cache_read_tokens;
-                raw.output_tokens = usage.output_tokens;
-            }
-
-            if raw.step_type.as_deref() == Some("USER_INPUT") {
-                if let Some(m_name) = raw.content {
-                    current_model = m_name;
-                }
-            }
-
-            let parsed_dt = raw
-                .created_at
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&chrono::Local));
-
-            let explicit_ts_ms = parsed_dt.map(|dt| dt.timestamp_millis());
-            let step_ts_ms = explicit_ts_ms.or(prev_step_ts_ms).unwrap_or(0);
-
-            let is_model_generic = raw.step_type.as_deref() == Some("GENERIC")
-                && raw.source.as_deref() == Some("MODEL");
-
-            if let Some((turn_idx, expected_tools, matched_generics)) = pending_turn {
-                if is_model_generic && matched_generics < expected_tools {
-                    let mut invalidated = false;
-                    if let Some(gen_ts_ms) = explicit_ts_ms {
-                        if let Some(turn) = turns.get_mut(turn_idx) {
-                            let diff = gen_ts_ms - turn.created_at_ts;
-                            if (MIN_MEASURED_DURATION_MS..=MAX_MEASURED_DURATION_MS).contains(&diff)
-                            {
-                                let dur = diff as u64;
-                                turn.duration_ms = dur;
-                                turn.tps = (turn.output_tokens as f64 * 1000.0) / dur as f64;
-                            } else if diff > MAX_MEASURED_DURATION_MS {
-                                turn.duration_ms = 0;
-                                turn.tps = 0.0;
-                                invalidated = true;
-                            }
-                        }
-                    }
-                    let next_matched = matched_generics + 1;
-                    pending_turn = if !invalidated && next_matched < expected_tools {
-                        Some((turn_idx, expected_tools, next_matched))
-                    } else {
-                        None
-                    };
-                } else {
-                    pending_turn = None;
-                }
-            }
-
-            let tool_call_count = raw.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0);
-
-            if step_ts_ms > 0 {
-                step_timestamps.push(step_ts_ms);
-
-                if let Some(tcalls) = raw.tool_calls {
-                    let tools: Vec<String> = tcalls
-                        .into_iter()
-                        .filter_map(|tc| tc.name)
-                        .filter(|n| !n.is_empty())
-                        .collect();
-                    if !tools.is_empty() {
-                        tool_steps.push(CachedToolStep {
-                            step_ts_ms,
-                            is_err: raw.status.as_deref() == Some("ERROR"),
-                            tools,
-                        });
-                    }
-                }
-            }
-
-            if (raw.source.as_deref() == Some("MODEL")
-                || raw.step_type.as_deref() == Some("PLANNER_RESPONSE"))
-                && step_ts_ms > 0
-                && (raw.input_tokens > 0 || raw.output_tokens > 0 || raw.cache_read_tokens > 0)
-            {
-                let model_name = raw
-                    .model
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| current_model.clone());
-
-                let (time_str, hour) = if let Some(local_dt) = parsed_dt {
-                    (
-                        local_dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-                        local_dt.hour().min(23) as u8,
-                    )
-                } else {
-                    (String::new(), 12)
-                };
-
-                let turn_idx = turns.len();
-                turns.push(CachedModelTurn {
-                    step_index: raw.step_index,
-                    created_at_ts: step_ts_ms,
-                    hour,
-                    time_str,
-                    model: model_name,
-                    input_tokens: raw.input_tokens,
-                    output_tokens: raw.output_tokens,
-                    cache_tokens: raw.cache_read_tokens,
-                    thinking_tokens: (raw.thinking / 4) as u64,
-                    duration_ms: 0,
-                    ttft_ms: 0,
-                    tps: 0.0,
-                });
-
-                if explicit_ts_ms.is_some() && tool_call_count > 0 && raw.output_tokens > 0 {
-                    pending_turn = Some((turn_idx, tool_call_count, 0));
-                }
-            }
-
-            if step_ts_ms > 0 {
-                prev_step_ts_ms = Some(step_ts_ms);
-            }
-        }
-
-        CachedTranscriptFile {
-            mtime_ms,
-            file_len,
-            step_timestamps,
-            tool_steps,
-            turns,
-        }
-    }
-
-    /// 读取或增量缓存单个 transcript.jsonl（按 `(mtime_ms, file_len)` 命中，未改动文件 0 磁盘 IO / 0 解析）
-    fn load_or_parse_transcript_file(
-        transcript_path: &Path,
-        mtime_ms: i64,
-        file_len: u64,
-    ) -> Option<(Arc<CachedTranscriptFile>, bool)> {
-        let cache = TRANSCRIPT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some(entry) = guard.get(transcript_path) {
-                if entry.mtime_ms == mtime_ms && entry.file_len == file_len {
-                    return Some((entry.clone(), false));
-                }
-            }
-        }
-
-        let file = File::open(transcript_path).ok()?;
-        let reader = BufReader::with_capacity(64 * 1024, file);
-        let parsed = Self::parse_transcript_reader(reader, mtime_ms, file_len);
-
-        let parsed = Arc::new(parsed);
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(transcript_path.to_path_buf(), parsed.clone());
-        }
-        Some((parsed, true))
-    }
-
     /// 轻量统计本地已记录总请求数（优先读取原生 conversations/*.db 并复用文件级缓存，回退 transcript.jsonl）
     pub fn count_total_requests() -> u64 {
         let Some(home) = dirs::home_dir() else {
@@ -584,7 +193,7 @@ impl StatsEngine {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
             if let Some((cached, was_cold)) =
-                Self::load_or_parse_transcript_file(&transcript_path, mtime_ms, meta.len())
+                transcript::load_or_parse_transcript_file(&transcript_path, mtime_ms, meta.len())
             {
                 total += cached.turns.len() as u64;
                 if was_cold {
@@ -1039,7 +648,7 @@ impl StatsEngine {
             }
 
             let Some((cached, was_cold)) =
-                Self::load_or_parse_transcript_file(&transcript_path, mtime_ms, file_len)
+                transcript::load_or_parse_transcript_file(&transcript_path, mtime_ms, file_len)
             else {
                 continue;
             };
@@ -1078,7 +687,7 @@ impl StatsEngine {
 
                 hourly_heatmap[(t.hour as usize).clamp(0, 23)] += 1;
                 let tot = t.input_tokens + t.output_tokens + t.cache_tokens;
-                let phy = Self::map_physical_model(&t.model);
+                let phy = map_physical_model(&t.model);
 
                 let m_agg = model_aggs.entry(t.model.clone()).or_default();
                 m_agg.turns += 1;
@@ -1150,11 +759,7 @@ impl StatsEngine {
         // 自动剔除已被删除的旧会话缓存，杜绝长期内存滞留
         conv_db::retain_live_db_cache(&live_db_paths);
         {
-            if let Some(cache) = TRANSCRIPT_CACHE.get() {
-                if let Ok(mut guard) = cache.lock() {
-                    guard.retain(|p, _| live_transcript_paths.contains(p));
-                }
-            }
+            transcript::retain_live_transcript_cache(&live_transcript_paths);
         }
         if cold_parsed_files >= 2 {
             crate::runtime::trim_process_memory();
@@ -1360,7 +965,7 @@ impl StatsEngine {
             let phy = if !agg.physical_model.is_empty() {
                 agg.physical_model.clone()
             } else {
-                Self::map_physical_model(m_name)
+                map_physical_model(m_name)
             };
 
             let mut top_ws: Vec<(String, f64)> = agg
@@ -1688,7 +1293,7 @@ impl StatsEngine {
                 physical_model: if !turn.physical_model.is_empty() {
                     turn.physical_model.clone()
                 } else {
-                    Self::map_physical_model(&turn.model)
+                    map_physical_model(&turn.model)
                 },
                 is_downgraded: turn.is_downgraded,
                 conversation_id: turn.conv_id.clone(),
@@ -1921,25 +1526,6 @@ impl StatsEngine {
         m.contains("claude") || m.contains("opus") || m.contains("sonnet")
     }
 
-    fn map_physical_model(m_name: &str) -> String {
-        let lower = m_name.to_lowercase();
-        if lower.contains("neon") {
-            "gemini-4-neon".to_string()
-        } else if lower.contains("carbon") {
-            "gemini-4-carbon".to_string()
-        } else if lower.contains("hydrogen") {
-            "gemini-4-hydrogen-high".to_string()
-        } else if lower.contains("3.8-flash-high") || lower.contains("flash high") {
-            "gemini-3.8-flash-high".to_string()
-        } else if lower.contains("3.8-flash-low") || lower.contains("flash low") {
-            "gemini-3.8-flash-low".to_string()
-        } else if lower.contains("3.8-flash-medium") || lower.contains("flash medium") {
-            "gemini-3.8-flash-medium".to_string()
-        } else {
-            m_name.to_string()
-        }
-    }
-
     fn extract_workspace_name(uris: &str) -> String {
         let raw = if let Some(pos) = uris.rfind('/') {
             &uris[pos + 1..]
@@ -1982,8 +1568,7 @@ impl StatsEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{RawTranscriptLine, StatsEngine};
-    use std::io::Cursor;
+    use super::StatsEngine;
 
     #[test]
     fn counts_cli_sessions_and_deduplicates_shared_ids() {
@@ -2027,68 +1612,5 @@ mod tests {
             .any(|row| row.host_id == "ide" && row.total_tokens >= 11));
         drop(storage);
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn raw_transcript_line_extracts_model_selection_and_thinking_len_without_value_dom() {
-        let user_line = r#"{"type":"USER_INPUT","content":"The user changed setting `Model Selection` from None to Gemini 4 Neon (XHigh). Extra.","created_at":"2026-11-25T19:43:31+08:00"}"#;
-        let parsed_user: RawTranscriptLine = serde_json::from_str(user_line).unwrap();
-        assert_eq!(parsed_user.step_type.as_deref(), Some("USER_INPUT"));
-        assert_eq!(
-            parsed_user.content.as_deref(),
-            Some("Gemini 4 Neon (XHigh)")
-        );
-
-        let normal_user_line =
-            r#"{"type":"USER_INPUT","content":"hello world without model switch","thinking":null}"#;
-        let parsed_normal: RawTranscriptLine = serde_json::from_str(normal_user_line).unwrap();
-        assert_eq!(parsed_normal.content, None);
-        assert_eq!(parsed_normal.thinking, 0);
-
-        let model_line = r#"{"source":"MODEL","step_index":3,"input_tokens":100,"output_tokens":40,"cache_read_tokens":500,"thinking":"12345678","tool_calls":[{"name":"read_file"}],"status":"DONE"}"#;
-        let parsed_model: RawTranscriptLine = serde_json::from_str(model_line).unwrap();
-        assert_eq!(parsed_model.source.as_deref(), Some("MODEL"));
-        assert_eq!(parsed_model.thinking, 8);
-        assert_eq!(parsed_model.input_tokens, 100);
-        assert_eq!(parsed_model.output_tokens, 40);
-        assert_eq!(parsed_model.cache_read_tokens, 500);
-        assert_eq!(parsed_model.tool_calls.as_ref().map(|v| v.len()), Some(1));
-    }
-
-    #[test]
-    fn parse_transcript_measures_forward_duration_and_avoids_fabricated_metrics() {
-        let jsonl = [
-            // 前一步工具跑了 1 秒，不应被误算为本轮模型耗时
-            r#"{"step_index":1,"source":"MODEL","type":"GENERIC","created_at":"2026-11-26T01:47:53Z"}"#,
-            // 单工具轮次：01:47:54 -> 01:48:02 = 8s, 1040 / 8 = 130.0 tok/s
-            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-26T01:47:54Z","model":"gemini-4-argon-high","input_tokens":3814,"cache_read_tokens":135547,"output_tokens":1040,"tool_calls":[{"name":"read_file"}]}"#,
-            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","created_at":"2026-11-26T01:48:02Z"}"#,
-            // 多工具流式轮次：01:48:10 -> 最后一个 GENERIC 01:48:30 = 20s, 2000 / 20 = 100.0 tok/s
-            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-26T01:48:10Z","model":"gemini-4-neon-xhigh","input_tokens":500,"cache_read_tokens":10000,"output_tokens":2000,"tool_calls":[{"name":"update_focus"},{"name":"write_file"}]}"#,
-            r#"{"step_index":5,"source":"MODEL","type":"GENERIC","created_at":"2026-11-26T01:48:14Z"}"#,
-            r#"{"step_index":6,"source":"MODEL","type":"GENERIC","created_at":"2026-11-26T01:48:30Z"}"#,
-            // 无工具纯文本收尾轮次：紧跟异步 SYSTEM_MESSAGE（延迟 90s），应保持未测算 (0) 而非套假公式或误算为 90s
-            r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-26T01:48:35Z","model":"gemini-4-neon-xhigh","input_tokens":100,"cache_read_tokens":10000,"output_tokens":300}"#,
-            r#"{"step_index":8,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-11-26T01:50:05Z"}"#,
-        ]
-        .join("\n");
-
-        let parsed = StatsEngine::parse_transcript_reader(Cursor::new(jsonl.as_bytes()), 1, 1);
-        assert_eq!(parsed.turns.len(), 3);
-
-        // Turn 1: single tool -> 8000ms, 130.0 tok/s, no fake TTFT
-        assert_eq!(parsed.turns[0].duration_ms, 8_000);
-        assert!((parsed.turns[0].tps - 130.0).abs() < 1e-6);
-        assert_eq!(parsed.turns[0].ttft_ms, 0);
-
-        // Turn 2: multi-tool streaming -> uses last GENERIC (20000ms), 100.0 tok/s
-        assert_eq!(parsed.turns[1].duration_ms, 20_000);
-        assert!((parsed.turns[1].tps - 100.0).abs() < 1e-6);
-        assert_eq!(parsed.turns[1].ttft_ms, 0);
-
-        // Turn 3: no tool calls -> unmeasured (0), no fabricated fallback
-        assert_eq!(parsed.turns[2].duration_ms, 0);
-        assert_eq!(parsed.turns[2].tps, 0.0);
-        assert_eq!(parsed.turns[2].ttft_ms, 0);
     }
 }

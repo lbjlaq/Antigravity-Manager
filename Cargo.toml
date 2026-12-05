@@ -2,6 +2,7 @@
 members = [
     "crates/am-proxy",
     "crates/am-core",
+    "crates/am-local-usage",
     "crates/am-cli",
     "crates/am-gui/src-tauri",
 ]

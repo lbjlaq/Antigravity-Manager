@@ -101,7 +101,7 @@ impl RealtimeMonitor {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as i64;
         let Some((parsed, _)) =
-            super::StatsEngine::load_or_parse_transcript_file(path, modified, meta.len())
+            super::transcript::load_or_parse_transcript_file(path, modified, meta.len())
         else {
             return Ok(None);
         };

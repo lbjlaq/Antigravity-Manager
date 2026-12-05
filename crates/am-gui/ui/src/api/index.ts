@@ -234,7 +234,29 @@ async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Prom
   return invoke<T>(cmd, args);
 }
 
+export type LocalUsageSummary = {
+  recorded_turns: number;
+  sessions: number;
+  tokens: Record<'prompt' | 'uncached_prompt' | 'output' | 'cached' | 'thoughts' | 'tool_prompt' | 'total', number | null>;
+};
+
+export type LocalUsageReport = {
+  sources: {
+    source: 'antigravity' | 'agy' | 'gemini_cli';
+    status: 'complete' | 'partial' | 'unconfigured';
+    skipped_files: number;
+    skipped_records: number;
+    summary: LocalUsageSummary;
+    daily: (LocalUsageSummary & { date: string })[];
+    models: (LocalUsageSummary & { model: string | null })[];
+  }[];
+};
+
 export const api = {
+  getLocalRecordedUsage(range: { startTsMs: number | null; endTsMs: number | null }) {
+    return invokeTauri<LocalUsageReport>('get_local_recorded_usage', range);
+  },
+
   // 1. 获取全景统计报告（可选传入毫秒级时间范围 startTsMs / endTsMs）
   async getStatsReport(range?: { startTsMs?: number | null; endTsMs?: number | null }): Promise<any> {
     if (isTauri()) {
