@@ -470,15 +470,31 @@ fn detect_env_proxy_port() -> Option<u16> {
 
 fn read_local_account_quota(email: &str) -> Option<(Option<i32>, Option<i32>)> {
     let mgr = AntigravityManager::new().ok()?;
-    let summary = mgr
-        .list_accounts()
-        .ok()?
-        .into_iter()
-        .find(|account| account.email.eq_ignore_ascii_case(email))?;
-    let acc = mgr.get_account(&summary.id).ok()??;
-    if !acc.email.eq_ignore_ascii_case(email) {
-        return None;
-    }
+
+    // 同邮箱多账号场景下，优先命中当前 agy 活跃账号
+    let active_agy = mgr
+        .storage
+        .get_active_account_ids()
+        .ok()
+        .and_then(|(_app, _ide, _acp, agy)| agy)
+        .and_then(|id| mgr.get_account(&id).ok().flatten())
+        .filter(|acc| acc.email.eq_ignore_ascii_case(email));
+
+    let acc = match active_agy {
+        Some(acc) => acc,
+        None => {
+            let summary = mgr
+                .list_accounts()
+                .ok()?
+                .into_iter()
+                .find(|account| account.email.eq_ignore_ascii_case(email))?;
+            let acc = mgr.get_account(&summary.id).ok()??;
+            if !acc.email.eq_ignore_ascii_case(email) {
+                return None;
+            }
+            acc
+        }
+    };
 
     let mut claude_pct: Option<i32> = None;
     let mut gemini_pct: Option<i32> = None;
@@ -524,4 +540,25 @@ fn render_bar(pct: f64, width: usize, high_is_warn: bool) -> String {
         "▮".repeat(filled),
         "▯".repeat(empty)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_statusline;
+
+    #[test]
+    fn render_statusline_uses_session_email_and_hides_missing_or_invalid() {
+        let with_email = render_statusline(
+            r#"{"email":"session-only@example.invalid","model":{"display_name":"gemini-2.5-pro"}}"#,
+        );
+        assert!(with_email.contains("session-only@example.invalid"));
+
+        let missing_email = render_statusline(r#"{"model":{"display_name":"gemini-2.5-pro"}}"#);
+        assert!(!missing_email.contains('@'));
+
+        let control_char_email = render_statusline(
+            r#"{"email":"bad\u001b[31m@example.invalid","model":{"display_name":"gemini-2.5-pro"}}"#,
+        );
+        assert!(!control_char_email.contains("example.invalid"));
+    }
 }
