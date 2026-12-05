@@ -2,7 +2,7 @@ use crate::scan::{self, Stamp};
 use cap_std::fs::Dir;
 use rusqlite::{Connection, OpenFlags};
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -70,6 +70,27 @@ impl Fingerprint {
     }
 }
 
+#[cfg(unix)]
+fn private_snapshot_dir() -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+#[cfg(windows)]
+fn private_snapshot_dir() -> io::Result<tempfile::TempDir> {
+    // Inherit the current user's LocalAppData ACL, not a potentially shared TEMP.
+    let root = dirs::data_local_dir().ok_or(io::ErrorKind::NotFound)?;
+    tempfile::tempdir_in(root)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn private_snapshot_dir() -> io::Result<tempfile::TempDir> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Only SQLite's private copy may create a WAL index or acquire SQLite locks.
 /// Pending rollback journals are not recoverable by a read-only source scan.
 pub(super) fn read<T>(
@@ -94,7 +115,7 @@ pub(super) fn read<T>(
         if size > MAX_SNAPSHOT_BYTES || size > *bytes_left {
             return Err(SnapshotError::Limit);
         }
-        let temp = tempfile::tempdir()?;
+        let temp = private_snapshot_dir()?;
         let db = temp.path().join("conversation.db");
         let copied = (|| {
             copy(source, &source.name, before.db, &db, bytes_left)?;
@@ -153,14 +174,58 @@ fn copy(
     };
     // Clip at the prechecked size, even if the writer extends the original.
     // The handle stamp and enclosing fingerprint both get checked again.
+    let mut output = OpenOptions::new();
+    output.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        output.mode(0o600);
+    }
     let n = io::copy(
         &mut (&mut meter).take(expected.len),
-        &mut File::create(dest)?,
+        &mut output.open(dest)?,
     )?;
     if n != expected.len || Stamp::at(&source.dir, name)? != Some(expected) {
         return Err(SnapshotError::Changed);
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn snapshot_keeps_history_private_while_open() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("session.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE sample (value INTEGER); INSERT INTO sample VALUES (42);")
+            .unwrap();
+        let source = Source::from_path(&path).unwrap();
+        let mut bytes_left = MAX_SNAPSHOT_BYTES;
+        let (_, value) = read(
+            &source,
+            &mut bytes_left,
+            || {},
+            |conn| {
+                let db = Path::new(conn.path().unwrap());
+                for path in [
+                    db.parent().unwrap().to_path_buf(),
+                    db.to_owned(),
+                    wal_path_for(db),
+                ] {
+                    let mode = path.metadata().unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode & 0o077, 0, "snapshot entry has mode {mode:o}");
+                }
+                conn.query_row("SELECT value FROM sample", [], |row| row.get::<_, i64>(0))
+            },
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+    }
 }
 
 pub(super) fn wal_path_for(path: &Path) -> PathBuf {
