@@ -11,13 +11,17 @@ const AUTO_SWITCH_COOLDOWN_SECS: u64 = 120;
 /// 记录上次自动热切换时间戳，避免因瞬时错误或网络波动引发震荡连续换号
 static LAST_CLASSIC_AUTO_SWITCH: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
 
+fn fraction_to_pct_floor(fraction: f64) -> i32 {
+    ((fraction * 100.0) + 1e-6).floor().clamp(0.0, 100.0) as i32
+}
+
 /// 提取指定模型大类（Gemini 或 第三方模型/Claude）的有效可用配额百分比 (0-100)
 pub fn get_category_percentage(quota: &QuotaData, category: &str) -> Option<i32> {
     let cat = category.to_lowercase();
     let is_claude = cat.contains("claude") || cat.contains("gpt") || cat.contains("third");
     let is_gemini = cat.contains("gemini") || (!is_claude && cat == "gemini");
 
-    // 1. 优先从双窗口 quota_groups 提取
+    // 1. 优先从双窗口 quota_groups 提取，综合周配额与 5H 配额取较短板 min(weekly, 5h)
     if let Some(ref groups) = quota.quota_groups {
         let known_codenames: Vec<String> = quota
             .models
@@ -63,50 +67,49 @@ pub fn get_category_percentage(quota: &QuotaData, category: &str) -> Option<i32>
                     let win = format!("{} {}", b.window, b.bucket_id).to_lowercase();
                     (win.contains("5h") || win.contains("hour")) && !b.is_expired(now_ts)
                 });
-                if let Some(b) = five_hour_bucket {
-                    return Some((b.remaining_fraction * 100.0).round() as i32);
+
+                let weekly_pct = weekly_bucket.map(|b| fraction_to_pct_floor(b.remaining_fraction));
+                let five_hour_pct =
+                    five_hour_bucket.map(|b| fraction_to_pct_floor(b.remaining_fraction));
+
+                match (weekly_pct, five_hour_pct) {
+                    (Some(w), Some(f)) => return Some(w.min(f)),
+                    (Some(w), None) => return Some(w),
+                    (None, Some(f)) => return Some(f),
+                    (None, None) => {}
                 }
             }
         }
     }
 
-    // 2. 回退到单模型 models 列表
+    // 2. 回退到单模型 models 列表（取同类别未禁用模型的最低可用配额，避免单模型虚高遮蔽短板）
     if is_gemini {
-        if let Some(m) = quota
+        if let Some(min_pct) = quota
             .models
             .iter()
-            .find(|m| m.name.to_lowercase().contains("gemini-pro"))
+            .filter(|m| {
+                let nl = m.name.trim().to_lowercase();
+                !nl.contains("-disabled") && !nl.ends_with("_disabled") && nl.contains("gemini")
+            })
+            .map(|m| m.percentage)
+            .min()
         {
-            return Some(m.percentage);
-        }
-        if let Some(m) = quota
-            .models
-            .iter()
-            .find(|m| m.name.to_lowercase().contains("gemini-flash"))
-        {
-            return Some(m.percentage);
-        }
-        if let Some(m) = quota
-            .models
-            .iter()
-            .find(|m| m.name.to_lowercase().contains("gemini"))
-        {
-            return Some(m.percentage);
+            return Some(min_pct);
         }
     } else if is_claude {
-        if let Some(m) = quota
+        if let Some(min_pct) = quota
             .models
             .iter()
-            .find(|m| m.name.to_lowercase().contains("claude"))
+            .filter(|m| {
+                let nl = m.name.trim().to_lowercase();
+                !nl.contains("-disabled")
+                    && !nl.ends_with("_disabled")
+                    && (nl.contains("claude") || nl.contains("gpt"))
+            })
+            .map(|m| m.percentage)
+            .min()
         {
-            return Some(m.percentage);
-        }
-        if let Some(m) = quota
-            .models
-            .iter()
-            .find(|m| m.name.to_lowercase().contains("gpt"))
-        {
-            return Some(m.percentage);
+            return Some(min_pct);
         }
     }
 
@@ -269,6 +272,7 @@ pub fn is_account_depleted(account: &Account, threshold: i32, monitored_models: 
 }
 
 /// 计算候选账号的优选评分（分值越高越优先）
+/// 权重层级：订阅等级 (50k-200k) > 有效剩余配额 (0-10000, 每 1% = +100) > LRU 空闲破局 (0-24)
 pub fn calculate_candidate_score(account: &Account, monitored_models: &[String]) -> i64 {
     let mut score: i64 = 0;
 
@@ -276,15 +280,15 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
     if let Some(ref q) = account.quota {
         if let Some(ref tier) = q.subscription_tier {
             match tier.to_uppercase().as_str() {
-                "ULTRA" => score += 2000,
-                "PRO" | "ENTERPRISE" => score += 1000,
-                "PLUS" => score += 500,
+                "ULTRA" => score += 200_000,
+                "PRO" | "ENTERPRISE" => score += 100_000,
+                "PLUS" => score += 50_000,
                 _ => {}
             }
         }
     }
 
-    // 2. 监控模型配额加权评分
+    // 2. 监控模型配额加权评分（每 1% 权重 100，严格压过最多 24 小时的 LRU 破局分）
     if let Some(ref q) = account.quota {
         if !monitored_models.is_empty() {
             let mut monitored_sum = 0i64;
@@ -296,7 +300,7 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
                 }
             }
             if count > 0 {
-                score += monitored_sum / count;
+                score += (monitored_sum / count) * 100;
             } else {
                 let max_pct = q
                     .models
@@ -305,7 +309,7 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
                     .max()
                     .or_else(|| get_category_percentage(q, "gemini"))
                     .unwrap_or(0);
-                score += max_pct as i64;
+                score += (max_pct as i64) * 100;
             }
         } else {
             let max_pct = q
@@ -315,14 +319,14 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
                 .max()
                 .or_else(|| get_category_percentage(q, "gemini"))
                 .unwrap_or(0);
-            score += max_pct as i64;
+            score += (max_pct as i64) * 100;
         }
     }
 
-    // 3. LRU 破局机制：优先选择最久未使用的账号
+    // 3. LRU 破局机制：同配额下优先选择最久未使用的账号（上限 24 分）
     let last_used = account.last_used;
     let now = chrono::Utc::now().timestamp();
-    let idle_hours = ((now - last_used).max(0) / 3600).min(100);
+    let idle_hours = ((now - last_used).max(0) / 3600).min(24);
     score += idle_hours;
 
     score
@@ -786,5 +790,84 @@ mod tests {
         assert_eq!(find_model_percentage(&q, "gemini-4-neon"), Some(85));
         // Exhausted 3p-weekly bucket (matched via bucket_id even without "claude" in display_name) MUST zero out claude
         assert_eq!(find_model_percentage(&q, "claude-opus-5-5-high"), Some(0));
+    }
+
+    fn make_dual_bucket_quota(weekly: f64, five_hour: f64) -> QuotaData {
+        let now = chrono::Utc::now().timestamp();
+        let future_reset = chrono::DateTime::from_timestamp(now + 7200, 0)
+            .unwrap()
+            .to_rfc3339();
+        let mut q = QuotaData::new();
+        q.subscription_tier = Some("PRO".to_string());
+        q.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".to_string(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: weekly,
+                    reset_time: future_reset.clone(),
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-5h".to_string(),
+                    window: "5h".to_string(),
+                    remaining_fraction: five_hour,
+                    reset_time: future_reset,
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                },
+            ],
+        }]);
+        q
+    }
+
+    #[test]
+    fn test_get_category_percentage_uses_min_of_weekly_and_5h_with_floor() {
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.1918, 1.0), "gemini"),
+            Some(19)
+        );
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.7107, 1.0), "gemini"),
+            Some(71)
+        );
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.7941, 0.2563), "gemini"),
+            Some(25)
+        );
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.80, 0.006), "gemini"),
+            Some(0)
+        );
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.05, 1.0), "gemini"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_calculate_candidate_score_quota_outranks_stale_lru() {
+        let now = chrono::Utc::now().timestamp();
+        let monitored = vec!["gemini".to_string()];
+
+        let mut high_recent = make_test_account("high", "high@test.com", 71, 100, Some("PRO"));
+        high_recent.quota = Some(make_dual_bucket_quota(0.7107, 1.0));
+        high_recent.last_used = now - 3600;
+
+        let mut low_stale = make_test_account("low", "low@test.com", 19, 100, Some("PRO"));
+        low_stale.quota = Some(make_dual_bucket_quota(0.1918, 1.0));
+        low_stale.last_used = now - 100 * 3600;
+
+        assert!(
+            calculate_candidate_score(&high_recent, &monitored)
+                > calculate_candidate_score(&low_stale, &monitored)
+        );
     }
 }
