@@ -1,15 +1,122 @@
-use crate::models::Account;
-use crate::models::QuotaData;
+use crate::models::{Account, ActiveClientsStatus, QuotaData};
 use crate::modules::{account, config, logger, process};
 use once_cell::sync::Lazy;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// 自动热切换防抖/冷却时间：120 秒
-const AUTO_SWITCH_COOLDOWN_SECS: u64 = 120;
+/// 自动热切换防抖/冷却时间：60 秒（按目标客户端独立计冷却）
+const AUTO_SWITCH_COOLDOWN_SECS: u64 = 60;
 
-/// 记录上次自动热切换时间戳，避免因瞬时错误或网络波动引发震荡连续换号
-static LAST_CLASSIC_AUTO_SWITCH: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+/// 记录各目标客户端上次自动热切换时间戳，避免因瞬时错误或网络波动引发震荡连续换号
+static LAST_AUTO_SWITCH_BY_TARGET: Lazy<Mutex<HashMap<String, Instant>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static AUTO_SWITCH_RUN_LOCK: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
+
+/// 规范化自动切换目标客户端列表，保底顺序 classic -> ide -> acp -> agy，空配置回退 ["classic"]
+pub fn normalize_auto_switch_targets(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    for item in raw {
+        match item.trim().to_lowercase().as_str() {
+            "classic" => {
+                seen.insert("classic");
+            }
+            "ide" => {
+                seen.insert("ide");
+            }
+            "acp" | "plugin" | "ide-plugin" => {
+                seen.insert("acp");
+            }
+            "agy" | "cli" => {
+                seen.insert("agy");
+            }
+            _ => {}
+        }
+    }
+    if seen.is_empty() {
+        return crate::models::config::default_classic_auto_switch_targets();
+    }
+    ["classic", "ide", "acp", "agy"]
+        .into_iter()
+        .filter(|t| seen.contains(t))
+        .map(str::to_string)
+        .collect()
+}
+
+fn target_display_name(target: &str) -> &'static str {
+    match target {
+        "classic" => "经典款",
+        "ide" => "Antigravity IDE",
+        "acp" => "IDE 插件 (ACP)",
+        "agy" => "agy CLI",
+        _ => "Antigravity",
+    }
+}
+
+fn is_target_cooldown_active(target: &str) -> bool {
+    let guard = LAST_AUTO_SWITCH_BY_TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(target)
+        .is_some_and(|t| t.elapsed().as_secs() < AUTO_SWITCH_COOLDOWN_SECS)
+}
+
+fn record_target_switch_now(target: &str) {
+    let mut guard = LAST_AUTO_SWITCH_BY_TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(target.to_string(), Instant::now());
+}
+
+fn active_account_id_for_target(
+    target: &str,
+    status: &ActiveClientsStatus,
+    classic_running: bool,
+    ide_running: bool,
+) -> Option<String> {
+    match target {
+        "classic" if classic_running => status.classic_account_id.clone(),
+        "ide" if ide_running => status.ide_account_id.clone(),
+        "acp" => status.acp_account_id.clone(),
+        "agy" => status.agy_account_id.clone(),
+        _ => None,
+    }
+}
+
+/// 为指定目标客户端挑选最佳候选账号；当 `agy` 与运行中的桌面端共享钥匙串时，优先对齐桌面端健康账号避免互相顶号
+pub fn select_candidate_for_target(
+    target: &str,
+    current_id: &str,
+    accounts: &[Account],
+    threshold: i32,
+    monitored_models: &[String],
+    running_desktop_account_ids: &[&str],
+) -> Option<Account> {
+    if target == "agy" {
+        let now_ts = chrono::Utc::now().timestamp();
+        for &desktop_id in running_desktop_account_ids {
+            if desktop_id == current_id {
+                continue;
+            }
+            if let Some(acc) = accounts.iter().find(|acc| {
+                acc.id == desktop_id
+                    && !acc.disabled
+                    && !acc.banned
+                    && !acc.is_validation_block_active(now_ts)
+                    && !is_account_depleted(acc, threshold, monitored_models)
+            }) {
+                return Some(acc.clone());
+            }
+        }
+    }
+    find_best_candidate(current_id, accounts, threshold, monitored_models)
+}
+
+fn fraction_to_pct_floor(fraction: f64) -> i32 {
+    ((fraction * 100.0) + 1e-6).floor().clamp(0.0, 100.0) as i32
+}
 
 /// 提取指定模型大类（Gemini 或 第三方模型/Claude）的有效可用配额百分比 (0-100)
 pub fn get_category_percentage(quota: &QuotaData, category: &str) -> Option<i32> {
@@ -17,7 +124,7 @@ pub fn get_category_percentage(quota: &QuotaData, category: &str) -> Option<i32>
     let is_claude = cat.contains("claude") || cat.contains("gpt") || cat.contains("third");
     let is_gemini = cat.contains("gemini") || (!is_claude && cat == "gemini");
 
-    // 1. 优先从双窗口 quota_groups 提取
+    // 1. 优先从双窗口 quota_groups 提取，综合周配额与 5H 配额取较短板 min(weekly, 5h)
     if let Some(ref groups) = quota.quota_groups {
         let known_codenames: Vec<String> = quota
             .models
@@ -63,50 +170,49 @@ pub fn get_category_percentage(quota: &QuotaData, category: &str) -> Option<i32>
                     let win = format!("{} {}", b.window, b.bucket_id).to_lowercase();
                     (win.contains("5h") || win.contains("hour")) && !b.is_expired(now_ts)
                 });
-                if let Some(b) = five_hour_bucket {
-                    return Some((b.remaining_fraction * 100.0).round() as i32);
+
+                let weekly_pct = weekly_bucket.map(|b| fraction_to_pct_floor(b.remaining_fraction));
+                let five_hour_pct =
+                    five_hour_bucket.map(|b| fraction_to_pct_floor(b.remaining_fraction));
+
+                match (weekly_pct, five_hour_pct) {
+                    (Some(w), Some(f)) => return Some(w.min(f)),
+                    (Some(w), None) => return Some(w),
+                    (None, Some(f)) => return Some(f),
+                    (None, None) => {}
                 }
             }
         }
     }
 
-    // 2. 回退到单模型 models 列表
+    // 2. 回退到单模型 models 列表（取同类别未禁用模型的最低可用配额，避免单模型虚高遮蔽短板）
     if is_gemini {
-        if let Some(m) = quota
+        if let Some(min_pct) = quota
             .models
             .iter()
-            .find(|m| m.name.to_lowercase().contains("gemini-pro"))
+            .filter(|m| {
+                let nl = m.name.trim().to_lowercase();
+                !nl.contains("-disabled") && !nl.ends_with("_disabled") && nl.contains("gemini")
+            })
+            .map(|m| m.percentage)
+            .min()
         {
-            return Some(m.percentage);
-        }
-        if let Some(m) = quota
-            .models
-            .iter()
-            .find(|m| m.name.to_lowercase().contains("gemini-flash"))
-        {
-            return Some(m.percentage);
-        }
-        if let Some(m) = quota
-            .models
-            .iter()
-            .find(|m| m.name.to_lowercase().contains("gemini"))
-        {
-            return Some(m.percentage);
+            return Some(min_pct);
         }
     } else if is_claude {
-        if let Some(m) = quota
+        if let Some(min_pct) = quota
             .models
             .iter()
-            .find(|m| m.name.to_lowercase().contains("claude"))
+            .filter(|m| {
+                let nl = m.name.trim().to_lowercase();
+                !nl.contains("-disabled")
+                    && !nl.ends_with("_disabled")
+                    && (nl.contains("claude") || nl.contains("gpt"))
+            })
+            .map(|m| m.percentage)
+            .min()
         {
-            return Some(m.percentage);
-        }
-        if let Some(m) = quota
-            .models
-            .iter()
-            .find(|m| m.name.to_lowercase().contains("gpt"))
-        {
-            return Some(m.percentage);
+            return Some(min_pct);
         }
     }
 
@@ -269,6 +375,7 @@ pub fn is_account_depleted(account: &Account, threshold: i32, monitored_models: 
 }
 
 /// 计算候选账号的优选评分（分值越高越优先）
+/// 权重层级：订阅等级 (50k-200k) > 有效剩余配额 (0-10000, 每 1% = +100) > LRU 空闲破局 (0-24)
 pub fn calculate_candidate_score(account: &Account, monitored_models: &[String]) -> i64 {
     let mut score: i64 = 0;
 
@@ -276,15 +383,15 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
     if let Some(ref q) = account.quota {
         if let Some(ref tier) = q.subscription_tier {
             match tier.to_uppercase().as_str() {
-                "ULTRA" => score += 2000,
-                "PRO" | "ENTERPRISE" => score += 1000,
-                "PLUS" => score += 500,
+                "ULTRA" => score += 200_000,
+                "PRO" | "ENTERPRISE" => score += 100_000,
+                "PLUS" => score += 50_000,
                 _ => {}
             }
         }
     }
 
-    // 2. 监控模型配额加权评分
+    // 2. 监控模型配额加权评分（每 1% 权重 100，严格压过最多 24 小时的 LRU 破局分）
     if let Some(ref q) = account.quota {
         if !monitored_models.is_empty() {
             let mut monitored_sum = 0i64;
@@ -296,7 +403,7 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
                 }
             }
             if count > 0 {
-                score += monitored_sum / count;
+                score += (monitored_sum / count) * 100;
             } else {
                 let max_pct = q
                     .models
@@ -305,7 +412,7 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
                     .max()
                     .or_else(|| get_category_percentage(q, "gemini"))
                     .unwrap_or(0);
-                score += max_pct as i64;
+                score += (max_pct as i64) * 100;
             }
         } else {
             let max_pct = q
@@ -315,14 +422,14 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
                 .max()
                 .or_else(|| get_category_percentage(q, "gemini"))
                 .unwrap_or(0);
-            score += max_pct as i64;
+            score += (max_pct as i64) * 100;
         }
     }
 
-    // 3. LRU 破局机制：优先选择最久未使用的账号
+    // 3. LRU 破局机制：同配额下优先选择最久未使用的账号（上限 24 分）
     let last_used = account.last_used;
     let now = chrono::Utc::now().timestamp();
-    let idle_hours = ((now - last_used).max(0) / 3600).min(100);
+    let idle_hours = ((now - last_used).max(0) / 3600).min(24);
     score += idle_hours;
 
     score
@@ -349,14 +456,16 @@ pub fn find_best_candidate(
         .cloned()
 }
 
-/// 检查并执行经典款配额耗尽自动热切换
-pub async fn check_and_auto_switch_classic(
+/// 检查并执行已启用客户端（经典款 / IDE / ACP / agy CLI）的配额耗尽自动切号
+pub async fn check_and_auto_switch_all(
     proxy_state: &crate::commands::proxy::ProxyServiceState,
     app_handle: Option<&tauri::AppHandle>,
-) -> Result<Option<String>, String> {
+) -> Result<Vec<(String, String)>, String> {
+    let _run_guard = AUTO_SWITCH_RUN_LOCK.lock().await;
+
     // 1. 配置检查
     let Ok(cfg) = config::load_app_config() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
 
     let switch_config = if cfg.classic_auto_switch.enabled {
@@ -371,112 +480,160 @@ pub async fn check_and_auto_switch_classic(
                 "claude".to_string(),
                 "gemini-3.1-pro-high".to_string(),
             ],
+            targets: crate::models::config::default_classic_auto_switch_targets(),
         }
     } else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
 
     let threshold = switch_config.threshold_percentage as i32;
     let monitored_models = &switch_config.monitored_models;
+    let targets = normalize_auto_switch_targets(&switch_config.targets);
 
-    // 2. 冷却时间防震荡检查
-    {
-        let last_switch = LAST_CLASSIC_AUTO_SWITCH
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(last_time) = *last_switch {
-            if last_time.elapsed().as_secs() < AUTO_SWITCH_COOLDOWN_SECS {
-                logger::log_info(
-                    "[AutoSwitch] Classic auto-switch cooldown active, skipping check.",
-                );
-                return Ok(None);
-            }
-        }
-    }
-
-    // 3. 仅当经典款正在运行（运行态）时执行热切换
     let classic_running = process::is_antigravity_running(None);
-    if !classic_running {
-        return Ok(None);
-    }
-
-    // 4. 获取经典款当前生效的账号 ID
+    let ide_running = process::is_antigravity_running(Some("ide"));
     let status = account::detect_active_clients_status()?;
-    let Some(current_classic_id) = status.classic_account_id else {
-        return Ok(None);
-    };
-
     let accounts = account::list_accounts()?;
-    let current_acc = accounts.iter().find(|a| a.id == current_classic_id);
 
-    // 5. 判断当前账号是否低于触发阈值
-    let is_depleted = match current_acc {
-        Some(acc) => is_account_depleted(acc, threshold, monitored_models),
-        None => true, // 当前绑定的账号在本地索引不存在，视为异常需切号
-    };
-
-    if !is_depleted {
-        return Ok(None);
-    }
-
-    let current_email = current_acc
-        .map(|a| a.email.clone())
-        .unwrap_or_else(|| current_classic_id.clone());
-    logger::log_warn(&format!(
-        "[AutoSwitch] Current classic account {} fell below threshold (<= {}%). Searching for replacement...",
-        current_email, threshold
-    ));
-
-    // 6. 挑选最佳候选账号（确保候选账号在监控模型上高于阈值）
-    let Some(candidate) =
-        find_best_candidate(&current_classic_id, &accounts, threshold, monitored_models)
-    else {
-        logger::log_warn(
-            "[AutoSwitch] All available accounts in pool are depleted! Circuit breaker engaged.",
-        );
-        return Ok(None);
-    };
-
-    logger::log_info(&format!(
-        "[AutoSwitch] Auto-switching classic edition from {} to candidate {} (ID: {})",
-        current_email, candidate.email, candidate.id
-    ));
-
-    // 7. 执行经典款热切号（走 SystemManager 接入完整热切流程）
     let integration = match app_handle {
         Some(h) => crate::modules::integration::SystemManager::Desktop(h.clone()),
         None => crate::modules::integration::SystemManager::Headless,
     };
 
-    account::switch_account(&candidate.id, Some("classic"), &integration).await?;
+    let mut effective_classic_id = status.classic_account_id.clone();
+    let mut effective_ide_id = status.ide_account_id.clone();
+    let mut switched: Vec<(String, String)> = Vec::new();
 
-    // 8. 记录冷却锁
-    {
-        let mut last_switch = LAST_CLASSIC_AUTO_SWITCH
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *last_switch = Some(Instant::now());
+    for target in targets {
+        if is_target_cooldown_active(&target) {
+            logger::log_info(&format!(
+                "[AutoSwitch] Cooldown active for target '{}', skipping check.",
+                target
+            ));
+            continue;
+        }
+
+        // 遵循 #3509：若 agy CLI 会话正在运行中，不强切以避免打断会话或被运行中的 CLI 回写旧凭据
+        if target == "agy" && process::is_process_running_by_name("agy") {
+            logger::log_info(
+                "[AutoSwitch] Skipping 'agy' auto-switch while an active agy CLI session is running.",
+            );
+            continue;
+        }
+
+        let Some(current_id) =
+            active_account_id_for_target(&target, &status, classic_running, ide_running)
+        else {
+            continue;
+        };
+
+        let current_acc = accounts.iter().find(|a| a.id == current_id);
+        let is_depleted = match current_acc {
+            Some(acc) => is_account_depleted(acc, threshold, monitored_models),
+            None => true, // 当前绑定的账号在本地索引不存在，视为异常需切号
+        };
+
+        if !is_depleted {
+            continue;
+        }
+
+        let current_email = current_acc
+            .map(|a| a.email.clone())
+            .unwrap_or_else(|| current_id.clone());
+        logger::log_warn(&format!(
+            "[AutoSwitch] Target '{}' account {} fell below threshold (<= {}%). Searching for replacement...",
+            target, current_email, threshold
+        ));
+
+        let mut running_desktop_ids = Vec::new();
+        if classic_running {
+            if let Some(ref id) = effective_classic_id {
+                running_desktop_ids.push(id.as_str());
+            }
+        }
+        if ide_running {
+            if let Some(ref id) = effective_ide_id {
+                running_desktop_ids.push(id.as_str());
+            }
+        }
+
+        let Some(candidate) = select_candidate_for_target(
+            &target,
+            &current_id,
+            &accounts,
+            threshold,
+            monitored_models,
+            &running_desktop_ids,
+        ) else {
+            logger::log_warn(&format!(
+                "[AutoSwitch] All available accounts in pool are depleted for target '{}'! Circuit breaker engaged.",
+                target
+            ));
+            continue;
+        };
+
+        logger::log_info(&format!(
+            "[AutoSwitch] Auto-switching target '{}' from {} to candidate {} (ID: {})",
+            target, current_email, candidate.email, candidate.id
+        ));
+
+        match account::switch_account(&candidate.id, Some(target.as_str()), &integration).await {
+            Ok(()) => {
+                record_target_switch_now(&target);
+                if target == "classic" {
+                    effective_classic_id = Some(candidate.id.clone());
+                } else if target == "ide" {
+                    effective_ide_id = Some(candidate.id.clone());
+                }
+
+                if app_handle.is_some() {
+                    let display = target_display_name(&target);
+                    let msg = format!(
+                        "{}当前账号配额低于预设阈值 ({}%)，已自动为您切换至 {}",
+                        display, threshold, candidate.email
+                    );
+                    integration
+                        .show_notification(&format!("Antigravity {}自动切换", display), &msg);
+                }
+
+                switched.push((target, candidate.email));
+            }
+            Err(e) => {
+                logger::log_error(&format!(
+                    "[AutoSwitch] Failed to switch target '{}' from {} to {}: {}",
+                    target, current_email, candidate.email, e
+                ));
+            }
+        }
     }
 
-    // 同步反代（如果已启动，同时涵盖 instance 与 admin_server）
-    for tm in proxy_state.active_token_managers().await {
-        let _ = tm.reload_all_accounts().await;
+    if !switched.is_empty() {
+        // 同步反代（如果已启动，同时涵盖 instance 与 admin_server）
+        for tm in proxy_state.active_token_managers().await {
+            let _ = tm.reload_all_accounts().await;
+        }
+
+        if let Some(handle) = app_handle {
+            use tauri::Emitter;
+            let _ = handle.emit("accounts://switched", ());
+            let _ = crate::modules::tray::update_tray_menus(handle);
+        }
     }
 
-    // 9. 界面与系统通知提醒
-    if let Some(handle) = app_handle {
-        use tauri::Emitter;
-        let _ = handle.emit("accounts://switched", ());
-        let _ = crate::modules::tray::update_tray_menus(handle);
+    Ok(switched)
+}
 
-        let msg = format!(
-            "经典款当前账号配额低于预设阈值 ({}%)，已自动为您热切换至 {}",
-            threshold, candidate.email
-        );
-        integration.show_notification("Antigravity 经典款自动热切换", &msg);
-    }
-
-    Ok(Some(candidate.email))
+/// 检查并执行经典款（及兼容调用方）配额耗尽自动热切换
+pub async fn check_and_auto_switch_classic(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<&tauri::AppHandle>,
+) -> Result<Option<String>, String> {
+    let switched = check_and_auto_switch_all(proxy_state, app_handle).await?;
+    Ok(switched
+        .iter()
+        .find(|(t, _)| t == "classic")
+        .or_else(|| switched.first())
+        .map(|(_, email)| email.clone()))
 }
 
 #[cfg(test)]
@@ -786,5 +943,122 @@ mod tests {
         assert_eq!(find_model_percentage(&q, "gemini-4-neon"), Some(85));
         // Exhausted 3p-weekly bucket (matched via bucket_id even without "claude" in display_name) MUST zero out claude
         assert_eq!(find_model_percentage(&q, "claude-opus-5-5-high"), Some(0));
+    }
+
+    fn make_dual_bucket_quota(weekly: f64, five_hour: f64) -> QuotaData {
+        let now = chrono::Utc::now().timestamp();
+        let future_reset = chrono::DateTime::from_timestamp(now + 7200, 0)
+            .unwrap()
+            .to_rfc3339();
+        let mut q = QuotaData::new();
+        q.subscription_tier = Some("PRO".to_string());
+        q.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: vec![
+                QuotaBucket {
+                    bucket_id: "gemini-weekly".to_string(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: weekly,
+                    reset_time: future_reset.clone(),
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                },
+                QuotaBucket {
+                    bucket_id: "gemini-5h".to_string(),
+                    window: "5h".to_string(),
+                    remaining_fraction: five_hour,
+                    reset_time: future_reset,
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                },
+            ],
+        }]);
+        q
+    }
+
+    #[test]
+    fn test_get_category_percentage_uses_min_of_weekly_and_5h_with_floor() {
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.1918, 1.0), "gemini"),
+            Some(19)
+        );
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.7107, 1.0), "gemini"),
+            Some(71)
+        );
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.7941, 0.2563), "gemini"),
+            Some(25)
+        );
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.80, 0.006), "gemini"),
+            Some(0)
+        );
+        assert_eq!(
+            get_category_percentage(&make_dual_bucket_quota(0.05, 1.0), "gemini"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_calculate_candidate_score_quota_outranks_stale_lru() {
+        let now = chrono::Utc::now().timestamp();
+        let monitored = vec!["gemini".to_string()];
+
+        let mut high_recent = make_test_account("high", "high@test.com", 71, 100, Some("PRO"));
+        high_recent.quota = Some(make_dual_bucket_quota(0.7107, 1.0));
+        high_recent.last_used = now - 3600;
+
+        let mut low_stale = make_test_account("low", "low@test.com", 19, 100, Some("PRO"));
+        low_stale.quota = Some(make_dual_bucket_quota(0.1918, 1.0));
+        low_stale.last_used = now - 100 * 3600;
+
+        assert!(
+            calculate_candidate_score(&high_recent, &monitored)
+                > calculate_candidate_score(&low_stale, &monitored)
+        );
+    }
+
+    #[test]
+    fn test_normalize_auto_switch_targets_defaults_and_aliases() {
+        assert_eq!(
+            normalize_auto_switch_targets(&[]),
+            vec!["classic".to_string()]
+        );
+        assert_eq!(
+            normalize_auto_switch_targets(&[
+                "cli".to_string(),
+                "plugin".to_string(),
+                "IDE".to_string(),
+                "agy".to_string()
+            ]),
+            vec!["ide".to_string(), "acp".to_string(), "agy".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_select_candidate_aligns_agy_with_healthy_running_desktop_account() {
+        let forbidden_agy = make_test_account("agy_cur", "agy@test.com", 0, 0, Some("PRO"));
+        let desktop_cur = make_test_account("desk_cur", "desk@test.com", 40, 100, Some("PRO"));
+        let higher_pool = make_test_account("pool_hi", "pool@test.com", 90, 100, Some("PRO"));
+        let accounts = vec![forbidden_agy, desktop_cur, higher_pool];
+        let monitored = vec!["gemini".to_string()];
+
+        // Even though pool_hi has higher quota (90% > 40%), agy aligns with running desktop account
+        // to avoid overwriting the shared system keyring under the running desktop client.
+        let picked =
+            select_candidate_for_target("agy", "agy_cur", &accounts, 10, &monitored, &["desk_cur"])
+                .unwrap();
+        assert_eq!(picked.id, "desk_cur");
+
+        // When no desktop client is running, agy picks the highest-quota pool candidate.
+        let picked_no_desktop =
+            select_candidate_for_target("agy", "agy_cur", &accounts, 10, &monitored, &[]).unwrap();
+        assert_eq!(picked_no_desktop.id, "pool_hi");
     }
 }
