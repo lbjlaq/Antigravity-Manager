@@ -2,7 +2,7 @@ use super::QuotaClient;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const MODEL: &str = "gemini-3.8-flash-low";
+const MODEL: &str = "gemini-4-hydrogen-low";
 
 #[derive(Serialize)]
 pub struct AccountProbe {
