@@ -951,10 +951,8 @@ fn handle_list(
         } else if acc.validation_blocked {
             "⚠️ Validation Blocked".red().to_string()
         } else if acc.disabled {
-            let reason = summarize_status_reason(
-                acc.disabled_reason.as_deref().unwrap_or(""),
-                "Disabled",
-            );
+            let reason =
+                summarize_status_reason(acc.disabled_reason.as_deref().unwrap_or(""), "Disabled");
             format!("🔴 {}", reason).red().to_string()
         } else {
             "🟢 Healthy".green().to_string()
@@ -991,10 +989,7 @@ fn summarize_status_reason(raw: &str, fallback: &str) -> String {
     }
 
     let extracted = extract_rpc_error_summary(trimmed).unwrap_or_else(|| trimmed.to_string());
-    let single_line = extracted
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
 
     if single_line.is_empty() {
         return fallback.to_string();

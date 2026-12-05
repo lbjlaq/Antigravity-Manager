@@ -4,6 +4,7 @@ pub mod cli_statusline;
 pub mod config;
 pub mod context_monitor;
 pub mod device;
+pub mod product_releases;
 pub mod quota;
 pub mod runtime;
 pub mod service;
@@ -660,6 +661,7 @@ impl AntigravityManager {
         };
 
         // 针对外部提取的真实 refresh_token 极速匹配本地账号池 (O(1) 优先命中当前候选，未命中再遍历)
+        let credentials = std::cell::RefCell::new(std::collections::HashMap::new());
         let find_by_rt = |rt: &str| -> Option<(String, String)> {
             let trimmed = rt.trim();
             if trimmed.is_empty() {
@@ -672,17 +674,22 @@ impl AntigravityManager {
                 idx_acp.as_deref(),
                 idx_curr.as_deref(),
             ];
-            for cid in fast_candidates.into_iter().flatten() {
-                if let Ok(Some(acc)) = storage.get_account(cid) {
-                    if acc.token.refresh_token.trim() == trimmed {
-                        return Some((acc.id, acc.email));
-                    }
-                }
-            }
-            for s in &summaries {
-                if let Ok(Some(acc)) = storage.get_account(&s.id) {
-                    if acc.token.refresh_token.trim() == trimmed {
-                        return Some((acc.id, acc.email));
+            let mut cache = credentials.borrow_mut();
+            for id in fast_candidates
+                .into_iter()
+                .flatten()
+                .chain(summaries.iter().map(|s| s.id.as_str()))
+            {
+                let credential = cache.entry(id.to_owned()).or_insert_with(|| {
+                    storage
+                        .get_account(id)
+                        .ok()
+                        .flatten()
+                        .map(|a| (a.token.refresh_token, a.id, a.email))
+                });
+                if let Some((token, account_id, email)) = credential {
+                    if token.trim() == trimmed {
+                        return Some((account_id.clone(), email.clone()));
                     }
                 }
             }
