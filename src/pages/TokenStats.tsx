@@ -747,6 +747,7 @@ const TokenStats: React.FC = () => {
                         <div className="flex bg-gray-100/90 dark:bg-base-200/90 border border-gray-200/80 dark:border-base-300/80 rounded-xl p-0.5 shadow-xs">
                             <button
                                 onClick={() => switchDashboardMode('cockpit')}
+                                aria-pressed={dashboardMode === 'cockpit'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     dashboardMode === 'cockpit'
                                         ? 'bg-white dark:bg-base-100 text-emerald-600 dark:text-emerald-400 shadow-sm font-semibold'
@@ -758,6 +759,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchDashboardMode('insights')}
+                                aria-pressed={dashboardMode === 'insights'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     dashboardMode === 'insights'
                                         ? 'bg-white dark:bg-base-100 text-amber-600 dark:text-amber-400 shadow-sm font-semibold'
@@ -769,6 +771,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchDashboardMode('classic')}
+                                aria-pressed={dashboardMode === 'classic'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     dashboardMode === 'classic'
                                         ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm font-semibold'
@@ -784,6 +787,7 @@ const TokenStats: React.FC = () => {
                         <div className="flex bg-gray-100/90 dark:bg-base-200/90 border border-gray-200/80 dark:border-base-300/80 rounded-xl p-0.5 shadow-xs">
                             <button
                                 onClick={() => switchModelPerspective('routed')}
+                                aria-pressed={modelPerspective === 'routed'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     modelPerspective === 'routed'
                                         ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm font-semibold'
@@ -796,6 +800,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchModelPerspective('requested')}
+                                aria-pressed={modelPerspective === 'requested'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     modelPerspective === 'requested'
                                         ? 'bg-white dark:bg-base-100 text-purple-600 dark:text-purple-400 shadow-sm font-semibold'
@@ -815,6 +820,7 @@ const TokenStats: React.FC = () => {
                         <div className="flex items-center bg-gray-100/90 dark:bg-base-200/90 border border-gray-200/80 dark:border-base-300/80 rounded-xl p-0.5 shadow-xs">
                             <button
                                 onClick={() => switchTimeRange('minute')}
+                                aria-pressed={timeRange === 'minute'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'minute'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -831,6 +837,7 @@ const TokenStats: React.FC = () => {
                                 <div className="flex items-center mx-0.5 bg-gray-200/80 dark:bg-base-300 rounded-md p-0.5 animate-in fade-in duration-150">
                                     <button
                                         onClick={() => switchMinuteSpan('1h')}
+                                        aria-pressed={minuteSpan === '1h'}
                                         className={`px-1.5 py-0.5 rounded text-[11px] font-mono font-medium transition-all ${
                                             minuteSpan === '1h'
                                                 ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-xs font-bold'
@@ -842,6 +849,7 @@ const TokenStats: React.FC = () => {
                                     </button>
                                     <button
                                         onClick={() => switchMinuteSpan('24h')}
+                                        aria-pressed={minuteSpan === '24h'}
                                         className={`px-1.5 py-0.5 rounded text-[11px] font-mono font-medium transition-all ${
                                             minuteSpan === '24h'
                                                 ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-xs font-bold'
@@ -856,6 +864,7 @@ const TokenStats: React.FC = () => {
 
                             <button
                                 onClick={() => switchTimeRange('daily')}
+                                aria-pressed={timeRange === 'daily'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'daily'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -868,6 +877,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchTimeRange('hourly')}
+                                aria-pressed={timeRange === 'hourly'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'hourly'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -880,6 +890,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchTimeRange('weekly')}
+                                aria-pressed={timeRange === 'weekly'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'weekly'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -892,6 +903,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchTimeRange('all')}
+                                aria-pressed={timeRange === 'all'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'all'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -1110,6 +1122,7 @@ const TokenStats: React.FC = () => {
                                     <div className="flex bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 rounded-xl p-0.5">
                                         <button
                                             onClick={() => switchChartType('bar')}
+                                            aria-pressed={chartType === 'bar'}
                                             className={`px-2 py-1 text-xs font-medium rounded-lg transition-all flex items-center gap-1 ${chartType === 'bar'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1120,6 +1133,7 @@ const TokenStats: React.FC = () => {
                                         </button>
                                         <button
                                             onClick={() => switchChartType('area')}
+                                            aria-pressed={chartType === 'area'}
                                             className={`px-2 py-1 text-xs font-medium rounded-lg transition-all flex items-center gap-1 ${chartType === 'area'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1134,6 +1148,7 @@ const TokenStats: React.FC = () => {
                                     <div className="flex bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 rounded-xl p-0.5">
                                         <button
                                             onClick={() => switchMetricType('tokens')}
+                                            aria-pressed={metricType === 'tokens'}
                                             className={`px-2 py-1 text-xs font-medium rounded-lg transition-all flex items-center gap-1 ${metricType === 'tokens'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1144,6 +1159,7 @@ const TokenStats: React.FC = () => {
                                         </button>
                                         <button
                                             onClick={() => switchMetricType('cost')}
+                                            aria-pressed={metricType === 'cost'}
                                             className={`px-2 py-1 text-xs font-medium rounded-lg transition-all flex items-center gap-1 ${metricType === 'cost'
                                                     ? 'bg-white dark:bg-base-100 text-emerald-600 dark:text-emerald-400 shadow-sm font-semibold'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1158,6 +1174,7 @@ const TokenStats: React.FC = () => {
                                     <div className="flex bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 rounded-xl p-0.5">
                                         <button
                                             onClick={() => switchViewMode('model')}
+                                            aria-pressed={viewMode === 'model'}
                                             className={`px-2.5 py-1 text-xs font-medium rounded-lg transition-all ${viewMode === 'model'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1167,6 +1184,7 @@ const TokenStats: React.FC = () => {
                                         </button>
                                         <button
                                             onClick={() => switchViewMode('account')}
+                                            aria-pressed={viewMode === 'account'}
                                             className={`px-2.5 py-1 text-xs font-medium rounded-lg transition-all ${viewMode === 'account'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
