@@ -6,7 +6,7 @@ mod updater;
 mod windows_autostart;
 
 use am_core::config::{AppConfig, UiStateConfig};
-use am_core::stats::MasterAnalyticsReport;
+use am_core::stats::{self, LocalUsageReport, MasterAnalyticsReport, UsageRange};
 use am_core::storage::backup::ImportReport;
 use am_core::types::{Account, ActiveHostStatus, QuotaSummary, TargetHost};
 use am_core::{AntigravityManager, SystemInfo};
@@ -28,6 +28,27 @@ async fn get_stats_report(
     })
     .await
     .map_err(|e| format!("Task join error: {}", e))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_local_recorded_usage(
+    start_ts_ms: Option<i64>,
+    end_ts_ms: Option<i64>,
+) -> Result<LocalUsageReport, String> {
+    static SCAN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let range = UsageRange {
+        start_ts_ms,
+        end_ts_ms,
+    };
+    range.validate().map_err(|e| e.to_string())?;
+    let guard = SCAN.lock().await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        stats::get_local_recorded_usage(range)
+    })
+    .await
+    .map_err(|_| "Local usage scan failed".to_string())?
     .map_err(|e| e.to_string())
 }
 
@@ -1091,6 +1112,7 @@ pub fn run() {
         .on_window_event(handle_window_event)
         .invoke_handler(tauri::generate_handler![
             get_stats_report,
+            get_local_recorded_usage,
             get_active_hosts,
             get_accounts,
             switch_account,

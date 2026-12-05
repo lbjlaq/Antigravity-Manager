@@ -1,5 +1,7 @@
 import { tUi } from "../i18n/ui";
-import { api } from "../api";
+import { api, isTauri, type LocalUsageReport } from "../api";
+import { LocalUsagePanel } from '../components/stats/LocalUsagePanel';
+import { resolveLocalUsageRange, type TimeRange } from '../components/stats/localUsageRange';
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   TrendingUp,
@@ -29,8 +31,8 @@ interface StatsProps {
   lang: string;
 }
 
-type StatsView = 'overview' | 'project' | 'model' | 'ledger';
-type TimeRange = 'today' | '7days' | '30days' | 'all' | 'custom';
+type StatsView = 'overview' | 'project' | 'model' | 'ledger' | 'local';
+type LocalUsageState = { kind: 'loading' | 'error' } | { kind: 'ready'; report: LocalUsageReport };
 
 export interface ProjectUsageGroup {
   workspaceName: string;
@@ -575,6 +577,9 @@ export const Stats: React.FC<StatsProps> = ({ lang }) => {
   }, []);
 
   const [activeView, setActiveView] = useState<StatsView>('overview');
+  const isLocalUsage = activeView === 'local';
+  const [localUsage, setLocalUsage] = useState<LocalUsageState>({ kind: 'loading' });
+  const [localRefresh, setLocalRefresh] = useState(0);
   const [timeRange, setTimeRange] = useState<TimeRange>('today');
   const [customStartDate, setCustomStartDate] = useState<string>(todayStr);
   const [customEndDate, setCustomEndDate] = useState<string>(todayStr);
@@ -766,8 +771,20 @@ export const Stats: React.FC<StatsProps> = ({ lang }) => {
   }, [rangeBounds.startTsMs, rangeBounds.endTsMs, selectedProjectName]);
 
   useEffect(() => {
-    fetchReport();
-  }, [fetchReport]);
+    if (!isLocalUsage) void fetchReport();
+  }, [fetchReport, isLocalUsage]);
+
+  useEffect(() => {
+    if (!isLocalUsage) return;
+    let current = true;
+    setLocalUsage({ kind: 'loading' });
+    const bounds = resolveLocalUsageRange(timeRange, customStartDate, customEndDate);
+    api.getLocalRecordedUsage(bounds).then(
+      report => { if (current) setLocalUsage({ kind: 'ready', report }); },
+      () => { if (current) setLocalUsage({ kind: 'error' }); },
+    );
+    return () => { current = false; };
+  }, [isLocalUsage, localRefresh, timeRange, customStartDate, customEndDate]);
 
   useEffect(() => {
     setLedgerPage(1);
@@ -1116,6 +1133,21 @@ export const Stats: React.FC<StatsProps> = ({ lang }) => {
               {reportData.recentTraffic.length}
             </span>
           </button>
+          {isTauri() && (
+            <button
+              type="button"
+              aria-pressed={isLocalUsage}
+              onClick={() => setActiveView('local')}
+              className={`px-3 py-1 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition-all ${
+                isLocalUsage
+                  ? 'bg-white dark:bg-[#202126] text-blue-600 dark:text-blue-400 font-semibold shadow-2xs'
+                  : 'text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-100'
+              }`}
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              <span>{tUi(lang, 'local_usage_title')}</span>
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2 relative">
@@ -1266,12 +1298,12 @@ export const Stats: React.FC<StatsProps> = ({ lang }) => {
           </div>
 
           <button
-            onClick={fetchReport}
-            disabled={isLoading}
+            onClick={isLocalUsage ? () => setLocalRefresh(value => value + 1) : fetchReport}
+            disabled={isLocalUsage ? localUsage.kind === 'loading' : isLoading}
             className="p-1 rounded-lg border border-gray-200/70 dark:border-white/5 hover:bg-gray-100 dark:hover:bg-zinc-800 text-gray-500 dark:text-zinc-400 transition-colors"
             title={tUi(lang, 'stats_refresh_title')}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-blue-500' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${(isLocalUsage ? localUsage.kind === 'loading' : isLoading) ? 'animate-spin text-blue-500' : ''}`} />
           </button>
         </div>
       </div>
@@ -1279,6 +1311,12 @@ export const Stats: React.FC<StatsProps> = ({ lang }) => {
       {/* ============================================================== */}
       {/* 视角 1：📊 全局大盘 (100% 真实本地 SQLite + Transcript 数据)      */}
       {/* ============================================================== */}
+      {isLocalUsage && (
+        localUsage.kind === 'ready'
+          ? <LocalUsagePanel report={localUsage.report} lang={lang} />
+          : <p role={localUsage.kind === 'error' ? 'alert' : 'status'} className="px-3 py-2 text-sm text-slate-600 dark:text-zinc-400">{tUi(lang, `local_usage_${localUsage.kind}`)}</p>
+      )}
+
       {activeView === 'overview' && (() => {
         const globalPerf = computePerfSeries(reportData.recentTraffic, timeRange);
         const ttftVals = reportData.recentTraffic.filter((r) => r.ttftMs > 0).map((r) => r.ttftMs);
