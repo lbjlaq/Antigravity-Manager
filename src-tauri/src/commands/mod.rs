@@ -420,12 +420,10 @@ pub async fn refresh_all_quotas_internal(
         crate::modules::tray::update_tray_menus(handle);
     }
 
-    // 经典款配额耗尽自动热切换检查与执行
-    if let Err(e) = crate::modules::auto_switch::check_and_auto_switch_classic(
-        proxy_state,
-        app_handle.as_ref(),
-    )
-    .await
+    // 多端配额耗尽自动热切换检查与执行
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
     {
         modules::logger::log_error(&format!("[AutoSwitch] Post-refresh check failed: {}", e));
     }
@@ -515,16 +513,11 @@ pub async fn refresh_active_quotas_internal(
         crate::modules::tray::update_tray_menus(handle);
     }
 
-    if let Err(e) = crate::modules::auto_switch::check_and_auto_switch_classic(
-        proxy_state,
-        app_handle.as_ref(),
-    )
-    .await
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
     {
-        modules::logger::log_error(&format!(
-            "[AutoSwitch] Active-refresh check failed: {}",
-            e
-        ));
+        modules::logger::log_error(&format!("[AutoSwitch] Active-refresh check failed: {}", e));
     }
 
     Ok(RefreshStats {

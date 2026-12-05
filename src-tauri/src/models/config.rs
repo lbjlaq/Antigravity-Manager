@@ -174,10 +174,10 @@ impl Default for QuotaProtectionConfig {
     }
 }
 
-/// Classic auto-switch configuration
+/// Auto-switch configuration (defaults to Classic standalone; optionally supports IDE/ACP/agy)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassicAutoSwitchConfig {
-    /// Whether classic auto switch is enabled
+    /// Whether auto switch is enabled
     pub enabled: bool,
     /// Quota threshold percentage (0-99). Trigger switch when quota <= threshold
     #[serde(default = "default_classic_auto_switch_threshold")]
@@ -185,6 +185,9 @@ pub struct ClassicAutoSwitchConfig {
     /// List of monitored models
     #[serde(default = "default_classic_monitored_models")]
     pub monitored_models: Vec<String>,
+    /// Enabled client targets ("classic", "ide", "acp", "agy"). Defaults to ["classic"].
+    #[serde(default = "default_classic_auto_switch_targets")]
+    pub targets: Vec<String>,
 }
 
 fn default_classic_auto_switch_threshold() -> u32 {
@@ -195,12 +198,17 @@ fn default_classic_monitored_models() -> Vec<String> {
     vec!["gemini".to_string(), "claude".to_string()]
 }
 
+pub fn default_classic_auto_switch_targets() -> Vec<String> {
+    vec!["classic".to_string()]
+}
+
 impl ClassicAutoSwitchConfig {
     pub fn new() -> Self {
         Self {
             enabled: false,
             threshold_percentage: 0,
             monitored_models: default_classic_monitored_models(),
+            targets: default_classic_auto_switch_targets(),
         }
     }
 }
@@ -420,5 +428,29 @@ mod tests {
         let saved = serde_json::to_string(&config).unwrap();
         let restored: AppConfig = serde_json::from_str(&saved).unwrap();
         assert!(restored.silent_mode);
+    }
+
+    #[test]
+    fn classic_auto_switch_targets_default_to_classic_when_missing() {
+        let mut config = AppConfig::new();
+        config.classic_auto_switch.targets = vec!["classic".to_string(), "ide".to_string()];
+
+        let mut value = serde_json::to_value(&config).unwrap();
+        value["classic_auto_switch"]
+            .as_object_mut()
+            .unwrap()
+            .remove("targets");
+        let restored_missing: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            restored_missing.classic_auto_switch.targets,
+            vec!["classic".to_string()]
+        );
+
+        let saved = serde_json::to_string(&config).unwrap();
+        let restored: AppConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            restored.classic_auto_switch.targets,
+            vec!["classic".to_string(), "ide".to_string()]
+        );
     }
 }
