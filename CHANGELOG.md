@@ -3,6 +3,15 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.6-beta.4 (2026-12-05)**:
+        -   **[Token 统计] 本地 Token 用量报告（与 Antigravity Manager 共享采集实现）(PR #4217)**:
+            -   **新增「网关 / 本地」数据源切换**: Token 统计页新增数据源切换（默认仍为网关），本地模式读取本机 `antigravity`、`agy`（Antigravity Tools）与 `gemini_cli` 三类客户端的历史用量，按区间聚合总量、来源与模型明细；缺失的细分项显示为「—」而非 0，本地总量不代表计费、配额或网关账号归属。
+            -   **只读采集与隐私加固**: 采集器为 Manager 规范实现的原样快照（逐文件 SHA-256 与清单校验），仅只读扫描源历史；SQLite 读取使用私有临时副本（`0700` 目录、`0600` 文件，Windows 走当前用户 LocalAppData），并在打开期间持续校验源指纹以拒绝并发变更。
+            -   **桌面与 Web/Headless 双入口**: 桌面端经 Tauri IPC 读取系统 HOME（可选 `GEMINI_CLI_HOME`）；Web/Headless 端经管理员鉴权的 `GET /api/stats/token/local` 提供，仅当显式配置绝对路径的 `ABV_LOCAL_USAGE_HOME`（及可选的 `ABV_LOCAL_USAGE_GEMINI_HOME`）时启用，未配置时返回未配置状态的空报告，不回退到环境 HOME。Docker 侧提供 `.env.example`、README 与 compose 示例说明。
+        -   **[无障碍] 设置区与仪表盘展示视图的选中语义 (PR #4208, PR #4209)**:
+            -   **设置区当前分区**: 为设置页侧边导航补充当前分区选中语义（`aria-current` / 选中态），提升键盘与读屏可感知性。(PR #4208)
+            -   **仪表盘展示视图**: 为仪表盘展示视图切换补充 `aria-pressed` 选中状态，使当前视图对辅助技术可辨识。(PR #4209)
+
     *   **v5.0.6-beta.3 (2026-12-05)**:
         -   **[配额计费与风控优化] `requestType` 全链路可配置、封禁探针 6h 冷却落盘与分级自动刷新 (Fixes #4160, Fixes #4201, Fixes #4206, PR #4170, PR #4202, Thanks to @koeria)**:
             -   **非联网请求 `requestType` 模式全链路生效**: 新增 `experimental.request_type_mode`（`agent` | `standard` | `none`，默认 `agent`），并修复 OpenAI / Claude / Gemini 出站信封组装、`inbound.rs` 兜底及 Headless/Docker 冷启动未读取该配置导致带工具请求仍被覆写为 `agent`（4× 计费）的问题。(Fixes #4160, PR #4170, Thanks to @koeria)

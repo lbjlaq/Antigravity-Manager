@@ -3,6 +3,15 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.4 (2026-12-05)**:
+        -   **[Token Stats] Local Token Usage Report (shared collector with Antigravity Manager) (PR #4217)**:
+            -   **New "Gateway / Local" Source Switch**: Token Stats gains a data-source switch (defaults to Gateway). Local mode reads on-device usage history from `antigravity`, `agy` (Antigravity Tools) and `gemini_cli` clients and aggregates totals, sources and per-model breakdowns for the selected range; missing breakdowns render as "—" rather than 0, and local totals do not represent billing, quotas, or gateway account attribution.
+            -   **Read-Only Collection & Privacy Hardening**: The collector is a byte-for-byte snapshot of the canonical Manager implementation (per-file inventory and SHA-256 verification) and only scans source history read-only; SQLite is read from a private temporary copy (`0700` directory, `0600` files, current-user LocalAppData on Windows) with continuous fingerprint checks that reject concurrent changes.
+            -   **Desktop and Web/Headless Entry Points**: The desktop app reads the system HOME over Tauri IPC (optional `GEMINI_CLI_HOME`); Web/Headless is served by the admin-authenticated `GET /api/stats/token/local`, enabled only when an absolute `ABV_LOCAL_USAGE_HOME` (and optional `ABV_LOCAL_USAGE_GEMINI_HOME`) is explicitly configured — unconfigured roots return an empty unconfigured report and never fall back to the ambient HOME. Docker docs, `.env.example` and a compose example are included.
+        -   **[Accessibility] Selected-State Semantics for Settings Sections & Dashboard Views (PR #4208, PR #4209)**:
+            -   **Settings Side Navigation**: Added current-section semantics (`aria-current` / selected state) to the Settings sidebar for keyboard and screen-reader users. (PR #4208)
+            -   **Dashboard Display Views**: Added `aria-pressed` to the Dashboard display-view switch so the active view is exposed to assistive technology. (PR #4209)
+
     *   **v5.0.6-beta.3 (2026-12-05)**:
         -   **[Quota Billing & Risk-Control Hardening] End-to-End `requestType` Mode, Persistent 6h Ban-Probe Cooldown & Split Auto-Refresh Intervals (Fixes #4160, Fixes #4201, Fixes #4206, PR #4170, PR #4202, Thanks to @koeria)**:
             -   **End-to-End Configurable `requestType`**: Added `experimental.request_type_mode` (`agent` | `standard` | `none`, default `agent`) and fixed hardcoded `"agent"` overrides in OpenAI / Claude / Gemini envelope builders, `inbound.rs` fallback, and Headless/Docker startup so tool-bearing requests properly honor `standard` / `none` (1× billing). (Fixes #4160, PR #4170, Thanks to @koeria)
