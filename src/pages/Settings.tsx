@@ -721,8 +721,9 @@ function Settings() {
 
                             {/* 语言选择 */}
                             <div>
-                                <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.language')}</label>
+                                <label htmlFor="settings-general-language" className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.language')}</label>
                                 <select
+                                    id="settings-general-language"
                                     className="w-full px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
                                     value={formData.language}
                                     onChange={(e) => {
@@ -748,8 +749,9 @@ function Settings() {
 
                             {/* 主题选择 */}
                             <div>
-                                <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.theme')}</label>
+                                <label htmlFor="settings-general-theme" className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.theme')}</label>
                                 <select
+                                    id="settings-general-theme"
                                     className="w-full px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
                                     value={formData.theme}
                                     onChange={(e) => {
@@ -767,7 +769,7 @@ function Settings() {
                             {/* 界面与字体缩放 */}
                             <div>
                                 <div className="flex justify-between items-center mb-2">
-                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content">
+                                    <label htmlFor="settings-general-ui-zoom" className="block text-sm font-medium text-gray-900 dark:text-base-content">
                                         {t('settings.general.ui_zoom', '界面与字体缩放')}
                                     </label>
                                     <span className="text-xs text-gray-500 dark:text-gray-400">
@@ -775,6 +777,7 @@ function Settings() {
                                     </span>
                                 </div>
                                 <select
+                                    id="settings-general-ui-zoom"
                                     className="w-full px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
                                     value={uiZoom}
                                     onChange={(e) => {
