@@ -168,10 +168,16 @@ const BAN_PROBE_ENDPOINTS: [&str; 2] = [
     "https://cloudcode-pa.googleapis.com/v1internal:generateContent",
 ];
 
-/// 探针模型：使用官方最新基准轻量级模型 gemini-3.8-flash-low，彻底淘汰 gemini-2.5-flash，
-/// 结合完整的 Antigravity 正式转出请求体（含 systemInstruction 与 thinkingConfig），
-/// 确保与真实客户端出站报文 100% 结构一致，杜绝因报文残缺/模型废弃被上游 WAF 误限流 (429 RESOURCE_EXHAUSTED)。
+/// 兜底探针模型：仅在在线目录不可用时使用。
 const BAN_PROBE_MODEL: &str = "gemini-3.8-flash-low";
+
+/// 运行时解析探针模型：优先使用在线目录推导的当前活跃后台轻量模型，
+/// 避免硬编码模型进入 "Leaving Soon" / 下线状态后探针持续 404/429。
+fn resolved_ban_probe_model() -> String {
+    crate::models::OfficialModelCatalog::resolved_background_model()
+        .filter(|id| !crate::proxy::common::model_gate::is_retired_model_id(id))
+        .unwrap_or_else(|| BAN_PROBE_MODEL.to_string())
+}
 
 /// 纯函数：把一次探针响应归类为封禁 / 未封禁 / 未知。
 ///
@@ -232,8 +238,9 @@ pub async fn probe_account_ban(
         &uuid::Uuid::new_v4().to_string()[..8]
     );
 
+    let probe_model = resolved_ban_probe_model();
     let base_request = json!({
-        "model": BAN_PROBE_MODEL,
+        "model": &probe_model,
         "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
         "systemInstruction": {
             "role": "user",
@@ -252,7 +259,7 @@ pub async fn probe_account_ban(
     let payload = crate::proxy::mappers::gemini::wrapper::wrap_request(
         &base_request,
         project_id.unwrap_or(""),
-        BAN_PROBE_MODEL,
+        &probe_model,
         account_id,
         Some(&session_id),
         None,

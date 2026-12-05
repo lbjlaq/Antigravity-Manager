@@ -6460,6 +6460,19 @@ pub async fn fetch_quota_with_retry_ext(
     if should_probe {
         account.last_ban_probed_at = Some(now);
 
+        // 1.5.1 探针时间戳必须立即落盘：上层 admin_fetch_account_quota / update_account_quota_internal
+        // 会重新从磁盘 load_account 且只覆盖 quota 字段后保存，若不在这里持久化，
+        // 正常账号磁盘上的 last_ban_probed_at 永远为 null，6 小时冷却机制失效，
+        // 每次刷新额度都会向 Google 重复发送探针推理请求。
+        // （Banned 分支的 mark_account_banned 内部会重新 load_account，
+        // 因此此处先落盘的时间戳会被完整保留。）
+        if let Err(e) = save_account(account) {
+            modules::logger::log_warn(&format!(
+                "Failed to persist last_ban_probed_at for {}: {}",
+                account.email, e
+            ));
+        }
+
         match crate::modules::quota::probe_account_ban(
             &account.token.access_token,
             probe_project_id.as_deref(),
