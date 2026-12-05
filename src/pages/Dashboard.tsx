@@ -430,6 +430,7 @@ function Dashboard() {
                         <div className="flex items-center bg-gray-100 dark:bg-white/[0.04] p-1 rounded-xl text-xs dark:border dark:border-white/[0.08]">
                             <button
                                 type="button"
+                                aria-pressed={quotaView === 'weighted'}
                                 onClick={() => setQuotaView('weighted')}
                                 className={`px-2.5 py-1 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
                                     quotaView === 'weighted'
@@ -443,6 +444,7 @@ function Dashboard() {
                             </button>
                             <button
                                 type="button"
+                                aria-pressed={quotaView === '5h'}
                                 onClick={() => setQuotaView('5h')}
                                 className={`px-2.5 py-1 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
                                     quotaView === '5h'
@@ -456,6 +458,7 @@ function Dashboard() {
                             </button>
                             <button
                                 type="button"
+                                aria-pressed={quotaView === 'weekly'}
                                 onClick={() => setQuotaView('weekly')}
                                 className={`px-2.5 py-1 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
                                     quotaView === 'weekly'
@@ -635,6 +638,7 @@ function Dashboard() {
                                             {/* 5H 滚动子卡槽 */}
                                             <button
                                                 type="button"
+                                                aria-pressed={quotaView === '5h'}
                                                 onClick={() => setQuotaView('5h')}
                                                 className={`p-2 rounded-xl border text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
                                                     quotaView === '5h'
@@ -661,6 +665,7 @@ function Dashboard() {
                                             {/* 7天周配额子卡槽 */}
                                             <button
                                                 type="button"
+                                                aria-pressed={quotaView === 'weekly'}
                                                 onClick={() => setQuotaView('weekly')}
                                                 className={`p-2 rounded-xl border text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${
                                                     quotaView === 'weekly'
@@ -742,6 +747,7 @@ function Dashboard() {
                                             {/* 5H 滚动子卡槽 */}
                                             <button
                                                 type="button"
+                                                aria-pressed={quotaView === '5h'}
                                                 onClick={() => setQuotaView('5h')}
                                                 className={`p-2 rounded-xl border text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
                                                     quotaView === '5h'
@@ -768,6 +774,7 @@ function Dashboard() {
                                             {/* 7天周配额子卡槽 */}
                                             <button
                                                 type="button"
+                                                aria-pressed={quotaView === 'weekly'}
                                                 onClick={() => setQuotaView('weekly')}
                                                 className={`p-2 rounded-xl border text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                                                     quotaView === 'weekly'
