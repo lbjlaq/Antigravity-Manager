@@ -660,8 +660,8 @@ impl AxumServer {
         // 构建路由 - 使用新架构的 handlers！
         use crate::proxy::handlers;
         use crate::proxy::middleware::{
-            auth_middleware, cors_layer, ip_filter_middleware,
-            monitor_middleware, service_status_middleware,
+            auth_middleware, cors_layer, ip_filter_middleware, monitor_middleware,
+            service_status_middleware,
         };
         use crate::proxy::stage_trace::stage_trace_middleware;
 
@@ -3586,7 +3586,13 @@ async fn admin_get_local_recorded_usage(
                 ReportError::Busy => StatusCode::SERVICE_UNAVAILABLE,
                 ReportError::ScanFailed => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            (status, Json(ErrorResponse { error: error.to_string() })).into_response()
+            (
+                status,
+                Json(ErrorResponse {
+                    error: error.to_string(),
+                }),
+            )
+                .into_response()
         }
     };
     response.headers_mut().insert(
@@ -6707,7 +6713,11 @@ pub(crate) mod admin_parity_tests {
         .unwrap();
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
         child
-            .args(["--exact", &format!("{}::{test}", module_path!().split_once("::").unwrap().1), "--nocapture"])
+            .args([
+                "--exact",
+                &format!("{}::{test}", module_path!().split_once("::").unwrap().1),
+                "--nocapture",
+            ])
             .env("ABV_LOCAL_STATS_FIXTURE_CHILD", home_mode)
             .env("HOME", &home)
             .env("USERPROFILE", &home)
@@ -6726,7 +6736,9 @@ pub(crate) mod admin_parity_tests {
             .stderr(std::process::Stdio::piped());
         match home_mode {
             "unconfigured" => {}
-            "configured" => { child.env("ABV_LOCAL_USAGE_HOME", &home); }
+            "configured" => {
+                child.env("ABV_LOCAL_USAGE_HOME", &home);
+            }
             "invalid-primary" => {
                 child.env("ABV_LOCAL_USAGE_HOME", "relative-fixture-home");
                 // Even a valid Gemini override cannot enable scans without an absolute opt-in.
@@ -6742,7 +6754,11 @@ pub(crate) mod admin_parity_tests {
             .expect("isolated local stats test timed out")
             .expect("launch isolated local stats test");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn local_stats_test_app() -> axum::Router {
@@ -6770,7 +6786,8 @@ pub(crate) mod admin_parity_tests {
         }
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            app.clone().oneshot(request.body(axum::body::Body::empty()).unwrap()),
+            app.clone()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap()),
         )
         .await
         .expect("local stats router timed out")
@@ -6828,16 +6845,29 @@ pub(crate) mod admin_parity_tests {
             local_stats_fixture_subprocess("local_stats_web_requires_admin", "configured").await;
             return;
         }
-        use axum::http::StatusCode;
         use crate::modules::token_stats;
+        use axum::http::StatusCode;
         token_stats::init_db().unwrap();
-        token_stats::record_usage("test@example.invalid", "test-model", None, 17, 3, 2, 0, None).unwrap();
+        token_stats::record_usage(
+            "test@example.invalid",
+            "test-model",
+            None,
+            17,
+            3,
+            2,
+            0,
+            None,
+        )
+        .unwrap();
         let app = local_stats_test_app();
         let admin = Some("fixture-admin-key");
         let uri = "/api/stats/token/local";
         let gateway = "/api/stats/token/summary";
         for credential in [None, Some("incorrect"), Some("fixture-gateway-key")] {
-            assert_eq!(get_stats(&app, uri, credential).await.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                get_stats(&app, uri, credential).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
         }
         let (status, before) = response_json(get_stats(&app, gateway, admin).await).await;
         assert_eq!(status, StatusCode::OK);
@@ -6854,13 +6884,25 @@ pub(crate) mod admin_parity_tests {
         .expect("desktop local usage timed out")
         .unwrap();
         assert_eq!(desktop.sources[2].summary.tokens.total, Some(137));
-        let resp = get_stats(&app, &format!("{uri}?startTsMs=1796428800000&end_ts_ms=1796428800000&home=ignored&root=ignored"), admin).await;
+        let resp = get_stats(
+            &app,
+            &format!(
+                "{uri}?startTsMs=1796428800000&end_ts_ms=1796428800000&home=ignored&root=ignored"
+            ),
+            admin,
+        )
+        .await;
         assert_eq!(resp.headers()["cache-control"], "private, no-store");
         let (status, web) = response_json(resp).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(web, serde_json::to_value(desktop).unwrap());
-        for query in ["startTsMs=not-a-date", "start_ts_ms=2&endTsMs=1", "endTsMs=9223372036854775807"] {
-            let (status, body) = response_json(get_stats(&app, &format!("{uri}?{query}"), admin).await).await;
+        for query in [
+            "startTsMs=not-a-date",
+            "start_ts_ms=2&endTsMs=1",
+            "endTsMs=9223372036854775807",
+        ] {
+            let (status, body) =
+                response_json(get_stats(&app, &format!("{uri}?{query}"), admin).await).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(body["error"], "invalid local usage time range");
         }

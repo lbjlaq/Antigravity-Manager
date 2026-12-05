@@ -26,7 +26,10 @@ fn explicit_root(key: &str) -> Option<UsageRoot> {
 fn roots(access: LocalUsageAccess) -> UsageRoots {
     let (home, gemini_override) = match access {
         LocalUsageAccess::Desktop => (
-            system_home().map(|path| UsageRoot { path, explicit: false }),
+            system_home().map(|path| UsageRoot {
+                path,
+                explicit: false,
+            }),
             explicit_root("GEMINI_CLI_HOME").filter(|root| !root.path.as_os_str().is_empty()),
         ),
         LocalUsageAccess::Server => {

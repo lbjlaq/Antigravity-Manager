@@ -1958,7 +1958,10 @@ pub async fn get_local_recorded_usage(
     use crate::modules::local_usage::{get_report_async, LocalUsageAccess};
     get_report_async(
         LocalUsageAccess::Desktop,
-        am_local_usage::UsageRange { start_ts_ms, end_ts_ms },
+        am_local_usage::UsageRange {
+            start_ts_ms,
+            end_ts_ms,
+        },
     )
     .await
     .map_err(|err| err.to_string())
