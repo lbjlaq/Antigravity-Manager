@@ -382,9 +382,25 @@ enum TagAction {
     List,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(cli.command, Some(Commands::Statusline)) {
+        use std::io::{IsTerminal, Read, Write};
+        let mut input = String::new();
+        if !std::io::stdin().is_terminal() {
+            let _ = std::io::stdin().read_to_string(&mut input);
+        }
+        let line = am_core::cli_statusline::render_statusline(&input);
+        return match std::io::stdout().lock().write_all(line.as_bytes()) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            result => Ok(result?),
+        };
+    }
+    run(cli)
+}
+
+#[tokio::main]
+async fn run(cli: Cli) -> Result<()> {
     let command = match cli.command {
         Some(Commands::Toolbox { action }) => {
             handle_toolbox(action)?;
@@ -674,14 +690,7 @@ async fn main() -> Result<()> {
         Some(Commands::Proxy { action }) => {
             handle_proxy(action).await?;
         }
-        Some(Commands::Statusline) => {
-            use std::io::{IsTerminal, Read};
-            let mut input = String::new();
-            if !std::io::stdin().is_terminal() {
-                let _ = std::io::stdin().read_to_string(&mut input);
-            }
-            print!("{}", am_core::cli_statusline::render_statusline(&input));
-        }
+        Some(Commands::Statusline) => unreachable!("handled before runtime startup"),
         Some(Commands::Plugin { action }) => match action {
             PluginAction::Install { bin } => {
                 let path = am_core::cli_statusline::install_cli_statusline(bin.as_deref())?;

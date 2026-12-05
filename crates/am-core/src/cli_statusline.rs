@@ -1,4 +1,4 @@
-use crate::AntigravityManager;
+use crate::storage::StorageManager;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -462,16 +462,15 @@ fn detect_env_proxy_port() -> Option<u16> {
 }
 
 fn read_local_account_quota() -> (Option<String>, Option<i32>, Option<i32>) {
-    let Ok(mgr) = AntigravityManager::new() else {
+    let Ok(storage) = StorageManager::new() else {
         return (None, None, None);
     };
-    let active_id = mgr
-        .storage
+    let active_id = storage
         .get_active_account_ids()
         .ok()
         .and_then(|(app, ide, _acp, agy)| agy.or(app).or(ide));
     let account_id = active_id.or_else(|| {
-        mgr.list_accounts()
+        storage.list_account_summaries()
             .ok()
             .and_then(|list| list.into_iter().next().map(|a| a.id))
     });
@@ -479,7 +478,7 @@ fn read_local_account_quota() -> (Option<String>, Option<i32>, Option<i32>) {
     let Some(id) = account_id else {
         return (None, None, None);
     };
-    let Ok(Some(acc)) = mgr.get_account(&id) else {
+    let Ok(Some(acc)) = storage.get_account(&id) else {
         return (None, None, None);
     };
 

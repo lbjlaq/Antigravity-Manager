@@ -697,14 +697,18 @@ export const Stats: React.FC<StatsProps> = ({ lang }) => {
     return { startTsMs: null as number | null, endTsMs: null as number | null, isSingleDay: false };
   }, [timeRange, customStartDate, customEndDate, todayStr]);
 
+  const pendingReport = useRef<symbol | null>(null);
   const fetchReport = useCallback(async () => {
+    if (pendingReport.current) return;
+    const request = Symbol();
+    pendingReport.current = request;
     setIsLoading(true);
     try {
       const data = await api.getStatsReport({
         startTsMs: rangeBounds.startTsMs,
         endTsMs: rangeBounds.endTsMs,
       });
-      if (data) {
+      if (data && pendingReport.current === request) {
         const projects: ProjectUsageGroup[] = Array.isArray(data.byProject) ? data.byProject : [];
         setReportData({
           totalRequests: data.totalRequests ?? 0,
@@ -754,19 +758,32 @@ export const Stats: React.FC<StatsProps> = ({ lang }) => {
               }))
             : [],
         });
-        if (projects.length > 0 && !selectedProjectName) {
-          setSelectedProjectName(projects[0].workspaceName);
+        if (projects.length > 0) {
+          setSelectedProjectName(current => current || projects[0].workspaceName);
         }
       }
     } catch {
       // 非 Tauri 环境静默降级
     } finally {
-      setIsLoading(false);
+      if (pendingReport.current === request) {
+        pendingReport.current = null;
+        setIsLoading(false);
+      }
     }
-  }, [rangeBounds.startTsMs, rangeBounds.endTsMs, selectedProjectName]);
+  }, [rangeBounds.startTsMs, rangeBounds.endTsMs]);
 
   useEffect(() => {
-    fetchReport();
+    const refreshVisible = () => {
+      if (!document.hidden) void fetchReport();
+    };
+    refreshVisible();
+    const timer = window.setInterval(refreshVisible, 5000);
+    document.addEventListener('visibilitychange', refreshVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshVisible);
+      pendingReport.current = null;
+    };
   }, [fetchReport]);
 
   useEffect(() => {
