@@ -375,6 +375,7 @@ export interface AppConfig {
     theme: string;
     auto_refresh: boolean;
     refresh_interval: number;
+    idle_refresh_interval?: number | null;
     /** 启动完成、账号加载就绪后异步刷新一次全部配额 */
     startup_refresh?: boolean;
     /** 批量配额刷新与启动探测时的同时探测账号数（滑动窗口容量），默认 5，范围 1~20 */

@@ -1269,17 +1269,46 @@ function Settings() {
                                     </label>
                                 </div>
 
-                                <div className="mt-5 pt-5 border-t border-gray-50 dark:border-base-300 flex items-center gap-4 animate-in slide-in-from-top-1 duration-200">
-                                    <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider">{t('settings.account.refresh_interval')}</label>
-                                    <div className="relative">
-                                        <input
-                                            type="number"
-                                            className="w-24 px-3 py-2 bg-gray-50 dark:bg-base-200 border border-gray-100 dark:border-base-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold text-blue-600 dark:text-blue-400"
-                                            min="1"
-                                            max="35791"
-                                            value={formData.refresh_interval}
-                                            onChange={(e) => setFormData({ ...formData, refresh_interval: isNaN(parseInt(e.target.value)) ? 1 : Math.min(Math.max(parseInt(e.target.value), 1), 35791) })}
-                                        />
+                                <div className="mt-5 pt-5 border-t border-gray-50 dark:border-base-300 flex flex-wrap items-center gap-6 animate-in slide-in-from-top-1 duration-200">
+                                    <div className="flex items-center gap-3">
+                                        <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider">{t('settings.account.refresh_interval')}</label>
+                                        <div className="relative">
+                                            <input
+                                                type="number"
+                                                className="w-24 px-3 py-2 bg-gray-50 dark:bg-base-200 border border-gray-100 dark:border-base-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold text-blue-600 dark:text-blue-400"
+                                                min="1"
+                                                max="35791"
+                                                value={formData.refresh_interval}
+                                                onChange={(e) => setFormData({ ...formData, refresh_interval: isNaN(parseInt(e.target.value)) ? 1 : Math.min(Math.max(parseInt(e.target.value), 1), 35791) })}
+                                            />
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-3">
+                                        <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider" title={t('settings.account.idle_refresh_interval_desc', { defaultValue: '留空则与主刷新间隔一致；设为 0 表示仅刷新当前/活跃账号，不自动轮询闲置账号' })}>
+                                            {t('settings.account.idle_refresh_interval', { defaultValue: '闲置账号间隔（分钟）' })}
+                                        </label>
+                                        <div className="relative">
+                                            <input
+                                                type="number"
+                                                className="w-24 px-3 py-2 bg-gray-50 dark:bg-base-200 border border-gray-100 dark:border-base-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold text-blue-600 dark:text-blue-400"
+                                                min="0"
+                                                max="35791"
+                                                placeholder={t('settings.account.idle_refresh_interval_placeholder', { defaultValue: '同主间隔' })}
+                                                value={formData.idle_refresh_interval ?? ''}
+                                                onChange={(e) => {
+                                                    const raw = e.target.value.trim();
+                                                    if (raw === '') {
+                                                        setFormData({ ...formData, idle_refresh_interval: null });
+                                                    } else {
+                                                        const parsed = parseInt(raw, 10);
+                                                        setFormData({
+                                                            ...formData,
+                                                            idle_refresh_interval: isNaN(parsed) ? null : Math.min(Math.max(parsed, 0), 35791)
+                                                        });
+                                                    }
+                                                }}
+                                            />
+                                        </div>
                                     </div>
                                 </div>
                             </div>

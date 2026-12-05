@@ -12,6 +12,12 @@ pub struct AppConfig {
     pub theme: String,
     pub auto_refresh: bool,
     pub refresh_interval: i32, // minutes
+    /// 其余闲置账号的后台自动刷新间隔（分钟）：
+    /// - `None`（默认，向后兼容）：跟随 `refresh_interval` 全量刷新；
+    /// - `Some(0)`：不对闲置账号自动轮询，仅刷新当前/活跃账号；
+    /// - `Some(n)`（n >= 1）：闲置账号按 n 分钟间隔刷新。
+    #[serde(default)]
+    pub idle_refresh_interval: Option<i32>,
     /// 启动完成、账号加载就绪后，异步刷新一次全部账号配额
     #[serde(default = "default_startup_refresh")]
     pub startup_refresh: bool,
@@ -284,6 +290,7 @@ impl AppConfig {
             theme: "system".to_string(),
             auto_refresh: true,
             refresh_interval: 10,
+            idle_refresh_interval: None,
             startup_refresh: true,
             refresh_concurrency: 5,
             refresh_slide_delay_secs: 0.2,

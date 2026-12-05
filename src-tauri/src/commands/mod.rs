@@ -430,6 +430,86 @@ pub async fn refresh_all_quotas_internal(
     Ok(stats)
 }
 
+/// 仅刷新当前/活跃账号配额（桌面端当前激活账号 + 近期活跃代理账号，Ref #4206）
+pub async fn refresh_active_quotas_internal(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    active_window_secs: i64,
+) -> Result<RefreshStats, String> {
+    let now = chrono::Utc::now().timestamp();
+    let current_id = modules::account::get_current_account_id().ok().flatten();
+    let accounts = modules::account::list_accounts()?;
+
+    let mut active_accounts = Vec::new();
+    for acc in accounts {
+        let is_current = current_id.as_deref() == Some(acc.id.as_str());
+        let is_recently_used = !acc.disabled
+            && !acc.proxy_disabled
+            && !acc.banned
+            && acc.last_used > 0
+            && now.saturating_sub(acc.last_used) <= active_window_secs.max(60);
+        if is_current || is_recently_used {
+            active_accounts.push(acc);
+        }
+    }
+
+    let total = active_accounts.len();
+    if total == 0 {
+        return Ok(RefreshStats {
+            total: 0,
+            success: 0,
+            failed: 0,
+            details: Vec::new(),
+        });
+    }
+
+    let mut success = 0usize;
+    let mut failed = 0usize;
+    let mut details = Vec::new();
+
+    for mut acc in active_accounts {
+        match modules::account::fetch_quota_with_retry_ext(&mut acc, false).await {
+            Ok(quota) => {
+                if let Err(e) =
+                    modules::account::update_account_quota_internal(&acc.id, quota, true)
+                {
+                    failed += 1;
+                    details.push(format!("{}: save failed ({})", acc.email, e));
+                } else {
+                    success += 1;
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                details.push(format!("{}: {}", acc.email, e));
+            }
+        }
+    }
+
+    for tm in proxy_state.active_token_managers().await {
+        let _ = tm.reload_all_accounts().await;
+    }
+
+    if let Some(handle) = app_handle.as_ref() {
+        use tauri::Emitter;
+        let _ = handle.emit("accounts://refreshed", ());
+        crate::modules::tray::update_tray_menus(handle);
+    }
+
+    let _ = crate::modules::auto_switch::check_and_auto_switch_classic(
+        proxy_state,
+        app_handle.as_ref(),
+    )
+    .await;
+
+    Ok(RefreshStats {
+        total,
+        success,
+        failed,
+        details,
+    })
+}
+
 /// 刷新所有账号配额 (Tauri Command)
 #[tauri::command]
 pub async fn refresh_all_quotas(
