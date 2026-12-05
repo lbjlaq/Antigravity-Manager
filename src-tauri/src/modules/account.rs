@@ -6481,16 +6481,6 @@ pub async fn fetch_quota_with_retry_ext(
                 return Ok(forbidden_quota_for_ban(account, &info));
             }
             crate::modules::quota::BanProbeOutcome::NotBanned => {
-                // Bug fix (#4201)：探针成功后必须把 last_ban_probed_at 持久化到账号文件，
-                // 否则 update_account_quota_internal 重新 load_account 时会读到旧值（null），
-                // 导致 6 小时冷却机制失效，每次刷新额度都重复发起探针请求。
-                if let Err(e) = save_account(account) {
-                    modules::logger::log_warn(&format!(
-                        "Failed to persist ban probe timestamp for {}: {}",
-                        account.email, e
-                    ));
-                }
-
                 if account.banned {
                     match clear_account_ban(&account.id) {
                         Ok(_) => {
@@ -6537,6 +6527,14 @@ pub async fn fetch_quota_with_retry_ext(
                     modules::logger::log_info(&format!(
                         "✅ [Probe] Account {} recovered from account-level 403 lock",
                         account.email
+                    ));
+                } else if let Err(e) = save_account(account) {
+                    // Bug fix (#4201)：探针成功后将 last_ban_probed_at 持久化到账号文件，
+                    // 否则 update_account_quota_internal 重新 load_account 时会读到旧值（null），
+                    // 导致 6 小时冷却机制失效，每次刷新额度都重复发起探针请求。
+                    modules::logger::log_warn(&format!(
+                        "Failed to persist ban probe timestamp for {}: {}",
+                        account.email, e
                     ));
                 }
             }
