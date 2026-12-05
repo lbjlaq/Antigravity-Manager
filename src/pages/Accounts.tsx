@@ -370,6 +370,16 @@ function Accounts() {
     };
   }, [searchedAccounts]);
 
+  const filterLabels = {
+    all: `${t('accounts.all')} (${filterCounts.all})`,
+    pro: `${t('accounts.pro')} (${filterCounts.pro})`,
+    plus: `${t('accounts.plus', 'PLUS')} (${filterCounts.plus})`,
+    ultra: `${t('accounts.ultra')} (${filterCounts.ultra})`,
+    enterprise: `${t('accounts.enterprise')} (${filterCounts.enterprise})`,
+    free: `${t('accounts.free')} (${filterCounts.free})`,
+    abnormal: `${t('accounts.filter_abnormal', '异常/封禁')} (${filterCounts.abnormal})`,
+  };
+
   // 过滤和搜索最终结果
   const filteredAccounts = useMemo(() => {
     if (filter === "all") return searchedAccounts;
@@ -1046,7 +1056,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('all')}
-            title={`${t('accounts.all')} (${filterCounts.all})`}
+            aria-label={filterLabels.all}
+            aria-pressed={filter === 'all'}
+            title={filterLabels.all}
           >
             <span className="hidden md:inline">{t('accounts.all')}</span>
             <span className={cn(
@@ -1068,7 +1080,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('pro')}
-            title={`${t('accounts.pro')} (${filterCounts.pro})`}
+            aria-label={filterLabels.pro}
+            aria-pressed={filter === 'pro'}
+            title={filterLabels.pro}
           >
             <span className="hidden md:inline">{t('accounts.pro')}</span>
             <span className={cn(
@@ -1091,7 +1105,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('plus')}
-            title={`${t('accounts.plus', 'PLUS')} (${filterCounts.plus})`}
+            aria-label={filterLabels.plus}
+            aria-pressed={filter === 'plus'}
+            title={filterLabels.plus}
           >
             <span className="hidden md:inline">{t('accounts.plus', 'PLUS')}</span>
             <span className={cn(
@@ -1115,7 +1131,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('ultra')}
-            title={`${t('accounts.ultra')} (${filterCounts.ultra})`}
+            aria-label={filterLabels.ultra}
+            aria-pressed={filter === 'ultra'}
+            title={filterLabels.ultra}
           >
             <span className="hidden md:inline">{t('accounts.ultra')}</span>
             <span className={cn(
@@ -1139,6 +1157,8 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('enterprise')}
+            aria-label={filterLabels.enterprise}
+            aria-pressed={filter === 'enterprise'}
             title={`ENTERPRISE (${filterCounts.enterprise})`}
           >
             <span className="hidden md:inline">ENTERPRISE</span>
@@ -1162,7 +1182,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('free')}
-            title={`${t('accounts.free')} (${filterCounts.free})`}
+            aria-label={filterLabels.free}
+            aria-pressed={filter === 'free'}
+            title={filterLabels.free}
           >
             <span className="hidden md:inline">{t('accounts.free')}</span>
             <span className={cn(
@@ -1186,7 +1208,9 @@ function Accounts() {
                   : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('abnormal')}
-            title={`${t('accounts.filter_abnormal', '异常/封禁')} (${filterCounts.abnormal})`}
+            aria-label={filterLabels.abnormal}
+            aria-pressed={filter === 'abnormal'}
+            title={filterLabels.abnormal}
           >
             <span className="hidden md:inline">{t('accounts.filter_abnormal', '异常')}</span>
             <span className={cn(

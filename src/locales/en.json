@@ -273,6 +273,7 @@
         "pro": "PRO",
         "plus": "PLUS",
         "free": "FREE",
+        "enterprise": "ENTERPRISE",
         "filter_abnormal": "Abnormal",
         "forbidden_model_tooltip": "This model is frozen due to 403; other models remain available",
         "edit_label": "Edit Label",

@@ -273,6 +273,7 @@
         "pro": "PRO",
         "plus": "PLUS",
         "free": "FREE",
+        "enterprise": "ENTERPRISE（企业）",
         "filter_abnormal": "异常",
         "forbidden_model_tooltip": "该模型已被 403 冻结，其他模型仍可调度",
         "edit_label": "编辑标签",
