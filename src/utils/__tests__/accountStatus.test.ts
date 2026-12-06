@@ -364,6 +364,50 @@ test('non-banned 403 PERMISSION_DENIED does NOT trigger ban appeal fallback (#42
     );
 });
 
+test('non-TOS violation substrings do NOT trigger TOS classification or ban appeal fallback', () => {
+    const nonBanned = makeAccount({ banned: false });
+
+    const nonTosReasons = [
+        'HTTP 403: Quota violation / rate limit exceeded',
+        'HTTP 403: Request blocked by VPC Service Controls org policy violation',
+        'SCHEMA_VIOLATION: invalid request payload',
+        'Please accept the Terms of Service to continue',
+    ];
+    for (const reason of nonTosReasons) {
+        assertEqual(
+            isAccountTosViolation(nonBanned, reason),
+            false,
+            `non-TOS reason should be false: ${reason}`
+        );
+        assertEqual(
+            shouldOfferFallbackBanAppeal(nonBanned, reason, false),
+            false,
+            `non-TOS reason must not offer appeal fallback: ${reason}`
+        );
+    }
+
+    const explicitTosReasons = [
+        'Disabled for violation of Terms of Service.',
+        'Terms of Service violation',
+        'Forbidden (403): {"reason": "TOS_VIOLATION"}',
+        'banned: TOS_VIOLATION',
+        'This service has been disabled in this account.',
+        'Account has been suspended',
+    ];
+    for (const reason of explicitTosReasons) {
+        assertEqual(
+            isAccountTosViolation(nonBanned, reason),
+            true,
+            `explicit TOS/ban reason should be true: ${reason}`
+        );
+        assertEqual(
+            shouldOfferFallbackBanAppeal(nonBanned, reason, false),
+            true,
+            `explicit TOS/ban reason should offer appeal fallback: ${reason}`
+        );
+    }
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) {
     throw new Error(`${failed} test(s) failed`);

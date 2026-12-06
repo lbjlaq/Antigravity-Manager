@@ -127,6 +127,11 @@ export function canClearForbiddenLock(account: Account): boolean {
     );
 }
 
+const EXPLICIT_TOS_BAN_CODE_RE =
+    /(?:^|[^a-z0-9_])(tos_violation|terms_of_service_violation|account_suspended|account_banned|account_disabled|user_disabled)(?:$|[^a-z0-9_])/;
+const EXPLICIT_TOS_BAN_PHRASE_RE =
+    /(?:violation of (?:the )?terms of service|terms of service violation|violat(?:ed|ing) (?:the )?terms of service|service has been disabled in this account|account has been suspended|account is suspended|account has been disabled)/;
+
 /**
  * 判定账号是否存在上游确认的 TOS 违规封禁（与 403 PERMISSION_DENIED 权限不足区分）。
  */
@@ -135,8 +140,10 @@ export function isAccountTosViolation(
     rawReason?: string | null
 ): boolean {
     if (account.banned) return true;
-    const lower = (rawReason ?? '').toLowerCase();
-    return lower.includes('terms of service') || lower.includes('violation');
+    const lower = (rawReason ?? '').trim().toLowerCase();
+    if (!lower) return false;
+    if (lower.startsWith('banned:')) return true;
+    return EXPLICIT_TOS_BAN_CODE_RE.test(lower) || EXPLICIT_TOS_BAN_PHRASE_RE.test(lower);
 }
 
 /**
