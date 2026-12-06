@@ -858,6 +858,35 @@ fn warn_if_running_agy_sessions() {
     }
 }
 
+const OUTBOUND_PROXY_ENV_KEYS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AgyProxyEnvMode {
+    Inherit,
+    DirectStripInherited,
+    Inject(crate::proxy::proxy_pool::ResolvedOutboundProxy),
+}
+
+fn resolve_agy_proxy_env_mode(
+    options: &SwitchCliOptions,
+    outbound_proxy: Option<crate::proxy::proxy_pool::ResolvedOutboundProxy>,
+) -> AgyProxyEnvMode {
+    if options.no_proxy {
+        AgyProxyEnvMode::DirectStripInherited
+    } else if let Some(proxy) = outbound_proxy {
+        AgyProxyEnvMode::Inject(proxy)
+    } else {
+        AgyProxyEnvMode::Inherit
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AgyResumeTarget {
     ExplicitConversation { id: String },
@@ -872,7 +901,7 @@ struct AgyLaunchPlan {
     target: AgyResumeTarget,
     passthrough_args: Vec<String>,
     working_dir: Option<PathBuf>,
-    outbound_proxy: Option<crate::proxy::proxy_pool::ResolvedOutboundProxy>,
+    proxy_env: AgyProxyEnvMode,
 }
 
 impl AgyLaunchPlan {
@@ -1961,6 +1990,7 @@ async fn handle_switch_command(args: &[String]) -> Result<(), String> {
         let _ = cleanup_suspended_agy_in_current_shell();
         warn_if_running_agy_sessions();
 
+        let proxy_env = resolve_agy_proxy_env_mode(&options, outbound_proxy);
         let working_dir = resolve_effective_working_dir();
         let home_dir = dirs::home_dir();
         let target = if let Some(id) = options.explicit_conversation_id {
@@ -1992,14 +2022,22 @@ async fn handle_switch_command(args: &[String]) -> Result<(), String> {
             target,
             passthrough_args: options.passthrough_agy_args,
             working_dir,
-            outbound_proxy,
+            proxy_env,
         };
 
-        if let Some(ref proxy) = plan.outbound_proxy {
-            println!(
-                "\x1b[34m[Antigravity CLI]\x1b[0m 代理出口 / Outbound proxy: {} ({})",
-                proxy.label, proxy.redacted_url
-            );
+        match &plan.proxy_env {
+            AgyProxyEnvMode::Inject(ref proxy) => {
+                println!(
+                    "\x1b[34m[Antigravity CLI]\x1b[0m 代理出口 / Outbound proxy: {} ({})",
+                    proxy.label, proxy.redacted_url
+                );
+            }
+            AgyProxyEnvMode::DirectStripInherited => {
+                println!(
+                    "\x1b[34m[Antigravity CLI]\x1b[0m 代理出口 / Outbound proxy: direct (--no-proxy)"
+                );
+            }
+            AgyProxyEnvMode::Inherit => {}
         }
 
         match &plan.target {
@@ -2495,20 +2533,21 @@ fn prepare_agy_command_with_no_proxy(
     if let Some(ref dir) = plan.working_dir {
         cmd.current_dir(dir);
     }
-    if let Some(ref proxy) = plan.outbound_proxy {
-        for key in [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            cmd.env(key, &proxy.url);
+    match &plan.proxy_env {
+        AgyProxyEnvMode::Inject(proxy) => {
+            for key in OUTBOUND_PROXY_ENV_KEYS {
+                cmd.env(key, &proxy.url);
+            }
+            let merged_no_proxy = merge_no_proxy_with_localhost(existing_no_proxy);
+            cmd.env("NO_PROXY", &merged_no_proxy);
+            cmd.env("no_proxy", &merged_no_proxy);
         }
-        let merged_no_proxy = merge_no_proxy_with_localhost(existing_no_proxy);
-        cmd.env("NO_PROXY", &merged_no_proxy);
-        cmd.env("no_proxy", &merged_no_proxy);
+        AgyProxyEnvMode::DirectStripInherited => {
+            for key in OUTBOUND_PROXY_ENV_KEYS {
+                cmd.env_remove(key);
+            }
+        }
+        AgyProxyEnvMode::Inherit => {}
     }
     cmd.args(plan.cli_args());
     cmd
@@ -3134,7 +3173,7 @@ mod tests {
             target: AgyResumeTarget::FallbackContinue,
             passthrough_args: vec!["--effort".to_string(), "high".to_string()],
             working_dir: Some(project),
-            outbound_proxy: None,
+            proxy_env: AgyProxyEnvMode::Inherit,
         };
         assert_eq!(plan.cli_args(), vec!["--continue", "--effort", "high"]);
     }
@@ -3653,7 +3692,7 @@ mod tests {
             target: AgyResumeTarget::FreshWorkspaceSession { locked_count: 0 },
             passthrough_args: vec!["--effort".to_string(), "high".to_string()],
             working_dir: None,
-            outbound_proxy: Some(crate::proxy::proxy_pool::ResolvedOutboundProxy {
+            proxy_env: AgyProxyEnvMode::Inject(crate::proxy::proxy_pool::ResolvedOutboundProxy {
                 url: "http://alice:s3cr3t@10.0.0.10:8080".to_string(),
                 redacted_url: "http://10.0.0.10:8080/".to_string(),
                 label: "bound: US-ISP-1 (p1)".to_string(),
@@ -3753,7 +3792,7 @@ mod tests {
             target: AgyResumeTarget::FreshWorkspaceSession { locked_count: 0 },
             passthrough_args: vec!["--effort".to_string(), "high".to_string()],
             working_dir: Some(repo_b),
-            outbound_proxy: None,
+            proxy_env: AgyProxyEnvMode::Inherit,
         };
         assert_eq!(fresh_plan.cli_args(), vec!["--effort", "high"]);
 
@@ -3772,5 +3811,148 @@ mod tests {
                 WorkspaceConversationResolution::AllWorkspaceMatchesLocked { locked_count: 1 }
             );
         }
+    }
+
+    #[test]
+    fn test_prepare_agy_command_no_proxy_strips_inherited_proxy_env_vars() {
+        static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        struct EnvRestoreGuard {
+            saved: Vec<(&'static str, Option<OsString>)>,
+        }
+
+        impl Drop for EnvRestoreGuard {
+            fn drop(&mut self) {
+                for (key, val) in self.saved.drain(..) {
+                    match val {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let keys: Vec<&'static str> = OUTBOUND_PROXY_ENV_KEYS
+            .iter()
+            .copied()
+            .chain(std::iter::once("AGY_TEST_KEEP_VAR"))
+            .collect();
+        let saved = keys
+            .iter()
+            .map(|&k| (k, std::env::var_os(k)))
+            .collect::<Vec<_>>();
+        let _restore = EnvRestoreGuard { saved };
+
+        for key in OUTBOUND_PROXY_ENV_KEYS {
+            std::env::set_var(key, "http://inherited-proxy.example:8888");
+        }
+        std::env::set_var("AGY_TEST_KEEP_VAR", "preserved_value");
+
+        let SwitchCliAction::Run(opts) =
+            parse_switch_args(&["-c".to_string(), "--no-proxy".to_string()]).unwrap()
+        else {
+            panic!("expected Run action");
+        };
+        let outbound =
+            resolve_cli_launch_proxy_with_env("acc-1", &opts, None, false, None).unwrap();
+        let mode = resolve_agy_proxy_env_mode(&opts, outbound);
+        assert_eq!(mode, AgyProxyEnvMode::DirectStripInherited);
+
+        let dir = TempDir::new().unwrap();
+        #[cfg(unix)]
+        let probe_path = {
+            let p = dir.path().join("probe.sh");
+            make_executable(
+                &p,
+                "#!/bin/sh\nprintf 'HTTPS=%s|https=%s|HTTP=%s|http=%s|ALL=%s|all=%s|KEEP=%s' \"${HTTPS_PROXY-}\" \"${https_proxy-}\" \"${HTTP_PROXY-}\" \"${http_proxy-}\" \"${ALL_PROXY-}\" \"${all_proxy-}\" \"${AGY_TEST_KEEP_VAR-}\"\n",
+            );
+            p
+        };
+        #[cfg(windows)]
+        let probe_path = {
+            let p = dir.path().join("probe.cmd");
+            make_executable(
+                &p,
+                "@echo off\r\necho HTTPS=%HTTPS_PROXY%^|HTTP=%HTTP_PROXY%^|ALL=%ALL_PROXY%^|KEEP=%AGY_TEST_KEEP_VAR%\r\n",
+            );
+            p
+        };
+
+        let plan_strip = AgyLaunchPlan {
+            executable: AgyExecutable {
+                path: probe_path.clone(),
+                source: AgyExecutableSource::EnvOverride,
+            },
+            target: AgyResumeTarget::FreshWorkspaceSession { locked_count: 0 },
+            passthrough_args: Vec::new(),
+            working_dir: None,
+            proxy_env: mode,
+        };
+
+        let mut cmd_strip = prepare_agy_command(&plan_strip);
+        let env_overrides: Vec<(String, Option<String>)> = cmd_strip
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+
+        #[cfg(unix)]
+        for key in OUTBOUND_PROXY_ENV_KEYS {
+            assert!(
+                env_overrides.iter().any(|(k, v)| k == key && v.is_none()),
+                "expected explicit env_remove for {}",
+                key
+            );
+        }
+        #[cfg(windows)]
+        for key in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            assert!(
+                env_overrides
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && v.is_none()),
+                "expected explicit env_remove for {}",
+                key
+            );
+        }
+
+        let out_strip = cmd_strip.output().unwrap();
+        assert!(out_strip.status.success());
+        let stdout_strip = String::from_utf8_lossy(&out_strip.stdout);
+        assert!(
+            !stdout_strip.contains("inherited-proxy.example"),
+            "child process retained inherited proxy var: {}",
+            stdout_strip
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            stdout_strip,
+            "HTTPS=|https=|HTTP=|http=|ALL=|all=|KEEP=preserved_value"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            stdout_strip.trim(),
+            "HTTPS=|HTTP=|ALL=|KEEP=preserved_value"
+        );
+
+        // Control assertion: without --no-proxy (Inherit mode), the child does see the seeded proxy env vars
+        let plan_inherit = AgyLaunchPlan {
+            executable: AgyExecutable {
+                path: probe_path,
+                source: AgyExecutableSource::EnvOverride,
+            },
+            target: AgyResumeTarget::FreshWorkspaceSession { locked_count: 0 },
+            passthrough_args: Vec::new(),
+            working_dir: None,
+            proxy_env: AgyProxyEnvMode::Inherit,
+        };
+        let out_inherit = prepare_agy_command(&plan_inherit).output().unwrap();
+        assert!(out_inherit.status.success());
+        let stdout_inherit = String::from_utf8_lossy(&out_inherit.stdout);
+        assert!(stdout_inherit.contains("inherited-proxy.example"));
     }
 }
