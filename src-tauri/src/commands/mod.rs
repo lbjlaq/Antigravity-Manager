@@ -1859,6 +1859,7 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
         normalized.as_deref().unwrap_or("无")
     ));
 
+    let _account_write = modules::account::lock_account_file_updates()?;
     // 1. 读取账号文件
     let data_dir = modules::account::get_data_dir()?;
     let account_path = data_dir
@@ -1907,43 +1908,54 @@ pub async fn update_account_model_access(
     model_access: Option<crate::models::account::ModelAccessRule>,
     proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
 ) -> Result<(), String> {
+    update_account_model_access_inner(account_id, model_access, &proxy_state).await
+}
+
+async fn update_account_model_access_inner(
+    account_id: String,
+    model_access: Option<crate::models::account::ModelAccessRule>,
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+) -> Result<(), String> {
     modules::logger::log_info(&format!(
         "更新账号模型访问规则: {} -> {:?}",
         account_id, model_access
     ));
 
-    // 1. 读取账号文件
-    let data_dir = modules::account::get_data_dir()?;
-    let account_path = data_dir
-        .join("accounts")
-        .join(format!("{}.json", account_id));
+    {
+        let _account_write = modules::account::lock_account_file_updates()?;
+        // 1. 读取账号文件
+        let data_dir = modules::account::get_data_dir()?;
+        let account_path = data_dir
+            .join("accounts")
+            .join(format!("{}.json", account_id));
 
-    if !account_path.exists() {
-        return Err(format!("账号文件不存在: {}", account_id));
-    }
-
-    let content =
-        std::fs::read_to_string(&account_path).map_err(|e| format!("读取账号文件失败: {}", e))?;
-
-    let mut account_json: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| format!("解析账号文件失败: {}", e))?;
-
-    // 2. 更新 model_access 字段
-    match &model_access {
-        Some(rule) => {
-            account_json["model_access"] =
-                serde_json::to_value(rule).map_err(|e| format!("序列化模型访问规则失败: {}", e))?;
+        if !account_path.exists() {
+            return Err(format!("账号文件不存在: {}", account_id));
         }
-        None => {
-            account_json["model_access"] = serde_json::Value::Null;
-        }
-    }
 
-    // 3. 保存到磁盘
-    let json_str = serde_json::to_string_pretty(&account_json)
-        .map_err(|e| format!("序列化账号数据失败: {}", e))?;
-    crate::utils::fs::write_atomic(&account_path, json_str.as_bytes())
-        .map_err(|e| format!("写入账号文件失败: {}", e))?;
+        let content = std::fs::read_to_string(&account_path)
+            .map_err(|e| format!("读取账号文件失败: {}", e))?;
+
+        let mut account_json: serde_json::Value =
+            serde_json::from_str(&content).map_err(|e| format!("解析账号文件失败: {}", e))?;
+
+        // 2. 更新 model_access 字段
+        match &model_access {
+            Some(rule) => {
+                account_json["model_access"] = serde_json::to_value(rule)
+                    .map_err(|e| format!("序列化模型访问规则失败: {}", e))?;
+            }
+            None => {
+                account_json["model_access"] = serde_json::Value::Null;
+            }
+        }
+
+        // 3. 保存到磁盘
+        let json_str = serde_json::to_string_pretty(&account_json)
+            .map_err(|e| format!("序列化账号数据失败: {}", e))?;
+        crate::utils::fs::write_atomic(&account_path, json_str.as_bytes())
+            .map_err(|e| format!("写入账号文件失败: {}", e))?;
+    }
 
     // 4. 通知 TokenManager 重新加载该账号
     crate::proxy::server::trigger_account_reload(&account_id);
@@ -2280,5 +2292,162 @@ mod label_validation_tests {
     fn rejects_single_tag_over_15_chars_and_over_8_tags() {
         assert!(normalize_and_validate_account_label("1234567890123456").is_err());
         assert!(normalize_and_validate_account_label("t1,t2,t3,t4,t5,t6,t7,t8,t9").is_err());
+    }
+}
+
+#[cfg(test)]
+mod account_update_lock_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn label_update_waits_for_account_writer_and_preserves_new_token() {
+        let _env = modules::account::SHARED_TEST_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ABV_DATA_DIR");
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let account = Account::new(
+            "lock-test".into(),
+            "lock-test@example.test".into(),
+            crate::models::TokenData::new(
+                "old".into(),
+                "refresh".into(),
+                3600,
+                None,
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        modules::account::save_account(&account).unwrap();
+        let guard = modules::account::lock_account_file_updates().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            started_tx.send(()).unwrap();
+            let result = runtime.block_on(update_account_label("lock-test".into(), "work".into()));
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = done_rx.recv_timeout(Duration::from_millis(250));
+        let waited = matches!(&early, Err(mpsc::RecvTimeoutError::Timeout));
+        let mut latest = modules::account::load_account("lock-test").unwrap();
+        latest.token.access_token = "new".into();
+        modules::account::save_account(&latest).unwrap();
+        drop(guard);
+        let result = match early {
+            Ok(result) => result,
+            Err(_) => done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("label update deadlocked"),
+        };
+        worker.join().unwrap();
+        let saved = modules::account::load_account("lock-test").unwrap();
+        match previous {
+            Some(value) => std::env::set_var("ABV_DATA_DIR", value),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+        result.unwrap();
+        assert!(waited, "update bypassed account lock");
+        assert_eq!(saved.token.access_token, "new");
+        assert_eq!(saved.custom_label.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn model_access_update_waits_for_writer_and_releases_lock_before_reload() {
+        let _env = modules::account::SHARED_TEST_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ABV_DATA_DIR");
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let account = Account::new(
+            "model-lock-test".into(),
+            "model-lock@example.test".into(),
+            crate::models::TokenData::new(
+                "old".into(),
+                "refresh".into(),
+                3600,
+                None,
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        modules::account::save_account(&account).unwrap();
+        let state = proxy::ProxyServiceState::new();
+        let instance_guard = state.instance.blocking_write();
+        let account_guard = modules::account::lock_account_file_updates().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            started_tx.send(()).unwrap();
+            let rule = crate::models::account::ModelAccessRule {
+                mode: crate::models::account::ModelAccessMode::Allow,
+                patterns: vec!["example-*".into()],
+            };
+            let result = runtime.block_on(update_account_model_access_inner(
+                "model-lock-test".into(),
+                Some(rule),
+                &worker_state,
+            ));
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        let before = modules::account::load_account("model-lock-test").unwrap();
+        let mut latest = before.clone();
+        latest.token.access_token = "new".into();
+        modules::account::save_account(&latest).unwrap();
+        drop(account_guard);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if modules::account::load_account("model-lock-test")
+                .unwrap()
+                .model_access
+                .is_some()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "model update did not reach reload"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (lock_tx, lock_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _guard = modules::account::lock_account_file_updates().unwrap();
+            lock_tx.send(()).unwrap();
+        });
+        let lock_released = lock_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        drop(instance_guard);
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("model update deadlocked");
+        worker.join().unwrap();
+        let saved = modules::account::load_account("model-lock-test").unwrap();
+        match previous {
+            Some(value) => std::env::set_var("ABV_DATA_DIR", value),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+        result.unwrap();
+        assert!(
+            before.model_access.is_none(),
+            "update bypassed account lock"
+        );
+        assert!(lock_released, "account lock held during async reload");
+        assert_eq!(saved.token.access_token, "new");
+        assert_eq!(saved.model_access.unwrap().patterns, vec!["example-*"]);
     }
 }

@@ -131,6 +131,26 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_account_check_never_migrates_legacy_index() {
+        let dir = TestDataDir::new();
+        create_account_file(dir.path(), "legacy", "legacy@example.com");
+        let path = dir.path().join("accounts/legacy.json");
+        let original = fs::read(&path).unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        old["token"]["refresh_token"] = serde_json::json!("obsolete-token");
+        let legacy_index = serde_json::to_vec(&vec![old]).unwrap();
+        fs::write(dir.path().join("accounts.json"), &legacy_index).unwrap();
+
+        let _ = list_unreadable_accounts_in_dir(dir.path());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(
+            fs::read(dir.path().join("accounts.json")).unwrap(),
+            legacy_index
+        );
+        assert!(!dir.path().join("accounts.json-backup").exists());
+    }
+
+    #[test]
     fn test_normalize_data_dir_path_strips_windows_prefix() {
         assert_eq!(
             format_data_dir_path(Path::new(r"\\?\F:\antigravity-tools-data")),
@@ -3569,7 +3589,19 @@ pub struct UnreadableAccount {
 }
 
 fn list_unreadable_accounts_in_dir(data_dir: &PathBuf) -> Result<Vec<UnreadableAccount>, String> {
-    let index = load_account_index_in_dir(data_dir)?;
+    // Status queries must never initiate migration or index recovery: those
+    // routines can write account files concurrently with credential updates.
+    // The normal account list handles recovery; retry this query afterwards.
+    let raw = match fs::read(data_dir.join(ACCOUNTS_INDEX)) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("failed_to_read_account_index: {}", err)),
+    };
+    let sanitized = sanitize_index_content(&raw);
+    let index: AccountIndex = match serde_json::from_str(&sanitized) {
+        Ok(index) => index,
+        Err(_) => return Ok(Vec::new()),
+    };
     let mut unreadable = Vec::new();
     for summary in index.accounts {
         let path = data_dir
