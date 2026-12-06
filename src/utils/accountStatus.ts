@@ -127,6 +127,36 @@ export function canClearForbiddenLock(account: Account): boolean {
     );
 }
 
+const EXPLICIT_TOS_BAN_CODE_RE =
+    /(?:^|[^a-z0-9_])(tos_violation|terms_of_service_violation|account_suspended|account_banned|account_disabled|user_disabled)(?:$|[^a-z0-9_])/;
+const EXPLICIT_TOS_BAN_PHRASE_RE =
+    /(?:violation of (?:the )?terms of service|terms of service violation|violat(?:ed|ing) (?:the )?terms of service|service has been disabled in this account|account has been suspended|account is suspended|account has been disabled)/;
+
+/**
+ * 判定账号是否存在上游确认的 TOS 违规封禁（与 403 PERMISSION_DENIED 权限不足区分）。
+ */
+export function isAccountTosViolation(
+    account: Pick<Account, 'banned'>,
+    rawReason?: string | null
+): boolean {
+    if (account.banned) return true;
+    const lower = (rawReason ?? '').trim().toLowerCase();
+    if (!lower) return false;
+    if (lower.startsWith('banned:')) return true;
+    return EXPLICIT_TOS_BAN_CODE_RE.test(lower) || EXPLICIT_TOS_BAN_PHRASE_RE.test(lower);
+}
+
+/**
+ * 仅在未提取到直接验证/申诉链接且确实属于封禁或 TOS 违规时，才兜底展示 Google 官方申诉表单。
+ */
+export function shouldOfferFallbackBanAppeal(
+    account: Pick<Account, 'banned'>,
+    rawReason?: string | null,
+    hasExplicitActionUrl = false
+): boolean {
+    return !hasExplicitActionUrl && isAccountTosViolation(account, rawReason);
+}
+
 /**
  * 提取测活/清理失败的真实错误摘要用于前端 Toast 展示，避免吞掉错误原因后一律提示检查代理。
  */
