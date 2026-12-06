@@ -57,6 +57,8 @@ import {
 import {
     resolveTokenStatsRange,
     formatTokenStatsAxisTick,
+    createLatestRequestGuard,
+    type LatestRequestGuard,
     type MinuteSpan,
     type TimeRange,
 } from '../utils/tokenStatsRange';
@@ -392,7 +394,10 @@ const TokenStats: React.FC = () => {
         return { hitRate, savings };
     }, [summary]);
 
+    const fetchGuardRef = useRef<LatestRequestGuard>(createLatestRequestGuard());
+
     const fetchData = async () => {
+        const reqToken = fetchGuardRef.current.next();
         setLoading(true);
         try {
             const range = resolveTokenStatsRange(timeRange, minuteSpan);
@@ -401,18 +406,18 @@ const TokenStats: React.FC = () => {
                 startTs: range.startTs,
                 seq: (prev?.seq ?? 0) + 1,
             }));
-            let modelTrend: ModelTrendPoint[] = [];
-            let accountTrend: AccountTrendPoint[] = [];
+            let modelTrendPromise: Promise<ModelTrendPoint[]>;
+            let accountTrendPromise: Promise<AccountTrendPoint[]>;
             let classicDataPromise: Promise<TokenStatsAggregated[]>;
 
             if (range.bucket === 'minute') {
-                modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_minute', {
+                modelTrendPromise = invoke<ModelTrendPoint[]>('get_token_stats_model_trend_minute', {
                     minutes: range.minutes,
                     stepMinutes: range.stepMinutes,
                     startTs: range.startTs,
                     viewMode: modelPerspective,
                 });
-                accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_minute', {
+                accountTrendPromise = invoke<AccountTrendPoint[]>('get_token_stats_account_trend_minute', {
                     minutes: range.minutes,
                     stepMinutes: range.stepMinutes,
                     startTs: range.startTs,
@@ -423,12 +428,12 @@ const TokenStats: React.FC = () => {
                     startTs: range.startTs,
                 });
             } else if (range.bucket === 'hourly') {
-                modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_hourly', {
+                modelTrendPromise = invoke<ModelTrendPoint[]>('get_token_stats_model_trend_hourly', {
                     hours: range.hours,
                     startTs: range.startTs,
                     viewMode: modelPerspective,
                 });
-                accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_hourly', {
+                accountTrendPromise = invoke<AccountTrendPoint[]>('get_token_stats_account_trend_hourly', {
                     hours: range.hours,
                     startTs: range.startTs,
                 });
@@ -437,12 +442,12 @@ const TokenStats: React.FC = () => {
                     startTs: range.startTs,
                 });
             } else {
-                modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_daily', {
+                modelTrendPromise = invoke<ModelTrendPoint[]>('get_token_stats_model_trend_daily', {
                     days: range.days,
                     startTs: range.startTs,
                     viewMode: modelPerspective,
                 });
-                accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_daily', {
+                accountTrendPromise = invoke<AccountTrendPoint[]>('get_token_stats_account_trend_daily', {
                     days: range.days,
                     startTs: range.startTs,
                 });
@@ -451,6 +456,20 @@ const TokenStats: React.FC = () => {
                     startTs: range.startTs,
                 });
             }
+
+            // 并行拉取模型趋势、账号趋势、账户统计、模型统计、全局概览、经典看板堆叠数据，以及洞察看板的 91 天热力图与 24 小时柱状图
+            const [modelTrend, accountTrend, accounts, models_stats, summaryData, classicData, raw91Days, raw24Hours] = await Promise.all([
+                modelTrendPromise,
+                accountTrendPromise,
+                invoke<AccountTokenStats[]>('get_token_stats_by_account', { hours: range.hours, startTs: range.startTs }),
+                invoke<ModelTokenStats[]>('get_token_stats_by_model', { hours: range.hours, startTs: range.startTs, viewMode: modelPerspective }),
+                invoke<TokenStatsSummary>('get_token_stats_summary', { hours: range.hours, startTs: range.startTs }),
+                classicDataPromise,
+                invoke<TokenStatsAggregated[]>('get_token_stats_daily', { days: 91 }),
+                invoke<TokenStatsAggregated[]>('get_token_stats_hourly', { hours: 24 }),
+            ]);
+
+            if (!fetchGuardRef.current.isCurrent(reqToken)) return;
 
             // 处理模型趋势数据：按模型家族聚合并提取 Top 5 家族，长尾自动归并到 Other
             const otherModelKey = t('token_stats.other_models', 'Other Models');
@@ -474,16 +493,6 @@ const TokenStats: React.FC = () => {
                 return row;
             });
             setAccountTrendData(transformedAccountTrend);
-
-            // 并行拉取账户统计、模型统计、全局概览、经典看板堆叠数据，以及洞察看板的 91 天热力图与 24 小时柱状图
-            const [accounts, models_stats, summaryData, classicData, raw91Days, raw24Hours] = await Promise.all([
-                invoke<AccountTokenStats[]>('get_token_stats_by_account', { hours: range.hours, startTs: range.startTs }),
-                invoke<ModelTokenStats[]>('get_token_stats_by_model', { hours: range.hours, startTs: range.startTs, viewMode: modelPerspective }),
-                invoke<TokenStatsSummary>('get_token_stats_summary', { hours: range.hours, startTs: range.startTs }),
-                classicDataPromise,
-                invoke<TokenStatsAggregated[]>('get_token_stats_daily', { days: 91 }),
-                invoke<TokenStatsAggregated[]>('get_token_stats_hourly', { hours: 24 }),
-            ]);
 
             setAccountData(accounts);
             setModelData(models_stats);
@@ -529,14 +538,26 @@ const TokenStats: React.FC = () => {
                 }))
             );
         } catch (error) {
-            console.error('Failed to fetch token stats:', error);
+            if (fetchGuardRef.current.isCurrent(reqToken)) {
+                console.error('Failed to fetch token stats:', error);
+            }
         } finally {
-            setLoading(false);
+            if (fetchGuardRef.current.isCurrent(reqToken)) {
+                setLoading(false);
+            }
         }
     };
 
     useEffect(() => {
-        if (isGateway) fetchData();
+        if (!isGateway) {
+            fetchGuardRef.current.invalidate();
+            setLoading(false);
+            return;
+        }
+        fetchData();
+        return () => {
+            fetchGuardRef.current.invalidate();
+        };
     }, [isGateway, timeRange, minuteSpan, modelPerspective]);
 
     // 计算单个模型家族的有效单价 ($ / Token)
