@@ -1,6 +1,12 @@
 import { Ban, Lock, Clock, ExternalLink, Copy, FileText, Terminal, ChevronDown, ChevronRight, RefreshCw, CheckCircle2, Globe } from 'lucide-react';
 import { Account } from '../../types/account';
-import { canClearForbiddenLock, formatWarmUpErrorDetail, isValidationBlockActive } from '../../utils/accountStatus';
+import {
+    canClearForbiddenLock,
+    formatWarmUpErrorDetail,
+    isAccountTosViolation,
+    isValidationBlockActive,
+    shouldOfferFallbackBanAppeal,
+} from '../../utils/accountStatus';
 import { formatDate } from '../../utils/format';
 import { useTranslation, Trans } from 'react-i18next';
 import ModalDialog from '../common/ModalDialog';
@@ -153,12 +159,12 @@ export default function AccountErrorDialog({ account, onClose }: AccountErrorDia
     let { url: actionUrl, label: actionLabel } = extractActionInfo(rawReason);
 
     // 识别错误类型
-    const isViolation = isBanned || rawReason.toLowerCase().includes('terms of service') || rawReason.toLowerCase().includes('violation');
+    const isViolation = isAccountTosViolation(account, rawReason);
     const isVerificationNeeded = !isViolation && (rawReason.toLowerCase().includes('verify your account') || !!account.validation_url);
     const showClearForbiddenAction = canClearForbiddenLock(account);
 
-    // 如果是违规/封禁或系统 403 锁定，但上游报文没有携带任何验证链接，兜底使用 Google 官方申诉表单
-    const isFallbackAppealUrl = !actionUrl && (isViolation || isForbidden || isBanned);
+    // 仅在确认封禁或 TOS 违规且上游未提供直链时，兜底使用 Google 官方申诉表单（403 PERMISSION_DENIED 不视作封禁）
+    const isFallbackAppealUrl = shouldOfferFallbackBanAppeal(account, rawReason, Boolean(actionUrl));
     if (isFallbackAppealUrl) {
         actionUrl = GOOGLE_APPEAL_FORM_URL;
         actionLabel = t('accounts.google_appeal_form', 'Google 官方申诉表单');

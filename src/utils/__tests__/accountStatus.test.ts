@@ -9,8 +9,10 @@ import {
     isAccountAbnormal,
     isAccountHealthy,
     isAccountRestricted,
+    isAccountTosViolation,
     isClearableProxyLockReason,
     isLocationUnsupportedReason,
+    shouldOfferFallbackBanAppeal,
 } from '../accountStatus';
 
 let passed = 0;
@@ -323,6 +325,43 @@ test('isAccountAbnormal includes disabled accounts while excluding plain manual 
     const healthy = makeAccount();
     assertEqual(isAccountAbnormal(healthy), false, 'healthy account is not abnormal');
     assertEqual(isAccountHealthy(healthy), true, 'healthy account is healthy');
+});
+
+test('non-banned 403 PERMISSION_DENIED does NOT trigger ban appeal fallback (#4226)', () => {
+    const permissionDenied = makeAccount({
+        banned: false,
+        quota: {
+            models: [],
+            last_updated: 1700000000,
+            is_forbidden: true,
+            forbidden_reason: 'HTTP 403 PERMISSION_DENIED: Caller does not have permission',
+        },
+    });
+    assertEqual(
+        isAccountTosViolation(permissionDenied, permissionDenied.quota?.forbidden_reason),
+        false,
+        '403 permission denial is not a TOS violation'
+    );
+    assertEqual(
+        shouldOfferFallbackBanAppeal(permissionDenied, permissionDenied.quota?.forbidden_reason, false),
+        false,
+        '403 permission denial must not show ban appeal form fallback'
+    );
+
+    const confirmedBan = makeAccount({
+        banned: true,
+        banned_reason: 'TOS_VIOLATION',
+    });
+    assertEqual(isAccountTosViolation(confirmedBan, confirmedBan.banned_reason), true, 'banned account is TOS violation');
+    assertEqual(shouldOfferFallbackBanAppeal(confirmedBan, confirmedBan.banned_reason, false), true, 'banned account without URL uses appeal fallback');
+    assertEqual(shouldOfferFallbackBanAppeal(confirmedBan, confirmedBan.banned_reason, true), false, 'explicit appeal URL suppresses fallback');
+
+    const tosReasonOnly = makeAccount({ banned: false });
+    assertEqual(
+        shouldOfferFallbackBanAppeal(tosReasonOnly, 'Disabled for violation of Terms of Service.', false),
+        true,
+        'explicit TOS violation reason offers appeal fallback'
+    );
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
