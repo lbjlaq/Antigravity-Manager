@@ -203,3 +203,51 @@ await test('conflicting draft is retained until explicitly discarded', async () 
     const state = rebaseConfigDraft({ base, draft, conflict: null }, { ...base, config_revision: 2, language: 'ja' });
     assert(!!state.conflict && state.draft.language === 'zh' && state.base === base, 'conflict erased local input');
 });
+
+await test('sequential mutate followed by save uses refreshed revision without CONFIG_CONFLICT', async () => {
+    let disk = fixture();
+    const coordinator = new ConfigCoordinator({
+        load: async () => structuredClone(disk),
+        save: async config => {
+            if (config.config_revision !== disk.config_revision) throw new Error('CONFIG_CONFLICT');
+            return (disk = { ...structuredClone(config), config_revision: disk.config_revision! + 1 });
+        },
+    }, () => {});
+    await coordinator.load();
+
+    // Simulate model mapping / preferred account / security update bumping revision on disk
+    await coordinator.mutate(async () => {
+        disk = {
+            ...disk,
+            config_revision: disk.config_revision! + 1,
+            proxy: { ...disk.proxy, preferred_account_id: 'acc-42' },
+        };
+    });
+    assert(coordinator.current?.config_revision === 2, 'mutate did not refresh UI revision');
+    assert(coordinator.current?.proxy.preferred_account_id === 'acc-42', 'mutate did not refresh canonical proxy state');
+
+    // Immediate subsequent full snapshot save using coordinator.current must succeed
+    await coordinator.save({ ...coordinator.current!, theme: 'dark' });
+    assert(disk.config_revision === 3 && disk.theme === 'dark', 'save after mutate failed or lost theme');
+    assert(disk.proxy.preferred_account_id === 'acc-42', 'save after mutate lost mutated proxy field');
+});
+
+await test('failed mutate recovers canonical snapshot and leaves coordinator usable for subsequent save', async () => {
+    let disk = fixture();
+    const coordinator = new ConfigCoordinator({
+        load: async () => structuredClone(disk),
+        save: async config => {
+            if (config.config_revision !== disk.config_revision) throw new Error('CONFIG_CONFLICT');
+            return (disk = { ...structuredClone(config), config_revision: disk.config_revision! + 1 });
+        },
+    }, () => {});
+    await coordinator.load();
+
+    const [failed] = await Promise.allSettled([
+        coordinator.mutate(async () => { throw new Error('mapping write rejected'); }),
+    ]);
+    assert(failed.status === 'rejected', 'failed mutate did not reject');
+
+    await coordinator.save({ ...coordinator.current!, language: 'zh' });
+    assert(disk.config_revision === 2 && disk.language === 'zh', 'save after failed mutate failed');
+});

@@ -604,17 +604,8 @@ export default function ApiProxy() {
     const handleSetPreferredAccount = async (accountId: string | null) => {
         try {
             const wasEnabled = preferredAccountId !== null;
-            await invoke('set_preferred_account', { accountId });
+            await useConfigStore.getState().mutateConfig(() => invoke('set_preferred_account', { accountId }));
             setPreferredAccountId(accountId);
-            setAppConfig(prev =>
-                prev
-                    ? { ...prev, proxy: { ...prev.proxy, preferred_account_id: accountId } }
-                    : prev
-            );
-            useConfigStore.getState().syncConfigLocal(cfg => ({
-                ...cfg,
-                proxy: { ...cfg.proxy, preferred_account_id: accountId },
-            }));
 
             // Determine appropriate message
             let message: string;
@@ -717,16 +708,12 @@ export default function ApiProxy() {
 
         // 1. 如果传入了特定 UA，先热更新到配置并同步至服务端
         if (appConfig && overrideUa !== undefined) {
-            updateProxyConfig({
-                user_agent_override: overrideUa,
-                saved_user_agent: overrideUa
-            });
+            const nextConfig = {
+                ...appConfig,
+                proxy: { ...appConfig.proxy, user_agent_override: overrideUa, saved_user_agent: overrideUa }
+            };
             try {
-                await useConfigStore.getState().saveConfig({
-                    ...appConfig,
-                    proxy: { ...appConfig.proxy, user_agent_override: overrideUa, saved_user_agent: overrideUa }
-                }, true);
-                setAppConfig(useConfigStore.getState().config);
+                await saveConfig(nextConfig);
             } catch (e) {
                 console.error('Failed to sync UA config before test:', e);
             }
@@ -829,16 +816,7 @@ export default function ApiProxy() {
         newConfig.custom_mapping_expose = newExpose;
 
         try {
-            await invoke('update_model_mapping', { config: newConfig });
-            setAppConfig({ ...appConfig, proxy: newConfig });
-            useConfigStore.getState().syncConfigLocal(cfg => ({
-                ...cfg,
-                proxy: {
-                    ...cfg.proxy,
-                    custom_mapping: newConfig.custom_mapping,
-                    custom_mapping_expose: newConfig.custom_mapping_expose,
-                },
-            }));
+            await useConfigStore.getState().mutateConfig(() => invoke('update_model_mapping', { config: newConfig }));
             console.log('[DEBUG] Mapping updated successfully');
             showToast(t('common.saved'), 'success');
         } catch (error) {
@@ -864,15 +842,7 @@ export default function ApiProxy() {
         };
 
         try {
-            await invoke('update_model_mapping', { config: newConfig });
-            setAppConfig({ ...appConfig, proxy: newConfig });
-            useConfigStore.getState().syncConfigLocal(cfg => ({
-                ...cfg,
-                proxy: {
-                    ...cfg.proxy,
-                    custom_mapping_expose: newConfig.custom_mapping_expose,
-                },
-            }));
+            await useConfigStore.getState().mutateConfig(() => invoke('update_model_mapping', { config: newConfig }));
             showToast(t('common.saved'), 'success');
         } catch (error) {
             console.error('Failed to toggle expose:', error);
@@ -911,16 +881,7 @@ export default function ApiProxy() {
         };
 
         try {
-            await invoke('update_model_mapping', { config: newConfig });
-            setAppConfig({ ...appConfig, proxy: newConfig });
-            useConfigStore.getState().syncConfigLocal(cfg => ({
-                ...cfg,
-                proxy: {
-                    ...cfg.proxy,
-                    custom_mapping: newConfig.custom_mapping,
-                    custom_mapping_expose: newConfig.custom_mapping_expose,
-                },
-            }));
+            await useConfigStore.getState().mutateConfig(() => invoke('update_model_mapping', { config: newConfig }));
             showToast(t('common.success'), 'success');
         } catch (error) {
             console.error('Failed to reset mapping:', error);
@@ -1081,15 +1042,16 @@ export default function ApiProxy() {
         const oldConfig = { ...appConfig };
 
         try {
-            // 1. 乐观更新：立即更新 UI
-            setAppConfig({ ...appConfig, proxy: newConfig });
+            // 1. 乐观更新：仅局部更新 custom_mapping，其余 proxy 字段由 sharedConfig rebase 同步
+            setAppConfig(prev =>
+                prev
+                    ? { ...prev, proxy: { ...prev.proxy, custom_mapping: newConfig.custom_mapping } }
+                    : prev
+            );
+
+            // 2. 通过 ConfigCoordinator 串行保存并刷新 config_revision
+            await useConfigStore.getState().mutateConfig(() => invoke('update_model_mapping', { config: newConfig }));
             showToast(t('proxy.router.presets_applied') + ` (${selectedPresetData.name})`, 'success');
-
-            // 2. 后台异步保存
-            await invoke('update_model_mapping', { config: newConfig });
-
-            // 3. 重新加载配置以确保一致性
-            await loadConfig();
         } catch (error) {
             console.error('Failed to apply presets:', error);
             // 3. 失败回滚
@@ -1106,18 +1068,10 @@ export default function ApiProxy() {
         delete newExpose[key];
         const newConfig = { ...appConfig.proxy, custom_mapping: newCustom, custom_mapping_expose: newExpose };
         try {
-            await invoke('update_model_mapping', { config: newConfig });
-            setAppConfig({ ...appConfig, proxy: newConfig });
-            useConfigStore.getState().syncConfigLocal(cfg => ({
-                ...cfg,
-                proxy: {
-                    ...cfg.proxy,
-                    custom_mapping: newConfig.custom_mapping,
-                    custom_mapping_expose: newConfig.custom_mapping_expose,
-                },
-            }));
+            await useConfigStore.getState().mutateConfig(() => invoke('update_model_mapping', { config: newConfig }));
         } catch (error) {
             console.error('Failed to remove custom mapping:', error);
+            showToast(`${t('common.error')}: ${error}`, 'error');
         }
     };
 
@@ -3423,7 +3377,7 @@ print(response.choices[0].message.content)`;
                                                         <HelpTooltip text={t('proxy.config.scheduling.max_wait_tooltip')} />
                                                     </label>
                                                     <span className="text-xs font-mono text-indigo-600 font-bold">
-                                                        {appConfig.proxy.scheduling?.max_wait_seconds || 60}s
+                                                        {appConfig.proxy.scheduling?.max_wait_seconds ?? 60}s
                                                     </span>
                                                 </div>
                                                 <input
@@ -3433,8 +3387,13 @@ print(response.choices[0].message.content)`;
                                                     step="10"
                                                     disabled={(appConfig.proxy.scheduling?.mode || 'Balance') !== 'CacheFirst'}
                                                     className="range range-indigo range-xs"
-                                                    value={appConfig.proxy.scheduling?.max_wait_seconds || 60}
-                                                    onChange={(e) => updateSchedulingConfig({ max_wait_seconds: parseInt(e.target.value) })}
+                                                    value={appConfig.proxy.scheduling?.max_wait_seconds ?? 60}
+                                                    onChange={(e) => {
+                                                        const parsed = parseInt(e.target.value, 10);
+                                                        updateSchedulingConfig({
+                                                            max_wait_seconds: Number.isNaN(parsed) ? 60 : Math.max(0, Math.min(300, parsed)),
+                                                        });
+                                                    }}
                                                 />
                                                 <div className="flex justify-between px-1 mt-1 text-[10px] text-gray-400 font-mono">
                                                     <span>0s</span>

@@ -48,8 +48,7 @@ export const SecurityConfig: React.FC = () => {
         if (!config) return;
         setSaving(true);
         try {
-            await invoke('update_security_config', { config });
-            await useConfigStore.getState().loadConfig();
+            await useConfigStore.getState().mutateConfig(() => invoke('update_security_config', { config }));
             showToast(t('security.config.save_success'), 'success');
         } catch (e) {
             console.error('Failed to save security config', e);
