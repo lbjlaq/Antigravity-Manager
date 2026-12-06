@@ -408,6 +408,47 @@ test('Google AI Plus (g1-plus-tier) resolves to plus, exposes 5h+weekly buckets,
     assertEqual(geminiSummary?.weekly?.percentage, 99, 'Plus retains weekly quota bucket');
 });
 
+// 11. OAuth client key must not override authoritative subscription tier (#4226)
+test('antigravity_gcp OAuth client follows authoritative quota tier and genuine Enterprise tiers resolve cleanly', () => {
+    const gcpFree = {
+        quota: {
+            models: [],
+            last_updated: Date.now(),
+            subscription_tier: 'FREE',
+            raw_tier: 'free-tier',
+        } as QuotaData,
+        token: { oauth_client_key: 'antigravity_gcp' },
+    };
+    assertEqual(getAccountTier(gcpFree), 'free', 'FREE quota with antigravity_gcp stays free');
+    assertEqual(hasAccountArgonCapability(gcpFree), false, 'FREE quota with antigravity_gcp has no flagship capability');
+
+    const gcpPro = {
+        quota: { models: [], last_updated: Date.now(), subscription_tier: 'PRO', raw_tier: 'g1-pro-tier' } as QuotaData,
+        token: { oauth_client_key: 'antigravity_gcp' },
+    };
+    assertEqual(getAccountTier(gcpPro), 'pro', 'PRO quota with antigravity_gcp stays pro');
+
+    const gcpPlus = {
+        quota: { models: [], last_updated: Date.now(), subscription_tier: 'FREE', raw_tier: 'g1-plus-tier' } as QuotaData,
+        token: { oauth_client_key: 'vertex-client' },
+    };
+    assertEqual(getAccountTier(gcpPlus), 'plus', 'PLUS raw_tier with vertex client resolves to plus');
+
+    for (const tierStr of ['ENTERPRISE', 'GCP_ENTERPRISE_TIER', 'GCP_GE_PAYGO_TIER', 'business', 'vertex']) {
+        assertEqual(
+            getAccountTier({ quota: { models: [], last_updated: Date.now(), subscription_tier: tierStr } as QuotaData }),
+            'enterprise',
+            `${tierStr} subscription_tier resolves to enterprise`
+        );
+    }
+
+    assertEqual(
+        getAccountTier({ quota: { models: [], last_updated: Date.now(), raw_tier: 'standard-tier' } as QuotaData }),
+        'enterprise',
+        'standard-tier raw_tier resolves to enterprise'
+    );
+});
+
 console.log(`Passed: ${passed}, Failed: ${failed}`);
 if (failed > 0) {
     throw new Error(`Argon capability tests failed: ${failed}`);

@@ -128,6 +128,29 @@ export function canClearForbiddenLock(account: Account): boolean {
 }
 
 /**
+ * 判定账号是否存在上游确认的 TOS 违规封禁（与 403 PERMISSION_DENIED 权限不足区分）。
+ */
+export function isAccountTosViolation(
+    account: Pick<Account, 'banned'>,
+    rawReason?: string | null
+): boolean {
+    if (account.banned) return true;
+    const lower = (rawReason ?? '').toLowerCase();
+    return lower.includes('terms of service') || lower.includes('violation');
+}
+
+/**
+ * 仅在未提取到直接验证/申诉链接且确实属于封禁或 TOS 违规时，才兜底展示 Google 官方申诉表单。
+ */
+export function shouldOfferFallbackBanAppeal(
+    account: Pick<Account, 'banned'>,
+    rawReason?: string | null,
+    hasExplicitActionUrl = false
+): boolean {
+    return !hasExplicitActionUrl && isAccountTosViolation(account, rawReason);
+}
+
+/**
  * 提取测活/清理失败的真实错误摘要用于前端 Toast 展示，避免吞掉错误原因后一律提示检查代理。
  */
 export function formatWarmUpErrorDetail(error: unknown, maxLength: number = 180): string {
