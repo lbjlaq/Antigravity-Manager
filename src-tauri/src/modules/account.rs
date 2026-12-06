@@ -102,6 +102,55 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_accounts_are_reported_without_exposing_credentials() {
+        let dir = TestDataDir::new();
+        create_account_file(dir.path(), "good", "good@example.com");
+        create_account_file(dir.path(), "broken", "broken@example.com");
+        fs::write(dir.path().join("accounts/broken.json"), b"").unwrap();
+        let mut index = AccountIndex::new();
+        for (id, email) in [
+            ("good", "good@example.com"),
+            ("broken", "broken@example.com"),
+        ] {
+            index.accounts.push(AccountSummary {
+                id: id.into(),
+                email: email.into(),
+                name: None,
+                disabled: false,
+                proxy_disabled: false,
+                protected_models: HashSet::new(),
+                created_at: 0,
+                last_used: 0,
+            });
+        }
+        save_account_index_in_dir(dir.path(), &index).unwrap();
+        let unreadable = list_unreadable_accounts_in_dir(dir.path()).unwrap();
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].id, "broken");
+        assert_eq!(unreadable[0].email, "broken@example.com");
+    }
+
+    #[test]
+    fn unreadable_account_check_never_migrates_legacy_index() {
+        let dir = TestDataDir::new();
+        create_account_file(dir.path(), "legacy", "legacy@example.com");
+        let path = dir.path().join("accounts/legacy.json");
+        let original = fs::read(&path).unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        old["token"]["refresh_token"] = serde_json::json!("obsolete-token");
+        let legacy_index = serde_json::to_vec(&vec![old]).unwrap();
+        fs::write(dir.path().join("accounts.json"), &legacy_index).unwrap();
+
+        let _ = list_unreadable_accounts_in_dir(dir.path());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(
+            fs::read(dir.path().join("accounts.json")).unwrap(),
+            legacy_index
+        );
+        assert!(!dir.path().join("accounts.json-backup").exists());
+    }
+
+    #[test]
     fn test_normalize_data_dir_path_strips_windows_prefix() {
         assert_eq!(
             format_data_dir_path(Path::new(r"\\?\F:\antigravity-tools-data")),
@@ -3529,6 +3578,59 @@ pub async fn auto_fetch_account_project_id(account_id: &str) -> Result<String, S
         }
         Err(err) => Err(err),
     }
+}
+
+/// Identifies an indexed account whose credential file could not be loaded.
+/// Never synthesize an Account: unreadable credentials must not enter the proxy pool.
+#[derive(serde::Serialize)]
+pub struct UnreadableAccount {
+    pub id: String,
+    pub email: String,
+}
+
+fn list_unreadable_accounts_in_dir(data_dir: &PathBuf) -> Result<Vec<UnreadableAccount>, String> {
+    // Status queries must never initiate migration or index recovery: those
+    // routines can write account files concurrently with credential updates.
+    // The normal account list handles recovery; retry this query afterwards.
+    let raw = match fs::read(data_dir.join(ACCOUNTS_INDEX)) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("failed_to_read_account_index: {}", err)),
+    };
+    let sanitized = sanitize_index_content(&raw);
+    let index: AccountIndex = match serde_json::from_str(&sanitized) {
+        Ok(index) => index,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut unreadable = Vec::new();
+    for summary in index.accounts {
+        let path = data_dir
+            .join(ACCOUNTS_DIR)
+            .join(format!("{}.json", summary.id));
+        // Match the loader's trailing-data recovery without writing from this
+        // read-only status check; the regular account loader performs repair.
+        let readable = fs::read_to_string(&path).ok().is_some_and(|content| {
+            match serde_json::from_str::<Account>(&content) {
+                Ok(_) => true,
+                Err(error) if error.to_string().contains("trailing") => {
+                    let mut de = serde_json::Deserializer::from_str(&content);
+                    <Account as serde::Deserialize>::deserialize(&mut de).is_ok()
+                }
+                Err(_) => false,
+            }
+        });
+        if !readable {
+            unreadable.push(UnreadableAccount {
+                id: summary.id,
+                email: summary.email,
+            });
+        }
+    }
+    Ok(unreadable)
+}
+
+pub fn list_unreadable_accounts() -> Result<Vec<UnreadableAccount>, String> {
+    list_unreadable_accounts_in_dir(&get_data_dir()?)
 }
 
 /// List all accounts

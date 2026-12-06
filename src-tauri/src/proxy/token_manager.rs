@@ -121,7 +121,10 @@ async fn update_account_json(
         update(&mut content);
         let serialized = serde_json::to_string_pretty(&content)
             .map_err(|e| format!("序列化 JSON 失败: {}", e))?;
-        std::fs::write(&path, serialized).map_err(|e| format!("写入文件失败: {}", e))
+        // A failed update must preserve the last readable credentials.
+        // Never truncate the live account file before the replacement succeeds.
+        crate::utils::fs::write_atomic(&path, serialized.as_bytes())
+            .map_err(|e| format!("写入文件失败: {}", e))
     })
     .await
     .map_err(|e| format!("spawn_blocking panicked: {}", e))?
@@ -814,35 +817,30 @@ impl TokenManager {
                         let new_rt = token_response.refresh_token;
                         let write_ts = now + expires_in;
                         let client_key = token_response.oauth_client_key;
-                        tokio::task::spawn_blocking(move || {
-                            let Ok(_lk) = crate::modules::account::lock_account_file_updates()
-                            else {
-                                return;
-                            };
-                            let Ok(raw) = std::fs::read_to_string(&write_path) else {
-                                return;
-                            };
-                            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw)
-                            else {
-                                return;
-                            };
-                            val["token"]["access_token"] = access_token.into();
-                            val["token"]["expires_in"] = expires_in.into();
-                            val["token"]["expiry_timestamp"] = write_ts.into();
-                            if let Some(it) = id_token {
-                                val["token"]["id_token"] = it.into();
-                            }
-                            if let Some(rt) = new_rt {
-                                val["token"]["refresh_token"] = rt.into();
-                            }
-                            if let Some(ck) = client_key {
-                                if crate::modules::oauth::is_gcp_enterprise_client(Some(&ck)) {
-                                    val["token"]["is_gcp_tos"] = serde_json::Value::Bool(true);
+                        tokio::spawn(async move {
+                            let result = update_account_json(&write_path, move |val| {
+                                val["token"]["access_token"] = access_token.into();
+                                val["token"]["expires_in"] = expires_in.into();
+                                val["token"]["expiry_timestamp"] = write_ts.into();
+                                if let Some(it) = id_token {
+                                    val["token"]["id_token"] = it.into();
                                 }
-                                val["token"]["oauth_client_key"] = ck.into();
-                            }
-                            if let Ok(s) = serde_json::to_string_pretty(&val) {
-                                let _ = std::fs::write(&write_path, s);
+                                if let Some(rt) = new_rt {
+                                    val["token"]["refresh_token"] = rt.into();
+                                }
+                                if let Some(ck) = client_key {
+                                    if crate::modules::oauth::is_gcp_enterprise_client(Some(&ck)) {
+                                        val["token"]["is_gcp_tos"] = serde_json::Value::Bool(true);
+                                    }
+                                    val["token"]["oauth_client_key"] = ck.into();
+                                }
+                            })
+                            .await;
+                            if let Err(error) = result {
+                                tracing::error!(
+                                    "Failed to persist refreshed account token: {}",
+                                    error
+                                );
                             }
                         });
                     }
@@ -964,19 +962,13 @@ impl TokenManager {
                     }
                     // 写盘后台化，避免阻塞热请求路径
                     let pid_clone = trimmed.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let Ok(_lk) = crate::modules::account::lock_account_file_updates() else {
-                            return;
-                        };
-                        let Ok(raw) = std::fs::read_to_string(&write_path) else {
-                            return;
-                        };
-                        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                            return;
-                        };
-                        val["token"]["project_id"] = pid_clone.into();
-                        if let Ok(s) = serde_json::to_string_pretty(&val) {
-                            let _ = std::fs::write(&write_path, s);
+                    tokio::spawn(async move {
+                        let result = update_account_json(&write_path, move |val| {
+                            val["token"]["project_id"] = pid_clone.into();
+                        })
+                        .await;
+                        if let Err(error) = result {
+                            tracing::error!("Failed to persist account project ID: {}", error);
                         }
                     });
                     trimmed
@@ -6188,7 +6180,17 @@ impl TokenManager {
         let Ok(serialized) = serde_json::to_string_pretty(&content) else {
             return false;
         };
-        std::fs::write(path, serialized).is_ok()
+        match crate::utils::fs::write_atomic(&path, serialized.as_bytes()) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to clear persisted live limits for {}: {}",
+                    account_id,
+                    error
+                );
+                false
+            }
+        }
     }
 
     /// 标记账号请求成功，重置连续失败计数
@@ -7756,8 +7758,8 @@ impl TokenManager {
         let Ok(serialized) = serde_json::to_string_pretty(&content) else {
             return;
         };
-        if let Err(e) = std::fs::write(&path, serialized) {
-            tracing::debug!("Failed to persist live limit for {}: {}", account_id, e);
+        if let Err(e) = crate::utils::fs::write_atomic(&path, serialized.as_bytes()) {
+            tracing::warn!("Failed to persist live limit for {}: {}", account_id, e);
         }
     }
 
@@ -7812,8 +7814,8 @@ impl TokenManager {
             let Ok(serialized) = serde_json::to_string_pretty(&content) else {
                 return;
             };
-            if let Err(error) = std::fs::write(&path, serialized) {
-                tracing::debug!("Failed to clear live limit for {}: {}", account_id, error);
+            if let Err(error) = crate::utils::fs::write_atomic(&path, serialized.as_bytes()) {
+                tracing::warn!("Failed to clear live limit for {}: {}", account_id, error);
                 return;
             }
         }
@@ -9351,6 +9353,130 @@ mod tests {
     use super::*;
     use std::cmp::Ordering;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn account_update_preserves_credentials_when_temp_file_cannot_be_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping permission fault injection when running as root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        let original = br#"{"id":"test","token":{"refresh_token":"keep"}}"#;
+        std::fs::write(&path, original).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            update_account_json(&path, |account| {
+                account["token"]["refresh_token"] = "new".into();
+            }),
+        )
+        .await
+        .expect("account update must not deadlock");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(result.is_err(), "failed temporary write must be reported");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_account_updates_preserve_both_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        std::fs::write(&path, br#"{"token":{"refresh_token":"old"}}"#).unwrap();
+        let (token_result, project_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                update_account_json(&path, |account| {
+                    account["token"]["refresh_token"] = "new".into();
+                }),
+                update_account_json(&path, |account| {
+                    account["token"]["project_id"] = "project".into();
+                })
+            )
+        })
+        .await
+        .expect("concurrent account updates must not deadlock");
+        token_result.unwrap();
+        project_result.unwrap();
+        let account: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(account["token"]["refresh_token"], "new");
+        assert_eq!(account["token"]["project_id"], "project");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_live_limits_preserves_credentials_when_atomic_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping permission fault injection when running as root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let path = accounts.join("test.json");
+        let original =
+            br#"{"id":"test","token":{"refresh_token":"keep"},"live_limited_models":{"model":{}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let manager = TokenManager::new(dir.path().to_path_buf());
+        std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let success = manager.clear_all_persisted_live_limits("test");
+        std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!success);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disable_account_reports_write_failure_and_preserves_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping permission fault injection when running as root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let path = accounts.join("test.json");
+        let token = crate::models::token::TokenData::new(
+            "access".into(),
+            "keep".into(),
+            3600,
+            Some("test@example.com".into()),
+            None,
+            None,
+            true,
+            None,
+        );
+        let account =
+            crate::models::account::Account::new("test".into(), "test@example.com".into(), token);
+        let original = serde_json::to_vec(&account).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let manager = TokenManager::new(dir.path().to_path_buf());
+        std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.disable_account("test", "test"),
+        )
+        .await
+        .expect("account disable must not deadlock");
+        std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let loaded = tokio::time::timeout(Duration::from_secs(5), manager.load_accounts())
+            .await
+            .expect("account reload must not deadlock")
+            .unwrap();
+        assert_eq!(loaded, 1);
+        assert!(manager.tokens.contains_key("test"));
+    }
 
     #[tokio::test]
     async fn test_set_forbidden_location_unsupported_does_not_poison_memory_or_sticky_session() {
