@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> 专业级 AI 账号管理与协议代理系统 (v5.0.5)
+> 专业级 AI 账号管理与协议代理系统 (v5.0.6)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/v/release/lbjlaq/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/lbjlaq/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.5-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.6-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
@@ -653,7 +653,7 @@ response = client.chat.completions.create(
 
 ## 📝 更新日志
 
-> 最新版本 **v5.0.5**（2026-12-03）：文本请求按账号主动并发与 60s 滑动窗口 RPM 限流（`TextScheduler`，支持 `ABV_TEXT_*` 环境变量与热更新）、模型账号绑定（Exclusive/Priority）、Google AI Plus 订阅识别与 `/v1/quota` 接口 (Ref #4174, Fixes #4004, #470, PR #4161)；UserToken 按模型通配符黑白名单、别名搜索与多标签管理，统一 Token 统计单调时间窗与今日真实请求数 (Fixes #1817, #3039, #4147, PR #4145, #4146, #4148, #4152, #4158)；macOS 被动 Keychain 无弹窗加固、CLI `switch -c` 会话续接与 Headless 独立安装脚本 (Fixes #4043, PR #4062, #4091, #4097, #4114, #4167)；账号列表持久化 `Claude/GPT` 配额筛选、自适应进度条与 Hub 更新提示持久化关闭 (Fixes #4166, #4171, PR #4172)。
+> 最新版本 **v5.0.6**（2026-12-06）：修复账号封禁探针冷却时间持久化，并动态解析探针模型 (Fixes #4201, PR #4218, #4221)；切号时同步 Hub 桌面端回退凭据 (Fixes #4149, PR #4169)；新增非联网请求 `requestType` 配置且保持默认行为 (Fixes #4160, PR #4170)；修复 OAuth 回调成功后的授权码补交流程 (Fixes #4193, PR #4196)；改进账户页无障碍支持 (PR #4182, #4183)；修正 ProxyLane 价格及英文 README 导航 (PR #4197, #4179)。(感谢 @koeria、@chenxiaokeng666-prog、@SwiftAdviser)
 
 👉 **[查看完整更新日志 CHANGELOG.md →](CHANGELOG.md)**
 

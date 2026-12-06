@@ -3,6 +3,16 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.6 (2026-12-06)**:
+        > v5.0.6 聚焦账号封禁探针可靠性、OAuth 与切号流程、账户页无障碍体验，并修正合作中转站价格和英文文档导航。
+
+        -   **账号封禁探针持久化与模型解析修复**: 仅在探针得到权威 `NotBanned` 结果后持久化冷却时间；遇到 `Unknown` 时允许后续刷新立即重试，并动态解析可用的后台探针模型 (Fixes #4201, Ref #4200, PR #4218, #4221, Thanks to @koeria)。
+        -   **Hub 桌面端切号凭据回退**: 切换账号时同步更新 Hub 桌面端的数据目录凭据文件，避免系统钥匙串不可用时仍停留在欢迎页 (Fixes #4149, PR #4169, Thanks to @koeria)。
+        -   **非联网请求类型配置**: 新增实验性 `request_type_mode` 配置，可为非联网请求选择 `agent`、`standard` 或 `none`；默认保持原有行为 (Fixes #4160, PR #4170, Thanks to @koeria)。
+        -   **OAuth 补交授权码状态修复**: 若 OAuth 回调已保存账号，之后补交授权码会正确显示成功 (Fixes #4193, PR #4196, Thanks to @koeria)。
+        -   **账户页无障碍改进**: 为每页条数选择器关联可访问名称，并向列表/网格视图按钮公开选中状态 (PR #4182, #4183, Thanks to @chenxiaokeng666-prog)。
+        -   **合作伙伴信息与文档修正**: 将 ProxyLane 展示价格更正为 `$4.90`，并修复英文 README 的章节导航链接 (PR #4197, Thanks to @SwiftAdviser; PR #4179, Thanks to @chenxiaokeng666-prog)。
+
     *   **v5.0.5 (2026-12-03)**:
         > 从 v5.0.4 演进至 v5.0.5，历经 11 个预览版持续迭代，系统完成了文本请求按账号主动并发/RPM 限流、Token 级模型权限管控与账号绑定、CLI/Headless 生态加固及 UI 交互全面打磨：
 

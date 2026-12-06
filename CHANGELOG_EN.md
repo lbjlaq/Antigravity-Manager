@@ -3,6 +3,16 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6 (2026-12-06)**:
+        > v5.0.6 improves account ban-probe reliability, OAuth and account-switching flows, and Accounts-page accessibility; it also corrects partner pricing and English documentation navigation.
+
+        -   **Account Ban-Probe Persistence and Model Resolution**: Persist the probe cooldown only after an authoritative `NotBanned` result; allow immediate retries after `Unknown` outcomes and resolve an available background probe model dynamically (Fixes #4201, Ref #4200, PR #4218, #4221, Thanks to @koeria).
+        -   **Hub Desktop Credential Fallback on Account Switch**: Sync the credential file in the Hub desktop data directory during account switching, so users are not left at the welcome page when the system keychain is unavailable (Fixes #4149, PR #4169, Thanks to @koeria).
+        -   **Configurable Request Types for Non-Network Calls**: Add experimental `request_type_mode` options `agent`, `standard`, and `none`; keep the existing behavior as the default (Fixes #4160, PR #4170, Thanks to @koeria).
+        -   **OAuth Code Resubmission State**: Report success when the OAuth callback has already saved the account before a later manual code submission (Fixes #4193, PR #4196, Thanks to @koeria).
+        -   **Accounts-Page Accessibility**: Give the page-size selector an accessible name and expose the selected state of list/grid view buttons (PR #4182, #4183, Thanks to @chenxiaokeng666-prog).
+        -   **Partner Details and Documentation**: Correct the displayed ProxyLane price to `$4.90` and fix English README section links (PR #4197, Thanks to @SwiftAdviser; PR #4179, Thanks to @chenxiaokeng666-prog).
+
     *   **v5.0.5 (2026-12-03)**:
         > Evolving from v5.0.4 through 11 preview releases, v5.0.5 delivers proactive per-account concurrency & sliding-window RPM limiting for text requests, token-level model ACLs & model-account bindings, CLI/Headless hardening, and comprehensive UI polish:
 
