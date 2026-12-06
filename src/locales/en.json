@@ -984,6 +984,7 @@
             "channel_stable": "Stable",
             "channel_beta": "Preview (Beta)",
             "channel_beta_hint": "Early access to experimental features and preview builds",
+            "channel_stable_desc": "Stable releases, recommended for daily production use",
             "check_update": "Check for Updates",
             "checking_update": "Checking...",
             "latest_version": "You're up to date",
