@@ -941,6 +941,7 @@ pub fn run() {
             greet,
             // Account management commands
             commands::list_accounts,
+            commands::list_unreadable_accounts,
             commands::add_account,
             commands::batch_import_accounts,
             commands::delete_account,

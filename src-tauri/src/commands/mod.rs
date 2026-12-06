@@ -22,6 +22,14 @@ pub use patch::*;
 
 /// 列出所有账号
 #[tauri::command]
+pub async fn list_unreadable_accounts() -> Result<Vec<modules::account::UnreadableAccount>, String>
+{
+    tokio::task::spawn_blocking(modules::account::list_unreadable_accounts)
+        .await
+        .map_err(|e| format!("Account status task failed: {}", e))?
+}
+
+#[tauri::command]
 pub async fn list_accounts(
     proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
 ) -> Result<Vec<Account>, String> {
@@ -1880,7 +1888,8 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
     // 3. 保存到磁盘
     let json_str = serde_json::to_string_pretty(&account_json)
         .map_err(|e| format!("序列化账号数据失败: {}", e))?;
-    std::fs::write(&account_path, json_str).map_err(|e| format!("写入账号文件失败: {}", e))?;
+    crate::utils::fs::write_atomic(&account_path, json_str.as_bytes())
+        .map_err(|e| format!("写入账号文件失败: {}", e))?;
 
     modules::logger::log_info(&format!(
         "账号标签已更新: {} ({})",
@@ -1933,7 +1942,8 @@ pub async fn update_account_model_access(
     // 3. 保存到磁盘
     let json_str = serde_json::to_string_pretty(&account_json)
         .map_err(|e| format!("序列化账号数据失败: {}", e))?;
-    std::fs::write(&account_path, json_str).map_err(|e| format!("写入账号文件失败: {}", e))?;
+    crate::utils::fs::write_atomic(&account_path, json_str.as_bytes())
+        .map_err(|e| format!("写入账号文件失败: {}", e))?;
 
     // 4. 通知 TokenManager 重新加载该账号
     crate::proxy::server::trigger_account_reload(&account_id);

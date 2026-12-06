@@ -233,6 +233,8 @@
         "view_mode_title_weighted": "綜合加權檢視"
     },
     "accounts": {
+        "unreadable_check_failed": "無法檢查無法讀取的帳號，請查看日誌並重試。",
+        "unreadable_warning": "有 {{accountCount}} 個帳號無法讀取。請從備份還原或重新授權；確認還原方式前請勿刪除帳號檔案。",
         "qos": {
             "suspicious": "疑似被限速",
             "suspicious_hint": "上游首包延遲出現異常卡頓，已開啟只出不進保護並暫緩新會話分流",

@@ -246,6 +246,8 @@
         "account_pool": "账号池"
     },
     "accounts": {
+        "unreadable_check_failed": "无法检查不可读取的账号，请查看日志并重试。",
+        "unreadable_warning": "有 {{accountCount}} 个账号无法读取。请从备份恢复或重新授权；确认恢复方式前请勿删除账号文件。",
         "action_switch": "切换",
         "action_refresh": "刷新",
         "action_enable": "启用",

@@ -959,6 +959,7 @@ impl AxumServer {
                 "/accounts",
                 get(admin_list_accounts).post(admin_add_account),
             )
+            .route("/accounts/unreadable", get(admin_list_unreadable_accounts))
             .route("/accounts/current", get(admin_get_current_account))
             .route("/accounts/switch", post(admin_switch_account))
             .route("/accounts/refresh", post(admin_refresh_all_quotas))
@@ -1737,6 +1738,28 @@ async fn silent_ok_handler() -> Response {
 // ============================================================================
 
 // [整合清理] 旧模型定义与映射器已上移
+
+async fn admin_list_unreadable_accounts(
+) -> Result<Json<Vec<crate::modules::account::UnreadableAccount>>, (StatusCode, Json<ErrorResponse>)>
+{
+    let accounts = tokio::task::spawn_blocking(crate::modules::account::list_unreadable_accounts)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: error.to_string(),
+                }),
+            )
+        })?
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error }),
+            )
+        })?;
+    Ok(Json(accounts))
+}
 
 async fn admin_list_accounts(
     State(state): State<AppState>,
