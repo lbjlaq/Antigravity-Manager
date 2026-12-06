@@ -984,6 +984,7 @@
             "channel_stable": "正式版 (Stable)",
             "channel_beta": "预览版 (Beta)",
             "channel_beta_hint": "优先接收实验性新特性与先行体验版本",
+            "channel_stable_desc": "稳定版本，推荐日常生产使用",
             "check_update": "检测更新",
             "checking_update": "检测中...",
             "latest_version": "已是最新版本",
