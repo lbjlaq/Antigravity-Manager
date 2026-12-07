@@ -77,10 +77,11 @@ export class ConfigCoordinator {
 
     // Independent commands (binding, starting/stopping) share the write queue
     // and refresh the same source of truth before later edits are persisted.
-    mutate(action: () => Promise<unknown>): Promise<void> {
+    mutate(action: (current: AppConfig) => Promise<unknown>): Promise<void> {
         if (this.recovering) return Promise.reject(new Error('Configuration recovery in progress; retry after reload'));
         return this.enqueue(async () => {
-            await action();
+            const latest = this.confirmed ?? await this.transport.load();
+            await action(latest);
             return this.transport.load();
         });
     }

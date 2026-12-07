@@ -832,10 +832,6 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
             setAppConfig(prev =>
                 prev ? { ...prev, proxy: { ...prev.proxy, enable_logging: newState } } : prev
             );
-            useConfigStore.getState().syncConfigLocal(cfg => ({
-                ...cfg,
-                proxy: { ...cfg.proxy, enable_logging: newState },
-            }));
         } catch (e) {
             console.error("Failed to toggle logging", e);
         }
@@ -849,10 +845,6 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
             setAppConfig(prev =>
                 prev ? { ...prev, proxy: { ...prev.proxy, capture_health_logs: newState } } : prev
             );
-            useConfigStore.getState().syncConfigLocal(cfg => ({
-                ...cfg,
-                proxy: { ...cfg.proxy, capture_health_logs: newState },
-            }));
             loadData(1, filter, accountFilter);
         } catch (e) {
             console.error("Failed to toggle capture health logs", e);
