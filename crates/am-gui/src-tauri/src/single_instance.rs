@@ -10,10 +10,12 @@
 //! - 首实例在接受连接后把主窗口带到前台（必要时重建被轻量模式销毁的窗口）；
 //! - 第二实例拿到回执后才退出，因此「双击图标」与「窗口出现」重新对齐；
 //! - 端口被占用但对端毫无响应时输出可见错误，而不是静默消失。
+//! - 端口被其他程序的普通 TCP 连接占用（本地端点恰好是这个端口，没有本应用
+//!   实例监听）时照常启动，只放弃这一轮的单实例保护，不能因此打不开。
 //!
 //! Refs #4155.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
@@ -37,17 +39,34 @@ pub enum Acquired {
     Primary(TcpListener),
     /// 已有实例在线，且主窗口已被成功带到前台。
     Activated,
+    /// 端口被本应用以外的连接占用（对端没有本应用的监听者）。照常启动，只放弃这一轮的
+    /// 单实例保护：另一进程的一条 ESTABLISHED 连接把本地端点钉在这个端口上时，
+    /// bind 失败、connect 又被拒绝，旧逻辑据此判定「已有实例」并直接退出。
+    PrimaryWithoutLock(String),
     /// 端口被占用，但对端不响应本应用的激活请求（僵死实例或被其他程序占用）。
     Unresponsive(String),
 }
 
-/// 抢占单实例锁；未抢到时会尝试唤醒既有实例。
+/// 抢锁；未抢到时会尝试唤醒既有实例。
 pub fn acquire() -> Acquired {
-    match TcpListener::bind(LOCK_ADDR) {
+    lock_addr().map(acquire_at).unwrap_or_else(|reason| {
+        // 锁地址常量写错属于构建期错误，不该让 App 静默退出。
+        Acquired::PrimaryWithoutLock(reason)
+    })
+}
+
+/// 在指定地址上抢锁，便于用随机端口测试。
+fn acquire_at(addr: SocketAddr) -> Acquired {
+    match TcpListener::bind(addr) {
         Ok(listener) => Acquired::Primary(listener),
-        Err(bind_err) => match activate_existing() {
+        Err(bind_err) => match activate_existing_at(addr) {
             Ok(()) => Acquired::Activated,
-            Err(reason) => Acquired::Unresponsive(format!("{reason}；端口占用错误: {bind_err}")),
+            Err(ActivateFailure::NotListening(connect_err)) => Acquired::PrimaryWithoutLock(format!(
+                "端口 {addr} 被其他程序的连接占用，未发现正在运行的实例: {connect_err}；端口占用错误: {bind_err}"
+            )),
+            Err(ActivateFailure::Rejected(reason)) => {
+                Acquired::Unresponsive(format!("{reason}；端口占用错误: {bind_err}"))
+            }
         },
     }
 }
@@ -58,33 +77,45 @@ fn lock_addr() -> Result<SocketAddr, String> {
         .map_err(|e| format!("非法的单实例锁地址 {LOCK_ADDR}: {e}"))
 }
 
-/// 作为第二实例，请求既有实例把主窗口带到前台。
-fn activate_existing() -> Result<(), String> {
-    activate_existing_at(lock_addr()?)
+/// 连接既有实例失败的两类原因：端口上根本没有监听者（别人的连接占着这个本地端口），
+/// 或者有监听者但没能完成激活握手。
+#[derive(Debug)]
+enum ActivateFailure {
+    NotListening(String),
+    Rejected(String),
 }
 
-fn activate_existing_at(addr: SocketAddr) -> Result<(), String> {
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|e| format!("无法连接既有实例: {e}"))?;
+fn activate_existing_at(addr: SocketAddr) -> Result<(), ActivateFailure> {
+    let mut stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        Ok(stream) => stream,
+        // 连接被拒说明这个端口上没有进程在 listen：占用它的只是别的程序的连接
+        // （macOS 的临时端口范围覆盖 49271，普通出站连接也会用到它），不是本应用实例。
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            return Err(ActivateFailure::NotListening(format!(
+                "无法连接既有实例: {e}"
+            )))
+        }
+        Err(e) => return Err(ActivateFailure::Rejected(format!("无法连接既有实例: {e}"))),
+    };
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_read_timeout(Some(ACTIVATE_TIMEOUT));
 
     stream
         .write_all(ACTIVATE_REQUEST)
-        .map_err(|e| format!("发送激活请求失败: {e}"))?;
+        .map_err(|e| ActivateFailure::Rejected(format!("发送激活请求失败: {e}")))?;
     let _ = stream.flush();
 
     let mut buf = [0u8; 32];
     let received = stream
         .read(&mut buf)
-        .map_err(|e| format!("等待既有实例回执失败: {e}"))?;
+        .map_err(|e| ActivateFailure::Rejected(format!("等待既有实例回执失败: {e}")))?;
     if buf[..received].starts_with(ACTIVATE_ACK) {
         Ok(())
     } else {
-        Err(format!(
+        Err(ActivateFailure::Rejected(format!(
             "既有实例回执异常: {}",
             String::from_utf8_lossy(&buf[..received]).trim()
-        ))
+        )))
     }
 }
 
@@ -222,7 +253,13 @@ mod tests {
 
         let err = activate_existing_at(addr).expect_err("回执为失败时不应视为已唤起");
 
-        assert!(err.contains("回执异常"), "错误应说明回执异常，实际: {err}");
+        let ActivateFailure::Rejected(reason) = err else {
+            panic!("回执失败属于握手失败，实际: {err:?}");
+        };
+        assert!(
+            reason.contains("回执异常"),
+            "错误应说明回执异常，实际: {reason}"
+        );
         let _ = primary.join();
     }
 
@@ -241,5 +278,53 @@ mod tests {
             "对端不响应时必须报告失败"
         );
         let _ = holder.join();
+    }
+
+    #[test]
+    fn free_port_is_acquired_as_primary() {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let addr = probe.local_addr().expect("local addr");
+        drop(probe);
+
+        match acquire_at(addr) {
+            Acquired::Primary(_listener) => {}
+            other => panic!("空闲端口应当抢占成功，实际: {}", describe(&other)),
+        }
+    }
+
+    #[test]
+    fn running_instance_is_activated_instead_of_starting_second() {
+        let (addr, primary) = spawn_primary(ACTIVATE_ACK);
+
+        match acquire_at(addr) {
+            Acquired::Activated => {}
+            other => panic!("已有实例应当被唤醒，实际: {}", describe(&other)),
+        }
+        let _ = primary.join();
+    }
+
+    #[test]
+    fn refused_connection_means_nobody_is_listening() {
+        // 端口空闲：connect 被拒说明没有实例监听；这种失败不能被当成「已有实例」。
+        let probe = TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let addr = probe.local_addr().expect("local addr");
+        drop(probe);
+
+        match activate_existing_at(addr) {
+            Err(ActivateFailure::NotListening(_)) => {}
+            Err(ActivateFailure::Rejected(reason)) => {
+                panic!("连接被拒不应算握手失败，实际: {reason}")
+            }
+            Ok(()) => panic!("没有实例时不应拿到回执"),
+        }
+    }
+
+    fn describe(acquired: &Acquired) -> String {
+        match acquired {
+            Acquired::Primary(_) => "Primary".to_string(),
+            Acquired::Activated => "Activated".to_string(),
+            Acquired::PrimaryWithoutLock(reason) => format!("PrimaryWithoutLock({reason})"),
+            Acquired::Unresponsive(reason) => format!("Unresponsive({reason})"),
+        }
     }
 }
