@@ -70,6 +70,168 @@ fn record_target_switch_now(target: &str) {
     guard.insert(target.to_string(), Instant::now());
 }
 
+#[cfg(test)]
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+#[cfg(test)]
+trait AutoSwitchTestSeam: Send + Sync {
+    fn load_app_config(&self) -> Result<crate::models::AppConfig, String>;
+    fn is_antigravity_running(&self, client: Option<&str>) -> bool;
+    fn is_process_running_by_name(&self, name: &str) -> bool;
+    fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String>;
+    fn list_accounts(&self) -> Result<Vec<Account>, String>;
+    fn switch_account<'a>(
+        &'a self,
+        account_id: &'a str,
+        target: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), String>>;
+}
+
+#[cfg(test)]
+static TEST_AUTO_SWITCH_SEAM: Lazy<Mutex<Option<std::sync::Arc<dyn AutoSwitchTestSeam>>>> =
+    Lazy::new(|| Mutex::new(None));
+
+#[cfg(test)]
+fn clear_target_cooldowns_for_test() {
+    let mut guard = LAST_AUTO_SWITCH_BY_TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+#[cfg(test)]
+struct TestSeamGuard;
+
+#[cfg(test)]
+impl Drop for TestSeamGuard {
+    fn drop(&mut self) {
+        let mut guard = TEST_AUTO_SWITCH_SEAM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        clear_target_cooldowns_for_test();
+    }
+}
+
+#[cfg(test)]
+fn install_test_seam(seam: std::sync::Arc<dyn AutoSwitchTestSeam>) -> TestSeamGuard {
+    clear_target_cooldowns_for_test();
+    let mut guard = TEST_AUTO_SWITCH_SEAM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(seam);
+    TestSeamGuard
+}
+
+#[cfg(not(test))]
+struct RuntimeEnv;
+
+#[cfg(not(test))]
+impl RuntimeEnv {
+    #[inline]
+    fn current() -> Self {
+        Self
+    }
+
+    #[inline]
+    fn load_app_config(&self) -> Result<crate::models::AppConfig, String> {
+        config::load_app_config()
+    }
+
+    #[inline]
+    fn is_antigravity_running(&self, client: Option<&str>) -> bool {
+        process::is_antigravity_running(client)
+    }
+
+    #[inline]
+    fn is_process_running_by_name(&self, name: &str) -> bool {
+        process::is_process_running_by_name(name)
+    }
+
+    #[inline]
+    fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
+        account::detect_active_clients_status()
+    }
+
+    #[inline]
+    fn list_accounts(&self) -> Result<Vec<Account>, String> {
+        account::list_accounts()
+    }
+
+    #[inline]
+    async fn switch_account(
+        &self,
+        account_id: &str,
+        target: Option<&str>,
+        integration: &crate::modules::integration::SystemManager,
+    ) -> Result<(), String> {
+        account::switch_account(account_id, target, integration).await
+    }
+}
+
+#[cfg(test)]
+struct RuntimeEnv {
+    seam: Option<std::sync::Arc<dyn AutoSwitchTestSeam>>,
+}
+
+#[cfg(test)]
+impl RuntimeEnv {
+    fn current() -> Self {
+        let seam = TEST_AUTO_SWITCH_SEAM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self { seam }
+    }
+
+    fn load_app_config(&self) -> Result<crate::models::AppConfig, String> {
+        match self.seam {
+            Some(ref seam) => seam.load_app_config(),
+            None => config::load_app_config(),
+        }
+    }
+
+    fn is_antigravity_running(&self, client: Option<&str>) -> bool {
+        match self.seam {
+            Some(ref seam) => seam.is_antigravity_running(client),
+            None => process::is_antigravity_running(client),
+        }
+    }
+
+    fn is_process_running_by_name(&self, name: &str) -> bool {
+        match self.seam {
+            Some(ref seam) => seam.is_process_running_by_name(name),
+            None => process::is_process_running_by_name(name),
+        }
+    }
+
+    fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
+        match self.seam {
+            Some(ref seam) => seam.detect_active_clients_status(),
+            None => account::detect_active_clients_status(),
+        }
+    }
+
+    fn list_accounts(&self) -> Result<Vec<Account>, String> {
+        match self.seam {
+            Some(ref seam) => seam.list_accounts(),
+            None => account::list_accounts(),
+        }
+    }
+
+    async fn switch_account(
+        &self,
+        account_id: &str,
+        target: Option<&str>,
+        integration: &crate::modules::integration::SystemManager,
+    ) -> Result<(), String> {
+        match self.seam {
+            Some(ref seam) => seam.switch_account(account_id, target).await,
+            None => account::switch_account(account_id, target, integration).await,
+        }
+    }
+}
+
 fn active_account_id_for_target(
     target: &str,
     status: &ActiveClientsStatus,
@@ -462,9 +624,10 @@ pub async fn check_and_auto_switch_all(
     app_handle: Option<&tauri::AppHandle>,
 ) -> Result<Vec<(String, String)>, String> {
     let _run_guard = AUTO_SWITCH_RUN_LOCK.lock().await;
+    let runtime = RuntimeEnv::current();
 
     // 1. 配置检查
-    let Ok(cfg) = config::load_app_config() else {
+    let Ok(cfg) = runtime.load_app_config() else {
         return Ok(Vec::new());
     };
 
@@ -490,10 +653,10 @@ pub async fn check_and_auto_switch_all(
     let monitored_models = &switch_config.monitored_models;
     let targets = normalize_auto_switch_targets(&switch_config.targets);
 
-    let classic_running = process::is_antigravity_running(None);
-    let ide_running = process::is_antigravity_running(Some("ide"));
-    let status = account::detect_active_clients_status()?;
-    let accounts = account::list_accounts()?;
+    let classic_running = runtime.is_antigravity_running(None);
+    let ide_running = runtime.is_antigravity_running(Some("ide"));
+    let status = runtime.detect_active_clients_status()?;
+    let accounts = runtime.list_accounts()?;
 
     let integration = match app_handle {
         Some(h) => crate::modules::integration::SystemManager::Desktop(h.clone()),
@@ -514,7 +677,7 @@ pub async fn check_and_auto_switch_all(
         }
 
         // 遵循 #3509：若 agy CLI 会话正在运行中，不强切以避免打断会话或被运行中的 CLI 回写旧凭据
-        if target == "agy" && process::is_process_running_by_name("agy") {
+        if target == "agy" && runtime.is_process_running_by_name("agy") {
             logger::log_info(
                 "[AutoSwitch] Skipping 'agy' auto-switch while an active agy CLI session is running.",
             );
@@ -577,7 +740,10 @@ pub async fn check_and_auto_switch_all(
             target, current_email, candidate.email, candidate.id
         ));
 
-        match account::switch_account(&candidate.id, Some(target.as_str()), &integration).await {
+        match runtime
+            .switch_account(&candidate.id, Some(target.as_str()), &integration)
+            .await
+        {
             Ok(()) => {
                 record_target_switch_now(&target);
                 if target == "classic" {
@@ -1060,5 +1226,439 @@ mod tests {
         let picked_no_desktop =
             select_candidate_for_target("agy", "agy_cur", &accounts, 10, &monitored, &[]).unwrap();
         assert_eq!(picked_no_desktop.id, "pool_hi");
+    }
+
+    static TEST_SCHEDULER_LOCK: Lazy<tokio::sync::Mutex<()>> =
+        Lazy::new(|| tokio::sync::Mutex::new(()));
+
+    struct MockSchedulerEnv {
+        config: Mutex<crate::models::AppConfig>,
+        classic_running: std::sync::atomic::AtomicBool,
+        ide_running: std::sync::atomic::AtomicBool,
+        agy_running: std::sync::atomic::AtomicBool,
+        status: Mutex<ActiveClientsStatus>,
+        accounts: Mutex<Vec<Account>>,
+        fail_first_acp: std::sync::atomic::AtomicBool,
+        recorded_switches: Mutex<Vec<(String, String)>>,
+        config_loads: std::sync::atomic::AtomicUsize,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+        entered_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+        release_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    }
+
+    impl MockSchedulerEnv {
+        fn new(
+            config: crate::models::AppConfig,
+            classic_running: bool,
+            ide_running: bool,
+            agy_running: bool,
+            status: ActiveClientsStatus,
+            accounts: Vec<Account>,
+        ) -> Self {
+            Self {
+                config: Mutex::new(config),
+                classic_running: std::sync::atomic::AtomicBool::new(classic_running),
+                ide_running: std::sync::atomic::AtomicBool::new(ide_running),
+                agy_running: std::sync::atomic::AtomicBool::new(agy_running),
+                status: Mutex::new(status),
+                accounts: Mutex::new(accounts),
+                fail_first_acp: std::sync::atomic::AtomicBool::new(false),
+                recorded_switches: Mutex::new(Vec::new()),
+                config_loads: std::sync::atomic::AtomicUsize::new(0),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+                entered_notify: None,
+                release_notify: None,
+            }
+        }
+    }
+
+    impl AutoSwitchTestSeam for MockSchedulerEnv {
+        fn load_app_config(&self) -> Result<crate::models::AppConfig, String> {
+            self.config_loads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.config.lock().unwrap().clone())
+        }
+
+        fn is_antigravity_running(&self, client: Option<&str>) -> bool {
+            match client {
+                Some("ide") => self.ide_running.load(std::sync::atomic::Ordering::SeqCst),
+                _ => self
+                    .classic_running
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            }
+        }
+
+        fn is_process_running_by_name(&self, name: &str) -> bool {
+            name == "agy" && self.agy_running.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
+            Ok(self.status.lock().unwrap().clone())
+        }
+
+        fn list_accounts(&self) -> Result<Vec<Account>, String> {
+            Ok(self.accounts.lock().unwrap().clone())
+        }
+
+        fn switch_account<'a>(
+            &'a self,
+            account_id: &'a str,
+            target: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            let target_name = target.unwrap_or("classic").to_string();
+            let account_id_owned = account_id.to_string();
+            Box::pin(async move {
+                let current = self
+                    .in_flight
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let mut prev_max = self.max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+                while current > prev_max {
+                    match self.max_in_flight.compare_exchange(
+                        prev_max,
+                        current,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => prev_max = actual,
+                    }
+                }
+
+                if let Some(ref entered) = self.entered_notify {
+                    entered.notify_one();
+                }
+                if let Some(ref release) = self.release_notify {
+                    release.notified().await;
+                }
+
+                self.recorded_switches
+                    .lock()
+                    .unwrap()
+                    .push((target_name.clone(), account_id_owned));
+                self.in_flight
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+
+                if target_name == "acp"
+                    && self
+                        .fail_first_acp
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err("simulated acp failure".to_string());
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_check_and_auto_switch_all_dispatches_enabled_targets_aligns_agy_and_enforces_cooldown(
+    ) {
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.lock().await;
+        let mut cfg = crate::models::AppConfig::new();
+        cfg.classic_auto_switch.enabled = true;
+        cfg.classic_auto_switch.threshold_percentage = 10;
+        cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        cfg.classic_auto_switch.targets = vec![
+            "classic".to_string(),
+            "ide".to_string(),
+            "acp".to_string(),
+            "agy".to_string(),
+        ];
+
+        let status = ActiveClientsStatus {
+            classic_account_id: Some("classic_cur".to_string()),
+            classic_email: Some("classic@test.com".to_string()),
+            ide_account_id: Some("ide_cur".to_string()),
+            ide_email: Some("ide@test.com".to_string()),
+            agy_account_id: Some("agy_cur".to_string()),
+            agy_email: Some("agy@test.com".to_string()),
+            acp_account_id: Some("acp_cur".to_string()),
+            acp_email: Some("acp@test.com".to_string()),
+        };
+
+        let accounts = vec![
+            make_test_account("classic_cur", "classic@test.com", 5, 100, Some("PRO")),
+            make_test_account("ide_cur", "ide@test.com", 5, 100, Some("PRO")),
+            make_test_account("acp_cur", "acp@test.com", 5, 100, Some("PRO")),
+            make_test_account("agy_cur", "agy@test.com", 0, 100, Some("PRO")),
+            make_test_account("cand_best", "best@test.com", 85, 100, Some("PRO")),
+            make_test_account("cand_second", "second@test.com", 70, 100, Some("PRO")),
+        ];
+
+        let mock = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg, true, false, false, status, accounts,
+        ));
+        mock.fail_first_acp
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _seam_guard = install_test_seam(mock.clone());
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        // Run 1: ide is skipped (not running), classic switches, acp error is isolated without
+        // blocking agy, and agy switches/aligns to cand_best.
+        let switched_1 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("check_and_auto_switch_all run 1 timed out")
+        .unwrap();
+
+        assert_eq!(
+            switched_1,
+            vec![
+                ("classic".to_string(), "best@test.com".to_string()),
+                ("agy".to_string(), "best@test.com".to_string()),
+            ]
+        );
+        assert_eq!(
+            *mock.recorded_switches.lock().unwrap(),
+            vec![
+                ("classic".to_string(), "cand_best".to_string()),
+                ("acp".to_string(), "cand_best".to_string()),
+                ("agy".to_string(), "cand_best".to_string()),
+            ]
+        );
+
+        // Run 2 immediately: classic and agy are guarded by 60s cooldown; failed acp retries cleanly.
+        let switched_2 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("check_and_auto_switch_all run 2 timed out")
+        .unwrap();
+
+        assert_eq!(
+            switched_2,
+            vec![("acp".to_string(), "best@test.com".to_string())]
+        );
+        assert_eq!(
+            *mock.recorded_switches.lock().unwrap(),
+            vec![
+                ("classic".to_string(), "cand_best".to_string()),
+                ("acp".to_string(), "cand_best".to_string()),
+                ("agy".to_string(), "cand_best".to_string()),
+                ("acp".to_string(), "cand_best".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_and_auto_switch_all_running_ide_and_running_agy_guard() {
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.lock().await;
+        let mut cfg = crate::models::AppConfig::new();
+        cfg.classic_auto_switch.enabled = true;
+        cfg.classic_auto_switch.threshold_percentage = 10;
+        cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        cfg.classic_auto_switch.targets = vec!["ide".to_string(), "agy".to_string()];
+
+        let status = ActiveClientsStatus {
+            classic_account_id: None,
+            classic_email: None,
+            ide_account_id: Some("ide_cur".to_string()),
+            ide_email: Some("ide@test.com".to_string()),
+            agy_account_id: Some("agy_cur".to_string()),
+            agy_email: Some("agy@test.com".to_string()),
+            acp_account_id: None,
+            acp_email: None,
+        };
+
+        let accounts = vec![
+            make_test_account("ide_cur", "ide@test.com", 0, 100, Some("PRO")),
+            make_test_account("agy_cur", "agy@test.com", 0, 100, Some("PRO")),
+            make_test_account("cand_best", "best@test.com", 80, 100, Some("PRO")),
+        ];
+
+        let mock = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg, false, true, true, status, accounts,
+        ));
+        let _seam_guard = install_test_seam(mock.clone());
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        // Run 1: running IDE switches; running agy CLI session is skipped (#3509).
+        let switched_1 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("check_and_auto_switch_all run 1 timed out")
+        .unwrap();
+
+        assert_eq!(
+            switched_1,
+            vec![("ide".to_string(), "best@test.com".to_string())]
+        );
+        assert_eq!(
+            *mock.recorded_switches.lock().unwrap(),
+            vec![("ide".to_string(), "cand_best".to_string())]
+        );
+
+        // Run 2: agy CLI is now idle and higher-quota pool candidate exists, yet agy aligns to the
+        // healthy running IDE account (cand_best, 80%) instead of overwriting shared keyring with cand_higher (95%).
+        mock.agy_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        mock.status.lock().unwrap().ide_account_id = Some("cand_best".to_string());
+        mock.accounts.lock().unwrap().push(make_test_account(
+            "cand_higher",
+            "higher@test.com",
+            95,
+            100,
+            Some("PRO"),
+        ));
+
+        let switched_2 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("check_and_auto_switch_all run 2 timed out")
+        .unwrap();
+
+        assert_eq!(
+            switched_2,
+            vec![("agy".to_string(), "best@test.com".to_string())]
+        );
+        assert_eq!(
+            *mock.recorded_switches.lock().unwrap(),
+            vec![
+                ("ide".to_string(), "cand_best".to_string()),
+                ("agy".to_string(), "cand_best".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_and_auto_switch_all_serializes_concurrent_invocations() {
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.lock().await;
+        let mut cfg = crate::models::AppConfig::new();
+        cfg.classic_auto_switch.enabled = true;
+        cfg.classic_auto_switch.threshold_percentage = 10;
+        cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        cfg.classic_auto_switch.targets = vec!["classic".to_string()];
+
+        let status = ActiveClientsStatus {
+            classic_account_id: Some("classic_cur".to_string()),
+            classic_email: Some("classic@test.com".to_string()),
+            ide_account_id: None,
+            ide_email: None,
+            agy_account_id: None,
+            agy_email: None,
+            acp_account_id: None,
+            acp_email: None,
+        };
+
+        let accounts = vec![
+            make_test_account("classic_cur", "classic@test.com", 0, 100, Some("PRO")),
+            make_test_account("cand_best", "best@test.com", 80, 100, Some("PRO")),
+        ];
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut mock_env = MockSchedulerEnv::new(cfg, true, false, false, status, accounts);
+        mock_env.entered_notify = Some(entered.clone());
+        mock_env.release_notify = Some(release.clone());
+
+        let mock = std::sync::Arc::new(mock_env);
+        let _seam_guard = install_test_seam(mock.clone());
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        let p1 = proxy_state.clone();
+        let h1 = tokio::spawn(async move { check_and_auto_switch_all(&p1, None).await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("task 1 did not enter switch_account in time");
+
+        let p2 = proxy_state.clone();
+        let h2 = tokio::spawn(async move { check_and_auto_switch_all(&p2, None).await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            mock.config_loads.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(mock.in_flight.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        release.notify_one();
+
+        let r1 = tokio::time::timeout(std::time::Duration::from_secs(5), h1)
+            .await
+            .expect("task 1 timed out")
+            .unwrap()
+            .unwrap();
+        let r2 = tokio::time::timeout(std::time::Duration::from_secs(5), h2)
+            .await
+            .expect("task 2 timed out")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            mock.max_in_flight.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            mock.config_loads.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(
+            r1,
+            vec![("classic".to_string(), "best@test.com".to_string())]
+        );
+        assert!(r2.is_empty());
+        assert_eq!(mock.recorded_switches.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_check_and_auto_switch_all_legacy_bool_fallback_defaults_to_classic_only() {
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.lock().await;
+        let mut cfg = crate::models::AppConfig::new();
+        cfg.classic_auto_switch.enabled = false;
+        cfg.auto_switch_classic_depleted = true;
+        cfg.classic_auto_switch.targets =
+            vec!["classic".to_string(), "acp".to_string(), "agy".to_string()];
+
+        let status = ActiveClientsStatus {
+            classic_account_id: Some("classic_cur".to_string()),
+            classic_email: Some("classic@test.com".to_string()),
+            ide_account_id: None,
+            ide_email: None,
+            agy_account_id: Some("agy_cur".to_string()),
+            agy_email: Some("agy@test.com".to_string()),
+            acp_account_id: Some("acp_cur".to_string()),
+            acp_email: Some("acp@test.com".to_string()),
+        };
+
+        let accounts = vec![
+            make_test_account("classic_cur", "classic@test.com", 0, 0, Some("PRO")),
+            make_test_account("acp_cur", "acp@test.com", 0, 0, Some("PRO")),
+            make_test_account("agy_cur", "agy@test.com", 0, 0, Some("PRO")),
+            make_test_account("cand_best", "best@test.com", 90, 90, Some("PRO")),
+        ];
+
+        let mock = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg, true, false, false, status, accounts,
+        ));
+        let _seam_guard = install_test_seam(mock.clone());
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        let switched = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("check_and_auto_switch_all legacy timed out")
+        .unwrap();
+
+        assert_eq!(
+            switched,
+            vec![("classic".to_string(), "best@test.com".to_string())]
+        );
+        assert_eq!(
+            *mock.recorded_switches.lock().unwrap(),
+            vec![("classic".to_string(), "cand_best".to_string())]
+        );
     }
 }
