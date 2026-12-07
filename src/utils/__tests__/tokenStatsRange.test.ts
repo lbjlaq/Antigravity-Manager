@@ -6,6 +6,7 @@ import {
     startOfLocalDaySeconds,
     resolveTokenStatsRange,
     formatTokenStatsAxisTick,
+    createLatestRequestGuard,
 } from '../tokenStatsRange';
 
 let passed = 0;
@@ -119,6 +120,52 @@ async function runTests() {
         assertEqual(formatTokenStatsAxisTick('2026-11-30', 'all'), '11/30', 'all');
         assertEqual(formatTokenStatsAxisTick(0, 'hourly'), '0', 'numeric tick coercion');
         assertEqual(formatTokenStatsAxisTick('', 'daily'), '', 'empty tick');
+    });
+
+    await test('9. createLatestRequestGuard drops out-of-order stale response when newer request completes first', async () => {
+        const guard = createLatestRequestGuard();
+        let committedValue = 'initial';
+        let loading = false;
+
+        async function runFetch(label: string, delayMs: number): Promise<void> {
+            const token = guard.next();
+            loading = true;
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+            if (!guard.isCurrent(token)) {
+                return;
+            }
+            committedValue = label;
+            loading = false;
+        }
+
+        const slowReq = runFetch('daily-stale', 40);
+        const fastReq = runFetch('weekly-latest', 5);
+        await fastReq;
+        assertEqual(committedValue, 'weekly-latest', 'fast request commits latest state');
+        assertEqual(loading, false, 'latest request clears loading when finished');
+
+        await slowReq;
+        assertEqual(committedValue, 'weekly-latest', 'stale request must not overwrite newer state');
+    });
+
+    await test('10. createLatestRequestGuard.invalidate cancels in-flight fetch on unmount/tab switch and allows future requests', async () => {
+        const guard = createLatestRequestGuard();
+        let committed = 0;
+
+        const token1 = guard.next();
+        assertTrue(guard.isCurrent(token1), 'newly issued token is current');
+
+        guard.invalidate();
+        assertEqual(guard.isCurrent(token1), false, 'invalidate marks in-flight token stale');
+
+        if (guard.isCurrent(token1)) {
+            committed++;
+        }
+        assertEqual(committed, 0, 'cancelled token must not commit');
+
+        const token2 = guard.next();
+        assertTrue(guard.isCurrent(token2), 'new token after invalidate becomes current');
+        assertEqual(guard.isCurrent(token1), false, 'older token remains stale');
     });
 
     console.log(`\nToken Stats Range Tests Summary: ${passed} passed, ${failed} failed.\n`);
