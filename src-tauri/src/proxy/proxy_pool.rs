@@ -178,6 +178,7 @@ pub fn build_proxy_config_from_entry(entry: &ProxyEntry) -> Result<PoolProxyConf
     Ok(PoolProxyConfig {
         proxy,
         entry_id: entry.id.clone(),
+        skip_tls_verify: entry.skip_tls_verify,
         in_flight_guard: None,
     })
 }
@@ -598,8 +599,9 @@ async fn resolve_client_for_add_account_with_config(
                     if let Some(pool) = global_pool {
                         if let Ok(Some(fallback_cfg)) = pool.select_proxy_from_pool(pool_cfg).await
                         {
-                            let mut builder = build_rquest_client_builder(emulated, timeout_secs);
-                            builder = builder.proxy(fallback_cfg.proxy);
+                            let builder = fallback_cfg.apply_to_builder(
+                                build_rquest_client_builder(emulated, timeout_secs),
+                            );
                             let client = builder.build().map_err(|e| {
                                 format!("Failed to build fallback proxy client: {}", e)
                             })?;
@@ -627,8 +629,8 @@ async fn resolve_client_for_add_account_with_config(
                 match proxy_cfg {
                     Ok(cfg) => {
                         let label = describe_entry_label(entry);
-                        let builder =
-                            build_rquest_client_builder(emulated, timeout_secs).proxy(cfg.proxy);
+                        let builder = cfg
+                            .apply_to_builder(build_rquest_client_builder(emulated, timeout_secs));
                         let client = builder.build().map_err(|e| {
                             format!("[Strict Proxy] 构建代理节点 '{}' 客户端失败: {}", label, e)
                         })?;
@@ -707,7 +709,7 @@ async fn resolve_client_for_add_account_with_config(
     if pool_cfg.enabled && !pool_cfg.proxies.is_empty() {
         let manager = ProxyPoolManager::new(Arc::new(RwLock::new(pool_cfg.clone())));
         if let Ok(Some(cfg)) = manager.select_proxy_from_pool(pool_cfg).await {
-            let builder = build_rquest_client_builder(emulated, timeout_secs).proxy(cfg.proxy);
+            let builder = cfg.apply_to_builder(build_rquest_client_builder(emulated, timeout_secs));
             let client = builder
                 .build()
                 .map_err(|e| format!("Failed to build pool proxy client: {}", e))?;
@@ -776,7 +778,16 @@ async fn resolve_client_for_add_account_with_config(
 pub struct PoolProxyConfig {
     pub proxy: rquest::Proxy,
     pub entry_id: String,
+    pub skip_tls_verify: bool,
     pub in_flight_guard: Option<Arc<ProxyInFlightGuard>>,
+}
+
+impl PoolProxyConfig {
+    pub fn apply_to_builder(&self, builder: rquest::ClientBuilder) -> rquest::ClientBuilder {
+        builder
+            .proxy(self.proxy.clone())
+            .cert_verification(!self.skip_tls_verify)
+    }
 }
 
 /// 代理池管理器
@@ -914,7 +925,7 @@ impl ProxyPoolManager {
         };
 
         if let Some(proxy_cfg) = proxy_opt {
-            builder = builder.proxy(proxy_cfg.proxy);
+            builder = proxy_cfg.apply_to_builder(builder);
             return builder.build().map_err(|e| {
                 format!(
                     "Failed to build HTTP client for proxy {}: {}",
@@ -1448,6 +1459,7 @@ impl ProxyPoolManager {
 
         let client_result = Client::builder()
             .proxy(proxy_cfg.proxy)
+            .cert_verification(!proxy_cfg.skip_tls_verify)
             .emulation(Emulation::Chrome123)
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(45))
@@ -1534,12 +1546,106 @@ mod tests {
     use crate::proxy::config::ProxyAuth;
 
     #[test]
+    fn older_proxy_entries_default_tls_verification_to_enabled() {
+        let mut value = serde_json::to_value(make_test_proxy_entry(
+            "legacy",
+            "https://127.0.0.1:8443",
+            true,
+            true,
+        ))
+        .unwrap();
+        value.as_object_mut().unwrap().remove("skip_tls_verify");
+
+        let entry: ProxyEntry = serde_json::from_value(value).unwrap();
+        assert!(!entry.skip_tls_verify);
+    }
+
+    #[test]
+    fn proxy_config_retains_scheme_and_per_entry_tls_choice() {
+        let mut https = make_test_proxy_entry("https", "https://127.0.0.1:8443", true, true);
+        https.skip_tls_verify = true;
+        let https = build_proxy_config_from_entry(&https).unwrap();
+        assert!(https.skip_tls_verify);
+
+        let socks =
+            make_test_proxy_entry("socks-remote-dns", "socks5h://127.0.0.1:1080", true, true);
+        let socks = build_proxy_config_from_entry(&socks).unwrap();
+        assert!(!socks.skip_tls_verify);
+    }
+
+    #[tokio::test]
+    async fn offline_add_account_pool_honors_tls_verification_setting() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let tls = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![key.cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.key_pair.serialize_der())),
+            )
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                .accept(socket)
+                .await
+                .unwrap();
+            let mut buf = [0; 4096];
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let count = socket.read(&mut buf).await.unwrap();
+                assert!(count > 0, "proxy request ended before its headers");
+                request.extend_from_slice(&buf[..count]);
+                assert!(
+                    request.len() <= 16 * 1024,
+                    "proxy request headers too large"
+                );
+            }
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut entry = make_test_proxy_entry("tls", &format!("https://{addr}"), true, true);
+        entry.skip_tls_verify = true;
+        let config = ProxyPoolConfig {
+            enabled: true,
+            proxies: vec![entry],
+            ..Default::default()
+        };
+        let client = resolve_client_for_add_account_with_config(
+            &AddAccountProxyOptions::default(),
+            &config,
+            None,
+            None,
+            false,
+            5,
+        )
+        .await
+        .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.client.get("http://test.invalid/").send(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 204);
+        task.await.unwrap();
+    }
+
+    #[test]
     fn test_build_proxy_config_with_explicit_auth() {
         let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig::default())));
         let entry = ProxyEntry {
             id: "p1".to_string(),
             name: "test".to_string(),
             url: "http://127.0.0.1:8080".to_string(),
+            skip_tls_verify: false,
             auth: Some(ProxyAuth {
                 username: "user".to_string(),
                 password: "pass".to_string(),
@@ -1566,6 +1672,7 @@ mod tests {
             id: "p2".to_string(),
             name: "test_url_auth".to_string(),
             url: "http://user:pass@127.0.0.1:10080".to_string(),
+            skip_tls_verify: false,
             auth: None,
             enabled: true,
             priority: 1,
@@ -1589,6 +1696,7 @@ mod tests {
             id: "p3".to_string(),
             name: "test_fallback_auth".to_string(),
             url: "http://url_user:url_pass@127.0.0.1:10080".to_string(),
+            skip_tls_verify: false,
             auth: Some(ProxyAuth {
                 username: "struct_user".to_string(),
                 password: "ag_enc_v2_failed_decrypt_payload".to_string(),
@@ -1634,6 +1742,7 @@ mod tests {
             id: "p_cipher".to_string(),
             name: "test_cipher".to_string(),
             url: "http://127.0.0.1:10080".to_string(),
+            skip_tls_verify: false,
             auth: Some(ProxyAuth {
                 username: "struct_user".to_string(),
                 password: "ag_enc_v2_broken_key_payload".to_string(),
@@ -1663,6 +1772,7 @@ mod tests {
                 id: "bound_p1".to_string(),
                 name: "test_bound".to_string(),
                 url: "http://127.0.0.1:8080".to_string(),
+                skip_tls_verify: false,
                 auth: None,
                 enabled: true,
                 priority: 1,
@@ -1701,6 +1811,7 @@ mod tests {
                     id: "bound_p1".to_string(),
                     name: "test_bound".to_string(),
                     url: "http://127.0.0.1:8080".to_string(),
+                    skip_tls_verify: false,
                     auth: None,
                     enabled: true,
                     priority: 1,
@@ -1715,6 +1826,7 @@ mod tests {
                     id: "pool_p2".to_string(),
                     name: "test_pool".to_string(),
                     url: "http://127.0.0.1:8081".to_string(),
+                    skip_tls_verify: false,
                     auth: None,
                     enabled: true,
                     priority: 1,
@@ -1745,6 +1857,7 @@ mod tests {
             id: id.to_string(),
             name: format!("node-{}", id),
             url: url.to_string(),
+            skip_tls_verify: false,
             auth: None,
             enabled,
             priority: 1,
@@ -1934,6 +2047,7 @@ mod tests {
             id: id.to_string(),
             name: id.to_string(),
             url: "http://127.0.0.1:8080".to_string(),
+            skip_tls_verify: false,
             auth: None,
             enabled: true,
             priority,

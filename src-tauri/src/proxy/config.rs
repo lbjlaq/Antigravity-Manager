@@ -2041,18 +2041,20 @@ pub struct ProxyAuth {
 /// 单个代理配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyEntry {
-    pub id: String,                       // 唯一标识
-    pub name: String,                     // 显示名称
-    pub url: String,                      // 代理地址 (http://, https://, socks5://)
-    pub auth: Option<ProxyAuth>,          // 认证信息 (可选)
-    pub enabled: bool,                    // 是否启用
-    pub priority: i32,                    // 优先级 (数字越小优先级越高)
-    pub tags: Vec<String>,                // 标签 (如 "美国", "住宅IP")
-    pub max_accounts: Option<usize>,      // 最大绑定账号数 (0 = 无限制)
+    pub id: String,   // 唯一标识
+    pub name: String, // 显示名称
+    pub url: String,  // 代理地址 (http://, https://, socks5://, socks5h://)
+    #[serde(default)]
+    pub skip_tls_verify: bool, // 是否跳过该代理客户端的 TLS 证书校验
+    pub auth: Option<ProxyAuth>, // 认证信息 (可选)
+    pub enabled: bool, // 是否启用
+    pub priority: i32, // 优先级 (数字越小优先级越高)
+    pub tags: Vec<String>, // 标签 (如 "美国", "住宅IP")
+    pub max_accounts: Option<usize>, // 最大绑定账号数 (0 = 无限制)
     pub health_check_url: Option<String>, // 健康检查 URL
-    pub last_check_time: Option<i64>,     // 上次检查时间
-    pub is_healthy: bool,                 // 健康状态
-    pub latency: Option<u64>,             // 延迟 (毫秒) [NEW]
+    pub last_check_time: Option<i64>, // 上次检查时间
+    pub is_healthy: bool, // 健康状态
+    pub latency: Option<u64>, // 延迟 (毫秒) [NEW]
 }
 
 /// 代理池配置

@@ -105,3 +105,5 @@ custom-protocol = ["tauri/custom-protocol"]
 [dev-dependencies]
 tempfile = "3.10"
 tokio = { version = "1", features = ["test-util"] }
+rcgen = "0.13"
+tokio-rustls = "0.26.4"
