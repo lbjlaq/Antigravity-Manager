@@ -107,6 +107,7 @@ pub struct AppState {
     pub only_raw_quota_models: Arc<tokio::sync::RwLock<bool>>, // [NEW] 是否只暴露真实配额模型
     pub image_scheduler: Arc<ImageScheduler>,
     pub text_scheduler: Arc<crate::proxy::text_scheduler::TextScheduler>,
+    pub external_router: Arc<crate::proxy::external::ExternalRouter>,
 }
 
 #[derive(Default)]
@@ -471,9 +472,24 @@ pub struct AxumServer {
     pub proxy_pool_state: Arc<tokio::sync::RwLock<crate::proxy::config::ProxyPoolConfig>>, // [NEW] 代理池配置状态
     pub proxy_pool_manager: Arc<crate::proxy::proxy_pool::ProxyPoolManager>, // [NEW] 暴露代理池管理器供命令调用
     pub only_raw_quota_models: Arc<tokio::sync::RwLock<bool>>,
+    pub external_router: Arc<crate::proxy::external::ExternalRouter>,
 }
 
 impl AxumServer {
+    pub async fn update_external_api(&self, config: crate::proxy::external::ExternalApiConfig) {
+        self.external_router.update_config(config).await;
+        crate::proxy::external::client::clear_external_client_cache();
+        tracing::info!("外部 API 聚合配置已热更新");
+    }
+
+    pub async fn egress_context(&self) -> crate::proxy::external::client::EgressContext {
+        crate::proxy::external::client::EgressContext {
+            upstream_proxy: self.proxy_state.read().await.clone(),
+            proxy_pool: self.proxy_pool_state.read().await.clone(),
+            proxy_pool_manager: Some(self.proxy_pool_manager.clone()),
+            upstream_client: Some(self.upstream.clone()),
+        }
+    }
     pub async fn update_only_raw_quota_models(&self, only_raw: bool) {
         let mut r = self.only_raw_quota_models.write().await;
         *r = only_raw;
@@ -498,6 +514,7 @@ impl AxumServer {
         self.upstream.rebuild_default_client(Some(new_config)).await;
         // Stale per-proxy clients may also be affected (e.g. fallback path)
         self.upstream.clear_client_cache();
+        crate::proxy::external::client::clear_external_client_cache();
         // 全局共享客户端（token 刷新 / 配额刷新 / 项目解析 / zai / MCP 等）同样是按
         // 构建时的代理配置定型的，必须一并失效，否则会带着旧代理继续跑。
         crate::utils::http::invalidate_shared_clients();
@@ -514,6 +531,7 @@ impl AxumServer {
         self.proxy_pool_manager.sync_bindings_from_config().await;
         // [HOT-RELOAD] Drop cached per-proxy HTTP clients so they rebuild with new URLs/credentials
         self.upstream.clear_client_cache();
+        crate::proxy::external::client::clear_external_client_cache();
         tracing::info!("Proxy pool config hot-reloaded");
     }
 
@@ -573,7 +591,11 @@ impl AxumServer {
         only_raw_quota_models: bool,
         image_scheduler_config: crate::proxy::config::ImageSchedulerConfig,
         text_scheduler_config: crate::proxy::config::TextSchedulerConfig,
+        external_api_config: crate::proxy::external::ExternalApiConfig,
     ) -> Result<(Self, tokio::task::JoinHandle<()>), String> {
+        let external_router = Arc::new(crate::proxy::external::ExternalRouter::new(
+            external_api_config,
+        ));
         let custom_mapping_state = Arc::new(tokio::sync::RwLock::new(custom_mapping));
         let proxy_state = Arc::new(tokio::sync::RwLock::new(upstream_proxy.clone()));
         let proxy_pool_manager =
@@ -646,6 +668,7 @@ impl AxumServer {
             only_raw_quota_models: only_raw_quota_models_state.clone(),
             image_scheduler,
             text_scheduler,
+            external_router: external_router.clone(),
         };
 
         // 构建路由 - 使用新架构的 handlers！
@@ -917,6 +940,27 @@ impl AxumServer {
             .route("/proxy/start", post(admin_start_proxy_service))
             .route("/proxy/stop", post(admin_stop_proxy_service))
             .route("/proxy/mapping", post(admin_update_model_mapping))
+            .route(
+                "/proxy/external/config",
+                get(crate::proxy::external::commands::admin_get_external_api_config)
+                    .post(crate::proxy::external::commands::admin_save_external_api_config),
+            )
+            .route(
+                "/proxy/external/health",
+                post(crate::proxy::external::commands::admin_check_external_provider_health),
+            )
+            .route(
+                "/proxy/external/health-all",
+                post(crate::proxy::external::commands::admin_check_all_external_providers),
+            )
+            .route(
+                "/proxy/external/models",
+                post(crate::proxy::external::commands::admin_fetch_external_provider_models),
+            )
+            .route(
+                "/proxy/external/test-model",
+                post(crate::proxy::external::commands::admin_test_external_provider_model),
+            )
             .route("/proxy/api-key/generate", post(admin_generate_api_key))
             .route(
                 "/proxy/session-bindings/clear",
@@ -1235,6 +1279,7 @@ impl AxumServer {
             proxy_pool_state,
             proxy_pool_manager,
             only_raw_quota_models: only_raw_quota_models_state,
+            external_router,
         };
 
         let server_cancel_token = cancel_token.clone();
@@ -2467,6 +2512,11 @@ async fn admin_save_config(
         *pool = new_config.clone().proxy.proxy_pool;
     }
     state.proxy_pool_manager.sync_bindings_from_config().await;
+    state
+        .external_router
+        .update_config(new_config.proxy.external_api.clone())
+        .await;
+    crate::proxy::external::client::clear_external_client_cache();
 
     // 更新 User-Agent 配置
     state
@@ -3172,12 +3222,37 @@ async fn admin_test_model(
             })?;
         (acc, t, p)
     } else {
+        let egress_ctx = crate::proxy::external::client::EgressContext::from_state(&state).await;
+        if let Some(ext_resp) = crate::proxy::external::health::try_probe_external_for_model(
+            &state.external_router,
+            &egress_ctx,
+            &payload.model,
+            false,
+        )
+        .await
+        {
+            return Ok(Json(ext_resp));
+        }
+
         // Web 端“自动调度”遵循反代号池语义：默认排除手动禁用反代的账号。
-        let probe =
-            crate::modules::probe::pick_auto_probe_account(&accounts, &payload.model, false)
-                .await
-                .map_err(probe_selection_error_response)?;
-        (probe.account, probe.access_token, probe.project_id)
+        match crate::modules::probe::pick_auto_probe_account(&accounts, &payload.model, false).await
+        {
+            Ok(probe) => (probe.account, probe.access_token, probe.project_id),
+            Err(native_err) => {
+                if let Some(ext_resp) =
+                    crate::proxy::external::health::try_probe_external_for_model(
+                        &state.external_router,
+                        &egress_ctx,
+                        &payload.model,
+                        true,
+                    )
+                    .await
+                {
+                    return Ok(Json(ext_resp));
+                }
+                return Err(probe_selection_error_response(native_err));
+            }
+        }
     };
 
     let warmup_url = format!("http://127.0.0.1:{}/internal/warmup", port);
@@ -6775,6 +6850,9 @@ pub(crate) mod admin_parity_tests {
             only_raw_quota_models: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
             image_scheduler: super::build_image_scheduler(Vec::new(), 1),
             text_scheduler: crate::proxy::text_scheduler::TextScheduler::new(Default::default()),
+            external_router: std::sync::Arc::new(crate::proxy::external::ExternalRouter::new(
+                proxy_cfg.external_api.clone(),
+            )),
         }
     }
 
@@ -6827,6 +6905,9 @@ pub(crate) mod admin_parity_tests {
             only_raw_quota_models: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
             image_scheduler: super::build_image_scheduler(Vec::new(), 1),
             text_scheduler: crate::proxy::text_scheduler::TextScheduler::new(Default::default()),
+            external_router: std::sync::Arc::new(crate::proxy::external::ExternalRouter::new(
+                proxy_cfg.external_api.clone(),
+            )),
         }
     }
 

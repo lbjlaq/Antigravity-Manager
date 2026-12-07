@@ -1729,6 +1729,10 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub security_monitor: SecurityMonitorConfig,
 
+    /// 外部 API 聚合模块配置（按需启停）
+    #[serde(default)]
+    pub external_api: crate::proxy::external::config::ExternalApiConfig,
+
     /// 固定账号模式的账号ID (Fixed Account Mode)
     /// - None: 使用轮询模式
     /// - Some(account_id): 固定使用指定账号
@@ -1950,6 +1954,7 @@ impl Default for ProxyConfig {
             scheduling: crate::proxy::sticky_config::StickySessionConfig::default(),
             experimental: ExperimentalConfig::default(),
             security_monitor: SecurityMonitorConfig::default(),
+            external_api: crate::proxy::external::config::ExternalApiConfig::default(),
             preferred_account_id: None, // 默认使用轮询模式
             user_agent_override: None,
             hub_version: None,

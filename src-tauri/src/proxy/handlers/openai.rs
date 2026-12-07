@@ -2288,6 +2288,84 @@ fn strip_codex_step_markers(content: &str) -> String {
 
 pub async fn handle_chat_completions(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    upstream_recorder: Option<
+        axum::extract::Extension<crate::proxy::monitor::UpstreamRequestBodyHolder>,
+    >,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
+    Json(body): Json<Value>,
+) -> Result<Response, (StatusCode, String)> {
+    let req_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let custom_mapping_snapshot = state.custom_mapping.read().await.clone();
+    let plan = state
+        .external_router
+        .plan_route_with_mapping(
+            &req_model,
+            crate::proxy::external::ExternalProtocol::OpenaiChat,
+            &custom_mapping_snapshot,
+        )
+        .await;
+    if plan.is_native_only() {
+        return handle_chat_completions_native(
+            State(state),
+            headers,
+            upstream_recorder,
+            user_identity,
+            Json(body),
+        )
+        .await
+        .map(|r| r.into_response());
+    }
+
+    let state_clone = state.clone();
+    let headers_clone = headers.clone();
+    let recorder_clone = upstream_recorder.clone();
+    let identity_clone = user_identity.clone();
+    let body_clone = body.clone();
+
+    let resp = crate::proxy::external::dispatch_with_external_routing(
+        &state,
+        &plan,
+        crate::proxy::external::ExternalProtocol::OpenaiChat,
+        "openai",
+        &req_model,
+        &headers,
+        &body,
+        None,
+        upstream_recorder.as_ref().map(|r| &r.0),
+        user_identity.as_ref().map(|e| &e.0),
+        || async move {
+            match handle_chat_completions_native(
+                State(state_clone),
+                headers_clone,
+                recorder_clone,
+                identity_clone,
+                Json(body_clone),
+            )
+            .await
+            {
+                Ok(r) => r.into_response(),
+                Err((status, msg)) => crate::proxy::external::passthrough::build_json_error(
+                    status,
+                    "native_error",
+                    msg,
+                ),
+            }
+        },
+    )
+    .await;
+    Ok(resp)
+}
+
+async fn handle_chat_completions_native(
+    State(state): State<AppState>,
     headers: HeaderMap, // [CHANGED] Extract headers
     upstream_recorder: Option<
         axum::extract::Extension<crate::proxy::monitor::UpstreamRequestBodyHolder>,
@@ -3935,6 +4013,86 @@ pub(crate) fn is_responses_api_path(path: &str) -> bool {
 /// 处理 Legacy Completions API (/v1/completions)
 /// 将 Prompt 转换为 Chat Message 格式，复用 handle_chat_completions
 pub async fn handle_completions(
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    upstream_recorder: Option<
+        axum::extract::Extension<crate::proxy::monitor::UpstreamRequestBodyHolder>,
+    >,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
+    Json(body): Json<Value>,
+) -> Response {
+    let is_responses_api = is_responses_api_path(uri.path());
+    let is_codex_style = body.get("input").is_some() || body.get("instructions").is_some();
+    let ext_protocol = if is_responses_api || is_codex_style {
+        crate::proxy::external::ExternalProtocol::OpenaiResponses
+    } else {
+        crate::proxy::external::ExternalProtocol::OpenaiChat
+    };
+    let protocol_label = if is_responses_api {
+        "openai_responses"
+    } else {
+        "openai_completions"
+    };
+    let req_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let custom_mapping_snapshot = state.custom_mapping.read().await.clone();
+    let plan = state
+        .external_router
+        .plan_route_with_mapping(&req_model, ext_protocol, &custom_mapping_snapshot)
+        .await;
+    if plan.is_native_only() {
+        return handle_completions_native(
+            axum::extract::OriginalUri(uri),
+            State(state),
+            headers,
+            upstream_recorder,
+            user_identity,
+            Json(body),
+        )
+        .await;
+    }
+
+    let uri_clone = uri.clone();
+    let state_clone = state.clone();
+    let headers_clone = headers.clone();
+    let recorder_clone = upstream_recorder.clone();
+    let identity_clone = user_identity.clone();
+    let body_clone = body.clone();
+
+    crate::proxy::external::dispatch_with_external_routing(
+        &state,
+        &plan,
+        ext_protocol,
+        protocol_label,
+        &req_model,
+        &headers,
+        &body,
+        None,
+        upstream_recorder.as_ref().map(|r| &r.0),
+        user_identity.as_ref().map(|e| &e.0),
+        || async move {
+            handle_completions_native(
+                axum::extract::OriginalUri(uri_clone),
+                State(state_clone),
+                headers_clone,
+                recorder_clone,
+                identity_clone,
+                Json(body_clone),
+            )
+            .await
+        },
+    )
+    .await
+}
+
+async fn handle_completions_native(
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -6275,6 +6433,38 @@ pub async fn handle_list_models(
 
 /// OpenAI Models API: GET /v1/models/{model}
 /// 检索指定模型的详细元数据
+async fn try_external_retrieve_model_response(
+    state: &AppState,
+    model: &str,
+    identity: Option<&crate::proxy::middleware::auth::UserTokenIdentity>,
+) -> Option<Response> {
+    let ext = state.external_router.find_exposed_model(model).await?;
+    if let Err(token_rej) = crate::proxy::handlers::common::enforce_token_model_access(
+        identity,
+        model,
+        Some(&ext.id),
+        "openai",
+        None,
+    ) {
+        return Some(token_rej);
+    }
+    let (fallback_ctx, fallback_out) = resolve_model_token_limits(&ext.id);
+    let entry = crate::proxy::handlers::common::ModelListEntry {
+        id: ext.id,
+        context_limit: fallback_ctx,
+        output_limit: ext
+            .max_output_tokens
+            .map(|v| v as i64)
+            .unwrap_or(fallback_out),
+        display_name: None,
+        metadata: None,
+    };
+    crate::proxy::handlers::common::openai_style_model_objects(vec![entry])
+        .into_iter()
+        .next()
+        .map(|obj| (StatusCode::OK, Json(obj)).into_response())
+}
+
 pub async fn handle_retrieve_model(
     State(state): State<AppState>,
     axum::extract::Path(model): axum::extract::Path<String>,
@@ -6297,7 +6487,18 @@ pub async fn handle_retrieve_model(
     .await
     {
         Ok(resolved) => resolved,
-        Err(rejection) => return rejection,
+        Err(rejection) => {
+            if let Some(ext_resp) = try_external_retrieve_model_response(
+                &state,
+                &model,
+                user_identity.as_ref().map(|e| &e.0),
+            )
+            .await
+            {
+                return ext_resp;
+            }
+            return rejection;
+        }
     };
     if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
         user_identity.as_ref().map(|e| &e.0),
@@ -6372,6 +6573,11 @@ pub async fn handle_retrieve_model(
         }
 
         (StatusCode::OK, Json(obj)).into_response()
+    } else if let Some(ext_resp) =
+        try_external_retrieve_model_response(&state, &model, user_identity.as_ref().map(|e| &e.0))
+            .await
+    {
+        ext_resp
     } else {
         (
             StatusCode::NOT_FOUND,

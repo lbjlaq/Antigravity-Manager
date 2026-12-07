@@ -384,7 +384,7 @@ pub async fn collect_model_list_entries(
     )
     .await;
 
-    model_ids
+    let mut entries: Vec<ModelListEntry> = model_ids
         .into_iter()
         .map(|id| {
             let (fallback_ctx, fallback_out) =
@@ -412,7 +412,33 @@ pub async fn collect_model_list_entries(
                 metadata: meta,
             }
         })
-        .collect()
+        .collect();
+
+    // 合并外部 API 聚合渠道中已启用且对外暴露的模型（按小写 ID 去重，保留原生优先级更高条目）
+    let external_models = state.external_router.collect_exposed_models().await;
+    if !external_models.is_empty() {
+        let mut existing_ids: std::collections::HashSet<String> =
+            entries.iter().map(|e| e.id.to_ascii_lowercase()).collect();
+        for ext in external_models {
+            let lower = ext.id.to_ascii_lowercase();
+            if existing_ids.insert(lower) {
+                let (fallback_ctx, fallback_out) =
+                    crate::proxy::handlers::openai::resolve_model_token_limits(&ext.id);
+                entries.push(ModelListEntry {
+                    id: ext.id,
+                    context_limit: fallback_ctx,
+                    output_limit: ext
+                        .max_output_tokens
+                        .map(|v| v as i64)
+                        .unwrap_or(fallback_out),
+                    display_name: None,
+                    metadata: None,
+                });
+            }
+        }
+    }
+
+    entries
 }
 
 /// OpenAI / Anthropic 兼容的模型对象投影

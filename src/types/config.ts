@@ -50,6 +50,13 @@ export interface ProxyConfig {
     stream_timeouts?: StreamTimeoutConfig;
     upload_timeouts?: UploadTimeoutConfig;
     qos_auto_jail?: boolean; // [NEW] 遇到限流账号自动进小黑屋 (QoS 降速熔断)
+    external_api?: {
+        enabled: boolean;
+        default_native_priority?: number;
+        default_fallback_on_error?: boolean;
+        providers?: any[];
+        model_priorities?: any[];
+    };
 }
 
 export interface UploadTimeoutConfig {

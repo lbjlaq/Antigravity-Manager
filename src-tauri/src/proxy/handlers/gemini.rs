@@ -29,6 +29,92 @@ use axum::http::HeaderMap;
 pub async fn handle_generate(
     State(state): State<AppState>,
     Path(model_action): Path<String>,
+    headers: HeaderMap,
+    upstream_recorder: Option<
+        axum::extract::Extension<crate::proxy::monitor::UpstreamRequestBodyHolder>,
+    >,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
+    Json(body): Json<Value>,
+) -> Result<Response, (StatusCode, String)> {
+    let (model_name, method) = if let Some((m, action)) = model_action.rsplit_once(':') {
+        (m.to_string(), action.to_string())
+    } else {
+        (model_action.clone(), "generateContent".to_string())
+    };
+
+    if method == "generateContent" || method == "streamGenerateContent" {
+        let custom_mapping_snapshot = state.custom_mapping.read().await.clone();
+        let plan = state
+            .external_router
+            .plan_route_with_mapping(
+                &model_name,
+                crate::proxy::external::ExternalProtocol::Gemini,
+                &custom_mapping_snapshot,
+            )
+            .await;
+        if !plan.is_native_only() {
+            let state_clone = state.clone();
+            let model_action_clone = model_action.clone();
+            let headers_clone = headers.clone();
+            let recorder_clone = upstream_recorder.clone();
+            let identity_clone = user_identity.clone();
+            let body_clone = body.clone();
+
+            let resp = crate::proxy::external::dispatch_with_external_routing(
+                &state,
+                &plan,
+                crate::proxy::external::ExternalProtocol::Gemini,
+                "gemini",
+                &model_name,
+                &headers,
+                &body,
+                Some(method.as_str()),
+                upstream_recorder.as_ref().map(|r| &r.0),
+                user_identity.as_ref().map(|e| &e.0),
+                || async move {
+                    match handle_generate_native(
+                        State(state_clone),
+                        Path(model_action_clone),
+                        headers_clone,
+                        recorder_clone,
+                        identity_clone,
+                        Json(body_clone),
+                    )
+                    .await
+                    {
+                        Ok(r) => r.into_response(),
+                        Err((status, msg)) => {
+                            crate::proxy::external::passthrough::build_json_error(
+                                status,
+                                "native_error",
+                                msg,
+                            )
+                        }
+                    }
+                },
+            )
+            .await;
+            return Ok(resp);
+        }
+    }
+
+    handle_generate_native(
+        State(state),
+        Path(model_action),
+        headers,
+        upstream_recorder,
+        user_identity,
+        Json(body),
+    )
+    .await
+    .map(|r| r.into_response())
+}
+
+async fn handle_generate_native(
+    State(state): State<AppState>,
+    Path(model_action): Path<String>,
     headers: HeaderMap, // [NEW] Extract headers for adapter detection
     upstream_recorder: Option<
         axum::extract::Extension<crate::proxy::monitor::UpstreamRequestBodyHolder>,

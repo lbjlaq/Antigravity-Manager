@@ -1057,6 +1057,13 @@ pub fn run() {
             commands::proxy::get_effective_timeout_config,
             commands::proxy::clear_proxy_rate_limit,
             commands::proxy::clear_all_proxy_rate_limits,
+            // External API Module commands
+            crate::proxy::external::commands::get_external_api_config,
+            crate::proxy::external::commands::save_external_api_config,
+            crate::proxy::external::commands::check_external_provider_health,
+            crate::proxy::external::commands::check_all_external_providers,
+            crate::proxy::external::commands::fetch_external_provider_models,
+            crate::proxy::external::commands::test_external_provider_model,
             // Proxy Pool Binding commands
             commands::proxy_pool::bind_account_proxy,
             commands::proxy_pool::unbind_account_proxy,

@@ -529,6 +529,7 @@ pub fn save_generic_app_config(mut incoming: AppConfig) -> Result<AppConfig, Str
         incoming.proxy.security_monitor = disk.proxy.security_monitor;
         incoming.proxy.image_scheduler = disk.proxy.image_scheduler;
         incoming.proxy.proxy_pool.account_bindings = disk.proxy.proxy_pool.account_bindings;
+        incoming.proxy.external_api = disk.proxy.external_api;
     }
 
     save_app_config_unlocked(&mut incoming)?;

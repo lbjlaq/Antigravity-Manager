@@ -322,6 +322,7 @@ async fn start_admin_axum_server(
         config.only_raw_quota_models,
         config.image_scheduler.clone(),
         config.text_scheduler,
+        config.external_api.clone(),
     )
     .await
     .map_err(|e| format!("启动管理服务器失败: {}", e))
@@ -1125,15 +1126,16 @@ pub async fn test_model_connectivity(
     model: String,
     target_account_id: Option<String>,
 ) -> Result<crate::proxy::handlers::warmup::WarmupResponse, String> {
-    let port = if let Some(server) = state.primary_axum_server().await {
+    let server = if let Some(server) = state.primary_axum_server().await {
         if *server.is_running.read().await {
-            server.port
+            server
         } else {
             return Err("反代服务未运行，请先在代理页面启动反代服务".to_string());
         }
     } else {
         return Err("反代服务未运行，请先在代理页面启动反代服务".to_string());
     };
+    let port = server.port;
 
     let accounts = crate::modules::account::list_accounts().unwrap_or_default();
 
@@ -1150,11 +1152,36 @@ pub async fn test_model_connectivity(
         let (t, p) = crate::modules::quota::get_valid_token_for_warmup(&acc).await?;
         (acc, t, p)
     } else {
+        let egress_ctx = server.egress_context().await;
+        if let Some(ext_resp) = crate::proxy::external::health::try_probe_external_for_model(
+            &server.external_router,
+            &egress_ctx,
+            &model,
+            false,
+        )
+        .await
+        {
+            return Ok(ext_resp);
+        }
+
         // 自动调度探活严格遵循反代启用状态，避免已禁用账号在“自动调度”下仍返回 200
-        let probe = crate::modules::probe::pick_auto_probe_account(&accounts, &model, false)
-            .await
-            .map_err(|e| e.to_string())?;
-        (probe.account, probe.access_token, probe.project_id)
+        match crate::modules::probe::pick_auto_probe_account(&accounts, &model, false).await {
+            Ok(probe) => (probe.account, probe.access_token, probe.project_id),
+            Err(native_err) => {
+                if let Some(ext_resp) =
+                    crate::proxy::external::health::try_probe_external_for_model(
+                        &server.external_router,
+                        &egress_ctx,
+                        &model,
+                        true,
+                    )
+                    .await
+                {
+                    return Ok(ext_resp);
+                }
+                return Err(native_err.to_string());
+            }
+        }
     };
 
     let warmup_url = format!("http://127.0.0.1:{}/internal/warmup", port);
@@ -1468,6 +1495,7 @@ mod tests {
             config.only_raw_quota_models,
             config.image_scheduler.clone(),
             config.text_scheduler,
+            config.external_api.clone(),
         )
         .await
         .expect("AxumServer::start on ephemeral port");

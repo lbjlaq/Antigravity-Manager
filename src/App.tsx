@@ -15,7 +15,7 @@ import { ApiKeyFun } from './pages/ApiKeyFun';
 import { UpdateNotification } from './components/UpdateNotification';
 import SuggestionDeleteThinkingModal from './components/common/SuggestionDeleteThinkingModal';
 import DebugConsole from './components/debug/DebugConsole';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, lazy, Suspense } from 'react';
 import { MotionConfig } from 'framer-motion';
 import { useConfigStore, normalizeLanguageCode } from './stores/useConfigStore';
 import { useAccountStore } from './stores/useAccountStore';
@@ -32,6 +32,8 @@ import {
 } from './utils/hubUpdateNotice';
 import MiniView from './components/layout/MiniView';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+
+const ExternalApiPage = lazy(() => import('./modules/external-api/ExternalApiPage'));
 
 // 官方 Hub 更新提示每进程只飘一次（避免 React StrictMode 双挂载重复弹）
 let hubUpdateNoticeShown = false;
@@ -53,6 +55,14 @@ const router = createBrowserRouter([
       {
         path: 'accounts',
         element: <Accounts />,
+      },
+      {
+        path: 'external-apis',
+        element: (
+          <Suspense fallback={<div className="p-8 text-center text-sm text-gray-400">Loading module...</div>}>
+            <ExternalApiPage />
+          </Suspense>
+        ),
       },
       {
         path: 'api-proxy',

@@ -1206,6 +1206,74 @@ pub async fn handle_messages(
     >,
     Json(body): Json<Value>,
 ) -> Response {
+    let req_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let custom_mapping_snapshot = state.custom_mapping.read().await.clone();
+    let plan = state
+        .external_router
+        .plan_route_with_mapping(
+            &req_model,
+            crate::proxy::external::ExternalProtocol::Anthropic,
+            &custom_mapping_snapshot,
+        )
+        .await;
+    if plan.is_native_only() {
+        return handle_messages_native(
+            State(state),
+            headers,
+            upstream_recorder,
+            user_identity,
+            Json(body),
+        )
+        .await;
+    }
+
+    let state_clone = state.clone();
+    let headers_clone = headers.clone();
+    let recorder_clone = upstream_recorder.clone();
+    let identity_clone = user_identity.clone();
+    let body_clone = body.clone();
+
+    crate::proxy::external::dispatch_with_external_routing(
+        &state,
+        &plan,
+        crate::proxy::external::ExternalProtocol::Anthropic,
+        "claude",
+        &req_model,
+        &headers,
+        &body,
+        None,
+        upstream_recorder.as_ref().map(|r| &r.0),
+        user_identity.as_ref().map(|e| &e.0),
+        || async move {
+            handle_messages_native(
+                State(state_clone),
+                headers_clone,
+                recorder_clone,
+                identity_clone,
+                Json(body_clone),
+            )
+            .await
+        },
+    )
+    .await
+}
+
+async fn handle_messages_native(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    upstream_recorder: Option<
+        axum::extract::Extension<crate::proxy::monitor::UpstreamRequestBodyHolder>,
+    >,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
+    Json(body): Json<Value>,
+) -> Response {
     // [FIX] 保存原始请求体的完整副本，用于日志记录
     // 这确保了即使结构体定义遗漏字段，日志也能完整记录所有参数
     let original_body = body.clone();

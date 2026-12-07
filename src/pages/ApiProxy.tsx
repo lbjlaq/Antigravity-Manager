@@ -42,6 +42,7 @@ import {
     ShieldAlert
 } from 'lucide-react';
 import { AppConfig, ProxyConfig, StickySessionConfig, ExperimentalConfig, RECOMMENDED_PROMPT_REWRITE_PRESETS } from '../types/config';
+import { tExternalApi } from '../modules/external-api/i18n';
 import { useConfigStore } from '../stores/useConfigStore';
 import { rebaseConfigDraft } from '../services/configCoordinator';
 import HelpTooltip from '../components/common/HelpTooltip';
@@ -1924,6 +1925,7 @@ print(response.choices[0].message.content)`;
             icon: React.ReactNode;
             tierLabel: string;
             isBase: boolean;
+            sourceLabel?: string;
         }
 
         interface ModelFamilyItem {
@@ -1933,6 +1935,7 @@ print(response.choices[0].message.content)`;
             icon: React.ReactNode;
             baseModel: ModelVariantItem;
             variants: ModelVariantItem[];
+            sourceLabel?: string;
         }
 
         const familyMap = new Map<string, {
@@ -1941,12 +1944,14 @@ print(response.choices[0].message.content)`;
             group: string;
             icon: React.ReactNode;
             variants: ModelVariantItem[];
+            sourceLabel?: string;
         }>();
 
         for (const m of filteredModels) {
-            const famId = getModelFamilyId(m.id);
-            const tierLabel = getTierLabel(m.id, famId);
-            const isBase = m.id.toLowerCase().trim() === famId.toLowerCase().trim();
+            const isExternalOnly = m.group === 'External';
+            const famId = isExternalOnly ? m.id : getModelFamilyId(m.id);
+            const tierLabel = isExternalOnly ? 'External' : getTierLabel(m.id, famId);
+            const isBase = isExternalOnly || m.id.toLowerCase().trim() === famId.toLowerCase().trim();
 
             if (!familyMap.has(famId)) {
                 const group = m.group || inferModelGroup(famId);
@@ -1957,18 +1962,23 @@ print(response.choices[0].message.content)`;
                     familyName: famId,
                     group,
                     icon,
-                    variants: []
+                    variants: [],
+                    sourceLabel: m.sourceLabel,
                 });
             }
 
             const fam = familyMap.get(famId)!;
+            if (!fam.sourceLabel && m.sourceLabel) {
+                fam.sourceLabel = m.sourceLabel;
+            }
             fam.variants.push({
                 id: m.id,
                 name: m.name,
                 group: m.group,
                 icon: m.icon || getModelIcon(m.id, m.group),
                 tierLabel,
-                isBase
+                isBase,
+                sourceLabel: m.sourceLabel,
             });
         }
 
@@ -1995,9 +2005,12 @@ print(response.choices[0].message.content)`;
                 group: fam.group,
                 icon: fam.icon,
                 baseModel,
-                variants: fam.variants
+                variants: fam.variants,
+                sourceLabel: fam.sourceLabel,
             });
         }
+
+        const hasExternalModels = modelFamilyGroups.some(f => f.group === 'External' || Boolean(f.sourceLabel));
 
         // 按系列过滤
         const displayedFamilies = modelFamilyGroups.filter(f => {
@@ -2005,16 +2018,19 @@ print(response.choices[0].message.content)`;
             const g = (f.group || '').toLowerCase();
             const fid = f.familyId.toLowerCase();
             if (selectedSeriesTab === 'Gemini 4') {
-                return g.includes('gemini 4') || fid.startsWith('gemini-4') || fid.startsWith('gemini-pro-orchestrator');
+                return f.group !== 'External' && (g.includes('gemini 4') || fid.startsWith('gemini-4') || fid.startsWith('gemini-pro-orchestrator'));
             }
             if (selectedSeriesTab === 'Gemini 3') {
-                return g.includes('gemini 3') || fid.startsWith('gemini-3');
+                return f.group !== 'External' && (g.includes('gemini 3') || fid.startsWith('gemini-3'));
             }
             if (selectedSeriesTab === 'Claude') {
-                return g.includes('claude') || fid.startsWith('claude');
+                return f.group !== 'External' && (g.includes('claude') || fid.startsWith('claude'));
             }
             if (selectedSeriesTab === 'Other') {
-                return !fid.startsWith('gemini-') && !fid.startsWith('claude-');
+                return f.group !== 'External' && !fid.startsWith('gemini-') && !fid.startsWith('claude-');
+            }
+            if (selectedSeriesTab === 'External') {
+                return f.group === 'External' || Boolean(f.sourceLabel);
             }
             return true;
         });
@@ -2142,6 +2158,7 @@ print(response.choices[0].message.content)`;
                         { id: 'Gemini 3', label: 'Gemini 3' },
                         { id: 'Claude', label: 'Claude' },
                         { id: 'Other', label: 'OpenAI / 其他' },
+                        ...(hasExternalModels ? [{ id: 'External', label: tExternalApi('proxy.groupLabel') }] : []),
                     ].map(tab => (
                         <button
                             key={tab.id}
@@ -2244,6 +2261,11 @@ print(response.choices[0].message.content)`;
                                                             <span className="font-bold text-xs text-gray-900 dark:text-gray-100">
                                                                 {family.familyName}
                                                             </span>
+                                                            {family.sourceLabel && (
+                                                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/50">
+                                                                    {family.sourceLabel}
+                                                                </span>
+                                                            )}
                                                             {hasVariants && (
                                                                 <button
                                                                     type="button"

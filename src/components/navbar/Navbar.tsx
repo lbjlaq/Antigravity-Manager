@@ -1,4 +1,4 @@
-import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound } from 'lucide-react';
+import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound, Server } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { isTauri, isLinux } from '../../utils/env';
@@ -6,6 +6,7 @@ import { NavLogo } from './NavLogo';
 import { NavMenu } from './NavMenu';
 import { NavSettings } from './NavSettings';
 import type { NavItem } from './constants';
+import { useExternalApiT } from '../../modules/external-api/i18n';
 
 /**
  * Navbar 主组件
@@ -15,12 +16,18 @@ import type { NavItem } from './constants';
  */
 function Navbar() {
     const { t } = useTranslation();
+    const { tExt } = useExternalApiT();
     const { config, updateLanguage, updateTheme } = useConfigStore();
+
+    const externalApiEnabled = Boolean(config?.proxy?.external_api?.enabled);
 
     // 创建导航项(包含翻译后的标签)
     const navItems: NavItem[] = [
         { path: '/', label: t('nav.dashboard'), icon: LayoutDashboard, priority: 'high' },
         { path: '/accounts', label: t('nav.accounts'), icon: Users, priority: 'high' },
+        ...(externalApiEnabled
+            ? [{ path: '/external-apis', label: tExt('nav.label'), icon: Server, priority: 'high' as const }]
+            : []),
         { path: '/api-proxy', label: t('nav.proxy'), icon: Network, priority: 'high' },
         { path: '/apikey-fun', label: t('nav.apikey_fun', '中转站'), icon: KeyRound, priority: 'high' },
         { path: '/monitor', label: t('nav.call_records'), icon: Activity, priority: 'medium' },

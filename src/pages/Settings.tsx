@@ -21,6 +21,7 @@ import { emit } from '@tauri-apps/api/event';
 
 import DebugConsole from '../components/debug/DebugConsole';
 import ProxyPoolSettings from '../components/settings/ProxyPoolSettings';
+import { ModuleSettingsCard } from '../modules/external-api/ModuleSettingsCard';
 import { motion } from 'framer-motion';
 import { ZOOM_LEVELS, getStoredZoom, applyZoom } from '../utils/zoom';
 
@@ -1964,6 +1965,8 @@ function Settings() {
                                         )}
                                     </div>
                                 </div>
+
+                                <ModuleSettingsCard />
 
                             </div>
                         </>

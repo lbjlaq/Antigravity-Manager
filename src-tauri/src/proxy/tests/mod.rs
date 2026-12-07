@@ -1,4 +1,5 @@
 pub mod comprehensive;
+pub mod external_provider_tests;
 pub mod gzip_decompression_tests;
 pub mod quota_protection;
 pub mod rate_limit_404_tests;

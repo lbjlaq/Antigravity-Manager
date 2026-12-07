@@ -673,6 +673,10 @@ pub async fn save_config(
             .axum_server
             .update_qos_auto_jail(config.proxy.qos_auto_jail);
         instance
+            .axum_server
+            .update_external_api(config.proxy.external_api.clone())
+            .await;
+        instance
             .token_manager
             .set_silent_mode(crate::modules::config::is_silent_mode_effective(&config));
         // 更新调度策略配置

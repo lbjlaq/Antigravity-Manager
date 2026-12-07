@@ -1,6 +1,10 @@
 import { useMemo, useEffect, useState } from 'react';
 import { MODEL_CONFIG, compareModelsDesc, inferModelGroup } from '../config/modelConfig';
 import { useAccountStore } from '../stores/useAccountStore';
+import { useConfigStore } from '../stores/useConfigStore';
+import { useExternalApiStore } from '../modules/external-api/store';
+import { isLocalEndpointUrl } from '../modules/external-api/types';
+import { useExternalApiT } from '../modules/external-api/i18n';
 import { Bot } from 'lucide-react';
 import { Gemini, Claude, OpenAI } from '@lobehub/icons';
 import { request } from '../utils/request';
@@ -225,12 +229,22 @@ function isCompliantModel(
 }
 
 export const useProxyModels = () => {
-    const { accounts, fetchAccounts } = useAccountStore();
+    const { tExt } = useExternalApiT();
+    const accounts = useAccountStore((state) => state.accounts);
+    const fetchAccounts = useAccountStore((state) => state.fetchAccounts);
+    const appExternalEnabled = useConfigStore((state) => Boolean(state.config?.proxy?.external_api?.enabled));
+    const externalConfig = useExternalApiStore((state) => state.config);
+    const externalLoaded = useExternalApiStore((state) => state.loaded);
+    const fetchExternalConfig = useExternalApiStore((state) => state.fetchConfig);
     const [canonicalFamilies, setCanonicalFamilies] = useState<CanonicalFamilyDto[]>([]);
+    const externalEnabled = externalLoaded ? externalConfig.enabled : appExternalEnabled;
 
     useEffect(() => {
         if (accounts.length === 0) {
             fetchAccounts();
+        }
+        if (externalEnabled) {
+            fetchExternalConfig().catch(() => {});
         }
 
         let cancelled = false;
@@ -243,10 +257,10 @@ export const useProxyModels = () => {
             .catch(err => console.error('Failed to fetch canonical families:', err));
 
         return () => { cancelled = true; };
-    }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [externalEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const models = useMemo(() => {
-        const uniqueModelsMap = new Map<string, { id: string; name: string; group: string; icon: React.ReactNode }>();
+        const uniqueModelsMap = new Map<string, { id: string; name: string; group: string; icon: React.ReactNode; sourceLabel?: string }>();
 
         // 0. 从所有已登录账号中自动汇聚官方接口下发的废弃模型映射表 (deprecatedModelIds / model_forwarding_rules)
         const deprecatedSet = new Set<string>();
@@ -353,16 +367,67 @@ export const useProxyModels = () => {
             }
         }
 
-        return Array.from(uniqueModelsMap.values())
+        const sortedBase = Array.from(uniqueModelsMap.values())
             .map(m => ({
                 id: m.id,
                 name: m.id,
                 desc: m.id,
                 group: m.group,
                 icon: m.icon,
+                sourceLabel: m.sourceLabel,
             }))
             .sort(compareModelsDesc);
-    }, [accounts, canonicalFamilies]);
+
+        if (!externalEnabled) {
+            return sortedBase;
+        }
+
+        const nativeIndexByLower = new Map<string, number>();
+        sortedBase.forEach((m, idx) => nativeIndexByLower.set(m.id.toLowerCase(), idx));
+
+        const externalIndexByLower = new Map<string, number>();
+        const externalExtra: typeof sortedBase = [];
+        for (const provider of externalConfig.providers || []) {
+            if (!provider || !provider.enabled) continue;
+            const hasCreds =
+                (provider.api_keys || []).some(k => k?.enabled && (k.key || '').trim().length > 0) ||
+                isLocalEndpointUrl(provider.base_url || '');
+            if (!hasCreds) continue;
+
+            const prefix = provider.model_prefix?.trim() || '';
+            for (const entry of provider.models || []) {
+                if (!entry || !entry.enabled || !entry.expose_in_list) continue;
+                const alias = (entry.alias || '').trim();
+                if (!alias || alias.includes('*')) continue;
+                const displayId = prefix && !alias.startsWith(prefix) ? `${prefix}${alias}` : alias;
+                const lower = displayId.toLowerCase();
+                const nativeIdx = nativeIndexByLower.get(lower);
+                if (nativeIdx !== undefined && sortedBase[nativeIdx]) {
+                    if (!sortedBase[nativeIdx].sourceLabel) {
+                        sortedBase[nativeIdx] = {
+                            ...sortedBase[nativeIdx],
+                            sourceLabel: tExt('proxy.nativePlus', { name: provider.name || provider.base_url }),
+                        };
+                    }
+                    continue;
+                }
+                if (externalIndexByLower.has(lower)) {
+                    continue;
+                }
+                externalIndexByLower.set(lower, externalExtra.length);
+                externalExtra.push({
+                    id: displayId,
+                    name: displayId,
+                    desc: displayId,
+                    group: 'External',
+                    icon: getModelIcon(displayId, 'External'),
+                    sourceLabel: provider.name || provider.base_url,
+                });
+            }
+        }
+
+        return [...sortedBase, ...externalExtra];
+    }, [accounts, canonicalFamilies, externalEnabled, externalConfig, tExt]);
 
     return { models, canonicalFamilies };
 };
