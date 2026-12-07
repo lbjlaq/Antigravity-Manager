@@ -113,6 +113,7 @@ mod tests {
                 id: "proxy-us".to_string(),
                 name: "US Node".to_string(),
                 url: "http://127.0.0.1:18080".to_string(),
+                skip_tls_verify: false,
                 auth: None,
                 enabled: true,
                 priority: 1,

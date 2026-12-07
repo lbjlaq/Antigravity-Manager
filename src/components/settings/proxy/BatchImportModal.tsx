@@ -5,6 +5,8 @@ import { useTranslation } from 'react-i18next';
 import { ProxyEntry } from '../../../types/config';
 import { generateUUID } from '../../../utils/uuid';
 
+type ImportProxyScheme = 'http' | 'https' | 'socks5' | 'socks5h';
+
 interface BatchImportModalProps {
     isOpen: boolean;
     onClose: () => void;
@@ -16,13 +18,14 @@ export default function BatchImportModal({ isOpen, onClose, onImport }: BatchImp
     const [rawText, setRawText] = useState('');
     const [preview, setPreview] = useState<ProxyEntry[]>([]);
     const [error, setError] = useState<string | null>(null);
+    const [scheme, setScheme] = useState<ImportProxyScheme>('http');
 
     if (!isOpen) return null;
 
-    const parseProxies = (text: string) => {
+    const parseProxies = (text: string, schemeForBareEntries = scheme) => {
         const lines = text.split('\n').filter(line => line.trim() !== '');
         const newProxies: ProxyEntry[] = [];
-        const urlRegex = /([a-zA-Z0-9]+:\/\/[^\s]+)/; // Basic protocol://url matcher
+        const urlRegex = /([a-z][a-z0-9+.-]*:\/\/[^\s]+)/i;
 
         lines.forEach((line, index) => {
             try {
@@ -42,13 +45,13 @@ export default function BatchImportModal({ isOpen, onClose, onImport }: BatchImp
                         // host:port:user:pass format
                         // Reconstruct to http://user:pass@host:port
                         const [host, port, user, pass] = parts;
-                        url = `http://${user}:${pass}@${host}:${port}`;
+                        url = `${schemeForBareEntries}://${user}:${pass}@${host}:${port}`;
                     } else if (parts.length === 2) {
                         // host:port format
                         const [host, port] = parts;
                         // Basic sanity check on port
                         if (!isNaN(Number(port))) {
-                            url = `http://${host}:${port}`;
+                            url = `${schemeForBareEntries}://${host}:${port}`;
                         }
                     }
                 }
@@ -71,6 +74,7 @@ export default function BatchImportModal({ isOpen, onClose, onImport }: BatchImp
                     // Name will be assigned when adding to main list or just generic here
                     name: `Imported Proxy`,
                     url: url,
+                    skip_tls_verify: false,
                     enabled: true,
                     priority: 1,
                     tags: ['imported'],
@@ -133,11 +137,28 @@ export default function BatchImportModal({ isOpen, onClose, onImport }: BatchImp
                             {t('settings.proxy_pool.import_label', 'Paste Proxy List (One per line)')}
                         </label>
                         <div className="text-xs text-gray-500 mb-2">
-                            {t('settings.proxy_pool.import_hint', 'Supported formats: protocol://user:pass@host:port, host:port:user:pass')}
+                            {t('settings.proxy_pool.import_hint', 'Explicit URLs keep their scheme. Scheme-less entries use the selected protocol.')}
                         </div>
+                        <label className="mb-2 flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                            <span>{t('settings.proxy_pool.import_scheme_label', 'Protocol for entries without a scheme')}</span>
+                            <select
+                                value={scheme}
+                                onChange={e => {
+                                    const nextScheme = e.target.value as ImportProxyScheme;
+                                    setScheme(nextScheme);
+                                    parseProxies(rawText, nextScheme);
+                                }}
+                                className="rounded-md border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900 dark:border-base-300 dark:bg-base-200 dark:text-base-content"
+                            >
+                                <option value="http">HTTP</option>
+                                <option value="https">HTTPS</option>
+                                <option value="socks5">SOCKS5</option>
+                                <option value="socks5h">SOCKS5 (Remote DNS)</option>
+                            </select>
+                        </label>
                         <textarea
                             className="w-full h-40 px-4 py-3 border border-gray-200 dark:border-base-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent bg-gray-50 dark:bg-base-200 text-gray-900 dark:text-base-content font-mono text-sm resize-none"
-                            placeholder="http://user:pass@127.0.0.1:8080&#10;127.0.0.1:8080:user:pass"
+                            placeholder="https://user:pass@127.0.0.1:8080&#10;127.0.0.1:8080:user:pass"
                             value={rawText}
                             onChange={handleTextChange}
                         />

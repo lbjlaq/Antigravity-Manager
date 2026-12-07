@@ -416,10 +416,11 @@ env WEBKIT_DISABLE_DMABUF_RENDERER=1 ANTIGRAVITY_FORCE_WAYLAND=1 antigravity-too
    ```text
    socks5://user:pass@203.0.113.10:1080
    http://user:pass@203.0.113.11:8080
+   https://user:pass@203.0.113.13:8443
    203.0.113.12:8080:user:pass
    ```
 
-   `host:port:user:pass` 格式（ProxyLane 静态 IP 的导出格式）会按 `http://` 导入。动态住宅为每个账号单独开一个会话，例如：
+   带协议的 `http://`、`https://`、`socks5://` 和 `socks5h://` 地址会保留原协议；无协议的条目使用导入窗口所选类型（默认 HTTP）。自签 TLS 证书可在代理编辑窗口启用 **跳过 TLS 证书校验**；这也会关闭该代理所访问目标网站的证书校验。动态住宅为每个账号单独开一个会话，例如：
 
    ```text
    http://USER_c_US_city_Chicago_s_acc01_ttl_72h:PASS@us.gw.proxylane.dev:10000

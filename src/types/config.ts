@@ -449,6 +449,7 @@ export interface ProxyEntry {
     id: string;
     name: string;
     url: string;
+    skip_tls_verify?: boolean;
     auth?: ProxyAuth;
     enabled: boolean;
     priority: number;

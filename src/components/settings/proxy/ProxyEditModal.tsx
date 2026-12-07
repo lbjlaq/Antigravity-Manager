@@ -20,6 +20,7 @@ export default function ProxyEditModal({ isOpen, onClose, onSave, initialData, i
         id: generateUUID(),
         name: '',
         url: '',
+        skip_tls_verify: false,
         priority: 0,
         enabled: true,
         tags: [],
@@ -37,12 +38,16 @@ export default function ProxyEditModal({ isOpen, onClose, onSave, initialData, i
     useEffect(() => {
         if (isOpen) {
             if (isEditing && initialData) {
-                setFormData(JSON.parse(JSON.stringify(initialData)));
+                setFormData({
+                    ...JSON.parse(JSON.stringify(initialData)),
+                    skip_tls_verify: initialData.skip_tls_verify ?? false
+                });
             } else {
                 setFormData({
                     id: generateUUID(),
                     name: '',
                     url: '',
+                    skip_tls_verify: false,
                     priority: 0,
                     enabled: true,
                     tags: [],
@@ -127,6 +132,21 @@ export default function ProxyEditModal({ isOpen, onClose, onSave, initialData, i
                                 placeholder="http://127.0.0.1:7890"
                             />
                         </div>
+                    </div>
+
+                    <div className="border-t border-gray-200 dark:border-gray-700 pt-4">
+                        <label className="flex items-start gap-2 text-sm font-medium text-gray-700 dark:text-gray-300">
+                            <input
+                                type="checkbox"
+                                checked={!!formData.skip_tls_verify}
+                                onChange={e => setFormData({ ...formData, skip_tls_verify: e.target.checked })}
+                                className="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                            />
+                            {t('settings.proxy_pool.skip_tls_verify', 'Skip TLS certificate verification')}
+                        </label>
+                        <p className="mt-1 pl-6 text-xs text-amber-700 dark:text-amber-300">
+                            {t('settings.proxy_pool.skip_tls_verify_desc', 'Disables certificate checks for TLS connections through this proxy, including destination sites.')}
+                        </p>
                     </div>
 
                     {/* Auth */}

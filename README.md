@@ -416,10 +416,11 @@ Accounts that share one exit IP, or log in from datacenter IPs, are easier to li
    ```text
    socks5://user:pass@203.0.113.10:1080
    http://user:pass@203.0.113.11:8080
+   https://user:pass@203.0.113.13:8443
    203.0.113.12:8080:user:pass
    ```
 
-   `host:port:user:pass` lines (the ProxyLane static IP export format) are imported as `http://`. A rotating residential session per account looks like:
+   Explicit `http://`, `https://`, `socks5://` and `socks5h://` URLs keep their scheme. Scheme-less entries use the protocol selected in the import dialog (HTTP by default). For self-signed TLS certificates, enable **Skip TLS certificate verification** in the proxy editor; this also disables certificate checks for destination sites reached through that proxy. A rotating residential session per account looks like:
 
    ```text
    http://USER_c_US_city_Chicago_s_acc01_ttl_72h:PASS@us.gw.proxylane.dev:10000
