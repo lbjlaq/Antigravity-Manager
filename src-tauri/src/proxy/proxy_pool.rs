@@ -1595,7 +1595,16 @@ mod tests {
                 .await
                 .unwrap();
             let mut buf = [0; 4096];
-            socket.read(&mut buf).await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let count = socket.read(&mut buf).await.unwrap();
+                assert!(count > 0, "proxy request ended before its headers");
+                request.extend_from_slice(&buf[..count]);
+                assert!(
+                    request.len() <= 16 * 1024,
+                    "proxy request headers too large"
+                );
+            }
             socket
                 .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 .await
