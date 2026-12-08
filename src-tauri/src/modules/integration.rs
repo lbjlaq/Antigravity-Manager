@@ -2197,9 +2197,7 @@ fn write_to_system_keyring_with_shared_file(
 }
 
 /// 构造 agy Token JSON 文件内容（antigravity-cli / jetski-standalone / Hub 回退共用）
-fn build_agy_oauth_token_file(
-    account: &crate::models::Account,
-) -> Result<String, String> {
+fn build_agy_oauth_token_file(account: &crate::models::Account) -> Result<String, String> {
     let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
         account.token.expiry_timestamp / 1000
     } else {
@@ -2288,10 +2286,7 @@ pub(crate) fn write_agy_cli_token_to_dir(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
-            &agy_token_path,
-            std::fs::Permissions::from_mode(0o600),
-        );
+        let _ = std::fs::set_permissions(&agy_token_path, std::fs::Permissions::from_mode(0o600));
     }
 
     crate::modules::logger::log_info(&format!(
