@@ -314,8 +314,29 @@ pub fn build_wsl_language_server_reload_args(distro: &str) -> Vec<String> {
     ]
 }
 
+/// 构造 WSL 内仅重启 `agy` 进程的 `wsl.exe` 参数（切换 agy CLI 专用，避免误伤 IDE 的 language_server）。
+pub fn build_wsl_agy_reload_args(distro: &str) -> Vec<String> {
+    vec![
+        "-d".to_string(),
+        distro.to_string(),
+        "--".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        "pkill -TERM -f '([Aa]ntigravity|\\.[a]ntigravity-server|\\.[v]scode-server.*([Aa]ntigravity|[Gg]emini)).*[/ ]agy($|[[:space:]])' 2>/dev/null || true".to_string(),
+    ]
+}
+
 /// 将账号凭据同步至 WSL 环境的核心执行体
-fn sync_account_to_wsl_inner(account: &crate::models::Account, custom_home: Option<&str>) {
+///
+/// `target_ide == Some("agy")` 时仅同步 agy CLI 专属凭据文件（antigravity-cli/antigravity-oauth-token），
+/// 不注入 WSL 侧 IDE 的 state.vscdb，也不覆盖 WSL 内桌面端会读取的共享凭据文件，
+/// 并仅向 WSL 内的 `agy` 进程发送重载信号（Ref #4240）。
+fn sync_account_to_wsl_inner(
+    account: &crate::models::Account,
+    custom_home: Option<&str>,
+    target_ide: Option<&str>,
+) {
+    let agy_only = target_ide == Some("agy");
     let target_homes = resolve_wsl_home_dirs(custom_home);
     if target_homes.is_empty() {
         crate::modules::logger::log_info(
@@ -331,12 +352,18 @@ fn sync_account_to_wsl_inner(account: &crate::models::Account, custom_home: Opti
         ));
 
         // 1. 同步写入 WSL 下的 .gemini 凭据
+        //    agy CLI 切号时仅写 agy 专属凭据文件，避免误伤 WSL 内的 IDE / 桌面端会话
         let wsl_gemini_dir = wsl_home.join(".gemini");
-        if let Err(e) = crate::modules::integration::write_to_file_credentials_to_dir(
-            &wsl_gemini_dir,
-            account,
-            false,
-        ) {
+        let sync_result = if agy_only {
+            crate::modules::integration::write_agy_cli_token_to_dir(&wsl_gemini_dir, account)
+        } else {
+            crate::modules::integration::write_to_file_credentials_to_dir(
+                &wsl_gemini_dir,
+                account,
+                false,
+            )
+        };
+        if let Err(e) = sync_result {
             crate::modules::logger::log_warn(&format!(
                 "[WSL Sync] Failed to write file credentials to {}: {}",
                 wsl_gemini_dir.display(),
@@ -350,51 +377,59 @@ fn sync_account_to_wsl_inner(account: &crate::models::Account, custom_home: Opti
         }
 
         // 2. 检查并注入 WSL 远程 VS Code / Antigravity Server 的 state.vscdb
-        let candidate_dbs = [
-            wsl_home.join(".vscode-server/data/User/globalStorage/state.vscdb"),
-            wsl_home.join(".antigravity-server/data/User/globalStorage/state.vscdb"),
-            wsl_home.join(".config/Antigravity/User/globalStorage/state.vscdb"),
-            wsl_home.join(".config/Antigravity IDE/User/globalStorage/state.vscdb"),
-        ];
+        //    （agy CLI 切号时跳过，避免影响 WSL 内 IDE 的登录会话）
+        if !agy_only {
+            let candidate_dbs = [
+                wsl_home.join(".vscode-server/data/User/globalStorage/state.vscdb"),
+                wsl_home.join(".antigravity-server/data/User/globalStorage/state.vscdb"),
+                wsl_home.join(".config/Antigravity/User/globalStorage/state.vscdb"),
+                wsl_home.join(".config/Antigravity IDE/User/globalStorage/state.vscdb"),
+            ];
 
-        for db_path in &candidate_dbs {
-            if db_path.exists() {
-                let backup = db_path.with_extension("vscdb.backup");
-                let _ = std::fs::copy(db_path, backup);
+            for db_path in &candidate_dbs {
+                if db_path.exists() {
+                    let backup = db_path.with_extension("vscdb.backup");
+                    let _ = std::fs::copy(db_path, backup);
 
-                if let Err(e) = crate::modules::db::inject_token(
-                    db_path,
-                    &account.token.access_token,
-                    &account.token.refresh_token,
-                    account.token.expiry_timestamp,
-                    &account.email,
-                    account.token.is_gcp_tos,
-                    account.token.project_id.as_deref(),
-                    account.token.id_token.as_deref(),
-                    account.token.oauth_client_key.as_deref(),
-                    Some("ide"),
-                ) {
-                    crate::modules::logger::log_warn(&format!(
-                        "[WSL Sync] Failed to inject token into WSL database {}: {}",
-                        db_path.display(),
-                        e
-                    ));
-                } else {
-                    crate::modules::logger::log_info(&format!(
-                        "[WSL Sync] Successfully injected token into WSL database: {}",
-                        db_path.display()
-                    ));
+                    if let Err(e) = crate::modules::db::inject_token(
+                        db_path,
+                        &account.token.access_token,
+                        &account.token.refresh_token,
+                        account.token.expiry_timestamp,
+                        &account.email,
+                        account.token.is_gcp_tos,
+                        account.token.project_id.as_deref(),
+                        account.token.id_token.as_deref(),
+                        account.token.oauth_client_key.as_deref(),
+                        Some("ide"),
+                    ) {
+                        crate::modules::logger::log_warn(&format!(
+                            "[WSL Sync] Failed to inject token into WSL database {}: {}",
+                            db_path.display(),
+                            e
+                        ));
+                    } else {
+                        crate::modules::logger::log_info(&format!(
+                            "[WSL Sync] Successfully injected token into WSL database: {}",
+                            db_path.display()
+                        ));
+                    }
                 }
             }
         }
     }
 
-    // 3. 全部主目录凭据落盘后，按分发版去重向 WSL 运行态中的 language_server 发送重载信号
+    // 3. 全部主目录凭据落盘后，按分发版去重向 WSL 运行态进程发送重载信号
+    //    （agy CLI 切号时仅重载 agy 进程，不影响 IDE 的 language_server）
     #[cfg(target_os = "windows")]
     for distro in collect_unique_wsl_distros(&target_homes) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let args = build_wsl_language_server_reload_args(&distro);
+        let args = if agy_only {
+            build_wsl_agy_reload_args(&distro)
+        } else {
+            build_wsl_language_server_reload_args(&distro)
+        };
         let mut cmd = std::process::Command::new("wsl.exe");
         cmd.args(&args);
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -406,6 +441,7 @@ fn sync_account_to_wsl_inner(account: &crate::models::Account, custom_home: Opti
 pub fn sync_account_to_wsl_blocking(
     account: &crate::models::Account,
     timeout: std::time::Duration,
+    target_ide: Option<&str>,
 ) {
     let Ok(config) = crate::modules::config::load_app_config() else {
         return;
@@ -417,10 +453,15 @@ pub fn sync_account_to_wsl_blocking(
 
     let account_clone = account.clone();
     let custom_home = config.wsl_custom_home.clone();
+    let target_owned = target_ide.map(str::to_string);
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
-        sync_account_to_wsl_inner(&account_clone, custom_home.as_deref());
+        sync_account_to_wsl_inner(
+            &account_clone,
+            custom_home.as_deref(),
+            target_owned.as_deref(),
+        );
         let _ = tx.send(());
     });
 
@@ -433,7 +474,7 @@ pub fn sync_account_to_wsl_blocking(
 }
 
 /// 将账号凭据异步同步至 WSL 环境（尽力而为，非阻塞）
-pub fn sync_account_to_wsl(account: &crate::models::Account) {
+pub fn sync_account_to_wsl(account: &crate::models::Account, target_ide: Option<&str>) {
     let Ok(config) = crate::modules::config::load_app_config() else {
         return;
     };
@@ -444,10 +485,15 @@ pub fn sync_account_to_wsl(account: &crate::models::Account) {
 
     let account_clone = account.clone();
     let custom_home = config.wsl_custom_home.clone();
+    let target_owned = target_ide.map(str::to_string);
 
     // 在独立后台线程中执行跨环境文件写入，彻底与宿主机主切号流程隔离
     std::thread::spawn(move || {
-        sync_account_to_wsl_inner(&account_clone, custom_home.as_deref());
+        sync_account_to_wsl_inner(
+            &account_clone,
+            custom_home.as_deref(),
+            target_owned.as_deref(),
+        );
     });
 }
 

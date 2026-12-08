@@ -1617,7 +1617,12 @@ fn execute_desktop_account_switch(
 
     if target_ide == Some("agy") {
         write_to_system_keyring(account)?;
-        let _ = write_to_file_credentials(account, true);
+        // [FIX #4240] 反向隔离：切换 agy CLI 时仅写入 agy 专属文件凭据，
+        // 不再覆盖经典版 / Hub 桌面端会读取的 jetski-standalone-oauth-token、
+        // antigravity/antigravity-oauth-token、oauth_creds.json 与 google_accounts.json，
+        // 避免经典版在重连 / 刷新凭据时误读到 agy-cli 的账号并发生意外切号。
+        // Keyring 仍需写入：agy CLI 自身在 Windows 上从系统凭据库读取登录态。
+        let _ = write_agy_cli_credentials(account);
         // A successful write (or a file fallback) is not proof that the CLI
         // will read this account from the system credential store.
         let stored = read_from_system_keyring_only()?;
@@ -1816,6 +1821,7 @@ fn execute_desktop_account_switch(
             crate::modules::wsl_sync::sync_account_to_wsl_blocking(
                 account,
                 std::time::Duration::from_secs(5),
+                target_ide,
             );
             crate::modules::logger::log_info(&format!(
                 "[Desktop] Hot switch completed for {}: language_server respawned with the new credentials.",
@@ -1845,6 +1851,7 @@ fn execute_desktop_account_switch(
     crate::modules::wsl_sync::sync_account_to_wsl_blocking(
         account,
         std::time::Duration::from_secs(5),
+        target_ide,
     );
 
     if let Err(e) = process::start_antigravity_with_fallback_path(
@@ -2164,22 +2171,10 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
     Ok(())
 }
 
-/// 辅助方法：向指定目录同步写入本地文件凭据
-pub(crate) fn write_to_file_credentials_to_dir(
-    gemini_dir: &std::path::Path,
+/// 构造 agy Token JSON 文件内容（antigravity-cli / jetski-standalone / Hub 回退共用）
+fn build_agy_oauth_token_file(
     account: &crate::models::Account,
-    sync_agy_cli: bool,
-) -> Result<(), String> {
-    if !gemini_dir.exists() {
-        if let Err(e) = std::fs::create_dir_all(gemini_dir) {
-            crate::modules::logger::log_warn(&format!(
-                "[Desktop] Failed to create .gemini directory: {}",
-                e
-            ));
-            return Err(format!("Failed to create .gemini directory: {}", e));
-        }
-    }
-
+) -> Result<String, String> {
     let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
         account.token.expiry_timestamp / 1000
     } else {
@@ -2222,11 +2217,88 @@ pub(crate) fn write_to_file_credentials_to_dir(
         id_token: account.token.id_token.clone(),
     };
 
+    serde_json::to_string_pretty(&agy_token)
+        .map_err(|e| format!("Failed to serialize agy token file: {}", e))
+}
+
+/// 仅写入 Antigravity CLI (agy) 专属文件凭据: ~/.gemini/antigravity-cli/antigravity-oauth-token
+/// [FIX #4240] 切换 agy CLI 时的隔离写入入口：不触碰经典版 / Hub 桌面端会读取的
+/// jetski-standalone-oauth-token、antigravity/antigravity-oauth-token、oauth_creds.json
+/// 与 google_accounts.json，避免反向污染导致经典版登录账户被意外变更。
+pub(crate) fn write_agy_cli_token_to_dir(
+    gemini_dir: &std::path::Path,
+    account: &crate::models::Account,
+) -> Result<(), String> {
+    if !gemini_dir.exists() {
+        if let Err(e) = std::fs::create_dir_all(gemini_dir) {
+            crate::modules::logger::log_warn(&format!(
+                "[Desktop] Failed to create .gemini directory: {}",
+                e
+            ));
+            return Err(format!("Failed to create .gemini directory: {}", e));
+        }
+    }
+
+    let agy_json_str = build_agy_oauth_token_file(account)?;
+
+    let agy_cli_dir = gemini_dir.join("antigravity-cli");
+    if !agy_cli_dir.exists() {
+        if let Err(e) = std::fs::create_dir_all(&agy_cli_dir) {
+            crate::modules::logger::log_warn(&format!(
+                "[Desktop] Failed to create antigravity-cli directory: {}",
+                e
+            ));
+        }
+    }
+
+    let agy_token_path = agy_cli_dir.join("antigravity-oauth-token");
+    if let Err(e) = std::fs::write(&agy_token_path, &agy_json_str) {
+        crate::modules::logger::log_warn(&format!(
+            "[Desktop] Failed to write antigravity-oauth-token: {}",
+            e
+        ));
+        return Err(format!("Failed to write antigravity-oauth-token: {}", e));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            &agy_token_path,
+            std::fs::Permissions::from_mode(0o600),
+        );
+    }
+
+    crate::modules::logger::log_info(&format!(
+        "[Desktop] Successfully synced file-based credentials to ~/.gemini/antigravity-cli/antigravity-oauth-token for: {}",
+        account.email
+    ));
+
+    Ok(())
+}
+
+pub(crate) fn write_to_file_credentials_to_dir(
+    gemini_dir: &std::path::Path,
+    account: &crate::models::Account,
+    sync_agy_cli: bool,
+) -> Result<(), String> {
+    if !gemini_dir.exists() {
+        if let Err(e) = std::fs::create_dir_all(gemini_dir) {
+            crate::modules::logger::log_warn(&format!(
+                "[Desktop] Failed to create .gemini directory: {}",
+                e
+            ));
+            return Err(format!("Failed to create .gemini directory: {}", e));
+        }
+    }
+
+    let agy_json_str = build_agy_oauth_token_file(account)?;
+
     // 1. 同步写入 Standalone / IDE 语言服务原生降级凭据: ~/.gemini/jetski-standalone-oauth-token
     // 当系统 Keyring 不可用或超时时，agy 语言服务以此文件作为首要回退
     let standalone_token_path = gemini_dir.join("jetski-standalone-oauth-token");
-    if let Ok(standalone_json_str) = serde_json::to_string_pretty(&agy_token) {
-        if let Err(e) = std::fs::write(&standalone_token_path, &standalone_json_str) {
+    {
+        if let Err(e) = std::fs::write(&standalone_token_path, &agy_json_str) {
             crate::modules::logger::log_warn(&format!(
                 "[Desktop] Failed to write jetski-standalone-oauth-token: {}",
                 e
@@ -2257,9 +2329,9 @@ pub(crate) fn write_to_file_credentials_to_dir(
     // 内容与 jetski-standalone-oauth-token 一致，均为当前账号凭据，保证两处不产生账号分叉。
     let hub_app_dir = gemini_dir.join("antigravity");
     if hub_app_dir.is_dir() {
-        if let Ok(hub_json_str) = serde_json::to_string_pretty(&agy_token) {
+        {
             let hub_token_path = hub_app_dir.join("antigravity-oauth-token");
-            if let Err(e) = std::fs::write(&hub_token_path, hub_json_str) {
+            if let Err(e) = std::fs::write(&hub_token_path, &agy_json_str) {
                 crate::modules::logger::log_warn(&format!(
                     "[Desktop] Failed to write ~/.gemini/antigravity/antigravity-oauth-token: {}",
                     e
@@ -2284,39 +2356,9 @@ pub(crate) fn write_to_file_credentials_to_dir(
     // 2. 同步写入 Antigravity CLI (agy) 原生文件凭据: ~/.gemini/antigravity-cli/antigravity-oauth-token
     // 兼容 SSH 会话、tmux、Docker 容器以及无 D-Bus 桌面环境
     // [FIX #3728] 仅在切换 agy CLI 时同步写入该专属凭证，严禁经典款切号盲目覆盖破坏多端账号隔离
+    // [FIX #4240] 实现提取至 write_agy_cli_token_to_dir，供 WSL 同步与宿主 agy 隔离切换复用
     if sync_agy_cli {
-        let agy_cli_dir = gemini_dir.join("antigravity-cli");
-        if !agy_cli_dir.exists() {
-            if let Err(e) = std::fs::create_dir_all(&agy_cli_dir) {
-                crate::modules::logger::log_warn(&format!(
-                    "[Desktop] Failed to create antigravity-cli directory: {}",
-                    e
-                ));
-            }
-        }
-
-        let agy_token_path = agy_cli_dir.join("antigravity-oauth-token");
-        if let Ok(agy_json_str) = serde_json::to_string_pretty(&agy_token) {
-            if let Err(e) = std::fs::write(&agy_token_path, agy_json_str) {
-                crate::modules::logger::log_warn(&format!(
-                    "[Desktop] Failed to write antigravity-oauth-token: {}",
-                    e
-                ));
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &agy_token_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
-                }
-                crate::modules::logger::log_info(&format!(
-                    "[Desktop] Successfully synced file-based credentials to ~/.gemini/antigravity-cli/antigravity-oauth-token for: {}",
-                    account.email
-                ));
-            }
-        }
+        let _ = write_agy_cli_token_to_dir(gemini_dir, account);
     }
 
     // 2. 同步写入 Gemini CLI 凭据 (~/.gemini/oauth_creds.json 以及 ~/.gemini/google_accounts.json)
@@ -2469,6 +2511,16 @@ fn write_to_file_credentials(
         None => return Err("Failed to resolve user home directory".to_string()),
     };
     write_to_file_credentials_to_dir(&home.join(".gemini"), account, sync_agy_cli)
+}
+
+/// 辅助方法：仅在宿主机写入 agy CLI 专属文件凭据（不触碰经典版 / 桌面端共享凭据文件）
+/// [FIX #4240] 切换 agy CLI 时的隔离写入入口，替代原先的 write_to_file_credentials(account, true)
+fn write_agy_cli_credentials(account: &crate::models::Account) -> Result<(), String> {
+    let home = match dirs::home_dir() {
+        Some(h) => h,
+        None => return Err("Failed to resolve user home directory".to_string()),
+    };
+    write_agy_cli_token_to_dir(&home.join(".gemini"), account)
 }
 
 /// 辅助方法：从指定目录的本地文件凭据读取 Token 作为跨平台回退
