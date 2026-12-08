@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Tag, Plus, X, ArrowUp, ArrowDown, Check, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { parseTags, formatTags, reorderTags } from '../../utils/tagUtils';
+import { PresetTagsSection } from './PresetTagsSection';
 
 export interface AccountTagEditorModalProps {
     isOpen: boolean;
@@ -12,7 +13,6 @@ export interface AccountTagEditorModalProps {
     onSave: (formattedLabel: string) => Promise<void>;
 }
 
-const PRESET_TAGS = ['主力', '备用', '高配', '测试', 'Claude', 'Gemini'];
 
 export default function AccountTagEditorModal({
     isOpen,
@@ -188,31 +188,11 @@ export default function AccountTagEditorModal({
                     </div>
 
                     {/* Presets */}
-                    <div className="space-y-2">
-                        <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                            {t('accounts.tag_editor.preset_title', '常用快捷标签')}
-                        </span>
-                        <div className="flex flex-wrap gap-1.5">
-                            {PRESET_TAGS.map((preset) => {
-                                const exists = tags.some(t => t.toLowerCase() === preset.toLowerCase());
-                                return (
-                                    <button
-                                        key={preset}
-                                        type="button"
-                                        onClick={() => handleAddPreset(preset)}
-                                        disabled={exists}
-                                        className={`px-2.5 py-1 text-xs font-medium rounded-lg transition-all ${
-                                            exists
-                                                ? 'bg-gray-100 dark:bg-base-200 text-gray-400 dark:text-gray-500 cursor-not-allowed'
-                                                : 'bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 border border-blue-200 dark:border-blue-800/50'
-                                        }`}
-                                    >
-                                        {preset} {exists && '✓'}
-                                    </button>
-                                );
-                            })}
-                        </div>
-                    </div>
+                    <PresetTagsSection
+                        currentTags={tags}
+                        onSelectPreset={handleAddPreset}
+                        accentColor="blue"
+                    />
 
                     {/* Tag list */}
                     <div className="space-y-2">

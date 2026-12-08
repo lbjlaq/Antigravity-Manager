@@ -550,7 +550,13 @@
         "selected_count": "已選 {{count}} 項",
         "clear_selection": "取消選取",
         "select_all": "全選帳號",
-        "select_account": "選取 {{email}}"
+        "select_account": "選取 {{email}}",
+        "tag_editor": {
+            "preset_manage": "管理",
+            "preset_done": "完成",
+            "preset_reset": "恢復預設",
+            "preset_add_placeholder": "新增快捷標籤..."
+        }
     },
     "settings": {
         "save": "儲存設定",

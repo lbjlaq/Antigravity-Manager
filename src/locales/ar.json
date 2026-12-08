@@ -547,7 +547,13 @@
         "selected_count": "تم تحديد {{count}}",
         "clear_selection": "مسح التحديد",
         "select_all": "تحديد جميع الحسابات",
-        "select_account": "تحديد {{email}}"
+        "select_account": "تحديد {{email}}",
+        "tag_editor": {
+            "preset_manage": "إدارة",
+            "preset_done": "تم",
+            "preset_reset": "إعادة تعيين",
+            "preset_add_placeholder": "وسم سريع جديد..."
+        }
     },
     "settings": {
         "save": "حفظ الإعدادات",

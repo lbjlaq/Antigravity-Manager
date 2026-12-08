@@ -549,7 +549,13 @@
         "selected_count": "{{count}} 件選択中",
         "clear_selection": "選択解除",
         "select_all": "すべてのアカウントを選択",
-        "select_account": "{{email}} を選択"
+        "select_account": "{{email}} を選択",
+        "tag_editor": {
+            "preset_manage": "管理",
+            "preset_done": "完了",
+            "preset_reset": "リセット",
+            "preset_add_placeholder": "新しいクイックタグ..."
+        }
     },
     "settings": {
         "save": "設定を保存",
