@@ -45,4 +45,19 @@ deepStrictEqual(parsedResponses?.messages.map(({ role, text, thinking, toolCalls
 deepStrictEqual(parsedResponses?.usage, { inputTokens: 12, outputTokens: 8, cachedTokens: undefined, totalTokens: 20 });
 strictEqual(parsePayloadToStructured(JSON.stringify({ output: [responses.output[2]] }), true)?.messages[0].toolCalls?.[0].name, 'read_file');
 strictEqual(parsePayloadToStructured(JSON.stringify({ output: [responses.output[2]] }), false)?.messages.length, 0);
+
+const namespaced = parsePayloadToStructured(JSON.stringify({ object: 'response', output: [
+    { type: 'function_call', id: 'fc_item', call_id: 'call_mcp', namespace: 'mcp__node_repl', name: 'js', arguments: '{"code":"1+1"}' },
+    { type: 'custom_tool_call', id: 'ctc_item', call_id: 'call_custom', namespace: 'functions', name: 'exec', input: 'pwd' },
+    { type: 'function_call', id: 'fc_plain', call_id: 'call_plain', name: 'exec', arguments: '{}' },
+    { type: 'function_call', id: 'fc_prefixed', namespace: 'functions', name: 'functions__exec', arguments: '{}' },
+    { type: 'function_call', id: 'fc_empty', namespace: '', name: 'exec', arguments: '{}' },
+] }), true);
+deepStrictEqual(namespaced?.messages.map(message => message.toolCalls?.[0]), [
+    { id: 'call_mcp', name: 'mcp__node_repl__js', args: '{"code":"1+1"}' },
+    { id: 'call_custom', name: 'functions__exec', args: 'pwd' },
+    { id: 'call_plain', name: 'exec', args: '{}' },
+    { id: 'fc_prefixed', name: 'functions__exec', args: '{}' },
+    { id: 'fc_empty', name: 'exec', args: '{}' },
+]);
 console.log('structured response tool calls: passed');

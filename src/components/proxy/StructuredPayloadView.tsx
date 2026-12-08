@@ -365,12 +365,16 @@ export function parsePayloadToStructured(rawJsonText: string, isResponse: boolea
 
                 if (item.type === 'function_call' || item.type === 'custom_tool_call') {
                     if (typeof item.name !== 'string' || !item.name) return;
+                    const namespace = typeof item.namespace === 'string' ? item.namespace.trim() : '';
+                    const prefix = namespace ? (namespace.endsWith('__') ? namespace : `${namespace}__`) : '';
+                    const name = prefix && !item.name.startsWith(prefix) && !item.name.startsWith('mcp__')
+                        ? `${prefix}${item.name}` : item.name;
                     data.messages.push({
                         role: 'assistant',
                         roleLabel: 'Assistant Response',
                         toolCalls: [{
                             id: item.call_id ?? item.id,
-                            name: item.name,
+                            name,
                             args: item.type === 'custom_tool_call' ? item.input : item.arguments,
                         }],
                         raw: item,
