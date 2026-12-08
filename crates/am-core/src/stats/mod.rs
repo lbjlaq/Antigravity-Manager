@@ -256,10 +256,10 @@ impl StatsEngine {
 
         // 1. 采集本地账号池
         let accounts = storage.list_full_accounts().unwrap_or_default();
-        let mut account_map = HashMap::new();
-        for acc in &accounts {
-            account_map.insert(acc.email.clone(), acc.clone());
-        }
+        let account_map: HashMap<_, _> = accounts
+            .iter()
+            .map(|account| (account.email.as_str(), account))
+            .collect();
 
         // 读取当前活跃宿主真实账号
         let mut active_ide_email =
@@ -1140,7 +1140,7 @@ impl StatsEngine {
                 request_count: requests,
             });
         }
-        let acc_info = account_map.get(group_email);
+        let acc_info = account_map.get(group_email).copied();
         by_account.push(AccountUsageGroup {
             account_id: acc_info
                 .map(|a| a.id.clone())
