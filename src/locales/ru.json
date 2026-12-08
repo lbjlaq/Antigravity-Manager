@@ -549,7 +549,13 @@
         "selected_count": "Выбрано: {{count}}",
         "clear_selection": "Снять выбор",
         "select_all": "Выбрать все аккаунты",
-        "select_account": "Выбрать {{email}}"
+        "select_account": "Выбрать {{email}}",
+        "tag_editor": {
+            "preset_manage": "Управление",
+            "preset_done": "Готово",
+            "preset_reset": "Сброс",
+            "preset_add_placeholder": "Новый быстрый тег..."
+        }
     },
     "settings": {
         "save": "Сохранить настройки",

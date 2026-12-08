@@ -22,6 +22,7 @@ import {
 import { Account } from '../../types/account';
 import { useTranslation } from 'react-i18next';
 import { parseTags, formatTags, reorderTags } from '../../utils/tagUtils';
+import { PresetTagsSection } from './PresetTagsSection';
 
 export interface AccountActionsModalProps {
     isOpen: boolean;
@@ -40,7 +41,6 @@ export interface AccountActionsModalProps {
     isRefreshing?: boolean;
 }
 
-const PRESET_TAGS = ['主力', '备用', '高配', '测试', 'Claude', 'Gemini'];
 
 export default function AccountActionsModal({
     isOpen,
@@ -554,31 +554,11 @@ export default function AccountActionsModal({
                             </div>
 
                             {/* Presets */}
-                            <div className="space-y-2">
-                                <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                                    {t('accounts.tag_editor.preset_title', '常用快捷标签')}
-                                </span>
-                                <div className="flex flex-wrap gap-1.5">
-                                    {PRESET_TAGS.map((preset) => {
-                                        const exists = tags.some(t => t.toLowerCase() === preset.toLowerCase());
-                                        return (
-                                            <button
-                                                key={preset}
-                                                type="button"
-                                                onClick={() => handleAddPreset(preset)}
-                                                disabled={exists}
-                                                className={`px-2.5 py-1 text-xs font-medium rounded-lg transition-all ${
-                                                    exists
-                                                        ? 'bg-gray-100 dark:bg-base-200 text-gray-400 dark:text-gray-500 cursor-not-allowed'
-                                                        : 'bg-indigo-50 dark:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 border border-indigo-200 dark:border-indigo-800/50'
-                                                }`}
-                                            >
-                                                {preset} {exists && '✓'}
-                                            </button>
-                                        );
-                                    })}
-                                </div>
-                            </div>
+                            <PresetTagsSection
+                                currentTags={tags}
+                                onSelectPreset={handleAddPreset}
+                                accentColor="indigo"
+                            />
 
                             {/* Tag list */}
                             <div className="space-y-2">
