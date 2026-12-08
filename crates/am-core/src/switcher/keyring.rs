@@ -259,11 +259,14 @@ impl SwitchEngine {
             "id_token_email": account.email,
             "id_token": account.token.id_token
         });
-        let standalone_token_path = gemini_dir.join("jetski-standalone-oauth-token");
-        let _ = crate::storage::atomic_write_secure(
-            &standalone_token_path,
-            &serde_json::to_string_pretty(&jetski_payload)?,
-        );
+        // 仅在切换 App / IDE (sync_agy_cli = false) 时写入；切换 CLI 时严禁覆写，避免影响桌面端账号。
+        if !sync_agy_cli {
+            let standalone_token_path = gemini_dir.join("jetski-standalone-oauth-token");
+            let _ = crate::storage::atomic_write_secure(
+                &standalone_token_path,
+                &serde_json::to_string_pretty(&jetski_payload)?,
+            );
+        }
 
         // 2. [FIX #3728] 以下文件全部归属 CLI 体系（agy CLI + Gemini CLI），仅在显式切换 CLI 时写入，
         // 严禁切 App / IDE 时顺手覆写破坏多端账号隔离。
