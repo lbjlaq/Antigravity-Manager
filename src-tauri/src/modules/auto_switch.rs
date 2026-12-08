@@ -73,11 +73,21 @@ fn record_target_switch_now(target: &str) {
 #[cfg(test)]
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WslAgyStatus {
+    SafeIdle,
+    ActiveInDistro(String),
+    ProbeUnavailable(String),
+}
+
 #[cfg(test)]
 trait AutoSwitchTestSeam: Send + Sync {
     fn load_app_config(&self) -> Result<crate::models::AppConfig, String>;
     fn is_antigravity_running(&self, client: Option<&str>) -> bool;
     fn is_process_running_by_name(&self, name: &str) -> bool;
+    fn probe_wsl_agy_status(&self, _custom_home: Option<&str>) -> WslAgyStatus {
+        WslAgyStatus::SafeIdle
+    }
     fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String>;
     fn list_accounts(&self) -> Result<Vec<Account>, String>;
     fn switch_account<'a>(
@@ -150,6 +160,11 @@ impl RuntimeEnv {
     }
 
     #[inline]
+    fn probe_wsl_agy_status(&self, custom_home: Option<&str>) -> WslAgyStatus {
+        probe_wsl_agy_status_live(custom_home)
+    }
+
+    #[inline]
     fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
         account::detect_active_clients_status()
     }
@@ -206,6 +221,13 @@ impl RuntimeEnv {
         }
     }
 
+    fn probe_wsl_agy_status(&self, custom_home: Option<&str>) -> WslAgyStatus {
+        match self.seam {
+            Some(ref seam) => seam.probe_wsl_agy_status(custom_home),
+            None => probe_wsl_agy_status_live(custom_home),
+        }
+    }
+
     fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
         match self.seam {
             Some(ref seam) => seam.detect_active_clients_status(),
@@ -256,6 +278,180 @@ fn target_conflicts_with_active_agy_for_os(
 
 fn target_conflicts_with_active_agy(target: &str, wsl_sync_enabled: bool) -> bool {
     target_conflicts_with_active_agy_for_os(target, wsl_sync_enabled, cfg!(target_os = "windows"))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WSL_AGY_PROC_PROBE_SCRIPT: &str = "for p in /proc/[0-9]*; do [ \"$p\" = \"/proc/$$\" ] && continue; c=$(cat \"$p/comm\" 2>/dev/null) || continue; [ \"$c\" = \"agy\" ] && exit 0; a0=$(tr '\\0' '\\n' < \"$p/cmdline\" 2>/dev/null | head -n 1); case \"$a0\" in agy|*/agy) exit 0 ;; esac; done; exit 1\n";
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn select_wsl_distros_to_probe(
+    running_distros: &[String],
+    custom_home: Option<&str>,
+) -> Vec<String> {
+    let custom_distro = custom_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(crate::modules::wsl_sync::extract_wsl_distro);
+
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for distro in running_distros {
+        let trimmed = distro.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("docker-desktop-data") {
+            continue;
+        }
+        if let Some(ref target_distro) = custom_distro {
+            if !trimmed.eq_ignore_ascii_case(target_distro) {
+                continue;
+            }
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            selected.push(trimmed.to_string());
+        }
+    }
+    selected
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn interpret_wsl_distro_probe_outcome(distro: &str, exit_code: Option<i32>) -> WslAgyStatus {
+    match exit_code {
+        Some(0) => WslAgyStatus::ActiveInDistro(distro.to_string()),
+        Some(1) => WslAgyStatus::SafeIdle,
+        Some(code) => WslAgyStatus::ProbeUnavailable(format!(
+            "WSL process probe exited with status {} in distro '{}'",
+            code, distro
+        )),
+        None => WslAgyStatus::ProbeUnavailable(format!(
+            "WSL process probe timed out or terminated in distro '{}'",
+            distro
+        )),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_wsl_command_bounded(
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::sync::mpsc;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let mut cmd = std::process::Command::new("wsl.exe");
+    cmd.args(args);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn wsl.exe: {}", e))?;
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(bytes)
+                .map_err(|e| format!("failed to write wsl.exe stdin: {}", e))?;
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(format!("wsl.exe wait failed: {}", e)),
+        Err(_) => Err(format!("wsl.exe timed out after {:?}", timeout)),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_wsl_agy_status_live(custom_home: Option<&str>) -> WslAgyStatus {
+    let list_out = match run_wsl_command_bounded(
+        &["--list", "--running", "--quiet"],
+        None,
+        std::time::Duration::from_secs(2),
+    ) {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            return WslAgyStatus::ProbeUnavailable(format!(
+                "wsl.exe --list --running exited with status {:?}",
+                out.status.code()
+            ));
+        }
+        Err(e) => return WslAgyStatus::ProbeUnavailable(e),
+    };
+
+    let running = crate::modules::wsl_sync::extract_distro_names_from_output(&list_out.stdout);
+    let targets = select_wsl_distros_to_probe(&running, custom_home);
+    if targets.is_empty() {
+        return WslAgyStatus::SafeIdle;
+    }
+
+    for distro in targets {
+        let probe_res = run_wsl_command_bounded(
+            &["-d", &distro, "--", "sh", "-s"],
+            Some(WSL_AGY_PROC_PROBE_SCRIPT.as_bytes()),
+            std::time::Duration::from_millis(1500),
+        );
+        let status = match probe_res {
+            Ok(out) => interpret_wsl_distro_probe_outcome(&distro, out.status.code()),
+            Err(e) => WslAgyStatus::ProbeUnavailable(format!("distro '{}': {}", distro, e)),
+        };
+        if status != WslAgyStatus::SafeIdle {
+            return status;
+        }
+    }
+
+    WslAgyStatus::SafeIdle
+}
+
+#[cfg(not(target_os = "windows"))]
+fn probe_wsl_agy_status_live(_custom_home: Option<&str>) -> WslAgyStatus {
+    WslAgyStatus::SafeIdle
+}
+
+fn check_active_agy_block_reason(
+    runtime: &RuntimeEnv,
+    target: &str,
+    wsl_sync_enabled: bool,
+    wsl_custom_home: Option<&str>,
+) -> Option<String> {
+    if target_conflicts_with_active_agy(target, wsl_sync_enabled)
+        && runtime.is_process_running_by_name("agy")
+    {
+        return Some("active host agy CLI session detected".to_string());
+    }
+
+    // Fail closed when WSL sync is enabled: Windows host `sysinfo` cannot reliably observe Linux
+    // `agy` processes running inside WSL distros, yet switching writes WSL credentials / IDE DBs
+    // and sends reload signals (`pkill`) to WSL processes.
+    if wsl_sync_enabled {
+        match runtime.probe_wsl_agy_status(wsl_custom_home) {
+            WslAgyStatus::SafeIdle => {}
+            WslAgyStatus::ActiveInDistro(distro) => {
+                return Some(format!(
+                    "active agy CLI session detected inside WSL distro '{}'",
+                    distro
+                ));
+            }
+            WslAgyStatus::ProbeUnavailable(reason) => {
+                return Some(format!(
+                    "WSL sync is enabled and WSL active-agy safety check is unavailable ({}); conservatively skipping auto-switch",
+                    reason
+                ));
+            }
+        }
+    }
+
+    None
 }
 
 fn active_account_id_for_target(
@@ -688,6 +884,7 @@ pub async fn check_and_auto_switch_all(
     };
 
     let wsl_sync_enabled = cfg.wsl_sync_enabled;
+    let wsl_custom_home = cfg.wsl_custom_home.clone();
     let switch_config = if cfg.classic_auto_switch.enabled {
         cfg.classic_auto_switch
     } else if cfg.auto_switch_classic_depleted {
@@ -733,14 +930,17 @@ pub async fn check_and_auto_switch_all(
             continue;
         }
 
-        // 遵循 #3509 并保护共享系统钥匙串与 Windows WSL 同步路径：按目标逐次现查 `agy` 进程状态，
-        // 避免使用轮询前旧快照错过并发拉起的 CLI 会话。
-        if target_conflicts_with_active_agy(&target, wsl_sync_enabled)
-            && runtime.is_process_running_by_name("agy")
-        {
-            logger::log_info(&format!(
-                "[AutoSwitch] Skipping '{}' auto-switch while an active agy CLI session is running to protect shared credentials.",
-                target
+        // 遵循 #3509 并保护共享系统钥匙串与 Windows WSL 同步路径：按目标逐次现查宿主机及 WSL 活跃 `agy` 状态，
+        // 无法确认 WSL 安全时采取保守跳过（fail-closed）并输出可观测原因。
+        if let Some(reason) = check_active_agy_block_reason(
+            &runtime,
+            &target,
+            wsl_sync_enabled,
+            wsl_custom_home.as_deref(),
+        ) {
+            logger::log_warn(&format!(
+                "[AutoSwitch] Skipping '{}' auto-switch: {}.",
+                target, reason
             ));
             continue;
         }
@@ -796,14 +996,17 @@ pub async fn check_and_auto_switch_all(
             continue;
         };
 
-        // 紧贴写入共享凭据前再次确认 `agy` 未启动，收窄选号与前一端 `.await` 之间的 TOCTOU 竞态窗口。
+        // 紧贴写入共享凭据前再次确认宿主机与 WSL 均无活跃 `agy`（且探测状态安全），收窄选号与前一端 `.await` 之间的 TOCTOU 竞态窗口。
         // 注：对于应用外独立启动的 `agy` 进程，系统无法提供跨进程原子事务锁，极短瞬态窗口受 OS 调度限制。
-        if target_conflicts_with_active_agy(&target, wsl_sync_enabled)
-            && runtime.is_process_running_by_name("agy")
-        {
-            logger::log_info(&format!(
-                "[AutoSwitch] Aborting '{}' switch before credential write: an active agy CLI session was detected.",
-                target
+        if let Some(reason) = check_active_agy_block_reason(
+            &runtime,
+            &target,
+            wsl_sync_enabled,
+            wsl_custom_home.as_deref(),
+        ) {
+            logger::log_warn(&format!(
+                "[AutoSwitch] Aborting '{}' switch before credential write: {}.",
+                target, reason
             ));
             continue;
         }
@@ -2277,6 +2480,7 @@ mod tests {
 
     struct RealDispatchProcessSeam {
         agy_running: std::sync::atomic::AtomicBool,
+        wsl_status: Mutex<WslAgyStatus>,
     }
 
     impl AutoSwitchTestSeam for RealDispatchProcessSeam {
@@ -2290,6 +2494,10 @@ mod tests {
 
         fn is_process_running_by_name(&self, name: &str) -> bool {
             name == "agy" && self.agy_running.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn probe_wsl_agy_status(&self, _custom_home: Option<&str>) -> WslAgyStatus {
+            self.wsl_status.lock().unwrap().clone()
         }
 
         fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
@@ -2308,6 +2516,55 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(account::switch_account(account_id, target, integration))
         }
+    }
+
+    #[test]
+    fn test_wsl_agy_probe_outcome_and_distro_selection_fail_closed() {
+        assert_eq!(
+            interpret_wsl_distro_probe_outcome("ubuntu-f", Some(0)),
+            WslAgyStatus::ActiveInDistro("ubuntu-f".to_string())
+        );
+        assert_eq!(
+            interpret_wsl_distro_probe_outcome("ubuntu-f", Some(1)),
+            WslAgyStatus::SafeIdle
+        );
+        assert!(matches!(
+            interpret_wsl_distro_probe_outcome("ubuntu-f", None),
+            WslAgyStatus::ProbeUnavailable(_)
+        ));
+        assert!(matches!(
+            interpret_wsl_distro_probe_outcome("ubuntu-f", Some(127)),
+            WslAgyStatus::ProbeUnavailable(_)
+        ));
+
+        let running = vec![
+            "docker-desktop-data".to_string(),
+            "Ubuntu-24.04".to_string(),
+            "ubuntu-24.04".to_string(),
+            "Debian".to_string(),
+        ];
+        assert_eq!(
+            select_wsl_distros_to_probe(&running, None),
+            vec!["Ubuntu-24.04".to_string(), "Debian".to_string()]
+        );
+        assert_eq!(
+            select_wsl_distros_to_probe(&running, Some(r"\\wsl.localhost\ubuntu-24.04\home\dev")),
+            vec!["Ubuntu-24.04".to_string()]
+        );
+        assert!(select_wsl_distros_to_probe(
+            &running,
+            Some(r"\\wsl.localhost\StoppedDistro\home\dev")
+        )
+        .is_empty());
+
+        let env_unavailable = RuntimeEnv {
+            seam: Some(std::sync::Arc::new(RealDispatchProcessSeam {
+                agy_running: std::sync::atomic::AtomicBool::new(false),
+                wsl_status: Mutex::new(WslAgyStatus::ProbeUnavailable("timeout".to_string())),
+            })),
+        };
+        assert!(check_active_agy_block_reason(&env_unavailable, "acp", false, None).is_none());
+        assert!(check_active_agy_block_reason(&env_unavailable, "acp", true, None).is_some());
     }
 
     #[test]
@@ -2386,7 +2643,8 @@ mod tests {
         account::save_account_index(&index).unwrap();
 
         let seam = std::sync::Arc::new(RealDispatchProcessSeam {
-            agy_running: std::sync::atomic::AtomicBool::new(cfg!(target_os = "windows")),
+            agy_running: std::sync::atomic::AtomicBool::new(false),
+            wsl_status: Mutex::new(WslAgyStatus::ActiveInDistro("Ubuntu-24.04".to_string())),
         });
         let _seam_guard = install_test_seam(seam.clone());
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2397,12 +2655,48 @@ mod tests {
             .join(".gemini")
             .join("jetski-standalone-oauth-token");
 
+        // Subcase 1: Host has no agy.exe, yet agy is active inside WSL while wsl_sync_enabled=true.
+        // Auto-switch must skip ACP cleanly without writing host acp_token.json or WSL files.
+        let blocked_wsl_agy = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("WSL active agy guarded run timed out")
+            .unwrap();
+        assert!(blocked_wsl_agy.is_empty());
+        assert!(!host_acp_token.exists());
+        assert!(!wsl_standalone.exists());
+
+        // Subcase 2: WSL probe fails / times out while wsl_sync_enabled=true.
+        // Must fail closed (conservatively skip) without touching host ACP or WSL files.
+        *seam.wsl_status.lock().unwrap() =
+            WslAgyStatus::ProbeUnavailable("wsl --list --running timed out".to_string());
+        let blocked_probe_err = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("WSL probe unavailable fail-closed run timed out")
+            .unwrap();
+        assert!(blocked_probe_err.is_empty());
+        assert!(!host_acp_token.exists());
+        assert!(!wsl_standalone.exists());
+
+        // Subcase 3: Even when WSL probe confirms SafeIdle, if Windows host has agy.exe running
+        // and wsl_sync_enabled=true, ACP is still skipped on Windows.
+        *seam.wsl_status.lock().unwrap() = WslAgyStatus::SafeIdle;
         #[cfg(target_os = "windows")]
         {
-            // While agy is running on Windows with wsl_sync_enabled=true, ACP auto-switch is
-            // guarded to prevent sync_account_to_wsl from touching shared WSL credentials or
-            // killing WSL language_server / agy processes.
-            let blocked = rt
+            seam.agy_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let blocked_host_agy = rt
                 .block_on(async {
                     tokio::time::timeout(
                         std::time::Duration::from_secs(5),
@@ -2410,9 +2704,9 @@ mod tests {
                     )
                     .await
                 })
-                .expect("Windows guarded ACP run timed out")
+                .expect("Windows host agy guarded ACP run timed out")
                 .unwrap();
-            assert!(blocked.is_empty());
+            assert!(blocked_host_agy.is_empty());
             assert!(!host_acp_token.exists());
             assert!(!wsl_standalone.exists());
 
@@ -2420,8 +2714,7 @@ mod tests {
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
 
-        // With agy idle, full ACP dispatch writes host acp_token.json, updates accounts.json, and
-        // on Windows spawns sync_account_to_wsl writing non-ACP/non-agy WSL files + IDE DB.
+        // Subcase 4: Both host and WSL confirm no active agy; full ACP dispatch proceeds.
         let switched = rt
             .block_on(async {
                 tokio::time::timeout(
@@ -2497,5 +2790,332 @@ mod tests {
                 .join("acp_token.json")
                 .exists());
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[ignore = "Requires live WSL2 distro on Windows host (set ABV_WSL_TEST_DISTRO, defaults to ubuntu-f)"]
+    #[test]
+    fn test_real_windows_wsl2_active_agy_blocks_acp_sync_until_idle() {
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.blocking_lock();
+
+        let distro = std::env::var("ABV_WSL_TEST_DISTRO")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "ubuntu-f".to_string());
+        let tag = uuid::Uuid::new_v4().to_string();
+        let wsl_verify_root = format!("/tmp/abv_wsl_verify_{}", tag);
+        let wsl_home_posix = format!("{}/home", wsl_verify_root);
+        let wsl_custom_home_unc = format!(
+            r"\\wsl.localhost\{}\tmp\abv_wsl_verify_{}\home",
+            distro, tag
+        );
+
+        struct WslVerifyCleanup {
+            distro: String,
+            wsl_root: String,
+            pid: Option<u32>,
+        }
+
+        impl Drop for WslVerifyCleanup {
+            fn drop(&mut self) {
+                let mut cmd_str = String::new();
+                if let Some(pid) = self.pid {
+                    cmd_str.push_str(&format!("kill -TERM {} 2>/dev/null || true; ", pid));
+                }
+                cmd_str.push_str(&format!("rm -rf '{}'\n", self.wsl_root));
+                let _ = run_wsl_command_bounded(
+                    &["-d", &self.distro, "--", "sh", "-s"],
+                    Some(cmd_str.as_bytes()),
+                    std::time::Duration::from_secs(5),
+                );
+            }
+        }
+
+        let mut wsl_cleanup = WslVerifyCleanup {
+            distro: distro.clone(),
+            wsl_root: wsl_verify_root.clone(),
+            pid: None,
+        };
+
+        let prep_cmd = format!(
+            "mkdir -p '{home}/.vscode-server/data/User/globalStorage' '{root}/bin' && cp /bin/sleep '{root}/bin/agy' && chmod +x '{root}/bin/agy'\n",
+            home = wsl_home_posix,
+            root = wsl_verify_root
+        );
+        let prep_out = run_wsl_command_bounded(
+            &["-d", &distro, "--", "sh", "-s"],
+            Some(prep_cmd.as_bytes()),
+            std::time::Duration::from_secs(10),
+        )
+        .expect("prepare isolated WSL2 temp dirs failed");
+        assert!(
+            prep_out.status.success(),
+            "WSL2 prep failed with status {:?}",
+            prep_out.status.code()
+        );
+
+        let wsl_db_posix = format!(
+            "{}/.vscode-server/data/User/globalStorage/state.vscdb",
+            wsl_home_posix
+        );
+        let init_db_cmd = format!(
+            "python3 -c \"import sqlite3; c=sqlite3.connect('{}'); c.execute('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)'); c.commit(); c.close()\"\n",
+            wsl_db_posix
+        );
+        let init_db_out = run_wsl_command_bounded(
+            &["-d", &distro, "--", "sh", "-s"],
+            Some(init_db_cmd.as_bytes()),
+            std::time::Duration::from_secs(5),
+        )
+        .expect("init isolated WSL state.vscdb failed");
+        assert!(init_db_out.status.success());
+        let wsl_db_unc = std::path::PathBuf::from(&wsl_custom_home_unc)
+            .join(".vscode-server/data/User/globalStorage/state.vscdb");
+
+        let spawn_cmd = format!(
+            "python3 -c \"import subprocess; p=subprocess.Popen(['{root}/bin/agy','60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); print(p.pid)\"\n",
+            root = wsl_verify_root
+        );
+        let spawn_out = run_wsl_command_bounded(
+            &["-d", &distro, "--", "sh", "-s"],
+            Some(spawn_cmd.as_bytes()),
+            std::time::Duration::from_secs(5),
+        )
+        .expect("spawn dummy WSL agy process failed");
+        assert!(spawn_out.status.success());
+        let spawned_pid: u32 = String::from_utf8_lossy(&spawn_out.stdout)
+            .trim()
+            .parse()
+            .expect("parse WSL agy PID");
+        wsl_cleanup.pid = Some(spawned_pid);
+
+        let root_tmp =
+            std::env::temp_dir().join(format!("abv_real_wsl_host_{}", uuid::Uuid::new_v4()));
+        let tmp_data = root_tmp.join("data");
+        let tmp_gemini = root_tmp.join("gemini");
+        std::fs::create_dir_all(tmp_data.join("accounts")).unwrap();
+        std::fs::create_dir_all(&tmp_gemini).unwrap();
+        let _root_guard = TempDirGuard(root_tmp);
+        let _abv_guard = EnvVarGuard::set("ABV_DATA_DIR", &tmp_data);
+        let _gemini_guard = EnvVarGuard::set("GEMINI_HOME", &tmp_gemini);
+
+        // Isolate only host `agy` process snapshot (`agy.exe --bg-updater` may appear transiently on
+        // the developer host), while delegating WSL probe, config, account, and wsl_sync to real
+        // host + WSL2 implementations.
+        struct LiveWslNoHostAgySeam;
+
+        impl AutoSwitchTestSeam for LiveWslNoHostAgySeam {
+            fn load_app_config(&self) -> Result<crate::models::AppConfig, String> {
+                config::load_app_config()
+            }
+
+            fn is_antigravity_running(&self, _client: Option<&str>) -> bool {
+                false
+            }
+
+            fn is_process_running_by_name(&self, _name: &str) -> bool {
+                false
+            }
+
+            fn probe_wsl_agy_status(&self, custom_home: Option<&str>) -> WslAgyStatus {
+                probe_wsl_agy_status_live(custom_home)
+            }
+
+            fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
+                account::detect_active_clients_status()
+            }
+
+            fn list_accounts(&self) -> Result<Vec<Account>, String> {
+                account::list_accounts()
+            }
+
+            fn switch_account<'a>(
+                &'a self,
+                account_id: &'a str,
+                target: Option<&'a str>,
+                integration: &'a crate::modules::integration::SystemManager,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(account::switch_account(account_id, target, integration))
+            }
+        }
+
+        let _seam_guard = install_test_seam(std::sync::Arc::new(LiveWslNoHostAgySeam));
+
+        let mut app_cfg = crate::models::AppConfig::new();
+        app_cfg.wsl_sync_enabled = true;
+        app_cfg.wsl_custom_home = Some(wsl_custom_home_unc.clone());
+        app_cfg.classic_auto_switch.enabled = true;
+        app_cfg.classic_auto_switch.threshold_percentage = 10;
+        app_cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        app_cfg.classic_auto_switch.targets = vec!["acp".to_string()];
+        config::save_app_config(&app_cfg).unwrap();
+
+        let acp_cur =
+            make_account_with_refresh("acp_cur", "acp_cur@test.com", "rt_acp_cur", 0, 100);
+        let cand_ok =
+            make_account_with_refresh("cand_ok", "cand_ok@test.com", "rt_cand_ok", 80, 100);
+        account::save_account(&acp_cur).unwrap();
+        account::save_account(&cand_ok).unwrap();
+        let to_summary = |acc: &Account| crate::models::AccountSummary {
+            id: acc.id.clone(),
+            email: acc.email.clone(),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: acc.created_at,
+            last_used: acc.last_used,
+        };
+        let index = crate::models::AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![to_summary(&acp_cur), to_summary(&cand_ok)],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: Some("acp_cur".to_string()),
+        };
+        account::save_account_index(&index).unwrap();
+
+        let host_sees_agy = process::is_process_running_by_name("agy");
+        let wsl_probe_active = probe_wsl_agy_status_live(Some(&wsl_custom_home_unc));
+        println!(
+            "[WSL_VERIFY] distro={} wsl_agy_pid={} host_sysinfo_agy={} live_wsl_probe={:?}",
+            distro, spawned_pid, host_sees_agy, wsl_probe_active
+        );
+        assert_eq!(
+            wsl_probe_active,
+            WslAgyStatus::ActiveInDistro(distro.clone())
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+        let host_acp_token = tmp_gemini.join("antigravity-acp").join("acp_token.json");
+        let wsl_home_unc_path = std::path::PathBuf::from(&wsl_custom_home_unc);
+        let wsl_standalone = wsl_home_unc_path.join(".gemini/jetski-standalone-oauth-token");
+        let wsl_db_backup = wsl_db_unc.with_extension("vscdb.backup");
+
+        let blocked = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("live WSL blocked run timed out")
+            .unwrap();
+        println!("[WSL_VERIFY] while_wsl_agy_active switched={:?}", blocked);
+        assert!(blocked.is_empty());
+        assert!(!host_acp_token.exists());
+        assert!(!wsl_standalone.exists());
+        assert!(!wsl_db_backup.exists());
+
+        let alive_cmd = format!("kill -0 {} && echo ALIVE\n", spawned_pid);
+        let alive_out = run_wsl_command_bounded(
+            &["-d", &distro, "--", "sh", "-s"],
+            Some(alive_cmd.as_bytes()),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&alive_out.stdout).contains("ALIVE"),
+            "WSL agy process must stay alive when auto-switch skipped"
+        );
+
+        // Terminate the dummy WSL agy session cleanly and confirm probe turns SafeIdle.
+        let kill_cmd = format!(
+            "kill -TERM {} 2>/dev/null || true; for i in $(seq 1 40); do kill -0 {} 2>/dev/null || break; sleep 0.05; done\n",
+            spawned_pid, spawned_pid
+        );
+        let _ = run_wsl_command_bounded(
+            &["-d", &distro, "--", "sh", "-s"],
+            Some(kill_cmd.as_bytes()),
+            std::time::Duration::from_secs(5),
+        );
+        wsl_cleanup.pid = None;
+
+        let wsl_probe_idle = probe_wsl_agy_status_live(Some(&wsl_custom_home_unc));
+        println!(
+            "[WSL_VERIFY] after_wsl_agy_exit live_wsl_probe={:?}",
+            wsl_probe_idle
+        );
+        assert_eq!(wsl_probe_idle, WslAgyStatus::SafeIdle);
+
+        let switched = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("live WSL idle switch run timed out")
+            .unwrap();
+        println!("[WSL_VERIFY] while_wsl_agy_idle switched={:?}", switched);
+        assert_eq!(
+            switched,
+            vec![("acp".to_string(), "cand_ok@test.com".to_string())]
+        );
+        assert!(std::fs::read_to_string(&host_acp_token)
+            .unwrap()
+            .contains("rt_cand_ok"));
+
+        let wsl_oauth_creds = wsl_home_unc_path.join(".gemini/oauth_creds.json");
+        let wsl_google_accounts = wsl_home_unc_path.join(".gemini/google_accounts.json");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if wsl_standalone.exists()
+                && wsl_oauth_creds.exists()
+                && wsl_google_accounts.exists()
+                && wsl_db_backup.exists()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        assert!(
+            wsl_standalone.exists(),
+            "expected live WSL standalone token"
+        );
+        assert!(
+            wsl_oauth_creds.exists(),
+            "expected live WSL oauth_creds.json"
+        );
+        assert!(
+            wsl_google_accounts.exists(),
+            "expected live WSL google_accounts.json"
+        );
+        assert!(
+            wsl_db_backup.exists(),
+            "expected live WSL state.vscdb.backup"
+        );
+        let query_db_cmd = format!(
+            "python3 -c \"import sqlite3; c=sqlite3.connect('{}'); r=c.execute(\\\"SELECT value FROM ItemTable WHERE key='cloudcode.userState'\\\").fetchone(); print(r[0] if r else 'MISSING')\"\n",
+            wsl_db_posix
+        );
+        let query_out = run_wsl_command_bounded(
+            &["-d", &distro, "--", "sh", "-s"],
+            Some(query_db_cmd.as_bytes()),
+            std::time::Duration::from_secs(5),
+        )
+        .expect("query isolated WSL state.vscdb failed");
+        let user_state = String::from_utf8_lossy(&query_out.stdout)
+            .trim()
+            .to_string();
+        println!(
+            "[WSL_VERIFY] wsl_db_backup_exists={} wsl_db_user_state={}",
+            wsl_db_backup.exists(),
+            user_state
+        );
+        drop(_seam_guard);
     }
 }
