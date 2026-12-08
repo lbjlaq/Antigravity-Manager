@@ -336,10 +336,6 @@ export const api = {
   },
 
   // 6. 刷新单账号配额
-  async probeAccountGeneration(accountId: string) {
-    return invokeTauri<{ status: 'available' | 'verification' | 'suspended' | 'denied' | 'unauthorized' | 'limited' | 'unknown'; model: string; http_status: number; appeal_url?: string; validation_url?: string }>('probe_account_generation', { accountId });
-  },
-
   async refreshAccountQuota(accountId: string): Promise<QuotaSummary> {
     if (!isTauri()) {
       console.warn('[Web Mock] refreshAccountQuota:', accountId);

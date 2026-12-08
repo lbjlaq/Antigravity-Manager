@@ -457,27 +457,6 @@ impl AntigravityManager {
     /// 刷新单个账号配额 (支持失败模式智能诊断与自愈标记)
     /// 智能优化：仅当 access_token 缺失、已过期或剩余有效期低于 5 分钟 (300s) 时才触发 OAuth 刷新，
     /// 既极大提升刷新速率（秒级响应），又大幅降低被 Google OAuth 端点触发限流风控的风险。
-    pub async fn probe_account_generation(&self, id: &str) -> Result<quota::probe::AccountProbe> {
-        let mut account = self
-            .storage
-            .get_account(id)?
-            .ok_or_else(|| anyhow!("Account not found"))?;
-        service::CoreDaemonService::ensure_valid_token(&mut account, &self.storage, &self.oauth)
-            .await?;
-        let project = match account.token.project_id.filter(|p| !p.trim().is_empty()) {
-            Some(project) => project,
-            None => self
-                .quota
-                .fetch_project_and_tier(&account.token.access_token)
-                .await
-                .0
-                .ok_or_else(|| anyhow!("Unable to resolve account project"))?,
-        };
-        self.quota
-            .probe_generation(&account.token.access_token, &project)
-            .await
-    }
-
     pub async fn refresh_account_quota(&self, account_id: &str) -> Result<QuotaSummary> {
         let mut account = self
             .storage

@@ -1,5 +1,4 @@
 pub mod fingerprint;
-pub mod probe;
 
 use crate::types::{ModelQuota, QuotaGroup, QuotaSummary};
 use serde_json::Value;

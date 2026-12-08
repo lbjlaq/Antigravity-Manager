@@ -1,4 +1,3 @@
-import { Activity } from 'lucide-react';
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   Search,
@@ -309,30 +308,9 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
 
   // 弹窗状态 (指纹、标签管理、JSON导入导出、添加账号/重新授权、异常详情/申诉、删除确认)
   const [activeModal, setActiveModal] = useState<{
-    type: 'fingerprint' | 'tags' | 'export' | 'import' | 'oauth' | 'error' | 'probe' | 'deleteConfirm';
+    type: 'fingerprint' | 'tags' | 'export' | 'import' | 'oauth' | 'error' | 'deleteConfirm';
     account?: AccountItem;
   } | null>(null);
-  const [probePending, setProbePending] = useState(false);
-  const [probeResult, setProbeResult] = useState<Awaited<ReturnType<typeof api.probeAccountGeneration>> | null>(null);
-  const [probeError, setProbeError] = useState('');
-  const zhProbe = lang.startsWith('zh');
-  const probeTitle = zhProbe ? '检查模型可用性' : 'Check model availability';
-  const openProbe = (account: AccountItem) => {
-    setProbeResult(null);
-    setProbeError('');
-    setActiveModal({ type: 'probe', account });
-  };
-  const runProbe = async (account: AccountItem) => {
-    setProbePending(true);
-    setProbeError('');
-    setProbeResult(null);
-    try { setProbeResult(await api.probeAccountGeneration(account.id)); }
-    catch (error) { setProbeError(String(error)); }
-    finally { setProbePending(false); }
-  };
-  const probeLabels = zhProbe
-    ? { available: '模型生成可用', verification: '需要验证账号', suspended: '上游报告账号停用', denied: '请求被拒绝，封禁状态未确认', limited: '限流或额度不足', unauthorized: '授权失败', unknown: '无法确认' }
-    : { available: 'Generation available', verification: 'Verification required', suspended: 'Account suspended', denied: 'Access denied, suspension unconfirmed', limited: 'Rate or quota limit', unauthorized: 'Authorization failed', unknown: 'Inconclusive' };
   const [tempTagInput, setTempTagInput] = useState('');
   const [importJsonInput, setImportJsonInput] = useState('');
 
@@ -1962,8 +1940,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
 
                         {/* 第二行：操作工具条 (横向 5 个图标按钮并排平铺) */}
                         <div className="flex items-center justify-between w-full px-0.5 pt-0.5 border-t border-gray-200/40 dark:border-white/5">
-                          <button disabled={probePending} onClick={() => openProbe(acc)} title={probeTitle} aria-label={probeTitle} className="p-1 rounded hover:bg-blue-100"><Activity className="w-3 h-3" /></button>
-                          <button
+                                                    <button
                             onClick={() => handleRefreshOne(acc.id)}
                             className="w-5 h-5 rounded hover:bg-white dark:hover:bg-[#202126] text-gray-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 transition-colors flex items-center justify-center cursor-pointer"
                             title={tUi(lang, 'refresh_quotas')}
@@ -2296,8 +2273,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
 
                   {/* 第二行：操作工具条 (横向 5 个图标按钮并排平铺，100% 对齐列表快捷控制台) */}
                   <div className="flex items-center justify-between w-full px-1 pt-0.5 border-t border-gray-200/40 dark:border-white/5">
-                    <button disabled={probePending} onClick={() => openProbe(acc)} title={probeTitle} aria-label={probeTitle} className="p-1 rounded hover:bg-blue-100"><Activity className="w-3 h-3" /></button>
-                    <button
+                                        <button
                       onClick={() => handleRefreshOne(acc.id)}
                       className="w-5 h-5 rounded hover:bg-white dark:hover:bg-[#202126] text-gray-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 transition-colors flex items-center justify-center cursor-pointer"
                       title={tUi(lang, 'refresh_quotas')}
@@ -2575,23 +2551,6 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
             )}
 
             {/* 6. 异常诊断与官方申诉模态 */}
-            {activeModal.type === 'probe' && activeModal.account && (
-              <div className="space-y-3 text-sm">
-                <h3 className="font-semibold">{probeTitle}</h3>
-                <p>{activeModal.account.email}</p>
-                <p>{zhProbe ? '向 Gemini Flash 发送一条短生成请求，可能计入用量。' : 'Send a short Gemini Flash generation request. Usage may apply.'}</p>
-                <button disabled={probePending} className="rounded bg-blue-600 px-3 py-1.5 text-white" onClick={() => runProbe(activeModal.account!)}>
-                  {probePending ? '…' : (zhProbe ? '开始检查' : 'Run check')}
-                </button>
-                {probeError && <p role="alert">{probeError}</p>}
-                {probeResult && <div role="status" className="space-y-2">
-                  <p>{probeLabels[probeResult.status]} · {probeResult.model} · HTTP {probeResult.http_status}</p>
-                  {probeResult.validation_url && <button className="block underline break-all text-left" onClick={() => api.openExternalUrl(probeResult.validation_url!)}>{zhProbe ? '账号验证' : 'Verify account'} · {probeResult.validation_url}</button>}
-                  {probeResult.appeal_url && <button className="block underline break-all text-left" onClick={() => api.openExternalUrl(probeResult.appeal_url!)}>{zhProbe ? '上游申诉地址' : 'Upstream appeal link'} · {probeResult.appeal_url}</button>}
-                  {probeResult.status === 'suspended' && !probeResult.appeal_url && <button className="underline" onClick={() => api.openExternalUrl('https://forms.gle/hGzM9MEUv2azZsrb9')}>{zhProbe ? '通用申诉表单' : 'General appeal form'}</button>}
-                </div>}
-              </div>
-            )}
             {activeModal.type === 'error' && activeModal.account && (
               <div className="space-y-4">
                 <div className="flex items-center gap-2.5">

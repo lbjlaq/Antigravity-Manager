@@ -142,17 +142,6 @@ async fn smart_pick_account(
 }
 
 #[tauri::command]
-async fn probe_account_generation(
-    state: tauri::State<'_, AntigravityManager>,
-    account_id: String,
-) -> Result<am_core::quota::probe::AccountProbe, String> {
-    state
-        .probe_account_generation(&account_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn refresh_account_quota(
     state: tauri::State<'_, AntigravityManager>,
     account_id: String,
@@ -1123,7 +1112,6 @@ pub fn run() {
             get_accounts,
             switch_account,
             smart_pick_account,
-            probe_account_generation,
             refresh_account_quota,
             refresh_all_quotas,
             reorder_accounts,
