@@ -570,11 +570,13 @@ const InteractiveSpectrumChart: React.FC<{
   );
 };
 
+function localDateString() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 export const Stats: React.FC<StatsProps> = ({ lang }) => {
-  const todayStr = useMemo(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }, []);
+  const [todayStr, setTodayStr] = useState(localDateString);
 
   const [activeView, setActiveView] = useState<StatsView>('overview');
   const isLocalUsage = activeView === 'local';
@@ -702,14 +704,18 @@ export const Stats: React.FC<StatsProps> = ({ lang }) => {
     return { startTsMs: null as number | null, endTsMs: null as number | null, isSingleDay: false };
   }, [timeRange, customStartDate, customEndDate, todayStr]);
 
-  const fetchReport = useCallback(async () => {
+  const currentRefresh = useRef<(() => Promise<void>) | null>(null);
+  const pendingReport = useRef(false);
+  const fetchReport = useCallback(async (): Promise<void> => {
+    if (pendingReport.current) return;
+    pendingReport.current = true;
     setIsLoading(true);
     try {
       const data = await api.getStatsReport({
         startTsMs: rangeBounds.startTsMs,
         endTsMs: rangeBounds.endTsMs,
       });
-      if (data) {
+      if (data && currentRefresh.current === fetchReport) {
         const projects: ProjectUsageGroup[] = Array.isArray(data.byProject) ? data.byProject : [];
         setReportData({
           totalRequests: data.totalRequests ?? 0,
@@ -759,20 +765,43 @@ export const Stats: React.FC<StatsProps> = ({ lang }) => {
               }))
             : [],
         });
-        if (projects.length > 0 && !selectedProjectName) {
-          setSelectedProjectName(projects[0].workspaceName);
+        if (projects.length > 0) {
+          setSelectedProjectName(current => current || projects[0].workspaceName);
         }
       }
     } catch {
       // 非 Tauri 环境静默降级
     } finally {
-      setIsLoading(false);
+      pendingReport.current = false;
+      if (currentRefresh.current === fetchReport || !currentRefresh.current) {
+        setIsLoading(false);
+      } else if (!document.hidden) {
+        void currentRefresh.current();
+      }
     }
-  }, [rangeBounds.startTsMs, rangeBounds.endTsMs, selectedProjectName]);
+  }, [rangeBounds.startTsMs, rangeBounds.endTsMs]);
 
   useEffect(() => {
-    if (!isLocalUsage) void fetchReport();
-  }, [fetchReport, isLocalUsage]);
+    if (isLocalUsage) return;
+    currentRefresh.current = fetchReport;
+    const refreshVisible = () => {
+      if (document.hidden) return;
+      const date = localDateString();
+      if (date !== todayStr) {
+        setTodayStr(date);
+        return;
+      }
+      void fetchReport();
+    };
+    refreshVisible();
+    const timer = window.setInterval(refreshVisible, 5_000);
+    document.addEventListener('visibilitychange', refreshVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshVisible);
+      currentRefresh.current = null;
+    };
+  }, [fetchReport, isLocalUsage, todayStr]);
 
   useEffect(() => {
     if (!isLocalUsage) return;

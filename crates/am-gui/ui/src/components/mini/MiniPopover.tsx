@@ -499,13 +499,13 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
     };
   }, [loadData]);
 
-  // 当停留在「今日数据」视图且窗口可见时，轻量 15s 自动保鲜（特别适合置顶常驻观察）
+  // 仅在「今日数据」可见时刷新。
   useEffect(() => {
     if (viewMode !== 'stats') return;
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void loadTodayStats();
-    }, 15_000);
+    }, 5_000);
     return () => window.clearInterval(timer);
   }, [viewMode, loadTodayStats]);
 

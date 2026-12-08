@@ -1,4 +1,4 @@
-use crate::AntigravityManager;
+use crate::storage::StorageManager;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -89,10 +89,40 @@ pub fn resolve_am_cli_command(override_bin: Option<&str>) -> String {
 
 fn format_statusline_command(bin: &str) -> String {
     if bin.contains(' ') {
+        #[cfg(windows)]
+        if let Some(short) = short_command_path(bin) {
+            return format!("{} statusline", short);
+        }
         format!("\"{}\" statusline", bin)
     } else {
         format!("{} statusline", bin)
     }
+}
+
+#[cfg(windows)]
+fn short_command_path(bin: &str) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let path: Vec<u16> = std::ffi::OsStr::new(bin)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: path is NUL-terminated, and a null output with zero capacity queries the size.
+    let capacity = unsafe { GetShortPathNameW(path.as_ptr(), std::ptr::null_mut(), 0) };
+    if capacity == 0 {
+        return None;
+    }
+    let mut output = vec![0; capacity as usize];
+    // SAFETY: output has room for `capacity` UTF-16 code units.
+    let len = unsafe { GetShortPathNameW(path.as_ptr(), output.as_mut_ptr(), capacity) };
+    if len == 0 || len >= capacity {
+        return None;
+    }
+    let short = String::from_utf16(&output[..len as usize]).ok()?;
+    short
+        .chars()
+        .all(|c| c.is_alphanumeric() || r":\/.~-_".contains(c))
+        .then_some(short)
 }
 
 fn is_our_statusline_command(cmd: &str) -> bool {
@@ -235,7 +265,10 @@ pub fn uninstall_cli_statusline() -> Result<bool> {
 /// 渲染双行 ANSI 状态栏（供 `am statusline` 调用，零网络请求，毫秒级返回）
 pub fn render_statusline(stdin_json: &str) -> String {
     let payload: Value = serde_json::from_str(stdin_json).unwrap_or(Value::Null);
+    render_statusline_payload(&payload)
+}
 
+pub fn render_statusline_payload(payload: &Value) -> String {
     // 1. 工作区路径
     let cwd = payload
         .pointer("/workspace/current_dir")
@@ -290,8 +323,8 @@ pub fn render_statusline(stdin_json: &str) -> String {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
-    let cache_hit_pct = if cur_cache_read > 0 && (cur_in + cur_cache_read) > 0 {
-        Some((cur_cache_read as f64 / (cur_in + cur_cache_read) as f64) * 100.0)
+    let cache_hit_pct = if cur_cache_read > 0 {
+        Some((cur_cache_read as f64 / (cur_in as f64 + cur_cache_read as f64)) * 100.0)
     } else {
         None
     };
@@ -310,7 +343,7 @@ pub fn render_statusline(stdin_json: &str) -> String {
         .and_then(|v| v.as_f64())
         .filter(|&c| c > 0.0)
         .or_else(|| {
-            if total_in + total_out + cur_cache_read > 0 {
+            if total_in > 0 || total_out > 0 || cur_cache_read > 0 {
                 let est = (total_in as f64 * 1.25
                     + cur_cache_read as f64 * 0.125
                     + total_out as f64 * 10.0)
@@ -441,10 +474,10 @@ fn read_git_branch_fast(start: &Path) -> Option<String> {
             if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
                 return Some(branch.to_string());
             }
-            if trimmed.len() >= 7 {
-                return Some(trimmed[..7].to_string());
-            }
-            return None;
+            return trimmed
+                .get(..7)
+                .filter(|prefix| prefix.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned);
         }
         cur = dir.parent();
     }
@@ -469,26 +502,25 @@ fn detect_env_proxy_port() -> Option<u16> {
 }
 
 fn read_local_account_quota(email: &str) -> Option<(Option<i32>, Option<i32>)> {
-    let mgr = AntigravityManager::new().ok()?;
+    let storage = StorageManager::new().ok()?;
 
     // 同邮箱多账号场景下，优先命中当前 agy 活跃账号
-    let active_agy = mgr
-        .storage
+    let active_agy = storage
         .get_active_account_ids()
         .ok()
         .and_then(|(_app, _ide, _acp, agy)| agy)
-        .and_then(|id| mgr.get_account(&id).ok().flatten())
+        .and_then(|id| storage.get_account(&id).ok().flatten())
         .filter(|acc| acc.email.eq_ignore_ascii_case(email));
 
     let acc = match active_agy {
         Some(acc) => acc,
         None => {
-            let summary = mgr
-                .list_accounts()
+            let summary = storage
+                .list_account_summaries()
                 .ok()?
                 .into_iter()
                 .find(|account| account.email.eq_ignore_ascii_case(email))?;
-            let acc = mgr.get_account(&summary.id).ok()??;
+            let acc = storage.get_account(&summary.id).ok()??;
             if !acc.email.eq_ignore_ascii_case(email) {
                 return None;
             }
@@ -542,8 +574,36 @@ fn render_bar(pct: f64, width: usize, high_is_warn: bool) -> String {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_shell_runs_generated_command_from_directory_with_spaces() {
+        let dir = std::env::temp_dir().join(format!("am hook {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("am.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &bin).unwrap();
+        // libtest interprets "statusline" as a filter. Select zero tests to avoid recursion.
+        let command = format!(
+            "{} --skip windows_shell_runs_generated",
+            format_statusline_command(bin.to_str().unwrap())
+        );
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", &command])
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_email_tests {
     use super::render_statusline;
 
     #[test]
