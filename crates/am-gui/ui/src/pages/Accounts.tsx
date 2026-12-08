@@ -1017,6 +1017,11 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
       setAccounts((prev) =>
         prev.map((acc) => (acc.id === accountId ? { ...acc, tags: newTags } : acc))
       );
+      setActiveModal((prev) =>
+        prev?.account?.id === accountId
+          ? { ...prev, account: { ...prev.account, tags: newTags } }
+          : prev
+      );
     } catch (e) {
       setSwitchToast({ type: 'error', message: String(e) });
       return;
@@ -1033,6 +1038,11 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
       await api.setAccountTags(accountId, newTags);
       setAccounts((prev) =>
         prev.map((acc) => (acc.id === accountId ? { ...acc, tags: newTags } : acc))
+      );
+      setActiveModal((prev) =>
+        prev?.account?.id === accountId
+          ? { ...prev, account: { ...prev.account, tags: newTags } }
+          : prev
       );
     } catch (e) {
       setSwitchToast({ type: 'error', message: String(e) });
