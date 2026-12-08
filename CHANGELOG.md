@@ -11,11 +11,17 @@
 
 - **Persist Custom Proxy Nodes in Toolbox** ([Issue #4098](https://github.com/lbjlaq/Antigravity-Manager/issues/4098)): Persist manually added custom proxy nodes (e.g. `socks5://192.168.2.1:XXXX`) and the selected proxy node in `localStorage`, merging them with auto-detected nodes on page switch or refresh so they are no longer lost.
 - **Single-Instance Port Squatting Startup Fix** ([PR #4237](https://github.com/lbjlaq/Antigravity-Manager/pull/4237), [Issue #4236](https://github.com/lbjlaq/Antigravity-Manager/issues/4236), thanks to `@koeria`): Distinguish `ConnectionRefused` (no listener on the port, occupied by another process's outbound TCP connection) from an unresponsive existing instance so the app launches normally instead of exiting silently.
+- **Remove Active Model Generation Probe** (Ref #4189, Ref #4213): Remove `probe_account_generation` (`generateContent` probe) from `am-core`, `am-gui` Tauri commands, and the Accounts UI to strictly adhere to the zero-proxy / no-active-inference-request principle.
+- **CLI Switcher Credential Isolation** (Ref #4240): Avoid overwriting `jetski-standalone-oauth-token` when switching `agy` CLI (`sync_agy_cli = true`), keeping desktop/classic fallback credentials isolated.
+- **Account Tag Modal Sync Fix**: Sync `activeModal.account.tags` immediately after adding or removing tags in `Accounts.tsx` so the modal reflects changes without reopening.
 
 ### 中文
 
 - **工具箱自定义代理节点持久化**（[Issue #4098](https://github.com/lbjlaq/Antigravity-Manager/issues/4098)）：将手动添加的自定义代理节点（如 `socks5://192.168.2.1:XXXX`）及当前选中的代理节点持久化到 `localStorage`，在切换页面或重新探测节点时与自动探测结果合并去重，不再丢失。
 - **单实例端口被其他连接占用时正常启动**（[PR #4237](https://github.com/lbjlaq/Antigravity-Manager/pull/4237)，[Issue #4236](https://github.com/lbjlaq/Antigravity-Manager/issues/4236)，感谢 `@koeria`）：区分 `ConnectionRefused`（端口无监听者，仅被其他程序的出站 TCP 连接占用）与已有实例无响应，避免 macOS 等环境下因临时端口冲突导致 App 静默退出。
+- **移除主动模型探测请求**（Ref #4189，Ref #4213）：从 `am-core`、`am-gui` 后端命令及账号列表 UI 中移除 `probe_account_generation`（`generateContent` 探测），严格保持 0 反代、不主动发起模型推理请求的设计定位。
+- **切换 `agy` CLI 反向凭据隔离**（Ref #4240）：切换 `agy` CLI（`sync_agy_cli = true`）时不再覆写 `jetski-standalone-oauth-token`，避免影响桌面端/经典版登录账号。
+- **修复账号标签弹窗实时同步**：在 `Accounts.tsx` 中增删标签后同步更新弹窗内的 `activeModal.account.tags`，解决点击删除后弹窗内视图未即时刷新的问题。
 
 ## am-v0.0.13 (2026-12-05)
 
