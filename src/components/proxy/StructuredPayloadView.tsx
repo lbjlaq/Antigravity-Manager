@@ -358,13 +358,22 @@ export function parsePayloadToStructured(rawJsonText: string, isResponse: boolea
                 });
             }
         }
-        // 单纯简要提纯过的 Response: { content, thinking_signature, usage, ... }
-        else if (obj.content && typeof obj.content === 'string') {
+        // Monitor responses use a protocol-neutral consolidated format.
+        else if (typeof obj.content === 'string' || typeof obj.thinking === 'string' || Array.isArray(obj.tool_calls)) {
+            const toolCalls = Array.isArray(obj.tool_calls)
+                ? obj.tool_calls.filter((tc: any) => tc?.function?.name).map((tc: any) => ({
+                    id: tc.id,
+                    name: tc.function.name,
+                    args: tc.function.arguments,
+                }))
+                : [];
             data.messages.push({
                 role: 'assistant',
                 roleLabel: 'Assistant Response',
-                text: obj.content,
+                text: typeof obj.content === 'string' ? obj.content : undefined,
+                thinking: typeof obj.thinking === 'string' ? obj.thinking : undefined,
                 thinkingSignature: obj.thinking_signature || obj._session_thinking_id,
+                toolCalls: toolCalls.length ? toolCalls : undefined,
                 raw: obj,
             });
         }
