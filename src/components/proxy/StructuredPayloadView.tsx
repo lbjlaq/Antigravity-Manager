@@ -358,6 +358,43 @@ export function parsePayloadToStructured(rawJsonText: string, isResponse: boolea
                 });
             }
         }
+        // OpenAI Responses: output items retain their original order.
+        else if (isResponse && Array.isArray(obj.output)) {
+            obj.output.forEach((item: any) => {
+                if (!item || typeof item !== 'object') return;
+
+                if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+                    if (typeof item.name !== 'string' || !item.name) return;
+                    const namespace = typeof item.namespace === 'string' ? item.namespace.trim() : '';
+                    const prefix = namespace ? (namespace.endsWith('__') ? namespace : `${namespace}__`) : '';
+                    const name = prefix && !item.name.startsWith(prefix) && !item.name.startsWith('mcp__')
+                        ? `${prefix}${item.name}` : item.name;
+                    data.messages.push({
+                        role: 'assistant',
+                        roleLabel: 'Assistant Response',
+                        toolCalls: [{
+                            id: item.call_id ?? item.id,
+                            name,
+                            args: item.type === 'custom_tool_call' ? item.input : item.arguments,
+                        }],
+                        raw: item,
+                    });
+                } else if (item.type === 'message') {
+                    const text = typeof item.content === 'string' ? item.content : Array.isArray(item.content)
+                        ? item.content.map((part: any) => {
+                            if (part?.type === 'output_text') return part.text;
+                            if (part?.type === 'refusal') return part.refusal;
+                            return undefined;
+                        }).filter((value: unknown) => typeof value === 'string' && value.length > 0).join('\n')
+                        : '';
+                    if (text) data.messages.push({ role: 'assistant', roleLabel: 'Assistant Response', text, raw: item });
+                } else if (item.type === 'reasoning' && Array.isArray(item.summary)) {
+                    const thinking = item.summary.map((part: any) => part?.text)
+                        .filter((value: unknown) => typeof value === 'string' && value.length > 0).join('\n');
+                    if (thinking) data.messages.push({ role: 'assistant', roleLabel: 'Assistant Response', thinking, raw: item });
+                }
+            });
+        }
         // Monitor responses use a protocol-neutral consolidated format.
         else if (typeof obj.content === 'string' || typeof obj.thinking === 'string' || Array.isArray(obj.tool_calls)) {
             const toolCalls = Array.isArray(obj.tool_calls)
