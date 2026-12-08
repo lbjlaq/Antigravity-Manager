@@ -84,6 +84,7 @@ trait AutoSwitchTestSeam: Send + Sync {
         &'a self,
         account_id: &'a str,
         target: Option<&'a str>,
+        integration: &'a crate::modules::integration::SystemManager,
     ) -> BoxFuture<'a, Result<(), String>>;
 }
 
@@ -226,7 +227,7 @@ impl RuntimeEnv {
         integration: &crate::modules::integration::SystemManager,
     ) -> Result<(), String> {
         match self.seam {
-            Some(ref seam) => seam.switch_account(account_id, target).await,
+            Some(ref seam) => seam.switch_account(account_id, target, integration).await,
             None => account::switch_account(account_id, target, integration).await,
         }
     }
@@ -238,6 +239,23 @@ fn target_touches_shared_agy_keyring(target: &str) -> bool {
     // across macOS Keychain, Windows Credential Manager, and Linux Secret Service). Only `acp`
     // uses isolated `acp_token.json` (and macOS `antigravity-acp`).
     matches!(target, "classic" | "ide" | "agy")
+}
+
+fn target_conflicts_with_active_agy_for_os(
+    target: &str,
+    wsl_sync_enabled: bool,
+    is_windows: bool,
+) -> bool {
+    // On Windows with `wsl_sync_enabled = true`, `account::switch_account(..., Some("acp"), ...)`
+    // sees `handles_wsl_sync(Some("acp")) == false` and falls back to `wsl_sync::sync_account_to_wsl`,
+    // which writes `.gemini/jetski-standalone-oauth-token`, `antigravity/antigravity-oauth-token`,
+    // `oauth_creds.json`, `google_accounts.json`, injects WSL IDE `state.vscdb`, and reloads WSL
+    // `language_server` / `agy` processes (intersecting #4240).
+    target_touches_shared_agy_keyring(target) || (is_windows && wsl_sync_enabled && target == "acp")
+}
+
+fn target_conflicts_with_active_agy(target: &str, wsl_sync_enabled: bool) -> bool {
+    target_conflicts_with_active_agy_for_os(target, wsl_sync_enabled, cfg!(target_os = "windows"))
 }
 
 fn active_account_id_for_target(
@@ -255,7 +273,7 @@ fn active_account_id_for_target(
     }
 }
 
-/// 为指定目标客户端挑选最佳候选账号；当 `agy` 与运行中的桌面端共享钥匙串时，优先对齐桌面端健康账号避免互相顶号
+/// 为指定目标客户端挑选最佳候选账号；当目标与运行中的同钥匙串桌面端共享凭据时，优先对齐同钥匙串健康账号避免互相顶号
 pub fn select_candidate_for_target(
     target: &str,
     current_id: &str,
@@ -264,7 +282,7 @@ pub fn select_candidate_for_target(
     monitored_models: &[String],
     running_desktop_account_ids: &[&str],
 ) -> Option<Account> {
-    if target == "agy" {
+    if target_touches_shared_agy_keyring(target) {
         let now_ts = chrono::Utc::now().timestamp();
         for &desktop_id in running_desktop_account_ids {
             if desktop_id == current_id {
@@ -669,6 +687,7 @@ pub async fn check_and_auto_switch_all(
         return Ok(Vec::new());
     };
 
+    let wsl_sync_enabled = cfg.wsl_sync_enabled;
     let switch_config = if cfg.classic_auto_switch.enabled {
         cfg.classic_auto_switch
     } else if cfg.auto_switch_classic_depleted {
@@ -693,7 +712,6 @@ pub async fn check_and_auto_switch_all(
 
     let classic_running = runtime.is_antigravity_running(None);
     let ide_running = runtime.is_antigravity_running(Some("ide"));
-    let agy_running = runtime.is_process_running_by_name("agy");
     let status = runtime.detect_active_clients_status()?;
     let accounts = runtime.list_accounts()?;
 
@@ -715,12 +733,13 @@ pub async fn check_and_auto_switch_all(
             continue;
         }
 
-        // 遵循 #3509 并保护共享系统钥匙串：`classic`、`ide` 与 `agy` 切号均会写入共享的
-        // `gemini`/`antigravity` 系统凭据存储；当 `agy` CLI 运行中时统一跳过共享钥匙串端，
-        // 仅允许凭据完全隔离的 `acp`（`acp_token.json`）继续按需切换。
-        if agy_running && target_touches_shared_agy_keyring(&target) {
+        // 遵循 #3509 并保护共享系统钥匙串与 Windows WSL 同步路径：按目标逐次现查 `agy` 进程状态，
+        // 避免使用轮询前旧快照错过并发拉起的 CLI 会话。
+        if target_conflicts_with_active_agy(&target, wsl_sync_enabled)
+            && runtime.is_process_running_by_name("agy")
+        {
             logger::log_info(&format!(
-                "[AutoSwitch] Skipping '{}' auto-switch while an active agy CLI session is running to protect shared system keyring.",
+                "[AutoSwitch] Skipping '{}' auto-switch while an active agy CLI session is running to protect shared credentials.",
                 target
             ));
             continue;
@@ -750,15 +769,15 @@ pub async fn check_and_auto_switch_all(
             target, current_email, threshold
         ));
 
-        let mut running_desktop_ids = Vec::new();
-        if classic_running {
+        let mut peer_running_desktop_ids = Vec::new();
+        if target != "classic" && classic_running {
             if let Some(ref id) = effective_classic_id {
-                running_desktop_ids.push(id.as_str());
+                peer_running_desktop_ids.push(id.as_str());
             }
         }
-        if ide_running {
+        if target != "ide" && ide_running {
             if let Some(ref id) = effective_ide_id {
-                running_desktop_ids.push(id.as_str());
+                peer_running_desktop_ids.push(id.as_str());
             }
         }
 
@@ -768,7 +787,7 @@ pub async fn check_and_auto_switch_all(
             &accounts,
             threshold,
             monitored_models,
-            &running_desktop_ids,
+            &peer_running_desktop_ids,
         ) else {
             logger::log_warn(&format!(
                 "[AutoSwitch] All available accounts in pool are depleted for target '{}'! Circuit breaker engaged.",
@@ -776,6 +795,18 @@ pub async fn check_and_auto_switch_all(
             ));
             continue;
         };
+
+        // 紧贴写入共享凭据前再次确认 `agy` 未启动，收窄选号与前一端 `.await` 之间的 TOCTOU 竞态窗口。
+        // 注：对于应用外独立启动的 `agy` 进程，系统无法提供跨进程原子事务锁，极短瞬态窗口受 OS 调度限制。
+        if target_conflicts_with_active_agy(&target, wsl_sync_enabled)
+            && runtime.is_process_running_by_name("agy")
+        {
+            logger::log_info(&format!(
+                "[AutoSwitch] Aborting '{}' switch before credential write: an active agy CLI session was detected.",
+                target
+            ));
+            continue;
+        }
 
         logger::log_info(&format!(
             "[AutoSwitch] Auto-switching target '{}' from {} to candidate {} (ID: {})",
@@ -1278,6 +1309,8 @@ mod tests {
         classic_running: std::sync::atomic::AtomicBool,
         ide_running: std::sync::atomic::AtomicBool,
         agy_running: std::sync::atomic::AtomicBool,
+        flip_agy_on_list_accounts: std::sync::atomic::AtomicBool,
+        flip_agy_on_classic_switch: std::sync::atomic::AtomicBool,
         status: Mutex<ActiveClientsStatus>,
         accounts: Mutex<Vec<Account>>,
         fail_first_acp: std::sync::atomic::AtomicBool,
@@ -1287,6 +1320,7 @@ mod tests {
         max_in_flight: std::sync::atomic::AtomicUsize,
         entered_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
         release_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+        credential_dir: Option<std::path::PathBuf>,
     }
 
     impl MockSchedulerEnv {
@@ -1303,6 +1337,8 @@ mod tests {
                 classic_running: std::sync::atomic::AtomicBool::new(classic_running),
                 ide_running: std::sync::atomic::AtomicBool::new(ide_running),
                 agy_running: std::sync::atomic::AtomicBool::new(agy_running),
+                flip_agy_on_list_accounts: std::sync::atomic::AtomicBool::new(false),
+                flip_agy_on_classic_switch: std::sync::atomic::AtomicBool::new(false),
                 status: Mutex::new(status),
                 accounts: Mutex::new(accounts),
                 fail_first_acp: std::sync::atomic::AtomicBool::new(false),
@@ -1312,6 +1348,7 @@ mod tests {
                 max_in_flight: std::sync::atomic::AtomicUsize::new(0),
                 entered_notify: None,
                 release_notify: None,
+                credential_dir: None,
             }
         }
     }
@@ -1341,13 +1378,22 @@ mod tests {
         }
 
         fn list_accounts(&self) -> Result<Vec<Account>, String> {
-            Ok(self.accounts.lock().unwrap().clone())
+            let list = self.accounts.lock().unwrap().clone();
+            if self
+                .flip_agy_on_list_accounts
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.agy_running
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(list)
         }
 
         fn switch_account<'a>(
             &'a self,
             account_id: &'a str,
             target: Option<&'a str>,
+            _integration: &'a crate::modules::integration::SystemManager,
         ) -> BoxFuture<'a, Result<(), String>> {
             let target_name = target.unwrap_or("classic").to_string();
             let account_id_owned = account_id.to_string();
@@ -1376,10 +1422,32 @@ mod tests {
                     release.notified().await;
                 }
 
+                if let Some(ref cred_dir) = self.credential_dir {
+                    let acc = self
+                        .accounts
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|a| a.id == account_id_owned)
+                        .cloned()
+                        .ok_or_else(|| format!("Account not found: {}", account_id_owned))?;
+                    crate::modules::integration::write_to_file_credentials_to_dir(
+                        cred_dir, &acc, false,
+                    )?;
+                }
+
                 self.recorded_switches
                     .lock()
                     .unwrap()
                     .push((target_name.clone(), account_id_owned));
+                if target_name == "classic"
+                    && self
+                        .flip_agy_on_classic_switch
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.agy_running
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 self.in_flight
                     .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 
@@ -1930,5 +1998,504 @@ mod tests {
         .unwrap();
         assert!(switched_c.is_empty());
         assert!(mock_c.recorded_switches.lock().unwrap().is_empty());
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.prev {
+                Some(ref val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn make_account_with_refresh(
+        id: &str,
+        email: &str,
+        refresh_token: &str,
+        flash_pct: i32,
+        claude_pct: i32,
+    ) -> Account {
+        let now = chrono::Utc::now().timestamp();
+        let mut acc = make_test_account(id, email, flash_pct, claude_pct, Some("PRO"));
+        acc.token = TokenData::new(
+            format!("access_{}", id),
+            refresh_token.to_string(),
+            3600,
+            Some(email.to_string()),
+            None,
+            None,
+            false,
+            None,
+        );
+        acc.token.expiry_timestamp = now + 3600;
+        acc.device_profile = Some(crate::modules::device::generate_profile());
+        acc
+    }
+
+    #[tokio::test]
+    async fn test_check_and_auto_switch_all_classic_and_ide_coexistence_converges_shared_credential(
+    ) {
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.lock().await;
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("abv_auto_switch_coexist_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let _tmp_guard = TempDirGuard(tmp_dir.clone());
+
+        let mut cfg = crate::models::AppConfig::new();
+        cfg.classic_auto_switch.enabled = true;
+        cfg.classic_auto_switch.threshold_percentage = 10;
+        cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        cfg.classic_auto_switch.targets = vec!["classic".to_string(), "ide".to_string()];
+
+        let make_status = |classic_id: &str, ide_id: &str| ActiveClientsStatus {
+            classic_account_id: Some(classic_id.to_string()),
+            classic_email: None,
+            ide_account_id: Some(ide_id.to_string()),
+            ide_email: None,
+            agy_account_id: None,
+            agy_email: None,
+            acp_account_id: None,
+            acp_email: None,
+        };
+        let standalone_path = tmp_dir.join("jetski-standalone-oauth-token");
+
+        // Case 1: Classic healthy (acc_a, 70%), IDE depleted (acc_b, 0%), pool has cand_c (95%).
+        // IDE aligns to running Classic (acc_a) so shared credentials do not diverge to cand_c.
+        let mut mock1 = MockSchedulerEnv::new(
+            cfg.clone(),
+            true,
+            true,
+            false,
+            make_status("acc_a", "acc_b"),
+            vec![
+                make_account_with_refresh("acc_a", "a@test.com", "rt_acc_a", 70, 100),
+                make_account_with_refresh("acc_b", "b@test.com", "rt_acc_b", 0, 100),
+                make_account_with_refresh("cand_c", "c@test.com", "rt_cand_c", 95, 100),
+            ],
+        );
+        mock1.credential_dir = Some(tmp_dir.clone());
+        let mock1 = std::sync::Arc::new(mock1);
+        let _seam1 = install_test_seam(mock1.clone());
+
+        let switched1 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("coexistence case 1 timed out")
+        .unwrap();
+        assert_eq!(
+            switched1,
+            vec![("ide".to_string(), "a@test.com".to_string())]
+        );
+        let cred1 = std::fs::read_to_string(&standalone_path).unwrap();
+        assert!(cred1.contains("rt_acc_a"));
+        assert!(!cred1.contains("rt_cand_c"));
+        drop(_seam1);
+
+        // Case 2: Classic depleted (acc_a, 0%), IDE healthy (acc_b, 70%), pool has cand_c (95%).
+        // Classic aligns to running IDE (acc_b) instead of overwriting shared credentials with cand_c.
+        let mut mock2 = MockSchedulerEnv::new(
+            cfg.clone(),
+            true,
+            true,
+            false,
+            make_status("acc_a", "acc_b"),
+            vec![
+                make_account_with_refresh("acc_a", "a@test.com", "rt_acc_a", 0, 100),
+                make_account_with_refresh("acc_b", "b@test.com", "rt_acc_b", 70, 100),
+                make_account_with_refresh("cand_c", "c@test.com", "rt_cand_c", 95, 100),
+            ],
+        );
+        mock2.credential_dir = Some(tmp_dir.clone());
+        let mock2 = std::sync::Arc::new(mock2);
+        let _seam2 = install_test_seam(mock2.clone());
+
+        let switched2 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("coexistence case 2 timed out")
+        .unwrap();
+        assert_eq!(
+            switched2,
+            vec![("classic".to_string(), "b@test.com".to_string())]
+        );
+        let cred2 = std::fs::read_to_string(&standalone_path).unwrap();
+        assert!(cred2.contains("rt_acc_b"));
+        assert!(!cred2.contains("rt_cand_c"));
+        drop(_seam2);
+
+        // Case 3: Both Classic (acc_a, 0%) and IDE (acc_b, 0%) depleted, pool has cand_c (95%)
+        // and cand_d (80%). Classic picks cand_c and IDE converges onto cand_c in the same pass.
+        let mut mock3 = MockSchedulerEnv::new(
+            cfg,
+            true,
+            true,
+            false,
+            make_status("acc_a", "acc_b"),
+            vec![
+                make_account_with_refresh("acc_a", "a@test.com", "rt_acc_a", 0, 100),
+                make_account_with_refresh("acc_b", "b@test.com", "rt_acc_b", 0, 100),
+                make_account_with_refresh("cand_c", "c@test.com", "rt_cand_c", 95, 100),
+                make_account_with_refresh("cand_d", "d@test.com", "rt_cand_d", 80, 100),
+            ],
+        );
+        mock3.credential_dir = Some(tmp_dir.clone());
+        let mock3 = std::sync::Arc::new(mock3);
+        let _seam3 = install_test_seam(mock3.clone());
+
+        let switched3 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("coexistence case 3 timed out")
+        .unwrap();
+        assert_eq!(
+            switched3,
+            vec![
+                ("classic".to_string(), "c@test.com".to_string()),
+                ("ide".to_string(), "c@test.com".to_string()),
+            ]
+        );
+        assert_eq!(
+            *mock3.recorded_switches.lock().unwrap(),
+            vec![
+                ("classic".to_string(), "cand_c".to_string()),
+                ("ide".to_string(), "cand_c".to_string()),
+            ]
+        );
+        let cred3 = std::fs::read_to_string(&standalone_path).unwrap();
+        assert!(cred3.contains("rt_cand_c"));
+    }
+
+    #[tokio::test]
+    async fn test_check_and_auto_switch_all_rechecks_agy_before_each_shared_switch() {
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.lock().await;
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        let status = ActiveClientsStatus {
+            classic_account_id: Some("classic_cur".to_string()),
+            classic_email: Some("classic@test.com".to_string()),
+            ide_account_id: Some("ide_cur".to_string()),
+            ide_email: Some("ide@test.com".to_string()),
+            agy_account_id: None,
+            agy_email: None,
+            acp_account_id: None,
+            acp_email: None,
+        };
+        let accounts = vec![
+            make_test_account("classic_cur", "classic@test.com", 0, 100, Some("PRO")),
+            make_test_account("ide_cur", "ide@test.com", 0, 100, Some("PRO")),
+            make_test_account("cand_best", "best@test.com", 85, 100, Some("PRO")),
+        ];
+
+        // Subcase A: agy starts concurrently while `classic` is switching; `ide` sees the fresh
+        // per-target agy status and aborts before writing shared credentials.
+        let mut cfg_ab = crate::models::AppConfig::new();
+        cfg_ab.classic_auto_switch.enabled = true;
+        cfg_ab.classic_auto_switch.threshold_percentage = 10;
+        cfg_ab.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        cfg_ab.classic_auto_switch.targets = vec!["classic".to_string(), "ide".to_string()];
+
+        let mock_cross = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg_ab.clone(),
+            true,
+            true,
+            false,
+            status.clone(),
+            accounts.clone(),
+        ));
+        mock_cross
+            .flip_agy_on_classic_switch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _seam_cross = install_test_seam(mock_cross.clone());
+
+        let switched_cross = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("cross-target agy recheck timed out")
+        .unwrap();
+        assert_eq!(
+            switched_cross,
+            vec![("classic".to_string(), "best@test.com".to_string())]
+        );
+        assert_eq!(
+            *mock_cross.recorded_switches.lock().unwrap(),
+            vec![("classic".to_string(), "cand_best".to_string())]
+        );
+        drop(_seam_cross);
+
+        // Subcase B: agy starts after the initial loop guard passed (triggered during `list_accounts`),
+        // and the pre-switch fresh re-check catches it before calling `switch_account` for `ide`.
+        cfg_ab.classic_auto_switch.targets = vec!["ide".to_string()];
+        let mock_same = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg_ab, true, true, false, status, accounts,
+        ));
+        mock_same
+            .flip_agy_on_list_accounts
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _seam_same = install_test_seam(mock_same.clone());
+
+        let switched_same = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("pre-switch agy recheck timed out")
+        .unwrap();
+        assert!(switched_same.is_empty());
+        assert!(mock_same.recorded_switches.lock().unwrap().is_empty());
+    }
+
+    struct RealDispatchProcessSeam {
+        agy_running: std::sync::atomic::AtomicBool,
+    }
+
+    impl AutoSwitchTestSeam for RealDispatchProcessSeam {
+        fn load_app_config(&self) -> Result<crate::models::AppConfig, String> {
+            config::load_app_config()
+        }
+
+        fn is_antigravity_running(&self, _client: Option<&str>) -> bool {
+            false
+        }
+
+        fn is_process_running_by_name(&self, name: &str) -> bool {
+            name == "agy" && self.agy_running.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
+            account::detect_active_clients_status()
+        }
+
+        fn list_accounts(&self) -> Result<Vec<Account>, String> {
+            account::list_accounts()
+        }
+
+        fn switch_account<'a>(
+            &'a self,
+            account_id: &'a str,
+            target: Option<&'a str>,
+            integration: &'a crate::modules::integration::SystemManager,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(account::switch_account(account_id, target, integration))
+        }
+    }
+
+    #[test]
+    fn test_check_and_auto_switch_all_acp_full_dispatch_and_windows_wsl_sync() {
+        assert!(target_conflicts_with_active_agy_for_os("acp", true, true));
+        assert!(!target_conflicts_with_active_agy_for_os("acp", true, false));
+        assert!(!target_conflicts_with_active_agy_for_os("acp", false, true));
+        assert!(!crate::modules::integration::SystemManager::Headless.handles_wsl_sync(Some("acp")));
+
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.blocking_lock();
+
+        let root_tmp =
+            std::env::temp_dir().join(format!("abv_acp_full_dispatch_{}", uuid::Uuid::new_v4()));
+        let tmp_data = root_tmp.join("data");
+        let tmp_gemini = root_tmp.join("gemini");
+        let tmp_wsl_home = root_tmp.join("wsl_home");
+        std::fs::create_dir_all(tmp_data.join("accounts")).unwrap();
+        std::fs::create_dir_all(&tmp_gemini).unwrap();
+        let wsl_db_dir = tmp_wsl_home.join(".vscode-server/data/User/globalStorage");
+        std::fs::create_dir_all(&wsl_db_dir).unwrap();
+        let wsl_db_path = wsl_db_dir.join("state.vscdb");
+        {
+            let conn = rusqlite::Connection::open(&wsl_db_path).unwrap();
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);",
+                [],
+            )
+            .unwrap();
+        }
+        let _root_guard = TempDirGuard(root_tmp);
+        let _abv_guard = EnvVarGuard::set("ABV_DATA_DIR", &tmp_data);
+        let _gemini_guard = EnvVarGuard::set("GEMINI_HOME", &tmp_gemini);
+
+        let mut app_cfg = crate::models::AppConfig::new();
+        app_cfg.wsl_sync_enabled = true;
+        app_cfg.wsl_custom_home = Some(tmp_wsl_home.to_string_lossy().to_string());
+        app_cfg.classic_auto_switch.enabled = true;
+        app_cfg.classic_auto_switch.threshold_percentage = 10;
+        app_cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        app_cfg.classic_auto_switch.targets = vec!["acp".to_string()];
+        config::save_app_config(&app_cfg).unwrap();
+
+        let acp_cur =
+            make_account_with_refresh("acp_cur", "acp_cur@test.com", "rt_acp_cur", 0, 100);
+        let cand_ok =
+            make_account_with_refresh("cand_ok", "cand_ok@test.com", "rt_cand_ok", 80, 100);
+        account::save_account(&acp_cur).unwrap();
+        account::save_account(&cand_ok).unwrap();
+
+        let to_summary = |acc: &Account| crate::models::AccountSummary {
+            id: acc.id.clone(),
+            email: acc.email.clone(),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: acc.created_at,
+            last_used: acc.last_used,
+        };
+        let index = crate::models::AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![to_summary(&acp_cur), to_summary(&cand_ok)],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: Some("acp_cur".to_string()),
+        };
+        account::save_account_index(&index).unwrap();
+
+        let seam = std::sync::Arc::new(RealDispatchProcessSeam {
+            agy_running: std::sync::atomic::AtomicBool::new(cfg!(target_os = "windows")),
+        });
+        let _seam_guard = install_test_seam(seam.clone());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        let host_acp_token = tmp_gemini.join("antigravity-acp").join("acp_token.json");
+        let wsl_standalone = tmp_wsl_home
+            .join(".gemini")
+            .join("jetski-standalone-oauth-token");
+
+        #[cfg(target_os = "windows")]
+        {
+            // While agy is running on Windows with wsl_sync_enabled=true, ACP auto-switch is
+            // guarded to prevent sync_account_to_wsl from touching shared WSL credentials or
+            // killing WSL language_server / agy processes.
+            let blocked = rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        check_and_auto_switch_all(&proxy_state, None),
+                    )
+                    .await
+                })
+                .expect("Windows guarded ACP run timed out")
+                .unwrap();
+            assert!(blocked.is_empty());
+            assert!(!host_acp_token.exists());
+            assert!(!wsl_standalone.exists());
+
+            seam.agy_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        // With agy idle, full ACP dispatch writes host acp_token.json, updates accounts.json, and
+        // on Windows spawns sync_account_to_wsl writing non-ACP/non-agy WSL files + IDE DB.
+        let switched = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("full ACP dispatch timed out")
+            .unwrap();
+        assert_eq!(
+            switched,
+            vec![("acp".to_string(), "cand_ok@test.com".to_string())]
+        );
+
+        assert!(host_acp_token.exists());
+        assert!(std::fs::read_to_string(&host_acp_token)
+            .unwrap()
+            .contains("rt_cand_ok"));
+        let updated_idx = account::load_account_index().unwrap();
+        assert_eq!(
+            updated_idx.current_acp_account_id.as_deref(),
+            Some("cand_ok")
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let wsl_oauth_creds = tmp_wsl_home.join(".gemini").join("oauth_creds.json");
+            let wsl_google_accounts = tmp_wsl_home.join(".gemini").join("google_accounts.json");
+            let wsl_db_backup = wsl_db_path.with_extension("vscdb.backup");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+            while std::time::Instant::now() < deadline {
+                if wsl_standalone.exists()
+                    && wsl_oauth_creds.exists()
+                    && wsl_google_accounts.exists()
+                    && wsl_db_backup.exists()
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+
+            assert!(wsl_standalone.exists(), "expected WSL standalone token");
+            assert!(std::fs::read_to_string(&wsl_standalone)
+                .unwrap()
+                .contains("rt_cand_ok"));
+            assert!(wsl_oauth_creds.exists(), "expected WSL oauth_creds.json");
+            assert!(
+                wsl_google_accounts.exists(),
+                "expected WSL google_accounts.json"
+            );
+            assert!(wsl_db_backup.exists(), "expected WSL state.vscdb backup");
+
+            let conn = rusqlite::Connection::open(&wsl_db_path).unwrap();
+            let user_state: String = conn
+                .query_row(
+                    "SELECT value FROM ItemTable WHERE key = 'cloudcode.userState'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(user_state.contains("cand_ok@test.com"));
+
+            assert!(!tmp_wsl_home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token")
+                .exists());
+            assert!(!tmp_wsl_home
+                .join(".gemini")
+                .join("antigravity-acp")
+                .join("acp_token.json")
+                .exists());
+        }
     }
 }
