@@ -53,7 +53,7 @@ function Settings() {
     const { config, loadConfig, saveConfig, updateLanguage, updateTheme, mutateConfig } = useConfigStore();
     const { enable, disable, isEnabled } = useDebugConsole();
     const [activeTab, setActiveTab] = useState<'general' | 'account' | 'proxy' | 'advanced' | 'debug' | 'about'>('general');
-    const [appVersion, setAppVersion] = useState<string>('5.0.6-beta.4');
+    const [appVersion, setAppVersion] = useState<string>('5.0.6-beta.5');
     const appVersionRef = useRef<string>('5.0.6-beta.4');
     const [updateSettings, setUpdateSettings] = useState<UpdateSettingsState>(() =>
         resolveInitialUpdateSettings({}, '5.0.6-beta.4')

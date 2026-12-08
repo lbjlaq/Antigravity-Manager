@@ -3,6 +3,17 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.5 (2026-12-08)**:
+        -   **[Accounts & Tag Management] Customizable Preset Quick Tags & Account Persistence Hardening (Fixes #4242, PR #4246, PR #4228, PR #4233)**:
+            -   **Preset Quick Tag Management**: Added an inline "Manage / Done" mode with `localStorage` persistence to add, remove, and reset preset quick tags in the account tag editor, complete with 12-language i18n translations. (Fixes #4242, PR #4246)
+            -   **Tier Derivation & Atomic Saves**: Derived subscription tier from quota instead of OAuth client and separated 403 from ban appeals (PR #4228); serialized account settings updates and preserved credentials on failed writes (PR #4233).
+        -   **[Linux & Proxy Pool Fixes] Electron ASAR Index Parsing, Self-Signed HTTPS Proxy & Tool Call Logs (Fixes #4234, PR #4244, PR #4235, PR #4243, Thanks to @ThermalEng)**:
+            -   **Linux Hub Fingerprint Detection**: Implemented Electron ASAR (Chromium Pickle) header & index parsing to locate root `package.json`/`product.json` and added symlink fallback for `language_server` CL extraction. (PR #4244, Thanks to @ThermalEng)
+            -   **Proxy Pool & Monitor Logs**: Added self-signed HTTPS proxy connection support and partial request read handling (Fixes #4234, PR #4235); surfaced tool calls in response logs (PR #4243).
+        -   **[CLI, Config & Frontend Stability] Proxy-Aware Switching, Config Serialization & Accessibility (PR #4232, PR #4229, PR #4227, PR #4230, PR #4222, PR #4219, PR #4220)**:
+            -   **CLI & Config Persistence**: Added proxy-aware switching and reuse strategy for `agy` (PR #4232); serialized proxy config mutations while preserving queued edits (PR #4229); preserved update channel state across config saves (PR #4227).
+            -   **Frontend & Accessibility**: Discarded stale async responses in Token Stats (PR #4230); added Traditional Chinese local usage translations (PR #4222); associated General settings selects with labels and exposed selected Token Stats views (PR #4219, PR #4220).
+
     *   **v5.0.6-beta.4 (2026-12-05)**:
         -   **[Token Stats] Local Token Usage Report (shared collector with Antigravity Manager) (PR #4217)**:
             -   **New "Gateway / Local" Source Switch**: Token Stats gains a data-source switch (defaults to Gateway). Local mode reads on-device usage history from `antigravity`, `agy` (Antigravity Tools) and `gemini_cli` clients and aggregates totals, sources and per-model breakdowns for the selected range; missing breakdowns render as "—" rather than 0, and local totals do not represent billing, quotas, or gateway account attribution.
