@@ -5,6 +5,18 @@
 
 ---
 
+## am-v0.0.14 (2026-12-08)
+
+### English
+
+- **Persist Custom Proxy Nodes in Toolbox** ([Issue #4098](https://github.com/lbjlaq/Antigravity-Manager/issues/4098)): Persist manually added custom proxy nodes (e.g. `socks5://192.168.2.1:XXXX`) and the selected proxy node in `localStorage`, merging them with auto-detected nodes on page switch or refresh so they are no longer lost.
+- **Single-Instance Port Squatting Startup Fix** ([PR #4237](https://github.com/lbjlaq/Antigravity-Manager/pull/4237), [Issue #4236](https://github.com/lbjlaq/Antigravity-Manager/issues/4236), thanks to `@koeria`): Distinguish `ConnectionRefused` (no listener on the port, occupied by another process's outbound TCP connection) from an unresponsive existing instance so the app launches normally instead of exiting silently.
+
+### 中文
+
+- **工具箱自定义代理节点持久化**（[Issue #4098](https://github.com/lbjlaq/Antigravity-Manager/issues/4098)）：将手动添加的自定义代理节点（如 `socks5://192.168.2.1:XXXX`）及当前选中的代理节点持久化到 `localStorage`，在切换页面或重新探测节点时与自动探测结果合并去重，不再丢失。
+- **单实例端口被其他连接占用时正常启动**（[PR #4237](https://github.com/lbjlaq/Antigravity-Manager/pull/4237)，[Issue #4236](https://github.com/lbjlaq/Antigravity-Manager/issues/4236)，感谢 `@koeria`）：区分 `ConnectionRefused`（端口无监听者，仅被其他程序的出站 TCP 连接占用）与已有实例无响应，避免 macOS 等环境下因临时端口冲突导致 App 静默退出。
+
 ## am-v0.0.13 (2026-12-05)
 
 ### English

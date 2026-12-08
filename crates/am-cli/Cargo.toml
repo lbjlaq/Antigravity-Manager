@@ -1,6 +1,6 @@
 [package]
 name = "am-cli"
-version = "0.0.13"
+version = "0.0.14"
 edition = "2021"
 description = "Antigravity Manager CLI"
 default-run = "am"

@@ -46,6 +46,78 @@ function formatProxyUrl(node: ProxyNode): string {
   return `${node.protocol}://${node.host}:${node.port}`;
 }
 
+const CUSTOM_NODES_STORAGE_KEY = 'am_toolbox_custom_proxy_nodes';
+const SELECTED_NODE_STORAGE_KEY = 'am_toolbox_selected_proxy_node';
+
+function isSameProxyNode(a: ProxyNode, b: ProxyNode): boolean {
+  return a.protocol === b.protocol && a.host === b.host && a.port === b.port;
+}
+
+function loadCustomNodes(): ProxyNode[] {
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_NODES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (n): n is ProxyNode =>
+        Boolean(n) &&
+        typeof n.name === 'string' &&
+        typeof n.host === 'string' &&
+        typeof n.port === 'number' &&
+        (n.protocol === 'http' || n.protocol === 'socks5')
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomNodes(nodes: ProxyNode[]): void {
+  try {
+    window.localStorage.setItem(CUSTOM_NODES_STORAGE_KEY, JSON.stringify(nodes));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadSelectedNode(): ProxyNode | null {
+  try {
+    const raw = window.localStorage.getItem(SELECTED_NODE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.host === 'string' &&
+      typeof parsed.port === 'number' &&
+      (parsed.protocol === 'http' || parsed.protocol === 'socks5')
+    ) {
+      return parsed as ProxyNode;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSelectedNode(node: ProxyNode | null): void {
+  try {
+    if (node) {
+      window.localStorage.setItem(SELECTED_NODE_STORAGE_KEY, JSON.stringify(node));
+    } else {
+      window.localStorage.removeItem(SELECTED_NODE_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function mergeProxyNodes(detected: ProxyNode[], custom: ProxyNode[]): ProxyNode[] {
+  const uniqueCustom = custom.filter(
+    (c) => !detected.some((d) => isSameProxyNode(d, c))
+  );
+  return [...uniqueCustom, ...detected];
+}
+
 export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
   const [activeSection, setActiveSection] = useState<ToolboxSection>('all');
   const [copiedOp, setCopiedOp] = useState<string | null>(null);
@@ -89,15 +161,22 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
         api.proxyRuntimeStatus(),
         api.contextPluginStatus(),
       ]);
-      setNodes(detected);
+      const custom = loadCustomNodes();
+      const merged = mergeProxyNodes(detected, custom);
+      setNodes(merged);
       setIntegrations(integ);
       setRuntimeStatus(rtSt);
       setPluginStatus(plSt);
       setSelectedNode((prev) => {
-        if (prev && detected.some((n) => n.host === prev.host && n.port === prev.port)) {
+        if (prev && merged.some((n) => isSameProxyNode(n, prev))) {
           return prev;
         }
-        return detected[0] ?? prev;
+        const saved = loadSelectedNode();
+        if (saved) {
+          const matched = merged.find((n) => isSameProxyNode(n, saved));
+          if (matched) return matched;
+        }
+        return merged[0] ?? prev;
       });
     } catch (e) {
       showToast(String(e));
@@ -138,6 +217,12 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
     };
   }, [refreshAll]);
 
+  useEffect(() => {
+    if (selectedNode) {
+      saveSelectedNode(selectedNode);
+    }
+  }, [selectedNode]);
+
   const activeProxyUrl = selectedNode ? formatProxyUrl(selectedNode) : undefined;
 
   const installedPluginsCount =
@@ -172,8 +257,14 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
         protocol,
         source: 'custom',
       };
+      const existingCustom = loadCustomNodes();
+      const nextCustom = existingCustom.some((n) => isSameProxyNode(n, customNode))
+        ? existingCustom
+        : [customNode, ...existingCustom];
+      saveCustomNodes(nextCustom);
+      saveSelectedNode(customNode);
       setNodes((prev) => {
-        const exists = prev.some((n) => n.host === customNode.host && n.port === customNode.port);
+        const exists = prev.some((n) => isSameProxyNode(n, customNode));
         return exists ? prev : [customNode, ...prev];
       });
       setSelectedNode(customNode);
