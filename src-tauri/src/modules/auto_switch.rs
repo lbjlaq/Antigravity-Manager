@@ -232,6 +232,14 @@ impl RuntimeEnv {
     }
 }
 
+fn target_touches_shared_agy_keyring(target: &str) -> bool {
+    // In `modules/integration.rs`, `classic` (v2.0+ / default Keyring path), `ide` (2.6.0+ Keyring
+    // sync), and `agy` all write to the shared system credential store (`gemini` / `antigravity`
+    // across macOS Keychain, Windows Credential Manager, and Linux Secret Service). Only `acp`
+    // uses isolated `acp_token.json` (and macOS `antigravity-acp`).
+    matches!(target, "classic" | "ide" | "agy")
+}
+
 fn active_account_id_for_target(
     target: &str,
     status: &ActiveClientsStatus,
@@ -280,6 +288,75 @@ fn fraction_to_pct_floor(fraction: f64) -> i32 {
     ((fraction * 100.0) + 1e-6).floor().clamp(0.0, 100.0) as i32
 }
 
+fn collect_known_g4_codenames(quota: &QuotaData) -> Vec<String> {
+    quota
+        .models
+        .iter()
+        .filter_map(|m| {
+            let nl = m.name.trim().to_lowercase();
+            if nl.contains("-disabled") || nl.ends_with("_disabled") {
+                None
+            } else {
+                crate::proxy::common::model_mapping::extract_gemini4_codename(&nl)
+            }
+        })
+        .collect()
+}
+
+fn effective_group_percentage(
+    group: &crate::models::quota::QuotaGroup,
+    now_ts: i64,
+    weekly_fuse_fraction: f64,
+) -> Option<i32> {
+    // 周配额熔断检查：未过期的周额度 <= weekly_fuse_fraction 视为枯竭
+    let weekly_bucket = group.buckets.iter().find(|b| {
+        let win = format!("{} {}", b.window, b.bucket_id).to_lowercase();
+        (win.contains("week") || win.contains("7d")) && !b.is_expired(now_ts)
+    });
+    if let Some(b) = weekly_bucket {
+        if b.remaining_fraction <= weekly_fuse_fraction {
+            return Some(0);
+        }
+    }
+
+    // 5H 滚动桶
+    let five_hour_bucket = group.buckets.iter().find(|b| {
+        let win = format!("{} {}", b.window, b.bucket_id).to_lowercase();
+        (win.contains("5h") || win.contains("hour")) && !b.is_expired(now_ts)
+    });
+
+    let weekly_pct = weekly_bucket.map(|b| fraction_to_pct_floor(b.remaining_fraction));
+    let five_hour_pct = five_hour_bucket.map(|b| fraction_to_pct_floor(b.remaining_fraction));
+
+    match (weekly_pct, five_hour_pct) {
+        (Some(w), Some(f)) => Some(w.min(f)),
+        (Some(w), None) => Some(w),
+        (None, Some(f)) => Some(f),
+        (None, None) => None,
+    }
+}
+
+fn find_general_gemini_group_in<'a>(
+    groups: &'a [crate::models::quota::QuotaGroup],
+    known_codenames: &[String],
+) -> Option<&'a crate::models::quota::QuotaGroup> {
+    groups
+        .iter()
+        .find(|g| {
+            g.dedicated_g4_codename(known_codenames).is_none()
+                && !g.is_third_party()
+                && (g.display_name.to_lowercase().contains("gemini")
+                    || g.buckets
+                        .iter()
+                        .any(|b| b.bucket_id.to_lowercase().contains("gemini")))
+        })
+        .or_else(|| {
+            groups
+                .iter()
+                .find(|g| g.dedicated_g4_codename(known_codenames).is_none() && !g.is_third_party())
+        })
+}
+
 /// 提取指定模型大类（Gemini 或 第三方模型/Claude）的有效可用配额百分比 (0-100)
 pub fn get_category_percentage(quota: &QuotaData, category: &str) -> Option<i32> {
     let cat = category.to_lowercase();
@@ -288,61 +365,21 @@ pub fn get_category_percentage(quota: &QuotaData, category: &str) -> Option<i32>
 
     // 1. 优先从双窗口 quota_groups 提取，综合周配额与 5H 配额取较短板 min(weekly, 5h)
     if let Some(ref groups) = quota.quota_groups {
-        let known_codenames: Vec<String> = quota
-            .models
-            .iter()
-            .filter_map(|m| {
-                let nl = m.name.trim().to_lowercase();
-                if nl.contains("-disabled") || nl.ends_with("_disabled") {
-                    None
-                } else {
-                    crate::proxy::common::model_mapping::extract_gemini4_codename(&nl)
-                }
-            })
-            .collect();
-        for group in groups {
-            let is_dedicated_g4 = group.dedicated_g4_codename(&known_codenames).is_some();
-            if is_dedicated_g4 {
-                continue;
-            }
-            let is_3p = group.is_third_party();
-            let is_target = if is_claude {
-                is_3p
-            } else if is_gemini {
-                !is_3p
-            } else {
-                false
-            };
+        let known_codenames = collect_known_g4_codenames(quota);
+        let now_ts = chrono::Utc::now().timestamp();
+        let target_group = if is_claude {
+            groups
+                .iter()
+                .find(|g| g.dedicated_g4_codename(&known_codenames).is_none() && g.is_third_party())
+        } else if is_gemini {
+            find_general_gemini_group_in(groups, &known_codenames)
+        } else {
+            None
+        };
 
-            if is_target {
-                let now_ts = chrono::Utc::now().timestamp();
-                // 周配额熔断检查：未过期的周额度 <= 5% 视为枯竭
-                let weekly_bucket = group.buckets.iter().find(|b| {
-                    let win = format!("{} {}", b.window, b.bucket_id).to_lowercase();
-                    (win.contains("week") || win.contains("7d")) && !b.is_expired(now_ts)
-                });
-                if let Some(b) = weekly_bucket {
-                    if b.remaining_fraction <= 0.05 {
-                        return Some(0);
-                    }
-                }
-
-                // 5H 滚动桶
-                let five_hour_bucket = group.buckets.iter().find(|b| {
-                    let win = format!("{} {}", b.window, b.bucket_id).to_lowercase();
-                    (win.contains("5h") || win.contains("hour")) && !b.is_expired(now_ts)
-                });
-
-                let weekly_pct = weekly_bucket.map(|b| fraction_to_pct_floor(b.remaining_fraction));
-                let five_hour_pct =
-                    five_hour_bucket.map(|b| fraction_to_pct_floor(b.remaining_fraction));
-
-                match (weekly_pct, five_hour_pct) {
-                    (Some(w), Some(f)) => return Some(w.min(f)),
-                    (Some(w), None) => return Some(w),
-                    (None, Some(f)) => return Some(f),
-                    (None, None) => {}
-                }
+        if let Some(group) = target_group {
+            if let Some(pct) = effective_group_percentage(group, now_ts, 0.05) {
+                return Some(pct);
             }
         }
     }
@@ -390,72 +427,68 @@ pub fn find_model_percentage(quota: &QuotaData, model_pattern: &str) -> Option<i
         return get_category_percentage(quota, &pat);
     }
 
-    // 1. 双窗口周配额检查 (quota_groups 熔断)
-    //    若对应分类的周配额已耗尽 (<= 0.01)，则无论 5h 剩余多少，该模型均视为耗尽 (0%)
-    if let Some(ref groups) = quota.quota_groups {
+    // 1. 双窗口配额约束（周配额 + 5H 取短板；若周配额 <= 1% 直接熔断归零）。
+    //    专用 G4 分组（如 Gemini 4 Argon）仅约束对应代号模型；非专用模式回退至所属通用分组，不混用无关专用组。
+    let group_constraint = quota.quota_groups.as_ref().and_then(|groups| {
         let now_ts = chrono::Utc::now().timestamp();
         let is_gemini_pat = pat.contains("gemini");
         let is_claude_pat = pat.contains("claude") || pat.contains("gpt") || pat.contains("3p");
         let pat_codename = crate::proxy::common::model_mapping::extract_gemini4_codename(&pat);
-        let known_codenames: Vec<String> = quota
-            .models
-            .iter()
-            .filter_map(|m| {
-                crate::proxy::common::model_mapping::extract_gemini4_codename(
-                    &m.name.to_lowercase(),
-                )
-            })
-            .collect();
+        let known_codenames = collect_known_g4_codenames(quota);
 
-        for group in groups {
-            let group_codename = group.dedicated_g4_codename(&known_codenames);
-            let matches_group = if let Some(ref gcode) = group_codename {
-                // Dedicated G4 group (e.g. Gemini 4 Argon) only constrains models with that exact codename
-                pat_codename.as_deref() == Some(gcode.as_str())
-            } else if is_claude_pat {
-                group.is_third_party()
-            } else if is_gemini_pat {
-                !group.is_third_party()
-            } else {
-                false
-            };
+        let matched_group = if let Some(ref code) = pat_codename {
+            groups
+                .iter()
+                .find(|g| {
+                    g.dedicated_g4_codename(&known_codenames).as_deref() == Some(code.as_str())
+                })
+                .or_else(|| find_general_gemini_group_in(groups, &known_codenames))
+        } else if is_claude_pat {
+            groups
+                .iter()
+                .find(|g| g.dedicated_g4_codename(&known_codenames).is_none() && g.is_third_party())
+        } else if is_gemini_pat {
+            find_general_gemini_group_in(groups, &known_codenames)
+        } else {
+            None
+        };
 
-            if matches_group {
-                for bucket in &group.buckets {
-                    let win = format!("{} {}", bucket.window, bucket.bucket_id).to_lowercase();
-                    if (win.contains("week") || win.contains("7d"))
-                        && !bucket.is_expired(now_ts)
-                        && bucket.remaining_fraction <= 0.01
-                    {
-                        return Some(0);
-                    }
-                }
-            }
-        }
+        matched_group.and_then(|g| effective_group_percentage(g, now_ts, 0.01))
+    });
+
+    if group_constraint == Some(0) {
+        return Some(0);
     }
 
-    // 2. 查找模型列表中的百分比
+    // 2. 查找模型列表中的百分比，并与所属算力池双窗口约束取最小值
     // 2.1 精确匹配
-    if let Some(m) = quota.models.iter().find(|m| m.name.to_lowercase() == pat) {
-        return Some(m.percentage);
-    }
-
+    let model_pct = if let Some(m) = quota.models.iter().find(|m| m.name.to_lowercase() == pat) {
+        Some(m.percentage)
     // 2.2 子串包含匹配 (如 model_pattern = "gemini-3.8-flash" 匹配 "gemini-3.8-flash-high")
-    if let Some(m) = quota
+    } else if let Some(m) = quota
         .models
         .iter()
         .find(|m| m.name.to_lowercase().contains(&pat))
     {
-        return Some(m.percentage);
+        Some(m.percentage)
+    // 2.3 反向包含匹配 (如 model.name = "gemini-3.8-flash" 包含在 "gemini-3.8-flash-tiered" 中)
+    } else {
+        quota
+            .models
+            .iter()
+            .find(|m| pat.contains(&m.name.to_lowercase()))
+            .map(|m| m.percentage)
+    };
+
+    if let Some(pct) = model_pct {
+        return Some(match group_constraint {
+            Some(g_pct) => pct.min(g_pct),
+            None => pct,
+        });
     }
 
-    // 2.3 反向包含匹配 (如 model.name = "gemini-3.8-flash" 包含在 "gemini-3.8-flash-tiered" 中)
-    if let Some(m) = quota
-        .models
-        .iter()
-        .find(|m| pat.contains(&m.name.to_lowercase()))
-    {
-        return Some(m.percentage);
+    if quota.models.is_empty() {
+        return group_constraint;
     }
 
     None
@@ -518,12 +551,17 @@ pub fn is_account_depleted(account: &Account, threshold: i32, monitored_models: 
         .collect();
 
     if !gemini_models.is_empty() {
-        let has_available_gemini = gemini_models.iter().any(|m| m.percentage > threshold);
+        let has_available_gemini = gemini_models
+            .iter()
+            .any(|m| find_model_percentage(q, &m.name).unwrap_or(m.percentage) > threshold);
         if !has_available_gemini {
             return true;
         }
     } else if !q.models.is_empty() {
-        let has_any = q.models.iter().any(|m| m.percentage > threshold);
+        let has_any = q
+            .models
+            .iter()
+            .any(|m| find_model_percentage(q, &m.name).unwrap_or(m.percentage) > threshold);
         if !has_any {
             return true;
         }
@@ -655,6 +693,7 @@ pub async fn check_and_auto_switch_all(
 
     let classic_running = runtime.is_antigravity_running(None);
     let ide_running = runtime.is_antigravity_running(Some("ide"));
+    let agy_running = runtime.is_process_running_by_name("agy");
     let status = runtime.detect_active_clients_status()?;
     let accounts = runtime.list_accounts()?;
 
@@ -676,11 +715,14 @@ pub async fn check_and_auto_switch_all(
             continue;
         }
 
-        // 遵循 #3509：若 agy CLI 会话正在运行中，不强切以避免打断会话或被运行中的 CLI 回写旧凭据
-        if target == "agy" && runtime.is_process_running_by_name("agy") {
-            logger::log_info(
-                "[AutoSwitch] Skipping 'agy' auto-switch while an active agy CLI session is running.",
-            );
+        // 遵循 #3509 并保护共享系统钥匙串：`classic`、`ide` 与 `agy` 切号均会写入共享的
+        // `gemini`/`antigravity` 系统凭据存储；当 `agy` CLI 运行中时统一跳过共享钥匙串端，
+        // 仅允许凭据完全隔离的 `acp`（`acp_token.json`）继续按需切换。
+        if agy_running && target_touches_shared_agy_keyring(&target) {
+            logger::log_info(&format!(
+                "[AutoSwitch] Skipping '{}' auto-switch while an active agy CLI session is running to protect shared system keyring.",
+                target
+            ));
             continue;
         }
 
@@ -1453,32 +1495,40 @@ mod tests {
         cfg.classic_auto_switch.enabled = true;
         cfg.classic_auto_switch.threshold_percentage = 10;
         cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
-        cfg.classic_auto_switch.targets = vec!["ide".to_string(), "agy".to_string()];
+        cfg.classic_auto_switch.targets = vec![
+            "classic".to_string(),
+            "ide".to_string(),
+            "acp".to_string(),
+            "agy".to_string(),
+        ];
 
         let status = ActiveClientsStatus {
-            classic_account_id: None,
-            classic_email: None,
+            classic_account_id: Some("classic_cur".to_string()),
+            classic_email: Some("classic@test.com".to_string()),
             ide_account_id: Some("ide_cur".to_string()),
             ide_email: Some("ide@test.com".to_string()),
             agy_account_id: Some("agy_cur".to_string()),
             agy_email: Some("agy@test.com".to_string()),
-            acp_account_id: None,
-            acp_email: None,
+            acp_account_id: Some("acp_cur".to_string()),
+            acp_email: Some("acp@test.com".to_string()),
         };
 
         let accounts = vec![
+            make_test_account("classic_cur", "classic@test.com", 0, 100, Some("PRO")),
             make_test_account("ide_cur", "ide@test.com", 0, 100, Some("PRO")),
+            make_test_account("acp_cur", "acp@test.com", 0, 100, Some("PRO")),
             make_test_account("agy_cur", "agy@test.com", 0, 100, Some("PRO")),
             make_test_account("cand_best", "best@test.com", 80, 100, Some("PRO")),
         ];
 
         let mock = std::sync::Arc::new(MockSchedulerEnv::new(
-            cfg, false, true, true, status, accounts,
+            cfg, true, true, true, status, accounts,
         ));
         let _seam_guard = install_test_seam(mock.clone());
         let proxy_state = crate::commands::proxy::ProxyServiceState::new();
 
-        // Run 1: running IDE switches; running agy CLI session is skipped (#3509).
+        // Run 1: while agy CLI is running, classic, ide, and agy are ALL skipped to protect the
+        // shared system keyring; isolated acp still switches cleanly.
         let switched_1 = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             check_and_auto_switch_all(&proxy_state, None),
@@ -1489,18 +1539,24 @@ mod tests {
 
         assert_eq!(
             switched_1,
-            vec![("ide".to_string(), "best@test.com".to_string())]
+            vec![("acp".to_string(), "best@test.com".to_string())]
         );
         assert_eq!(
             *mock.recorded_switches.lock().unwrap(),
-            vec![("ide".to_string(), "cand_best".to_string())]
+            vec![("acp".to_string(), "cand_best".to_string())]
         );
 
-        // Run 2: agy CLI is now idle and higher-quota pool candidate exists, yet agy aligns to the
-        // healthy running IDE account (cand_best, 80%) instead of overwriting shared keyring with cand_higher (95%).
+        // Run 2: agy CLI is now idle and classic/ide are healthy at cand_best (80%) while a
+        // higher-quota pool candidate exists; acp is guarded by cooldown, and agy aligns to the
+        // healthy running desktop account (cand_best, 80%) instead of overwriting shared keyring
+        // with cand_higher (95%).
         mock.agy_running
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        mock.status.lock().unwrap().ide_account_id = Some("cand_best".to_string());
+        {
+            let mut st = mock.status.lock().unwrap();
+            st.classic_account_id = Some("cand_best".to_string());
+            st.ide_account_id = Some("cand_best".to_string());
+        }
         mock.accounts.lock().unwrap().push(make_test_account(
             "cand_higher",
             "higher@test.com",
@@ -1524,7 +1580,7 @@ mod tests {
         assert_eq!(
             *mock.recorded_switches.lock().unwrap(),
             vec![
-                ("ide".to_string(), "cand_best".to_string()),
+                ("acp".to_string(), "cand_best".to_string()),
                 ("agy".to_string(), "cand_best".to_string()),
             ]
         );
@@ -1660,5 +1716,219 @@ mod tests {
             *mock.recorded_switches.lock().unwrap(),
             vec![("classic".to_string(), "cand_best".to_string())]
         );
+    }
+
+    fn make_grouped_test_quota(
+        model_pct: i32,
+        gemini_weekly: f64,
+        gemini_5h: f64,
+        argon_weekly: f64,
+        argon_5h: f64,
+        third_party_weekly: f64,
+        third_party_5h: f64,
+    ) -> QuotaData {
+        let now = chrono::Utc::now().timestamp();
+        let future_reset = chrono::DateTime::from_timestamp(now + 7200, 0)
+            .unwrap()
+            .to_rfc3339();
+        let make_model = |name: &str| crate::models::quota::ModelQuota {
+            name: name.to_string(),
+            percentage: model_pct,
+            reset_time: future_reset.clone(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        };
+        let make_bucket = |id: &str, window: &str, frac: f64| QuotaBucket {
+            bucket_id: id.to_string(),
+            window: window.to_string(),
+            remaining_fraction: frac,
+            reset_time: future_reset.clone(),
+            observed_at: None,
+            cycle_tokens: None,
+            display_name: None,
+            description: None,
+        };
+
+        let mut q = QuotaData::new();
+        q.subscription_tier = Some("PRO".to_string());
+        q.models = vec![
+            make_model("gemini-3.8-flash"),
+            make_model("gemini-3.1-pro-high"),
+            make_model("gemini-4-neon"),
+            make_model("gemini-4-argon"),
+            make_model("claude-sonnet-4-6"),
+        ];
+        q.quota_groups = Some(vec![
+            QuotaGroup {
+                display_name: "Gemini Models".to_string(),
+                description: None,
+                buckets: vec![
+                    make_bucket("gemini-weekly", "weekly", gemini_weekly),
+                    make_bucket("gemini-5h", "5h", gemini_5h),
+                ],
+            },
+            QuotaGroup {
+                display_name: "Gemini 4 Argon".to_string(),
+                description: None,
+                buckets: vec![
+                    make_bucket("gemini-argon-weekly", "weekly", argon_weekly),
+                    make_bucket("gemini-argon-5h", "5h", argon_5h),
+                ],
+            },
+            QuotaGroup {
+                display_name: "Third Party Pool".to_string(),
+                description: None,
+                buckets: vec![
+                    make_bucket("3p-weekly", "weekly", third_party_weekly),
+                    make_bucket("3p-5h", "5h", third_party_5h),
+                ],
+            },
+        ]);
+        q
+    }
+
+    #[test]
+    fn test_find_model_percentage_applies_dual_window_bucket_without_mixing_dedicated_groups() {
+        let q1 = make_grouped_test_quota(90, 0.19, 0.90, 0.85, 0.90, 0.70, 0.90);
+        assert_eq!(find_model_percentage(&q1, "gemini-3.8-flash"), Some(19));
+        assert_eq!(find_model_percentage(&q1, "gemini-3.1-pro-high"), Some(19));
+        assert_eq!(find_model_percentage(&q1, "gemini-4-neon"), Some(19));
+        assert_eq!(find_model_percentage(&q1, "gemini-4-argon"), Some(85));
+        assert_eq!(find_model_percentage(&q1, "claude-sonnet-4-6"), Some(70));
+
+        let q2 = make_grouped_test_quota(90, 0.85, 0.90, 0.15, 0.90, 0.80, 0.90);
+        assert_eq!(find_model_percentage(&q2, "gemini-4-argon"), Some(15));
+        assert_eq!(find_model_percentage(&q2, "gemini-3.8-flash"), Some(85));
+        assert_eq!(find_model_percentage(&q2, "gemini-4-neon"), Some(85));
+    }
+
+    #[tokio::test]
+    async fn test_check_and_auto_switch_all_default_monitored_models_weekly_constraint_and_dedicated_isolation(
+    ) {
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.lock().await;
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        let make_status = || ActiveClientsStatus {
+            classic_account_id: Some("classic_cur".to_string()),
+            classic_email: Some("classic@test.com".to_string()),
+            ide_account_id: None,
+            ide_email: None,
+            agy_account_id: None,
+            agy_email: None,
+            acp_account_id: None,
+            acp_email: None,
+        };
+
+        // Case A: default ClassicAutoSwitchConfig monitored_models (["gemini", "claude"]) at 20%:
+        // matching weekly bucket 19% + models 90% triggers switch; exhausted dedicated Argon group
+        // on candidate does not block selection.
+        let mut cfg_default = crate::models::AppConfig::new();
+        cfg_default.classic_auto_switch.enabled = true;
+        cfg_default.classic_auto_switch.threshold_percentage = 20;
+        assert_eq!(
+            cfg_default.classic_auto_switch.monitored_models,
+            vec!["gemini".to_string(), "claude".to_string()]
+        );
+
+        let mut cur_low_weekly =
+            make_test_account("classic_cur", "cur@test.com", 90, 90, Some("PRO"));
+        cur_low_weekly.quota = Some(make_grouped_test_quota(
+            90, 0.19, 0.90, 0.0, 0.0, 0.80, 0.90,
+        ));
+        let mut cand_healthy = make_test_account("cand_ok", "ok@test.com", 90, 90, Some("PRO"));
+        cand_healthy.quota = Some(make_grouped_test_quota(
+            90, 0.80, 0.90, 0.0, 0.0, 0.80, 0.90,
+        ));
+
+        let mock_a = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg_default,
+            true,
+            false,
+            false,
+            make_status(),
+            vec![cur_low_weekly.clone(), cand_healthy.clone()],
+        ));
+        let _seam_a = install_test_seam(mock_a.clone());
+
+        let switched_a = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("default monitored models run timed out")
+        .unwrap();
+        assert_eq!(
+            switched_a,
+            vec![("classic".to_string(), "ok@test.com".to_string())]
+        );
+        drop(_seam_a);
+
+        // Case B: specific model patterns (legacy default list) at 20%: weekly 19% + models 90%
+        // still switches instead of staying above threshold.
+        let mut cfg_specific = crate::models::AppConfig::new();
+        cfg_specific.classic_auto_switch.enabled = true;
+        cfg_specific.classic_auto_switch.threshold_percentage = 20;
+        cfg_specific.classic_auto_switch.monitored_models = vec![
+            "gemini-3.8-flash".to_string(),
+            "claude".to_string(),
+            "gemini-3.1-pro-high".to_string(),
+        ];
+
+        let mock_b = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg_specific.clone(),
+            true,
+            false,
+            false,
+            make_status(),
+            vec![cur_low_weekly, cand_healthy.clone()],
+        ));
+        let _seam_b = install_test_seam(mock_b);
+
+        let switched_b = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("specific monitored models weekly run timed out")
+        .unwrap();
+        assert_eq!(
+            switched_b,
+            vec![("classic".to_string(), "ok@test.com".to_string())]
+        );
+        drop(_seam_b);
+
+        // Case C: general Gemini pool healthy (85%), dedicated Argon exhausted (0%), specific
+        // default monitored models do not mix the unrelated Argon group into general Gemini checks.
+        let mut cur_argon_only_zero =
+            make_test_account("classic_cur", "cur@test.com", 90, 90, Some("PRO"));
+        cur_argon_only_zero.quota = Some(make_grouped_test_quota(
+            90, 0.85, 0.90, 0.0, 0.0, 0.80, 0.90,
+        ));
+        let mock_c = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg_specific,
+            true,
+            false,
+            false,
+            make_status(),
+            vec![cur_argon_only_zero, cand_healthy],
+        ));
+        let _seam_c = install_test_seam(mock_c.clone());
+
+        let switched_c = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("dedicated group isolation run timed out")
+        .unwrap();
+        assert!(switched_c.is_empty());
+        assert!(mock_c.recorded_switches.lock().unwrap().is_empty());
     }
 }
