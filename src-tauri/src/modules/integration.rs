@@ -1616,12 +1616,15 @@ fn execute_desktop_account_switch(
     ));
 
     if target_ide == Some("agy") {
-        write_to_system_keyring(account)?;
-        // [FIX #4240] 反向隔离：切换 agy CLI 时仅写入 agy 专属文件凭据，
+        // [FIX #4240] 反向隔离：agy 切号仅写系统凭据库 + agy 专属文件凭据，
         // 不再覆盖经典版 / Hub 桌面端会读取的 jetski-standalone-oauth-token、
         // antigravity/antigravity-oauth-token、oauth_creds.json 与 google_accounts.json，
         // 避免经典版在重连 / 刷新凭据时误读到 agy-cli 的账号并发生意外切号。
         // Keyring 仍需写入：agy CLI 自身在 Windows 上从系统凭据库读取登录态。
+        write_to_system_keyring_with_shared_file(
+            account,
+            agy_switch_syncs_shared_file(target_ide),
+        )?;
         let _ = write_agy_cli_credentials(account);
         // A successful write (or a file fallback) is not proof that the CLI
         // will read this account from the system credential store.
@@ -1910,6 +1913,19 @@ impl SystemIntegration for DesktopIntegration {
 
 /// 辅助方法：向宿主操作系统的 Keychain/Credentials Manager 写入 Token
 pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), String> {
+    write_to_system_keyring_with_shared_file(account, true)
+}
+
+/// agy 切号路径是否允许同步经典版 / Hub 共享凭据文件（桌面端与 CLI 入口共用的判定）。
+/// [FIX #4240] 仅 agy 目标禁用共享文件同步；经典版 / IDE / Hub 切号保持原有落盘行为。
+fn agy_switch_syncs_shared_file(target_ide: Option<&str>) -> bool {
+    target_ide != Some("agy")
+}
+
+fn write_to_system_keyring_with_shared_file(
+    account: &crate::models::Account,
+    sync_shared_file: bool,
+) -> Result<(), String> {
     // 1. 构建 Token 的 JSON Payload，并将过期时间戳格式化为符合 RFC3339 的带微秒格式
     let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
         account.token.expiry_timestamp / 1000
@@ -2139,7 +2155,10 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
         let default_res = store_to_collection(None, payload_json.as_bytes());
 
         // 尝试优先同步写入本地文件凭据 (~/.gemini/oauth_creds.json)
-        let _ = write_to_file_credentials(account, false);
+        // [FIX #4240] agy 切号时跳过共享凭据文件同步，避免反向污染经典版 / Hub 登录态
+        if sync_shared_file {
+            let _ = write_to_file_credentials(account, false);
+        }
 
         // Regardless of write outcome, clear any cached lookup so subsequent reads re-probe Secret Service.
         invalidate_system_keychain_cache("gemini", "antigravity");
@@ -2164,8 +2183,14 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
     );
 
     // 同步写入 ~/.gemini/ 目录下的文件凭据，兼容 SSH 会话、容器环境和无 Keyring/D-Bus 场景
-    if let Err(e) = write_to_file_credentials(account, false) {
-        crate::modules::logger::log_warn(&format!("[Desktop] File credential sync warning: {}", e));
+    // [FIX #4240] agy 切号时跳过共享凭据文件同步
+    if sync_shared_file {
+        if let Err(e) = write_to_file_credentials(account, false) {
+            crate::modules::logger::log_warn(&format!(
+                "[Desktop] File credential sync warning: {}",
+                e
+            ));
+        }
     }
 
     Ok(())
@@ -3200,8 +3225,13 @@ impl SystemIntegration for CliIntegration {
         target_ide: Option<&str>,
     ) -> Result<(), String> {
         if target_ide == Some("agy") {
-            write_to_system_keyring(account)?;
-            let _ = write_to_file_credentials(account, true);
+            // [FIX #4240] CLI 入口的 agy 切号同样走隔离路径：
+            // 系统凭据库不回写共享凭据文件，文件凭据仅写 agy 专属 token。
+            write_to_system_keyring_with_shared_file(
+                account,
+                agy_switch_syncs_shared_file(target_ide),
+            )?;
+            let _ = write_agy_cli_credentials(account);
             let stored = read_from_system_keyring_only()?;
             verify_agy_credentials(&account.token.refresh_token, &stored.refresh_token)?;
 
@@ -4476,6 +4506,75 @@ mod tests {
         assert_eq!(
             auth_read,
             KeychainLookupOutcome::Found("apple-tool-secret".to_string())
+        );
+    }
+
+    #[test]
+    fn test_agy_switch_shared_file_sync_decision() {
+        // [FIX #4240] 桌面端与 CLI 入口共用该判定：仅 agy 目标禁用共享凭据文件同步
+        assert!(!agy_switch_syncs_shared_file(Some("agy")));
+        assert!(agy_switch_syncs_shared_file(None));
+        assert!(agy_switch_syncs_shared_file(Some("classic")));
+        assert!(agy_switch_syncs_shared_file(Some("ide")));
+    }
+
+    #[test]
+    fn test_agy_isolated_write_leaves_shared_credentials_untouched() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let gemini_dir = temp_dir.path().join(".gemini");
+        std::fs::create_dir_all(gemini_dir.join("antigravity")).unwrap();
+
+        // 预置经典版 / Hub 共享凭据文件（旧账号内容），agy 隔离写入后必须保持原样
+        let shared_files = [
+            "jetski-standalone-oauth-token",
+            "antigravity/antigravity-oauth-token",
+            "oauth_creds.json",
+            "google_accounts.json",
+        ];
+        for rel in shared_files {
+            std::fs::write(gemini_dir.join(rel), b"old-classic-account").unwrap();
+        }
+
+        let agy_account = crate::models::Account::new(
+            "agy-iso-1".to_string(),
+            "agy-iso@example.com".to_string(),
+            crate::models::TokenData::new(
+                "ya29.agy_iso_acc".to_string(),
+                "1//agy_iso_refresh".to_string(),
+                3600,
+                Some("agy-iso@example.com".to_string()),
+                None,
+                None,
+                true,
+                None,
+            ),
+        );
+
+        let res = write_agy_cli_token_to_dir(&gemini_dir, &agy_account);
+        assert!(
+            res.is_ok(),
+            "agy isolated write must succeed: {:?}",
+            res.err()
+        );
+
+        for rel in shared_files {
+            let content = std::fs::read(gemini_dir.join(rel)).unwrap();
+            assert_eq!(
+                content, b"old-classic-account",
+                "agy isolated write must not modify shared credential file {}",
+                rel
+            );
+        }
+
+        let agy_token = std::fs::read_to_string(
+            gemini_dir
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token"),
+        )
+        .unwrap();
+        assert!(
+            agy_token.contains("1//agy_iso_refresh"),
+            "agy dedicated token file must be updated with the new account"
         );
     }
 }

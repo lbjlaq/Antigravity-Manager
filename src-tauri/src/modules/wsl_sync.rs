@@ -314,16 +314,44 @@ pub fn build_wsl_language_server_reload_args(distro: &str) -> Vec<String> {
     ]
 }
 
+/// 判定进程是否为 agy CLI 目标进程（按可执行进程名精确判定，而非匹配命令行参数）。
+/// [FIX #4240] `pkill -f` 全命令行匹配会误杀 `language_server --child agy --serve`
+/// 这类参数含 agy 的 IDE 语言服务子进程，也会漏杀 `/usr/bin/agy` 这类任意安装路径下的
+/// 真实 agy 进程；改为按 /proc/<pid>/comm（进程自身可执行名）精确判定后，
+/// 参数匹配与否不再影响判定，安装路径变化也不影响。
+pub fn is_agy_target_process(process_name: &str) -> bool {
+    process_name == "agy"
+}
+
 /// 构造 WSL 内仅重启 `agy` 进程的 `wsl.exe` 参数（切换 agy CLI 专用，避免误伤 IDE 的 language_server）。
+/// [FIX #4240] 通过遍历 /proc 按 comm 精确匹配进程名 `agy`，不再使用 `pkill -f`
+/// 全命令行匹配——后者会误杀参数含 agy 的其他进程（如 `language_server --child agy`、
+/// 任意参数含 /tmp/agy 的进程），且对 `/usr/bin/agy` 这类非 Antigravity 安装路径漏杀。
+/// comm 是内核维护的进程可执行名（超出 15 字符截断，`agy` 不受影响），不受命令行参数伪造。
 pub fn build_wsl_agy_reload_args(distro: &str) -> Vec<String> {
+    let script = "for p in /proc/[0-9]*/comm; do \
+[ \"$(cat \"$p\" 2>/dev/null)\" = agy ] || continue; \
+pid=${p%/comm}; kill -TERM \"${pid##*/}\" 2>/dev/null || true; done; true";
     vec![
         "-d".to_string(),
         distro.to_string(),
         "--".to_string(),
         "sh".to_string(),
         "-c".to_string(),
-        "pkill -TERM -f '([Aa]ntigravity|\\.[a]ntigravity-server|\\.[v]scode-server.*([Aa]ntigravity|[Gg]emini)).*[/ ]agy($|[[:space:]])' 2>/dev/null || true".to_string(),
+        script.to_string(),
     ]
+}
+
+/// 仅对凭据写入成功的 WSL 主目录所在分发版发送重载信号。
+/// [FIX #4240] 凭据写入失败的主目录依赖的是旧凭据，终止其进程会导致旧凭据进程被杀后
+/// 仍以旧账号回写/重连；写入失败时必须跳过对应分发版的进程重载，仅重载写入成功者。
+fn resolve_reload_signal_distros(homes: &[PathBuf], write_results: &[bool]) -> Vec<String> {
+    let synced: Vec<PathBuf> = homes
+        .iter()
+        .zip(write_results.iter())
+        .filter_map(|(home, ok)| if *ok { Some(home.clone()) } else { None })
+        .collect();
+    collect_unique_wsl_distros(&synced)
 }
 
 /// 将账号凭据同步至 WSL 环境的核心执行体
@@ -345,6 +373,7 @@ fn sync_account_to_wsl_inner(
         return;
     }
 
+    let mut write_results: Vec<bool> = Vec::new();
     for wsl_home in &target_homes {
         crate::modules::logger::log_info(&format!(
             "[WSL Sync] Syncing account credentials to WSL home: {}",
@@ -363,17 +392,23 @@ fn sync_account_to_wsl_inner(
                 false,
             )
         };
-        if let Err(e) = sync_result {
-            crate::modules::logger::log_warn(&format!(
-                "[WSL Sync] Failed to write file credentials to {}: {}",
-                wsl_gemini_dir.display(),
-                e
-            ));
-        } else {
-            crate::modules::logger::log_info(&format!(
-                "[WSL Sync] Successfully synced .gemini credentials to {}",
-                wsl_gemini_dir.display()
-            ));
+        match sync_result {
+            Ok(()) => {
+                crate::modules::logger::log_info(&format!(
+                    "[WSL Sync] Successfully synced .gemini credentials to {}",
+                    wsl_gemini_dir.display()
+                ));
+                write_results.push(true);
+            }
+            Err(e) => {
+                // [FIX #4240] 写入失败的主目录仍依赖旧凭据运行，禁止进入后续进程重载
+                crate::modules::logger::log_warn(&format!(
+                    "[WSL Sync] Failed to write file credentials to {}: {}; skipping process reload for its distro to avoid killing processes that rely on the old credentials",
+                    wsl_gemini_dir.display(),
+                    e
+                ));
+                write_results.push(false);
+            }
         }
 
         // 2. 检查并注入 WSL 远程 VS Code / Antigravity Server 的 state.vscdb
@@ -421,8 +456,17 @@ fn sync_account_to_wsl_inner(
 
     // 3. 全部主目录凭据落盘后，按分发版去重向 WSL 运行态进程发送重载信号
     //    （agy CLI 切号时仅重载 agy 进程，不影响 IDE 的 language_server）
+    //    [FIX #4240] 仅对凭据写入成功的分发版发送重载信号：写入失败的分发版
+    //    进程仍依赖旧凭据，终止它们会导致旧凭据进程被杀后以旧账号回写/重连。
+    let reload_signal_distros = resolve_reload_signal_distros(&target_homes, &write_results);
+    if !reload_signal_distros.is_empty() {
+        crate::modules::logger::log_info(&format!(
+            "[WSL Sync] Sending reload signal to distros with successful credential sync: {:?}",
+            reload_signal_distros
+        ));
+    }
     #[cfg(target_os = "windows")]
-    for distro in collect_unique_wsl_distros(&target_homes) {
+    for distro in reload_signal_distros {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let args = if agy_only {
@@ -621,5 +665,89 @@ mod tests {
             collect_unique_wsl_distros(&homes),
             vec!["Ubuntu".to_string(), "Debian".to_string()]
         );
+    }
+
+    #[test]
+    fn test_build_wsl_agy_reload_args_targets_process_name_not_args() {
+        let args = build_wsl_agy_reload_args("Ubuntu-24.04");
+        assert_eq!(&args[..4], &["-d", "Ubuntu-24.04", "--", "sh"]);
+        assert_eq!(args[4], "-c");
+        let script = &args[5];
+        // [FIX #4240] 必须按 /proc comm 精确匹配进程名，不再用 pkill -f 全命令行匹配
+        assert!(
+            script.contains("/proc/[0-9]*/comm"),
+            "must scan /proc comm: {}",
+            script
+        );
+        assert!(
+            script.contains("kill -TERM"),
+            "must send TERM to matched pid"
+        );
+        assert!(
+            !script.contains("pkill"),
+            "must not use pkill full-command-line matching"
+        );
+
+        // 合成样例（对应维护者验证的 7 条命令行）的 comm 语义验证：
+        // comm 取自进程可执行名，与命令行参数无关。
+        // 1. IDE 语言服务子进程，参数含 agy —— 不得命中
+        assert!(
+            !is_agy_target_process("language_server"),
+            "language_server --child agy --serve must NOT be signaled"
+        );
+        // 2. 任意参数含 /tmp/agy 的非 agy 进程 —— 不得命中
+        assert!(
+            !is_agy_target_process("python3"),
+            "python3 /tmp/agy-tool.py must NOT be signaled"
+        );
+        assert!(
+            !is_agy_target_process("bash"),
+            "bash -c 'cp x /tmp/agy' must NOT be signaled"
+        );
+        // 3. 不同安装路径下的真实 agy 进程 —— 必须命中
+        assert!(
+            is_agy_target_process("agy"),
+            "/usr/bin/agy --serve must be signaled"
+        );
+        assert!(
+            is_agy_target_process("agy"),
+            "/home/u/.local/share/antigravity/bin/agy must be signaled"
+        );
+        // 4. 名称近似但非 agy 的进程 —— 不得命中
+        assert!(!is_agy_target_process("agy-server"));
+        assert!(!is_agy_target_process("language_server_agy"));
+        // 5. 脚本自身（sh）不得命中
+        assert!(!is_agy_target_process("sh"));
+    }
+
+    #[test]
+    fn test_resolve_reload_signal_distros_skips_failed_writes() {
+        // [FIX #4240] 写入失败的主目录所在分发版不得进入进程重载循环
+        let homes = vec![
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice"),
+            PathBuf::from(r"\\wsl.localhost\Debian\home\bob"),
+            PathBuf::from(r"\\wsl$\Ubuntu\home\carol"),
+        ];
+        // 混合结果：Ubuntu 写入失败（两个主目录），Debian 成功 —— 只应重载 Debian
+        let results = vec![false, true, false];
+        let distros = resolve_reload_signal_distros(&homes, &results);
+        assert_eq!(distros, vec!["Debian".to_string()]);
+
+        // 全部写入失败 —— 不应向任何分发版发送重载信号
+        let all_failed = vec![false, false, false];
+        assert!(
+            resolve_reload_signal_distros(&homes, &all_failed).is_empty(),
+            "no reload signal may be sent when all credential writes failed"
+        );
+
+        // 全部成功 —— 去重后返回全部分发版
+        let all_ok = vec![true, true, true];
+        let mut expected = resolve_reload_signal_distros(&homes, &all_ok);
+        expected.sort();
+        assert_eq!(expected, vec!["Debian".to_string(), "Ubuntu".to_string()]);
+
+        // 结果与主目录数量不齐时不得 panic（按 zip 截断处理）
+        let short = vec![true];
+        assert!(!resolve_reload_signal_distros(&homes, &short).is_empty());
     }
 }
