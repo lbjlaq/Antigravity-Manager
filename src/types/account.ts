@@ -45,10 +45,12 @@ export interface Account {
     qos_status?: 'suspicious' | 'jailed' | 'probing' | 'half_open' | null; // 运行时 QoS 状态
     qos_reset_seconds?: number | null; // 运行时 QoS 冷却剩余秒数
     validation_blocked?: boolean;
+    /** 验证锁的重探冷却截止时间；到期不会自动恢复，只有权威探针成功或用户显式解除才清除 */
     validation_blocked_until?: number;
     validation_blocked_reason?: string;
     validation_url?: string;
-    /** 上游已确认的账号封禁（如 TOS_VIOLATION），只有生产端点探测恢复后才会清除 */
+    /** 最近一次数据面推理探针结论；缺失表示未知 */
+    probe_state?: 'healthy' | 'validation_required' | 'banned' | 'unknown';
     banned?: boolean;
     banned_code?: string;
     banned_reason?: string;

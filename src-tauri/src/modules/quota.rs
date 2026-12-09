@@ -149,8 +149,10 @@ struct Tier {
 pub enum BanProbeOutcome {
     /// 数据面推理端点明确返回封禁证据。
     Banned(AccountBanInfo),
-    /// 数据面推理端点返回 2xx：账号当前未被 TOS 封禁。
-    NotBanned,
+    /// 数据面推理端点明确返回账号验证挑战，保留原始响应以提取验证链接。
+    ValidationRequired(String),
+    /// 数据面推理端点返回 2xx：账号当前可正常推理。
+    Healthy,
     /// 网络错误 / 429 / 5xx / 非封禁类 403 等，无法判断（绝不能据此解封）。
     Unknown,
 }
@@ -176,13 +178,13 @@ const BAN_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
 
 /// 纯函数：把一次探针响应归类为封禁 / 未封禁 / 未知。
 ///
-/// 只有「403 + 高置信账号级封禁证据」才算封禁；
 /// 2xx 必须包含真实的 Google 模型响应结构（`candidates`），避免代理拦截页或假 200 误解封；
-/// 验证挑战、区域限制、模型级 403、429、5xx 等一律保持 `Unknown`，避免误伤正常账号。
+/// 验证挑战是独立于封禁的账号级阻断证据，必须落验证锁，不能被压缩成 `Unknown`
+/// 后交给控制面配额接口决定；地区限制、模型级 403、429、5xx 等仍保持 `Unknown`。
 pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOutcome {
     if (200..300).contains(&status) {
         if body.contains("\"candidates\"") {
-            return BanProbeOutcome::NotBanned;
+            return BanProbeOutcome::Healthy;
         }
         return BanProbeOutcome::Unknown;
     }
@@ -190,28 +192,23 @@ pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOu
         return BanProbeOutcome::Unknown;
     }
 
-    let text_lower = body.to_lowercase();
-    // 验证挑战不是账号封禁，交给配额/代理层的验证锁路径处理。
-    // 否则同一份 403 在“配额刷新”和“代理请求”两条路径上会得到不同结论。
-    if text_lower.contains("validation_required")
-        || text_lower.contains("validation_url")
-        || text_lower.contains("verify your account")
-        || text_lower.contains("further action is required")
-    {
-        return BanProbeOutcome::Unknown;
+    // 验证挑战与 TOS 封禁是不同状态：前者需要用户完成验证，后者需要申诉。
+    // 二者都优先于控制面配额 200，不能降级为无法判断。
+    if let Some(info) = AccountBanInfo::classify_upstream(403, body) {
+        return BanProbeOutcome::Banned(info);
     }
-    // 区域限制 / 模型级权限拒绝不是 TOS 封禁；`classify_upstream` 只认高置信封禁词，
-    // 这里不需要额外硬编码关键词。
-    match AccountBanInfo::classify_upstream(403, body) {
-        Some(info) => BanProbeOutcome::Banned(info),
-        None => BanProbeOutcome::Unknown,
+    if is_validation_challenge_body(body) {
+        return BanProbeOutcome::ValidationRequired(body.to_string());
     }
+    // 区域限制 / 模型级权限拒绝不是账号级封禁或验证。
+    BanProbeOutcome::Unknown
 }
 
 /// 探测账号是否被上游封禁。
 ///
 /// 发送一个 `maxOutputTokens = 1` 的最小 `generateContent` 请求：
-/// - 2xx ⇒ `NotBanned`（可作为解封权威依据）；
+/// - 2xx ⇒ `Healthy`（可作为解封权威依据）；
+/// - 403 + 验证证据 ⇒ `ValidationRequired`；
 /// - 403 + TOS 证据 ⇒ `Banned`；
 /// - 其余 ⇒ `Unknown`，必须保持现有封禁状态，绝不能据此解封。
 ///
@@ -292,7 +289,9 @@ pub async fn probe_account_ban(
                 );
                 // 封禁探针为纯后台健康诊断，绝不写入流量日志，保持监控面板清爽纯净
                 match outcome {
-                    BanProbeOutcome::Banned(_) | BanProbeOutcome::NotBanned => return outcome,
+                    BanProbeOutcome::Banned(_)
+                    | BanProbeOutcome::ValidationRequired(_)
+                    | BanProbeOutcome::Healthy => return outcome,
                     BanProbeOutcome::Unknown => {
                         last_outcome = outcome;
                         continue;
@@ -2249,13 +2248,13 @@ mod tests {
             other => panic!("expected Banned, got {:?}", other),
         }
 
-        // 数据面 2xx 且包含 candidates：账号未被 TOS 封禁，可作为解封权威依据。
+        // 数据面 2xx 且包含 candidates：账号可正常推理，可作为解封权威依据。
         assert_eq!(
             classify_ban_probe_response(
                 200,
                 r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#
             ),
-            BanProbeOutcome::NotBanned
+            BanProbeOutcome::Healthy
         );
 
         // 假 200（如代理报错页、空白页等）绝不作为解封依据，必须保持 Unknown。
@@ -2268,9 +2267,13 @@ mod tests {
             BanProbeOutcome::Unknown
         );
 
-        // 验证挑战 / 区域限制 / 模型级权限拒绝一律 Unknown，绝不能据此封号或解封。
+        // 验证挑战必须独立归类；区域限制、模型级权限拒绝仍为 Unknown。
+        let validation = r#"{"error":{"code":403,"message":"validation_required","details":[{"metadata":{"validation_url":"https://accounts.google.com/challenge"}}]}}"#;
+        assert_eq!(
+            classify_ban_probe_response(403, validation),
+            BanProbeOutcome::ValidationRequired(validation.to_string())
+        );
         for body in [
-            r#"{"error":{"code":403,"message":"validation_required"}}"#,
             r#"{"error":{"code":403,"message":"User location is not supported for the API use."}}"#,
             r#"{"error":{"code":403,"message":"Model not found or not available for this account"}}"#,
             r#"{"error":{"code":403,"message":"Permission denied for model gemini-3-pro"}}"#,
@@ -2538,7 +2541,7 @@ mod tests {
         acc.validation_blocked = true;
         acc.validation_blocked_until = Some(1_700_000_600);
         assert!(!is_account_eligible_for_warmup(&acc, 1_700_000_100));
-        assert!(is_account_eligible_for_warmup(&acc, 1_700_000_700));
+        assert!(!is_account_eligible_for_warmup(&acc, 1_700_000_700));
         acc.validation_blocked = false;
 
         let mut forbidden_quota = QuotaData::new();

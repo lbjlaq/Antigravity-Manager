@@ -213,7 +213,7 @@ enum CandidateTier {
     ResetReady,
     Depleted,
     ProxyDisabled,
-    ExpiredValidation,
+    ValidationReprobe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1501,7 +1501,7 @@ struct TieredCandidateBuckets {
     reset_ready: Vec<crate::models::AccountSummary>,
     depleted: Vec<crate::models::AccountSummary>,
     proxy_disabled: Vec<crate::models::AccountSummary>,
-    expired_validation: Vec<crate::models::AccountSummary>,
+    validation_reprobe: Vec<crate::models::AccountSummary>,
 }
 
 impl TieredCandidateBuckets {
@@ -1523,7 +1523,7 @@ impl TieredCandidateBuckets {
             CandidateTier::ResetReady => self.reset_ready.push(summary),
             CandidateTier::Depleted => self.depleted.push(summary),
             CandidateTier::ProxyDisabled => self.proxy_disabled.push(summary),
-            CandidateTier::ExpiredValidation => self.expired_validation.push(summary),
+            CandidateTier::ValidationReprobe => self.validation_reprobe.push(summary),
         }
     }
 
@@ -1555,9 +1555,9 @@ impl TieredCandidateBuckets {
                     .map(|s| (s, CandidateTier::ProxyDisabled, is_current_active)),
             )
             .chain(
-                self.expired_validation
+                self.validation_reprobe
                     .into_iter()
-                    .map(|s| (s, CandidateTier::ExpiredValidation, is_current_active)),
+                    .map(|s| (s, CandidateTier::ValidationReprobe, is_current_active)),
             )
             .collect()
     }
@@ -1574,17 +1574,14 @@ fn classify_round_robin_candidate(
 
     match acc {
         Some(acc) => {
-            if acc.disabled || acc.banned || acc.is_validation_block_active(now) {
+            if acc.disabled || acc.banned || acc.validation_blocked {
                 return None;
             }
             let is_proxy_disabled = summary.proxy_disabled || acc.proxy_disabled;
             let is_forbidden = acc.quota.as_ref().is_some_and(|q| q.is_forbidden);
             if is_forbidden {
-                // 验证锁已过冷却期且未停用反代的账号作为保底重探候选，其余 403 直接跳过
-                let has_expired_validation = acc.validation_blocked
-                    && !acc.is_validation_block_active(now)
-                    && !is_proxy_disabled;
-                return has_expired_validation.then_some(CandidateTier::ExpiredValidation);
+                // 验证锁到重探冷却后只允许进入在线预检，绝不在本地判定为健康。
+                return None;
             }
             if is_proxy_disabled {
                 Some(CandidateTier::ProxyDisabled)
@@ -1772,14 +1769,31 @@ async fn resolve_switch_candidate_with_strategy(
     }
 
     let queue = build_candidate_queue_with_strategy(
-        ordered,
+        ordered.clone(),
         &accounts_by_id,
         active_id.as_deref(),
         now,
         strategy,
     );
 
-    if queue.is_empty() {
+    // 验证锁账号不参与正常候选队列；仅在冷却到期后进入独立的有界重探通道。
+    let validation_reprobe_queue: Vec<_> = ordered
+        .into_iter()
+        .filter(|summary| {
+            accounts_by_id.get(&summary.id).is_some_and(|acc| {
+                acc.validation_blocked
+                    && acc.is_validation_reprobe_due(now)
+                    && !acc.disabled
+                    && !acc.banned
+            })
+        })
+        .map(|summary| {
+            let is_current_active = active_id.as_deref() == Some(summary.id.as_str());
+            (summary, CandidateTier::ValidationReprobe, is_current_active)
+        })
+        .collect();
+
+    if queue.is_empty() && validation_reprobe_queue.is_empty() {
         return Err("未找到可用的健康账号（所有账号均已禁用、需验证、403 受限或已封禁）。请运行 `antigravity-tools list` 查看详情。 / No eligible healthy account found (all accounts are disabled, require verification, 403-restricted, or banned). Run `antigravity-tools list` for details.".to_string());
     }
 
@@ -1801,8 +1815,12 @@ async fn resolve_switch_candidate_with_strategy(
     let started_at = std::time::Instant::now();
     let mut live_depleted_fallback: Option<crate::models::AccountSummary> = None;
     let mut probes_run = 0usize;
+    let mut revalidation_attempts = 0usize;
 
-    for (candidate, tier, is_current_active) in queue {
+    for (candidate, tier, is_current_active) in queue
+        .into_iter()
+        .chain(validation_reprobe_queue.into_iter())
+    {
         // 一旦进入非 Fresh/ResetReady 分组（或兜底回当前账号）且已有同轮先探测到的 0% 健康降级候选，直接返回它以保持顺延并避免原地切回当前账号
         if is_current_active || !matches!(tier, CandidateTier::Fresh | CandidateTier::ResetReady) {
             if let Some(fallback) = live_depleted_fallback {
@@ -1828,8 +1846,8 @@ async fn resolve_switch_candidate_with_strategy(
         if probes_run >= MAX_CLI_PREFLIGHT_PROBES
             || started_at.elapsed() >= MAX_CLI_PREFLIGHT_TOTAL_BUDGET
         {
-            if tier == CandidateTier::ExpiredValidation {
-                // 过期验证锁账号仍带 is_forbidden 标记，预算耗尽时不盲切
+            if tier == CandidateTier::ValidationReprobe {
+                // 验证锁到期不是恢复证据；预算耗尽时不得盲切。
                 break;
             }
             let chosen = live_depleted_fallback.unwrap_or(candidate);
@@ -1846,6 +1864,43 @@ async fn resolve_switch_candidate_with_strategy(
         }
 
         probes_run += 1;
+        if tier == CandidateTier::ValidationReprobe {
+            revalidation_attempts += 1;
+            if revalidation_attempts > 1 {
+                break;
+            }
+            let remaining = MAX_CLI_PREFLIGHT_TOTAL_BUDGET
+                .checked_sub(started_at.elapsed())
+                .unwrap_or_default();
+            if remaining.is_zero() {
+                break;
+            }
+            let outcome =
+                tokio::time::timeout(remaining, account::probe_validation_recovery(&candidate.id))
+                    .await
+                    .unwrap_or_else(|_| Err("validation re-probe timed out".to_string()));
+            match outcome {
+                Ok(true) => {
+                    let refreshed = account::load_account(&candidate.id)?;
+                    if account::is_account_cli_switch_eligible(
+                        &refreshed,
+                        chrono::Utc::now().timestamp(),
+                        false,
+                    ) {
+                        return Ok(candidate);
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    println!(
+                        "\x1b[33m[Antigravity CLI] 验证重探失败 {} / Validation re-probe failed ({})\x1b[0m",
+                        candidate.email,
+                        truncate_str(&err, 60)
+                    );
+                }
+            }
+            continue;
+        }
         match account::preflight_account_for_cli_switch(&candidate.id).await {
             Ok(refreshed) => {
                 let check_now = chrono::Utc::now().timestamp();
@@ -1878,17 +1933,7 @@ async fn resolve_switch_candidate_with_strategy(
                 return Ok(candidate);
             }
             Err(err) => {
-                if tier == CandidateTier::ExpiredValidation {
-                    // 仍带本地 is_forbidden=true 的账号在线重试失败时不得盲切回降级结果
-                    println!(
-                        "\x1b[33m[Antigravity CLI]\x1b[0m 跳过验证冷却期重探失败账号 {} ({}) / Skipping expired-validation candidate {} after failed probe ({})",
-                        candidate.email,
-                        truncate_str(&err, 60),
-                        candidate.email,
-                        truncate_str(&err, 60)
-                    );
-                    continue;
-                }
+                // 网络离线或超时时按本地状态放行（优先已验证过的实时耗尽健康账号），不阻断离线切换
                 // 网络离线或超时时按本地状态放行（优先已验证过的实时耗尽健康账号），不阻断离线切换
                 let err_short = truncate_str(&err, 60);
                 let chosen = live_depleted_fallback.unwrap_or(candidate);

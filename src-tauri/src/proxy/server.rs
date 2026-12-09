@@ -4175,7 +4175,7 @@ async fn admin_fetch_account_quota(
         )
     })?;
 
-    let quota = crate::modules::account::fetch_quota_with_retry(&mut account)
+    let quota = crate::modules::account::fetch_quota_with_retry_forced(&mut account)
         .await
         .map_err(|e| {
             (

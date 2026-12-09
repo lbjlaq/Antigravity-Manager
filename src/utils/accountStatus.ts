@@ -1,13 +1,11 @@
 import type { Account } from '../types/account';
 
-/** 验证锁是否仍在有效窗口内；0 / 缺失表示无明确截止时间。 */
 export function isValidationBlockActive(
     account: Account,
-    nowSeconds: number = Math.floor(Date.now() / 1000)
+    _nowSeconds: number = Math.floor(Date.now() / 1000)
 ): boolean {
-    if (!account.validation_blocked) return false;
-    const until = account.validation_blocked_until;
-    return until === undefined || until === null || until === 0 || until > nowSeconds;
+    // until 只是自动重探冷却时间，不是恢复时间；只有权威探针成功或用户显式解除才清除。
+    return account.validation_blocked === true;
 }
 
 /**

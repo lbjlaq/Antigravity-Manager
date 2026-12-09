@@ -738,6 +738,20 @@ pub(crate) fn is_model_forbidden_by_scopes(model: &str, scopes: &HashSet<String>
     scopes.iter().any(|scope| model_scope_matches(scope, model))
 }
 
+/// 最近一次数据面推理探针的结论。
+///
+/// `Unknown` 只表示本次无法判断，绝不等同于健康；账号锁仍由 `banned` /
+/// `validation_blocked` / `quota.is_forbidden` 独立表达。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountProbeState {
+    Healthy,
+    ValidationRequired,
+    Banned,
+    #[default]
+    Unknown,
+}
+
 /// 账号数据结构
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -801,12 +815,18 @@ pub struct Account {
     /// Temporary live upstream throttles observed from actual generation requests.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub live_limited_models: HashMap<String, LiveLimitStatus>,
-    /// [NEW] 403 验证阻止状态 (VALIDATION_REQUIRED)
+    /// 账号级验证阻断状态。只有权威推理探针成功或用户显式解除才能清除。
     #[serde(default)]
     pub validation_blocked: bool,
-    /// [NEW] 验证阻止截止时间戳
+    /// 验证锁的自动重探冷却截止时间，不再表示账号会自动恢复。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_blocked_until: Option<i64>,
+    /// 最近一次观察到验证挑战的时间，用于诊断展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_blocked_at: Option<i64>,
+    /// 账号级验证/封禁锁版本；每次新增或更新系统锁时递增，用于拒绝旧探针解锁并发新增的锁。
+    #[serde(default)]
+    pub system_lock_revision: u64,
     /// [NEW] 验证阻止原因
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_blocked_reason: Option<String>,
@@ -831,9 +851,12 @@ pub struct Account {
     /// 封禁申诉链接（若上游提供）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ban_appeal_url: Option<String>,
-    /// 上次执行数据面封禁探针的时间戳
+    /// 上次执行数据面推理探针的时间戳（无论成功、失败或结果未知）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ban_probed_at: Option<i64>,
+    /// 最近一次数据面推理探针结论；旧账号缺失时按未知处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_state: Option<AccountProbeState>,
     pub created_at: i64,
     pub last_used: i64,
     /// 绑定的代理 ID (None = 使用全局代理池)
@@ -879,8 +902,11 @@ impl Account {
             live_limited_models: HashMap::new(),
             validation_blocked: false,
             validation_blocked_until: None,
+            validation_blocked_at: None,
+            system_lock_revision: 0,
             validation_blocked_reason: None,
             validation_url: None,
+            probe_state: None,
             banned: false,
             banned_code: None,
             banned_reason: None,
@@ -925,19 +951,30 @@ impl Account {
         is_model_forbidden_by_scopes(model, &self.forbidden_models)
     }
 
-    /// 验证锁是否仍在有效窗口内。
-    /// - 若有明确截止时间，以 `until > now` 为准；
-    /// - 若 `until == 0` 或缺失（人工验证挑战），在 `last_used` 24 小时内按生效处理，超过 24 小时自动兜底失效防永久死锁。
-    pub fn is_validation_block_active(&self, now: i64) -> bool {
-        if !self.validation_blocked {
-            return false;
-        }
-        match self.validation_blocked_until {
-            Some(0) | None => {
-                let age = now.saturating_sub(self.last_used);
-                age < 86400
-            }
-            Some(until) => until > now,
+    /// 验证锁是否生效。
+    ///
+    /// `validation_blocked_until` 只是自动重探冷却时间，不能作为恢复依据；
+    /// 只有权威推理探针成功或用户显式解除才能清除验证锁。
+    pub fn is_validation_block_active(&self, _now: i64) -> bool {
+        self.validation_blocked
+    }
+
+    /// 验证锁是否已过自动重探冷却期（仍保持阻断，仅允许再次探测）。
+    pub fn is_validation_reprobe_due(&self, now: i64) -> bool {
+        self.validation_blocked
+            && self
+                .validation_blocked_until
+                .map_or(true, |until| until <= now)
+    }
+
+    /// 合并一次探针观测；旧观测不能覆盖并发期间更新的结论。
+    pub fn merge_probe_observation(&mut self, observed_at: i64, state: AccountProbeState) {
+        if self
+            .last_ban_probed_at
+            .is_none_or(|previous| observed_at >= previous)
+        {
+            self.last_ban_probed_at = Some(observed_at);
+            self.probe_state = Some(state);
         }
     }
 
@@ -1111,6 +1148,7 @@ impl Account {
         // `clear_account_forbidden_and_validation` 才能解除。
         //
         // 关键防护：即使当前账号碰巧有 validation 锁，既有的 hard 403 / banned 锁也绝对不能被压制遗失。
+        let had_validation_lock = self.validation_blocked;
         let had_hard_lock = self.banned
             || (self.quota.as_ref().is_some_and(|existing| {
                 existing.is_forbidden
@@ -1121,6 +1159,17 @@ impl Account {
                 && self.proxy_disabled_reason.as_deref().is_some_and(|reason| {
                     classify_lock_reason(reason) == AccountLockKind::HardForbidden
                 }));
+
+        // 配额 200 不是验证恢复证据。即使验证重探冷却已过，也必须保留阻断，
+        // 直到数据面探针明确成功或用户显式解除。
+        if had_validation_lock && !had_hard_lock {
+            quota.is_forbidden = true;
+            quota.forbidden_reason = Some(
+                self.validation_blocked_reason
+                    .clone()
+                    .unwrap_or_else(|| "VALIDATION_REQUIRED".to_string()),
+            );
+        }
 
         if had_hard_lock {
             quota.is_forbidden = true;
@@ -2009,7 +2058,7 @@ mod tests {
     }
 
     #[test]
-    fn validation_lock_is_not_preserved_as_hard_forbidden() {
+    fn validation_lock_survives_quota_200_until_authoritative_recovery() {
         let token = TokenData::new(
             "test".into(),
             "test".into(),
@@ -2034,9 +2083,14 @@ mod tests {
         account.update_quota(fresh_quota);
 
         assert!(
-            !account.quota.as_ref().unwrap().is_forbidden,
-            "验证锁不得被当成永久 403 保留"
+            account.quota.as_ref().unwrap().is_forbidden,
+            "配额 200 不得清除验证锁；只有权威推理探针成功才能恢复"
         );
+        assert_eq!(
+            account.quota.as_ref().unwrap().forbidden_reason.as_deref(),
+            Some("VALIDATION_REQUIRED")
+        );
+        assert!(account.validation_blocked);
     }
 
     #[test]
@@ -2262,7 +2316,7 @@ mod tests {
     }
 
     #[test]
-    fn validation_block_active_respects_until() {
+    fn validation_lock_persists_after_reprobe_cooldown() {
         let token = TokenData::new(
             "test".into(),
             "test".into(),
@@ -2278,11 +2332,15 @@ mod tests {
         account.validation_blocked_until = Some(100);
 
         assert!(account.is_validation_block_active(99));
-        assert!(!account.is_validation_block_active(100));
-        assert!(!account.is_validation_block_active(101));
+        assert!(account.is_validation_block_active(100));
+        assert!(account.is_validation_block_active(101));
+        assert!(!account.is_validation_reprobe_due(99));
+        assert!(account.is_validation_reprobe_due(100));
+        assert!(account.is_validation_reprobe_due(101));
 
         account.validation_blocked_until = Some(0);
         assert!(account.is_validation_block_active(999));
+        assert!(account.is_validation_reprobe_due(999));
     }
 
     #[test]

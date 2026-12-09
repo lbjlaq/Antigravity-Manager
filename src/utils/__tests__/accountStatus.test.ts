@@ -12,6 +12,7 @@ import {
     isAccountTosViolation,
     isClearableProxyLockReason,
     isLocationUnsupportedReason,
+    isValidationBlockActive,
     shouldOfferFallbackBanAppeal,
 } from '../accountStatus';
 
@@ -406,6 +407,25 @@ test('non-TOS violation substrings do NOT trigger TOS classification or ban appe
             `explicit TOS/ban reason should offer appeal fallback: ${reason}`
         );
     }
+});
+
+test('validation lock stays active after re-probe cooldown expires', () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const acc = makeAccount({
+        validation_blocked: true,
+        validation_blocked_until: nowSeconds - 1,
+        validation_blocked_reason: 'VALIDATION_REQUIRED',
+        proxy_disabled: true,
+        proxy_disabled_reason: 'validation_required',
+    });
+    assertEqual(isValidationBlockActive(acc, nowSeconds), true);
+    assertEqual(isAccountRestricted(acc), true);
+    assertEqual(isAccountAbnormal(acc), true);
+    assertEqual(isAccountHealthy(acc), false);
+
+    acc.validation_blocked = false;
+    acc.validation_blocked_until = undefined;
+    assertEqual(isValidationBlockActive(acc, nowSeconds), false);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

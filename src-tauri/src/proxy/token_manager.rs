@@ -1939,128 +1939,22 @@ impl TokenManager {
             return Ok(None);
         }
 
-        // 验证锁：按 until 判断；过期后只清验证相关状态，不得误清 hard 403。
+        // 验证锁：只有权威推理探针成功或用户显式解除才能清除。
+        // `validation_blocked_until` 只是自动重探冷却，加载账号绝不能据此自动放行。
         if account
             .get("validation_blocked")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            let block_until = account
-                .get("validation_blocked_until")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let now = chrono::Utc::now().timestamp();
-            let last_used = account
-                .get("last_used")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(now);
-            let is_val_active = if block_until == 0 {
-                now.saturating_sub(last_used) < 86400
-            } else {
-                now < block_until
-            };
-
-            if is_val_active {
-                tracing::debug!(
-                    "Skipping validation-blocked account: {:?} (email={}, blocked until {})",
-                    path,
-                    account
-                        .get("email")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("<unknown>"),
-                    chrono::DateTime::from_timestamp(block_until, 0)
-                        .map(|dt| dt.format("%H:%M:%S").to_string())
-                        .unwrap_or_else(|| block_until.to_string())
-                );
-                return Ok(None);
-            }
-
-            let is_proxy_disabled = account
-                .get("proxy_disabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let manual_proxy_disabled = account
-                .get("manual_proxy_disabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let proxy_reason = account
-                .get("proxy_disabled_reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let proxy_kind = if is_proxy_disabled {
-                classify_lock_reason(proxy_reason)
-            } else {
-                AccountLockKind::Manual
-            };
-            let quota_is_forbidden = account
-                .pointer("/quota/is_forbidden")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let quota_reason = account
-                .pointer("/quota/forbidden_reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let quota_kind = classify_lock_reason(quota_reason);
-            let keep_hard_lock = matches!(
-                proxy_kind,
-                AccountLockKind::Banned | AccountLockKind::HardForbidden
-            ) || (quota_is_forbidden
-                && matches!(
-                    quota_kind,
-                    AccountLockKind::Banned | AccountLockKind::HardForbidden
-                ));
-
-            account["validation_blocked"] = serde_json::json!(false);
-            account["validation_blocked_until"] = serde_json::json!(0);
-            account["validation_blocked_reason"] = serde_json::Value::Null;
-            account["validation_url"] = serde_json::Value::Null;
-            if !keep_hard_lock {
-                if let Some(q) = account.get_mut("quota").and_then(|v| v.as_object_mut()) {
-                    q.insert("is_forbidden".to_string(), serde_json::json!(false));
-                    q.insert("forbidden_reason".to_string(), serde_json::Value::Null);
-                }
-                if proxy_kind == AccountLockKind::Validation {
-                    if manual_proxy_disabled {
-                        account["proxy_disabled"] = serde_json::json!(true);
-                        account["proxy_disabled_reason"] = serde_json::json!("manual");
-                    } else {
-                        account["proxy_disabled"] = serde_json::json!(false);
-                        account["proxy_disabled_reason"] = serde_json::Value::Null;
-                        account["proxy_disabled_at"] = serde_json::Value::Null;
-                    }
-                }
-            }
-
-            update_account_json(path, move |latest| {
-                latest["validation_blocked"] = serde_json::json!(false);
-                latest["validation_blocked_until"] = serde_json::json!(0);
-                latest["validation_blocked_reason"] = serde_json::Value::Null;
-                latest["validation_url"] = serde_json::Value::Null;
-                if !keep_hard_lock {
-                    if let Some(q) = latest.get_mut("quota").and_then(|v| v.as_object_mut()) {
-                        q.insert("is_forbidden".to_string(), serde_json::json!(false));
-                        q.insert("forbidden_reason".to_string(), serde_json::Value::Null);
-                    }
-                    if proxy_kind == AccountLockKind::Validation {
-                        if manual_proxy_disabled {
-                            latest["proxy_disabled"] = serde_json::json!(true);
-                            latest["proxy_disabled_reason"] = serde_json::json!("manual");
-                        } else {
-                            latest["proxy_disabled"] = serde_json::json!(false);
-                            latest["proxy_disabled_reason"] = serde_json::Value::Null;
-                            latest["proxy_disabled_at"] = serde_json::Value::Null;
-                        }
-                    }
-                }
-            })
-            .await?;
-            tracing::info!(
-                "Validation block expired and cleared for account: {}",
+            tracing::debug!(
+                "Skipping validation-blocked account: {:?} (email={})",
+                path,
                 account
                     .get("email")
                     .and_then(|v| v.as_str())
                     .unwrap_or("<unknown>")
             );
+            return Ok(None);
         }
 
         // 残留/不一致的 quota.is_forbidden：验证类软锁可清；hard 403 与未知原因保守跳过。
@@ -4602,15 +4496,7 @@ impl TokenManager {
             .tokens
             .iter()
             .map(|e| e.value().clone())
-            .filter(|token| {
-                if token.validation_blocked
-                    && (token.validation_blocked_until == 0
-                        || token.validation_blocked_until > now_ts)
-                {
-                    return false;
-                }
-                true
-            })
+            .filter(|token| !token.validation_blocked)
             .collect();
         tokens_snapshot.retain(|token| !excluded_accounts.contains(&token.account_id));
         if let Some(allowed) = allowed_accounts {
@@ -5065,10 +4951,7 @@ impl TokenManager {
                                 )
                                 .unwrap_or_else(|| target_model.to_string());
 
-                            let is_validation_blocked = preferred_token.validation_blocked
-                                && (preferred_token.validation_blocked_until == 0
-                                    || preferred_token.validation_blocked_until
-                                        > chrono::Utc::now().timestamp());
+                            let is_validation_blocked = preferred_token.validation_blocked;
 
                             let is_rate_limited = self
                                 .is_rate_limited(
@@ -5251,10 +5134,7 @@ impl TokenManager {
                                 && !(quota_protection_enabled
                                     && t.protected_models.contains(&normalized_target))
                                 && !self.qos_guardian.is_jailed_or_probing(&t.account_id)
-                                && !(t.validation_blocked
-                                    && (t.validation_blocked_until == 0
-                                        || t.validation_blocked_until
-                                            > chrono::Utc::now().timestamp()))
+                                && !t.validation_blocked
                                 && t.model_quotas
                                     .get(&normalized_target)
                                     .or_else(|| t.model_quotas.get(target_model))
@@ -5266,10 +5146,7 @@ impl TokenManager {
                         let is_qos_jailed = self
                             .qos_guardian
                             .is_jailed_or_probing(&bound_token.account_id);
-                        let is_validation_blocked = bound_token.validation_blocked
-                            && (bound_token.validation_blocked_until == 0
-                                || bound_token.validation_blocked_until
-                                    > chrono::Utc::now().timestamp());
+                        let is_validation_blocked = bound_token.validation_blocked;
 
                         if is_validation_blocked {
                             tracing::warn!(
@@ -5455,10 +5332,7 @@ impl TokenManager {
                                         && !(quota_protection_enabled
                                             && t.protected_models.contains(&normalized_target))
                                         && !self.qos_guardian.is_jailed_or_probing(&t.account_id)
-                                        && !(t.validation_blocked
-                                            && (t.validation_blocked_until == 0
-                                                || t.validation_blocked_until
-                                                    > chrono::Utc::now().timestamp()))
+                                        && !t.validation_blocked
                                         && t.model_quotas
                                             .get(&normalized_target)
                                             .or_else(|| t.model_quotas.get(target_model))
@@ -6351,9 +6225,7 @@ impl TokenManager {
         let now_ts = chrono::Utc::now().timestamp();
         self.tokens.iter().any(|entry| {
             let token = entry.value();
-            if token.validation_blocked
-                && (token.validation_blocked_until == 0 || token.validation_blocked_until > now_ts)
-            {
+            if token.validation_blocked {
                 return false;
             }
             allowed_accounts
@@ -6399,11 +6271,9 @@ impl TokenManager {
                 if token.is_model_forbidden(model) {
                     return false;
                 }
-                // 验证锁定且未过期的账号跳过
+                // 验证锁只有权威探针成功或用户显式解除才能清除。
                 if token.validation_blocked {
-                    if token.validation_blocked_until == 0 || token.validation_blocked_until > now {
-                        return false;
-                    }
+                    return false;
                 }
 
                 // 生图独立大池判定
@@ -6692,15 +6562,11 @@ impl TokenManager {
 
             // 0.1 验证锁定中或禁用状态
             if token.validation_blocked {
-                let now = chrono::Utc::now().timestamp();
-                if token.validation_blocked_until == 0 || token.validation_blocked_until > now {
-                    tracing::debug!(
-                        "[Fallback Check] Account {} is validation blocked until {}, skipping",
-                        token.email,
-                        token.validation_blocked_until
-                    );
-                    continue;
-                }
+                tracing::debug!(
+                    "[Fallback Check] Account {} is validation blocked, skipping",
+                    token.email
+                );
+                continue;
             }
 
             // 1. 检查是否被限流（兼顾全账号级与特定模型级 QuotaExhausted）
@@ -9150,13 +9016,6 @@ impl TokenManager {
         block_until: i64,
         reason: &str,
     ) -> Result<(), String> {
-        // 1. Update memory
-        if let Some(mut token) = self.tokens.get_mut(account_id) {
-            token.validation_blocked = true;
-            token.validation_blocked_until = block_until;
-        }
-
-        // 2. Persist to disk
         let path = self
             .data_dir
             .join("accounts")
@@ -9165,77 +9024,26 @@ impl TokenManager {
             return Err(format!("Account file not found: {:?}", path));
         }
 
-        // [NEW] 尝试从消息中提取验证链接 (#1522)
-        let extracted_url = if let Ok(parsed_json) =
-            serde_json::from_str::<serde_json::Value>(reason)
-        {
-            // 尝试从特定的 Google RPC error 结构中取
-            let mut url = None;
-            if let Some(details) = parsed_json.pointer("/error/details") {
-                if let Some(arr) = details.as_array() {
-                    for detail in arr {
-                        if let Some(meta) = detail.get("metadata") {
-                            if let Some(v_url) = meta.get("validation_url").and_then(|v| v.as_str())
-                            {
-                                url = Some(v_url.to_string());
-                                break;
-                            }
-                            if let Some(a_url) = meta.get("appeal_url").and_then(|v| v.as_str()) {
-                                url = Some(a_url.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            url
-        } else {
-            // 回退方案：通过更严格的正则及反序列化解码可能的 \u0026
-            let url_regex = regex::Regex::new(r#"https://[^\s"'\\]+"#).unwrap();
-            url_regex.find(reason).map(|m| {
-                let raw_url = m.as_str().to_string();
-                raw_url.replace("\\u0026", "&")
-            })
-        };
-
-        if let Some(ref url) = extracted_url {
-            if let Some(mut token) = self.tokens.get_mut(account_id) {
-                token.validation_url = Some(url.clone());
-            }
-        }
-
-        // [FIX] 403 人机验证阻断时，同步标记 proxy_disabled = true，确保前端直接展示禁用反代状态并停止参与调度
-        // 关键防护：此为系统锁调用，manual_intent 必须传 false，严禁把验证阻断写成“用户手动禁用”！
-        let _ = crate::modules::account::toggle_proxy_status_with_intent(
-            account_id,
-            false,
-            Some("validation_required"),
-            false,
-        );
-
+        // 账号文件是唯一权威源：先原子落盘，再移除内存池与粘性会话。
+        let account_id_owned = account_id.to_string();
         let reason_owned = reason.to_string();
-        update_account_json(&path, move |account| {
-            account["validation_blocked"] = serde_json::Value::Bool(true);
-            account["validation_blocked_until"] =
-                serde_json::Value::Number(serde_json::Number::from(block_until));
-            account["validation_blocked_reason"] = serde_json::Value::String(reason_owned);
-            if let Some(url) = extracted_url {
-                account["validation_url"] = serde_json::Value::String(url);
-            }
+        tokio::task::spawn_blocking(move || {
+            crate::modules::account::mark_account_validation_blocked(
+                &account_id_owned,
+                block_until,
+                &reason_owned,
+            )
         })
-        .await?;
+        .await
+        .map_err(|e| format!("validation block task panicked: {}", e))??;
 
-        // Clear sticky session if blocked
-        self.session_accounts
-            .retain(|_, v| v.as_str() != account_id);
-
+        self.remove_account_and_clear_locks(account_id).await;
         tracing::info!(
             "🚫 Account {} validation blocked until {} (reason: {})",
             account_id,
             block_until,
             reason
         );
-
         Ok(())
     }
 
@@ -10264,7 +10072,11 @@ mod tests {
         })
         .await
         .unwrap();
-        manager.load_single_account(&account_path).await.unwrap();
+        let loaded = manager.load_single_account(&account_path).await.unwrap();
+        assert!(
+            loaded.is_none(),
+            "expired cooldown must not clear validation lock"
+        );
 
         let updated: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&account_path).unwrap()).unwrap();
@@ -10272,7 +10084,7 @@ mod tests {
             updated["live_limited_models"]["gemini-3-pro-image"],
             live_limit
         );
-        assert_eq!(updated["validation_blocked"], false);
+        assert_eq!(updated["validation_blocked"], true);
         assert_eq!(
             updated["protected_models"],
             serde_json::json!(["gemini-3-flash"])

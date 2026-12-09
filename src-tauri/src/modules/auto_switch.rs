@@ -198,7 +198,7 @@ pub fn find_model_percentage(quota: &QuotaData, model_pattern: &str) -> Option<i
 /// * `threshold`: 触发阈值百分比 (0-99)。当监控模型配额 <= threshold 时判定为耗尽
 /// * `monitored_models`: 监控模型列表。若非空，任一监控模型低于阈值即判定为耗尽；若为空，则全部核心模型归零才触发
 pub fn is_account_depleted(account: &Account, threshold: i32, monitored_models: &[String]) -> bool {
-    // 1. 禁用或封禁；验证锁按 until 判断，过期后不再判死。
+    // 1. 禁用或封禁；验证锁只有权威探针成功或用户显式解除才能清除。
     if account.disabled
         || account.banned
         || account.is_validation_block_active(chrono::Utc::now().timestamp())
