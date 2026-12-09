@@ -208,7 +208,9 @@ mod tests {
         );
         assert_eq!(
             saved.validation_blocked_until,
-            saved.last_ban_probed_at.map(|observed_at| observed_at + 600)
+            saved
+                .last_ban_probed_at
+                .map(|observed_at| observed_at + 600)
         );
         assert!(saved.last_ban_probed_at.is_some());
         assert!(saved.quota.as_ref().unwrap().is_forbidden);
@@ -7012,7 +7014,8 @@ async fn commit_probe_outcome(
                 2
             }
             Some(crate::models::AccountProbeState::Unknown)
-                if latest.validation_blocked && latest.validation_blocked_at == Some(observed_at) =>
+                if latest.validation_blocked
+                    && latest.validation_blocked_at == Some(observed_at) =>
             {
                 1
             }
