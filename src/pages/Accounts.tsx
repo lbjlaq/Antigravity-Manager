@@ -16,7 +16,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import AccountDetailsDialog from "../components/accounts/AccountDetailsDialog";
 import AccountGrid from "../components/accounts/AccountGrid";
 import AccountTable from "../components/accounts/AccountTable";
@@ -257,7 +257,35 @@ function Accounts() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const pendingSelectionScrollRef = useRef<{ element: HTMLElement; top: number } | null>(null);
   const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
+
+  const captureSelectionScrollPosition = () => {
+    const scroller = containerRef.current?.querySelector<HTMLElement>('.overflow-y-auto');
+    if (scroller) {
+      pendingSelectionScrollRef.current = { element: scroller, top: scroller.scrollTop };
+    }
+  };
+
+  // 首次勾选/清空选择会插入或移除批量工具栏，导致滚动容器高度与动态分页突变。
+  // WebView2 可能在这段布局变化中重置滚动锚点；在同一个提交周期内恢复原位置，
+  // 避免用户正在看的账号列表跳到顶部，同时不改变工具栏原有布局。
+  useLayoutEffect(() => {
+    const pending = pendingSelectionScrollRef.current;
+    if (!pending) return;
+
+    const restore = () => {
+      if (pending.element.isConnected) {
+        pending.element.scrollTop = pending.top;
+      }
+    };
+
+    restore();
+    pendingSelectionScrollRef.current = null;
+    // ResizeObserver 会在布局提交后更新动态分页，再恢复一次以覆盖该异步重排。
+    const frame = requestAnimationFrame(restore);
+    return () => cancelAnimationFrame(frame);
+  }, [selectedIds]);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -432,6 +460,7 @@ function Accounts() {
   }, [filter, searchQuery]);
 
   const handleToggleSelect = (id: string) => {
+    if (!pendingSelectionScrollRef.current) captureSelectionScrollPosition();
     const newSet = new Set(selectedIds);
     if (newSet.has(id)) {
       newSet.delete(id);
@@ -442,6 +471,7 @@ function Accounts() {
   };
 
   const handleToggleAll = () => {
+    if (!pendingSelectionScrollRef.current) captureSelectionScrollPosition();
     // 全选当前页的所有项
     const currentIds = paginatedAccounts.map((a) => a.id);
     const allSelected = currentIds.every((id) => selectedIds.has(id));
@@ -579,6 +609,7 @@ function Accounts() {
         ),
       );
       await Promise.all(promises);
+      captureSelectionScrollPosition();
       showToast(
         enable
           ? t("accounts.toast.proxy_enabled", { count: selectedIds.size })
@@ -1355,7 +1386,10 @@ function Accounts() {
             </span>
             <button
               type="button"
-              onClick={() => setSelectedIds(new Set())}
+              onClick={() => {
+                if (!pendingSelectionScrollRef.current) captureSelectionScrollPosition();
+                setSelectedIds(new Set());
+              }}
               className="px-2 py-1 rounded-md text-xs font-medium text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
             >
               {t("accounts.clear_selection", "Clear")}
@@ -1472,7 +1506,15 @@ function Accounts() {
       )}
 
       {/* 账号列表内容区域 */}
-      <div className="flex-1 min-h-0 relative" ref={containerRef}>
+      <div
+        className="flex-1 min-h-0 relative"
+        ref={containerRef}
+        onPointerDownCapture={(event) => {
+          if (event.target instanceof HTMLInputElement && event.target.type === 'checkbox') {
+            captureSelectionScrollPosition();
+          }
+        }}
+      >
         {viewMode === "list" ? (
           <div className="h-full bg-white dark:bg-base-100 rounded-2xl shadow-sm border border-gray-100 dark:border-base-200 flex flex-col overflow-hidden">
             <div className="flex-1 overflow-y-auto">
