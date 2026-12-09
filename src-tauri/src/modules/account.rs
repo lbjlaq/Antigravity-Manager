@@ -206,6 +206,10 @@ mod tests {
             saved.probe_state,
             Some(crate::models::AccountProbeState::ValidationRequired)
         );
+        assert_eq!(
+            saved.validation_blocked_until,
+            saved.last_ban_probed_at.map(|observed_at| observed_at + 600)
+        );
         assert!(saved.last_ban_probed_at.is_some());
         assert!(saved.quota.as_ref().unwrap().is_forbidden);
         std::env::remove_var("ABV_DATA_DIR");
@@ -219,13 +223,22 @@ mod tests {
         let dir = TestDataDir::new();
         std::env::set_var("ABV_DATA_DIR", dir.path());
         let mut account = create_probe_test_account("probe-unknown");
-        mark_account_validation_blocked(
-            &account.id,
-            chrono::Utc::now().timestamp() - 1,
-            "VALIDATION_REQUIRED",
+        let challenge_at = chrono::Utc::now().timestamp() - 601;
+        let starting_lock_revision = account.system_lock_revision;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            commit_probe_outcome(
+                &mut account,
+                crate::modules::quota::BanProbeOutcome::ValidationRequired(
+                    "VALIDATION_REQUIRED".to_string(),
+                ),
+                challenge_at,
+                starting_lock_revision,
+            ),
         )
+        .await
+        .expect("validation probe commit must not deadlock")
         .unwrap();
-        account = load_account(&account.id).unwrap();
 
         let quota = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -251,8 +264,45 @@ mod tests {
             saved.probe_state,
             Some(crate::models::AccountProbeState::Unknown)
         );
-        assert!(saved.last_ban_probed_at.is_some());
         std::env::remove_var("ABV_DATA_DIR");
+        assert_eq!(saved.validation_blocked_until, Some(challenge_at + 600));
+        assert_eq!(saved.last_ban_probed_at, Some(challenge_at));
+    }
+
+    #[tokio::test]
+    async fn test_unknown_probe_preserves_conclusive_cooldown_across_quota_write() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let mut account = create_probe_test_account("probe-cooldown");
+        let previous_probe = chrono::Utc::now().timestamp() - 21601;
+        account.merge_probe_observation(previous_probe, crate::models::AccountProbeState::Healthy);
+        save_account(&account).unwrap();
+
+        let quota = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut account,
+                true,
+                |_, _, _, _| Box::pin(async { crate::modules::quota::BanProbeOutcome::Unknown }),
+                |_, _, _, _| Box::pin(async { Ok((healthy_test_quota(), None)) }),
+            ),
+        )
+        .await
+        .expect("refresh must not deadlock")
+        .unwrap();
+        assert!(!quota.is_forbidden);
+        update_account_quota(&account.id, quota).unwrap();
+        let saved = load_account(&account.id).unwrap();
+        std::env::remove_var("ABV_DATA_DIR");
+
+        assert_eq!(saved.last_ban_probed_at, Some(previous_probe));
+        assert_eq!(
+            saved.probe_state,
+            Some(crate::models::AccountProbeState::Unknown)
+        );
     }
 
     #[tokio::test]
@@ -363,6 +413,26 @@ mod tests {
         .expect("healthy probe commit must not deadlock")
         .unwrap();
 
+        // A later Unknown may update the display state, while the original
+        // challenge still wins against a Healthy result from the same second.
+        let starting_lock_revision = account.system_lock_revision;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            commit_probe_outcome(
+                &mut account,
+                crate::modules::quota::BanProbeOutcome::Unknown,
+                observed_at + 1,
+                starting_lock_revision,
+            ),
+        )
+        .await
+        .expect("unknown probe commit must not deadlock")
+        .unwrap();
+        assert_eq!(
+            account.probe_state,
+            Some(crate::models::AccountProbeState::Unknown)
+        );
+
         let starting_lock_revision = account.system_lock_revision;
         let stale = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -382,7 +452,7 @@ mod tests {
         assert!(saved.validation_blocked);
         assert_eq!(
             saved.probe_state,
-            Some(crate::models::AccountProbeState::ValidationRequired)
+            Some(crate::models::AccountProbeState::Unknown)
         );
         std::env::remove_var("ABV_DATA_DIR");
     }
@@ -6935,6 +7005,17 @@ async fn commit_probe_outcome(
         let existing_severity = match latest.probe_state {
             Some(crate::models::AccountProbeState::Banned) => 2,
             Some(crate::models::AccountProbeState::ValidationRequired) => 1,
+            // Unknown 更新展示状态，仍按上次确定探针留下的锁判断同秒结果的优先级。
+            Some(crate::models::AccountProbeState::Unknown)
+                if latest.banned && latest.banned_at == Some(observed_at) =>
+            {
+                2
+            }
+            Some(crate::models::AccountProbeState::Unknown)
+                if latest.validation_blocked && latest.validation_blocked_at == Some(observed_at) =>
+            {
+                1
+            }
             _ => 0,
         };
         let same_second_newer_lock =
@@ -6966,7 +7047,12 @@ async fn commit_probe_outcome(
                 crate::models::AccountProbeState::Unknown
             }
         };
-        latest.merge_probe_observation(observed_at, observation);
+        if observation == crate::models::AccountProbeState::Unknown {
+            // 网络错误和不明确的响应不消耗探针冷却期。
+            latest.probe_state = Some(observation);
+        } else {
+            latest.merge_probe_observation(observed_at, observation);
+        }
         let commit = apply_probe_outcome(&mut latest, outcome, observed_at, starting_lock_revision);
         save_account(&latest)?;
         if let Ok(mut index) = load_account_index() {

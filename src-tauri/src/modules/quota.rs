@@ -170,12 +170,6 @@ const BAN_PROBE_ENDPOINTS: [&str; 2] = [
     "https://cloudcode-pa.googleapis.com/v1internal:generateContent",
 ];
 
-/// 探针模型：使用官方最新基准轻量级模型 gemini-3.8-flash-medium，彻底淘汰 gemini-2.5-flash，
-/// 并脱离官方目录标注 Leaving Soon 的 gemini-3.8-flash-low（#4201），
-/// 结合完整的 Antigravity 正式转出请求体（含 systemInstruction 与 thinkingConfig），
-/// 确保与真实客户端出站报文 100% 结构一致，杜绝因报文残缺/模型废弃被上游 WAF 误限流 (429 RESOURCE_EXHAUSTED)。
-const BAN_PROBE_MODEL: &str = "gemini-3.8-flash-medium";
-
 /// 纯函数：把一次探针响应归类为封禁 / 未封禁 / 未知。
 ///
 /// 2xx 必须包含真实的 Google 模型响应结构（`candidates`），避免代理拦截页或假 200 误解封；
@@ -206,7 +200,7 @@ pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOu
 
 /// 探测账号是否被上游封禁。
 ///
-/// 发送一个 `maxOutputTokens = 1` 的最小 `generateContent` 请求：
+/// 使用官方目录选出的后台模型发送简短的 `generateContent` 请求：
 /// - 2xx ⇒ `Healthy`（可作为解封权威依据）；
 /// - 403 + 验证证据 ⇒ `ValidationRequired`；
 /// - 403 + TOS 证据 ⇒ `Banned`；
@@ -220,8 +214,6 @@ pub async fn probe_account_ban(
     account_id: Option<&str>,
     _account_email: Option<&str>,
 ) -> BanProbeOutcome {
-    // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
-    let client = create_chrome_client(account_id).await;
     // 使用官方 wrap_request 生成 100% 完整的 Antigravity 正式出站报文（含 sessionId,
     // systemInstruction, generationConfig.thinkingConfig, 官方 requestId 与 userAgent），
     // 彻底解决报文结构不完整被 Google WAF 判定为异常流量导致 429 RESOURCE_EXHAUSTED 的缺陷。
@@ -231,31 +223,12 @@ pub async fn probe_account_ban(
         &uuid::Uuid::new_v4().to_string()[..8]
     );
 
-    let base_request = json!({
-        "model": BAN_PROBE_MODEL,
-        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
-        "systemInstruction": {
-            "role": "user",
-            "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
-        },
-        "generationConfig": {
-            "maxOutputTokens": 32000,
-            "thinkingConfig": {
-                "includeThoughts": true,
-                "thinkingLevel": "LOW"
-            }
-        },
-        "session_id": session_id
-    });
-
-    let payload = crate::proxy::mappers::gemini::wrapper::wrap_request(
-        &base_request,
-        project_id.unwrap_or(""),
-        BAN_PROBE_MODEL,
-        account_id,
-        Some(&session_id),
-        None,
-    );
+    let Some(payload) = build_ban_probe_payload(project_id, account_id, &session_id) else {
+        tracing::debug!("No active catalog model available for ban probe");
+        return BanProbeOutcome::Unknown;
+    };
+    // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
+    let client = create_chrome_client(account_id).await;
 
     let mut last_outcome = BanProbeOutcome::Unknown;
 
@@ -311,6 +284,53 @@ pub async fn probe_account_ban(
     }
 
     last_outcome
+}
+
+fn build_ban_probe_payload(
+    project_id: Option<&str>,
+    account_id: Option<&str>,
+    session_id: &str,
+) -> Option<serde_json::Value> {
+    use crate::models::OfficialModelCatalog;
+
+    // 目录可能返回标记为 Leaving Soon 的候选，其中包括原来的 3.8 Flash Medium。
+    let probe_model = OfficialModelCatalog::background_model_candidates()
+        .into_iter()
+        .find(|id| {
+            !crate::proxy::common::model_gate::is_retired_model_id(id)
+                && OfficialModelCatalog::get(id).is_none_or(|info| {
+                    !info.is_disabled()
+                        && info.is_internal != Some(true)
+                        && !info
+                            .tag_title
+                            .is_some_and(|tag| tag.eq_ignore_ascii_case("Leaving Soon"))
+                })
+        })?;
+    let base_request = json!({
+        "model": &probe_model,
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "systemInstruction": {
+            "role": "user",
+            "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
+        },
+        "generationConfig": {
+            "maxOutputTokens": 32000,
+            "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "LOW"
+            }
+        },
+        "session_id": session_id
+    });
+
+    Some(crate::proxy::mappers::gemini::wrapper::wrap_request(
+        &base_request,
+        project_id.unwrap_or(""),
+        &probe_model,
+        account_id,
+        Some(session_id),
+        None,
+    ))
 }
 
 /// Get shared HTTP Client (15s timeout) with Chrome TLS/JA3 emulation for inference probes
@@ -2235,6 +2255,25 @@ mod tests {
             graded,
             QUOTA_API_ENDPOINTS.len() + QUOTA_SUMMARY_ENDPOINTS.len()
         );
+    }
+
+    #[test]
+    fn test_ban_probe_payload_uses_the_catalog_background_model() {
+        let _guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let payload = build_ban_probe_payload(
+            Some("fixture-project"),
+            Some("fixture-account"),
+            "fixture-session",
+        )
+        .expect("embedded catalog should provide a probe model");
+        assert_eq!(payload["model"], "gemini-3.5-flash-lite");
+        assert_eq!(payload["request"]["model"], payload["model"]);
+        assert_eq!(payload["project"], "fixture-project");
+        assert!(payload["request"]["systemInstruction"].is_object());
+        assert!(payload["request"]["generationConfig"]["thinkingConfig"].is_object());
+        assert!(payload["request"]["sessionId"].is_string());
     }
 
     #[test]
