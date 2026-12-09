@@ -239,25 +239,53 @@ fn collect_distro_user_homes(prefixes: &[PathBuf]) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// 解析有效的 WSL 用户主目录路径（供凭据写入）
-pub fn resolve_wsl_home_dirs(custom_home: Option<&str>) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
+/// Shared target-scope decision used by both `resolve_wsl_home_dirs` (write/reload path)
+/// and `auto_switch` pre-flight WSL active-`agy` probing so custom-home vs fallback-to-all-running
+/// semantics stay identical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WslSyncTarget {
+    CustomWslHome { distro: String, path: PathBuf },
+    CustomLocalPath(PathBuf),
+    AllRunningDistros,
+}
 
-    // 1. 优先使用用户自定义的 WSL 主目录路径
+/// 解析自定义 WSL 主目录目标范围或回退至全部运行中发行版。
+pub fn resolve_wsl_sync_target_with<FRun, FExists>(
+    custom_home: Option<&str>,
+    is_distro_running: FRun,
+    path_exists: FExists,
+) -> WslSyncTarget
+where
+    FRun: Fn(&str) -> bool,
+    FExists: Fn(&std::path::Path) -> bool,
+{
     if let Some(custom) = custom_home {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
             if let Some(distro) = extract_wsl_distro(trimmed) {
-                if is_wsl_distro_running(&distro) && p.exists() {
-                    candidates.push(p);
-                    return candidates;
+                if is_distro_running(&distro) && path_exists(&p) {
+                    return WslSyncTarget::CustomWslHome { distro, path: p };
                 }
-            } else if p.exists() {
-                candidates.push(p);
-                return candidates;
+            } else if path_exists(&p) {
+                return WslSyncTarget::CustomLocalPath(p);
             }
         }
+    }
+    WslSyncTarget::AllRunningDistros
+}
+
+/// 解析有效的 WSL 用户主目录路径（供凭据写入）
+pub fn resolve_wsl_home_dirs(custom_home: Option<&str>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+
+    // 1. 优先使用用户自定义的 WSL 主目录路径
+    match resolve_wsl_sync_target_with(custom_home, is_wsl_distro_running, |p| p.exists()) {
+        WslSyncTarget::CustomWslHome { path, .. } | WslSyncTarget::CustomLocalPath(path) => {
+            candidates.push(path);
+            return candidates;
+        }
+        WslSyncTarget::AllRunningDistros => {}
     }
 
     // 2. 自动枚举当前处于运行中的 WSL 分发版
@@ -574,6 +602,90 @@ mod tests {
         assert_eq!(
             collect_unique_wsl_distros(&homes),
             vec!["Ubuntu".to_string(), "Debian".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_resolve_wsl_sync_target_with_custom_and_fallback_rules() {
+        use std::cell::Cell;
+
+        let path_checks = Cell::new(0usize);
+        let reset_checks = || path_checks.set(0);
+
+        // Blank / missing custom_home -> AllRunningDistros
+        assert_eq!(
+            resolve_wsl_sync_target_with(None, |_| true, |_| true),
+            WslSyncTarget::AllRunningDistros
+        );
+        assert_eq!(
+            resolve_wsl_sync_target_with(Some(""), |_| true, |_| true),
+            WslSyncTarget::AllRunningDistros
+        );
+        assert_eq!(
+            resolve_wsl_sync_target_with(Some("   "), |_| true, |_| true),
+            WslSyncTarget::AllRunningDistros
+        );
+
+        // Running WSL UNC home + existing path -> CustomWslHome
+        reset_checks();
+        assert_eq!(
+            resolve_wsl_sync_target_with(
+                Some(r" \\wsl.localhost\Ubuntu-24.04\home\dev "),
+                |d| d.eq_ignore_ascii_case("Ubuntu-24.04"),
+                |p| {
+                    path_checks.set(path_checks.get() + 1);
+                    p == std::path::Path::new(r"\\wsl.localhost\Ubuntu-24.04\home\dev")
+                }
+            ),
+            WslSyncTarget::CustomWslHome {
+                distro: "Ubuntu-24.04".to_string(),
+                path: PathBuf::from(r"\\wsl.localhost\Ubuntu-24.04\home\dev"),
+            }
+        );
+        assert_eq!(path_checks.get(), 1);
+
+        // Stopped WSL UNC home -> AllRunningDistros and never probes UNC path
+        reset_checks();
+        assert_eq!(
+            resolve_wsl_sync_target_with(
+                Some(r"\\wsl.localhost\StoppedDistro\home\dev"),
+                |d| d.eq_ignore_ascii_case("RunningDistro"),
+                |_| {
+                    path_checks.set(path_checks.get() + 1);
+                    true
+                }
+            ),
+            WslSyncTarget::AllRunningDistros
+        );
+        assert_eq!(
+            path_checks.get(),
+            0,
+            "stopped WSL distro UNC path must never be probed"
+        );
+
+        // Running WSL UNC home + missing path -> falls back to AllRunningDistros
+        reset_checks();
+        assert_eq!(
+            resolve_wsl_sync_target_with(
+                Some(r"\\wsl.localhost\Ubuntu-24.04\home\missing"),
+                |d| d.eq_ignore_ascii_case("Ubuntu-24.04"),
+                |_| {
+                    path_checks.set(path_checks.get() + 1);
+                    false
+                }
+            ),
+            WslSyncTarget::AllRunningDistros
+        );
+        assert_eq!(path_checks.get(), 1);
+
+        // Non-WSL local path -> CustomLocalPath when existing, AllRunningDistros when missing
+        assert_eq!(
+            resolve_wsl_sync_target_with(Some(r"C:\Temp\wsl_home"), |_| false, |_| true),
+            WslSyncTarget::CustomLocalPath(PathBuf::from(r"C:\Temp\wsl_home"))
+        );
+        assert_eq!(
+            resolve_wsl_sync_target_with(Some(r"C:\Temp\missing_home"), |_| true, |_| false),
+            WslSyncTarget::AllRunningDistros
         );
     }
 }
