@@ -46,7 +46,7 @@ export default function SelectionCheckbox({
                 disabled={disabled}
                 onChange={onChange}
                 aria-label={ariaLabel}
-                className="sr-only peer"
+                className="peer h-0 w-0 min-w-0 max-w-0 appearance-none p-0 m-0 border-0 opacity-0"
             />
             <span
                 className={cn(
