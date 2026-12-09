@@ -1,13 +1,14 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 #[cfg(target_os = "windows")]
 use std::collections::HashMap;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
-use std::sync::{LazyLock, Mutex};
-#[cfg(target_os = "windows")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// 提取 UNC 路径中的 WSL 分发版名称
 /// 支持 \\wsl.localhost\<distro> 和 \\wsl$\<distro>
@@ -104,30 +105,113 @@ pub fn extract_distro_names_from_output(stdout: &[u8]) -> Vec<String> {
     names
 }
 
+fn cleanup_bounded_child(
+    child: &mut std::process::Child,
+    stdout_rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    stdout_handle: std::thread::JoinHandle<()>,
+) {
+    let _ = child.kill();
+    let _ = child.wait();
+    if stdout_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+        let _ = stdout_handle.join();
+    }
+}
+
+pub(crate) fn run_command_bounded_observing_pid(
+    cmd: &mut std::process::Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    mut on_spawn: impl FnMut(u32),
+) -> Result<std::process::Output, String> {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn command: {}", e))?;
+    on_spawn(child.id());
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture child stdout".to_string())?;
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout_pipe.read_to_end(&mut buf).map(|_| buf);
+        let _ = stdout_tx.send(res);
+    });
+
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(bytes) {
+                drop(stdin);
+                cleanup_bounded_child(&mut child, stdout_rx, stdout_handle);
+                return Err(format!("failed to write command stdin: {}", e));
+            }
+        }
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = match stdout_rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(Ok(bytes)) => {
+                        let _ = stdout_handle.join();
+                        bytes
+                    }
+                    Ok(Err(e)) => {
+                        let _ = stdout_handle.join();
+                        return Err(format!("failed to read command stdout: {}", e));
+                    }
+                    Err(_) => Vec::new(),
+                };
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    cleanup_bounded_child(&mut child, stdout_rx, stdout_handle);
+                    return Err(format!("command timed out after {:?}", timeout));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(e) => {
+                cleanup_bounded_child(&mut child, stdout_rx, stdout_handle);
+                return Err(format!("command wait failed: {}", e));
+            }
+        }
+    }
+}
+
+pub(crate) fn run_command_bounded(
+    cmd: &mut std::process::Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    run_command_bounded_observing_pid(cmd, stdin_bytes, timeout, |_| {})
+}
+
 #[cfg(target_os = "windows")]
 fn run_command_with_timeout(
     cmd: &mut std::process::Command,
     timeout: Duration,
 ) -> Option<std::process::Output> {
-    use std::sync::mpsc;
-    use std::thread;
-
-    let child = cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let res = child.wait_with_output();
-        let _ = tx.send(res);
-    });
-
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(output)) => Some(output),
-        _ => None,
-    }
+    run_command_bounded(cmd, None, timeout).ok()
 }
 
 /// 检测特定 WSL 分发版当前是否处于 running 状态。
@@ -275,6 +359,105 @@ where
     WslSyncTarget::AllRunningDistros
 }
 
+/// Verified WSL sync scope captured during pre-flight active-`agy` probing.
+/// When pinned around a switch, `wsl_sync` rejects any drifted or fallback home resolution
+/// that exceeds what was actually verified idle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifiedWslSyncScope {
+    /// Pre-flight probe resolved a specific custom home (`CustomWslHome` or `CustomLocalPath`)
+    /// and verified its target distro(s) as `SafeIdle`. Sync may only touch this exact path;
+    /// any fallback to other homes or unverified distros aborts conservatively.
+    PinnedCustomHome {
+        path: PathBuf,
+        verified_distros_lower: HashSet<String>,
+    },
+    /// Pre-flight probe fell back to enumerating all running distros and verified each one as
+    /// `SafeIdle`. Sync may only touch WSL UNC homes whose distro is in this verified set.
+    VerifiedDistrosOnly(HashSet<String>),
+}
+
+/// 校验本次待同步的 WSL 主目录列表是否仍完全落在预检放行的作用域内。
+pub fn validate_wsl_homes_against_verified_scope(
+    target_homes: &[PathBuf],
+    scope: &VerifiedWslSyncScope,
+) -> Result<(), String> {
+    match scope {
+        VerifiedWslSyncScope::PinnedCustomHome {
+            path,
+            verified_distros_lower,
+        } => {
+            for home in target_homes {
+                if home != path {
+                    return Err(format!(
+                        "resolved WSL home '{}' drifted from pinned custom home '{}'",
+                        home.display(),
+                        path.display()
+                    ));
+                }
+                if let Some(distro) = extract_wsl_distro(&home.to_string_lossy()) {
+                    let lower = distro.to_ascii_lowercase();
+                    if !verified_distros_lower.contains(&lower) {
+                        return Err(format!(
+                            "resolved WSL distro '{}' was not verified in pinned custom scope",
+                            distro
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        VerifiedWslSyncScope::VerifiedDistrosOnly(verified_distros_lower) => {
+            for home in target_homes {
+                let Some(distro) = extract_wsl_distro(&home.to_string_lossy()) else {
+                    return Err(format!(
+                        "resolved non-WSL home '{}' drifted outside verified running WSL distro set",
+                        home.display()
+                    ));
+                };
+                let lower = distro.to_ascii_lowercase();
+                if !verified_distros_lower.contains(&lower) {
+                    return Err(format!(
+                        "resolved WSL distro '{}' was not verified idle by pre-flight probe",
+                        distro
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+static PINNED_AUTO_SWITCH_WSL_SCOPE: LazyLock<Mutex<Option<VerifiedWslSyncScope>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub(crate) struct PinnedWslSyncScopeGuard {
+    previous: Option<VerifiedWslSyncScope>,
+}
+
+impl Drop for PinnedWslSyncScopeGuard {
+    fn drop(&mut self) {
+        let mut guard = PINNED_AUTO_SWITCH_WSL_SCOPE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = self.previous.take();
+    }
+}
+
+pub(crate) fn pin_auto_switch_wsl_scope(scope: VerifiedWslSyncScope) -> PinnedWslSyncScopeGuard {
+    let mut guard = PINNED_AUTO_SWITCH_WSL_SCOPE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let previous = guard.replace(scope);
+    PinnedWslSyncScopeGuard { previous }
+}
+
+pub(crate) fn current_pinned_auto_switch_wsl_scope() -> Option<VerifiedWslSyncScope> {
+    PINNED_AUTO_SWITCH_WSL_SCOPE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// 解析有效的 WSL 用户主目录路径（供凭据写入）
 pub fn resolve_wsl_home_dirs(custom_home: Option<&str>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
@@ -342,17 +525,30 @@ pub fn build_wsl_language_server_reload_args(distro: &str) -> Vec<String> {
     ]
 }
 
-/// 将账号凭据同步至 WSL 环境的核心执行体
-fn sync_account_to_wsl_inner(account: &crate::models::Account, custom_home: Option<&str>) {
-    let target_homes = resolve_wsl_home_dirs(custom_home);
+/// 在确认 `target_homes` 不超出预检放行范围后，执行 WSL 凭据写入、DB 注入与进程重载。
+pub(crate) fn sync_account_to_wsl_with_resolved_homes(
+    account: &crate::models::Account,
+    target_homes: &[PathBuf],
+    verified_scope: Option<&VerifiedWslSyncScope>,
+) -> bool {
+    if let Some(scope) = verified_scope {
+        if let Err(reason) = validate_wsl_homes_against_verified_scope(target_homes, scope) {
+            crate::modules::logger::log_warn(&format!(
+                "[WSL Sync] Aborting WSL sync due to target scope drift between pre-flight probe and sync: {}",
+                reason
+            ));
+            return false;
+        }
+    }
+
     if target_homes.is_empty() {
         crate::modules::logger::log_info(
             "[WSL Sync] WSL account sync is enabled, but no running WSL user home was found.",
         );
-        return;
+        return false;
     }
 
-    for wsl_home in &target_homes {
+    for wsl_home in target_homes {
         crate::modules::logger::log_info(&format!(
             "[WSL Sync] Syncing account credentials to WSL home: {}",
             wsl_home.display()
@@ -419,7 +615,7 @@ fn sync_account_to_wsl_inner(account: &crate::models::Account, custom_home: Opti
 
     // 3. 全部主目录凭据落盘后，按分发版去重向 WSL 运行态中的 language_server 发送重载信号
     #[cfg(target_os = "windows")]
-    for distro in collect_unique_wsl_distros(&target_homes) {
+    for distro in collect_unique_wsl_distros(target_homes) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let args = build_wsl_language_server_reload_args(&distro);
@@ -428,6 +624,18 @@ fn sync_account_to_wsl_inner(account: &crate::models::Account, custom_home: Opti
         cmd.creation_flags(CREATE_NO_WINDOW);
         let _ = run_command_with_timeout(&mut cmd, Duration::from_millis(1500));
     }
+
+    true
+}
+
+/// 将账号凭据同步至 WSL 环境的核心执行体
+fn sync_account_to_wsl_inner(
+    account: &crate::models::Account,
+    custom_home: Option<&str>,
+    verified_scope: Option<&VerifiedWslSyncScope>,
+) {
+    let target_homes = resolve_wsl_home_dirs(custom_home);
+    let _ = sync_account_to_wsl_with_resolved_homes(account, &target_homes, verified_scope);
 }
 
 /// 将账号凭据有界阻塞同步至 WSL 环境（用于桌面端重启重连 WSL 前确保新凭据已落盘）
@@ -445,10 +653,17 @@ pub fn sync_account_to_wsl_blocking(
 
     let account_clone = account.clone();
     let custom_home = config.wsl_custom_home.clone();
+    // Capture pinned auto-switch scope synchronously before spawning the background worker so the
+    // worker still enforces it even if the async guard drops early on timeout.
+    let verified_scope = current_pinned_auto_switch_wsl_scope();
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
-        sync_account_to_wsl_inner(&account_clone, custom_home.as_deref());
+        sync_account_to_wsl_inner(
+            &account_clone,
+            custom_home.as_deref(),
+            verified_scope.as_ref(),
+        );
         let _ = tx.send(());
     });
 
@@ -472,10 +687,16 @@ pub fn sync_account_to_wsl(account: &crate::models::Account) {
 
     let account_clone = account.clone();
     let custom_home = config.wsl_custom_home.clone();
+    // Capture pinned auto-switch scope synchronously before returning to the caller.
+    let verified_scope = current_pinned_auto_switch_wsl_scope();
 
     // 在独立后台线程中执行跨环境文件写入，彻底与宿主机主切号流程隔离
     std::thread::spawn(move || {
-        sync_account_to_wsl_inner(&account_clone, custom_home.as_deref());
+        sync_account_to_wsl_inner(
+            &account_clone,
+            custom_home.as_deref(),
+            verified_scope.as_ref(),
+        );
     });
 }
 
@@ -687,5 +908,76 @@ mod tests {
             resolve_wsl_sync_target_with(Some(r"C:\Temp\missing_home"), |_| true, |_| false),
             WslSyncTarget::AllRunningDistros
         );
+    }
+
+    #[test]
+    fn test_validate_wsl_homes_against_verified_scope_blocks_drift() {
+        let custom_unc = PathBuf::from(r"\\wsl.localhost\DistroA\home\dev");
+        let pinned_unc = VerifiedWslSyncScope::PinnedCustomHome {
+            path: custom_unc.clone(),
+            verified_distros_lower: HashSet::from(["distroa".to_string()]),
+        };
+        assert!(validate_wsl_homes_against_verified_scope(&[], &pinned_unc).is_ok());
+        assert!(validate_wsl_homes_against_verified_scope(
+            std::slice::from_ref(&custom_unc),
+            &pinned_unc
+        )
+        .is_ok());
+        assert!(validate_wsl_homes_against_verified_scope(
+            &[PathBuf::from(r"\\wsl.localhost\DistroB\home\alice")],
+            &pinned_unc
+        )
+        .is_err());
+        assert!(validate_wsl_homes_against_verified_scope(
+            &[PathBuf::from(r"\\wsl.localhost\DistroA\home\other")],
+            &pinned_unc
+        )
+        .is_err());
+        assert!(validate_wsl_homes_against_verified_scope(
+            &[
+                custom_unc,
+                PathBuf::from(r"\\wsl.localhost\DistroB\home\alice")
+            ],
+            &pinned_unc
+        )
+        .is_err());
+
+        let local_custom = PathBuf::from(r"C:\Temp\wsl_home");
+        let pinned_local = VerifiedWslSyncScope::PinnedCustomHome {
+            path: local_custom.clone(),
+            verified_distros_lower: HashSet::new(),
+        };
+        assert!(validate_wsl_homes_against_verified_scope(&[local_custom], &pinned_local).is_ok());
+        assert!(validate_wsl_homes_against_verified_scope(
+            &[PathBuf::from(r"\\wsl.localhost\DistroB\home\alice")],
+            &pinned_local
+        )
+        .is_err());
+        assert!(validate_wsl_homes_against_verified_scope(
+            &[PathBuf::from(r"C:\Temp\other")],
+            &pinned_local
+        )
+        .is_err());
+
+        let verified_set =
+            VerifiedWslSyncScope::VerifiedDistrosOnly(HashSet::from(["distroa".to_string()]));
+        assert!(validate_wsl_homes_against_verified_scope(
+            &[PathBuf::from(r"\\wsl.localhost\DistroA\home\alice")],
+            &verified_set
+        )
+        .is_ok());
+        assert!(validate_wsl_homes_against_verified_scope(
+            &[
+                PathBuf::from(r"\\wsl.localhost\DistroA\home\alice"),
+                PathBuf::from(r"\\wsl.localhost\DistroC\home\bob")
+            ],
+            &verified_set
+        )
+        .is_err());
+        assert!(validate_wsl_homes_against_verified_scope(
+            &[PathBuf::from(r"C:\Temp\wsl_home")],
+            &verified_set
+        )
+        .is_err());
     }
 }

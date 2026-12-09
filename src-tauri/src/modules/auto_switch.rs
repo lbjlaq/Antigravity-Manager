@@ -75,7 +75,7 @@ type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WslAgyStatus {
-    SafeIdle,
+    SafeIdle(crate::modules::wsl_sync::VerifiedWslSyncScope),
     ActiveInDistro(String),
     ProbeUnavailable(String),
 }
@@ -86,7 +86,9 @@ trait AutoSwitchTestSeam: Send + Sync {
     fn is_antigravity_running(&self, client: Option<&str>) -> bool;
     fn is_process_running_by_name(&self, name: &str) -> bool;
     fn probe_wsl_agy_status(&self, _custom_home: Option<&str>) -> WslAgyStatus {
-        WslAgyStatus::SafeIdle
+        WslAgyStatus::SafeIdle(
+            crate::modules::wsl_sync::VerifiedWslSyncScope::VerifiedDistrosOnly(HashSet::new()),
+        )
     }
     fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String>;
     fn list_accounts(&self) -> Result<Vec<Account>, String>;
@@ -299,16 +301,26 @@ fn normalize_running_wsl_distros(running_distros: &[String]) -> Vec<String> {
     normalized
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn select_wsl_distros_to_probe_with<FExists>(
+enum WslDistroProbeOutcome {
+    SafeIdle,
+    ActiveInDistro(String),
+    ProbeUnavailable(String),
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn resolve_wsl_probe_plan_with<FExists>(
     running_distros: &[String],
     custom_home: Option<&str>,
     path_exists: FExists,
-) -> Vec<String>
+) -> (Vec<String>, crate::modules::wsl_sync::VerifiedWslSyncScope)
 where
     FExists: Fn(&std::path::Path) -> bool,
 {
     let normalized = normalize_running_wsl_distros(running_distros);
+    let normalized_lower: HashSet<String> =
+        normalized.iter().map(|d| d.to_ascii_lowercase()).collect();
     let target = crate::modules::wsl_sync::resolve_wsl_sync_target_with(
         custom_home,
         |distro| {
@@ -320,26 +332,68 @@ where
     );
 
     match target {
-        crate::modules::wsl_sync::WslSyncTarget::CustomWslHome { distro, .. } => normalized
-            .iter()
-            .find(|running| running.eq_ignore_ascii_case(&distro))
-            .map(|canonical| vec![canonical.clone()])
-            .unwrap_or(normalized),
-        crate::modules::wsl_sync::WslSyncTarget::AllRunningDistros
-        | crate::modules::wsl_sync::WslSyncTarget::CustomLocalPath(_) => normalized,
+        crate::modules::wsl_sync::WslSyncTarget::CustomWslHome { distro, path } => {
+            if let Some(canonical) = normalized
+                .iter()
+                .find(|running| running.eq_ignore_ascii_case(&distro))
+                .cloned()
+            {
+                let mut verified_distros_lower = HashSet::new();
+                verified_distros_lower.insert(canonical.to_ascii_lowercase());
+                return (
+                    vec![canonical],
+                    crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+                        path,
+                        verified_distros_lower,
+                    },
+                );
+            }
+            (
+                normalized,
+                crate::modules::wsl_sync::VerifiedWslSyncScope::VerifiedDistrosOnly(
+                    normalized_lower,
+                ),
+            )
+        }
+        crate::modules::wsl_sync::WslSyncTarget::CustomLocalPath(path) => (
+            normalized,
+            crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+                path,
+                verified_distros_lower: normalized_lower,
+            },
+        ),
+        crate::modules::wsl_sync::WslSyncTarget::AllRunningDistros => (
+            normalized,
+            crate::modules::wsl_sync::VerifiedWslSyncScope::VerifiedDistrosOnly(normalized_lower),
+        ),
     }
 }
 
+#[cfg(test)]
+fn select_wsl_distros_to_probe_with<FExists>(
+    running_distros: &[String],
+    custom_home: Option<&str>,
+    path_exists: FExists,
+) -> Vec<String>
+where
+    FExists: Fn(&std::path::Path) -> bool,
+{
+    resolve_wsl_probe_plan_with(running_distros, custom_home, path_exists).0
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn interpret_wsl_distro_probe_outcome(distro: &str, exit_code: Option<i32>) -> WslAgyStatus {
+fn interpret_wsl_distro_probe_outcome(
+    distro: &str,
+    exit_code: Option<i32>,
+) -> WslDistroProbeOutcome {
     match exit_code {
-        Some(0) => WslAgyStatus::ActiveInDistro(distro.to_string()),
-        Some(1) => WslAgyStatus::SafeIdle,
-        Some(code) => WslAgyStatus::ProbeUnavailable(format!(
+        Some(0) => WslDistroProbeOutcome::ActiveInDistro(distro.to_string()),
+        Some(1) => WslDistroProbeOutcome::SafeIdle,
+        Some(code) => WslDistroProbeOutcome::ProbeUnavailable(format!(
             "WSL process probe exited with status {} in distro '{}'",
             code, distro
         )),
-        None => WslAgyStatus::ProbeUnavailable(format!(
+        None => WslDistroProbeOutcome::ProbeUnavailable(format!(
             "WSL process probe timed out or terminated in distro '{}'",
             distro
         )),
@@ -363,129 +417,27 @@ where
         Err(e) => return WslAgyStatus::ProbeUnavailable(e),
     };
 
-    let targets = select_wsl_distros_to_probe_with(&running, custom_home, path_exists);
-    if targets.is_empty() {
-        return WslAgyStatus::SafeIdle;
-    }
+    let (targets, verified_scope) = resolve_wsl_probe_plan_with(&running, custom_home, path_exists);
 
     for distro in targets {
-        let status = match probe_distro(&distro) {
+        let outcome = match probe_distro(&distro) {
             Ok(code) => interpret_wsl_distro_probe_outcome(&distro, code),
-            Err(e) => WslAgyStatus::ProbeUnavailable(format!("distro '{}': {}", distro, e)),
-        };
-        if status != WslAgyStatus::SafeIdle {
-            return status;
-        }
-    }
-
-    WslAgyStatus::SafeIdle
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn cleanup_bounded_child(
-    child: &mut std::process::Child,
-    stdout_rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
-    stdout_handle: std::thread::JoinHandle<()>,
-) {
-    let _ = child.kill();
-    let _ = child.wait();
-    if stdout_rx
-        .recv_timeout(std::time::Duration::from_millis(200))
-        .is_ok()
-    {
-        let _ = stdout_handle.join();
-    }
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn run_command_bounded_observing_pid(
-    cmd: &mut std::process::Command,
-    stdin_bytes: Option<&[u8]>,
-    timeout: std::time::Duration,
-    mut on_spawn: impl FnMut(u32),
-) -> Result<std::process::Output, String> {
-    use std::io::{Read, Write};
-    use std::sync::mpsc;
-
-    if stdin_bytes.is_some() {
-        cmd.stdin(std::process::Stdio::piped());
-    } else {
-        cmd.stdin(std::process::Stdio::null());
-    }
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn command: {}", e))?;
-    on_spawn(child.id());
-
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture child stdout".to_string())?;
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout_pipe.read_to_end(&mut buf).map(|_| buf);
-        let _ = stdout_tx.send(res);
-    });
-
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(bytes) {
-                drop(stdin);
-                cleanup_bounded_child(&mut child, stdout_rx, stdout_handle);
-                return Err(format!("failed to write command stdin: {}", e));
-            }
-        }
-    }
-
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = match stdout_rx.recv_timeout(std::time::Duration::from_millis(500)) {
-                    Ok(Ok(bytes)) => {
-                        let _ = stdout_handle.join();
-                        bytes
-                    }
-                    Ok(Err(e)) => {
-                        let _ = stdout_handle.join();
-                        return Err(format!("failed to read command stdout: {}", e));
-                    }
-                    Err(_) => Vec::new(),
-                };
-                return Ok(std::process::Output {
-                    status,
-                    stdout,
-                    stderr: Vec::new(),
-                });
-            }
-            Ok(None) => {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    cleanup_bounded_child(&mut child, stdout_rx, stdout_handle);
-                    return Err(format!("command timed out after {:?}", timeout));
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
-            }
             Err(e) => {
-                cleanup_bounded_child(&mut child, stdout_rx, stdout_handle);
-                return Err(format!("command wait failed: {}", e));
+                WslDistroProbeOutcome::ProbeUnavailable(format!("distro '{}': {}", distro, e))
+            }
+        };
+        match outcome {
+            WslDistroProbeOutcome::SafeIdle => {}
+            WslDistroProbeOutcome::ActiveInDistro(active_distro) => {
+                return WslAgyStatus::ActiveInDistro(active_distro);
+            }
+            WslDistroProbeOutcome::ProbeUnavailable(reason) => {
+                return WslAgyStatus::ProbeUnavailable(reason);
             }
         }
     }
-}
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn run_command_bounded(
-    cmd: &mut std::process::Command,
-    stdin_bytes: Option<&[u8]>,
-    timeout: std::time::Duration,
-) -> Result<std::process::Output, String> {
-    run_command_bounded_observing_pid(cmd, stdin_bytes, timeout, |_| {})
+    WslAgyStatus::SafeIdle(verified_scope)
 }
 
 #[cfg(target_os = "windows")]
@@ -500,7 +452,8 @@ fn run_wsl_command_bounded(
     let mut cmd = std::process::Command::new("wsl.exe");
     cmd.args(args);
     cmd.creation_flags(CREATE_NO_WINDOW);
-    run_command_bounded(&mut cmd, stdin_bytes, timeout).map_err(|e| format!("wsl.exe {}", e))
+    crate::modules::wsl_sync::run_command_bounded(&mut cmd, stdin_bytes, timeout)
+        .map_err(|e| format!("wsl.exe {}", e))
 }
 
 #[cfg(target_os = "windows")]
@@ -537,7 +490,9 @@ fn probe_wsl_agy_status_live(custom_home: Option<&str>) -> WslAgyStatus {
 
 #[cfg(not(target_os = "windows"))]
 fn probe_wsl_agy_status_live(_custom_home: Option<&str>) -> WslAgyStatus {
-    WslAgyStatus::SafeIdle
+    WslAgyStatus::SafeIdle(
+        crate::modules::wsl_sync::VerifiedWslSyncScope::VerifiedDistrosOnly(HashSet::new()),
+    )
 }
 
 fn check_active_agy_block_reason(
@@ -545,11 +500,11 @@ fn check_active_agy_block_reason(
     target: &str,
     wsl_sync_enabled: bool,
     wsl_custom_home: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<crate::modules::wsl_sync::VerifiedWslSyncScope>, String> {
     if target_conflicts_with_active_agy(target, wsl_sync_enabled)
         && runtime.is_process_running_by_name("agy")
     {
-        return Some("active host agy CLI session detected".to_string());
+        return Err("active host agy CLI session detected".to_string());
     }
 
     // Fail closed when WSL sync is enabled: Windows host `sysinfo` cannot reliably observe Linux
@@ -557,15 +512,15 @@ fn check_active_agy_block_reason(
     // and sends reload signals (`pkill`) to WSL processes.
     if wsl_sync_enabled {
         match runtime.probe_wsl_agy_status(wsl_custom_home) {
-            WslAgyStatus::SafeIdle => {}
+            WslAgyStatus::SafeIdle(verified_scope) => return Ok(Some(verified_scope)),
             WslAgyStatus::ActiveInDistro(distro) => {
-                return Some(format!(
+                return Err(format!(
                     "active agy CLI session detected inside WSL distro '{}'",
                     distro
                 ));
             }
             WslAgyStatus::ProbeUnavailable(reason) => {
-                return Some(format!(
+                return Err(format!(
                     "WSL sync is enabled and WSL active-agy safety check is unavailable ({}); conservatively skipping auto-switch",
                     reason
                 ));
@@ -573,7 +528,7 @@ fn check_active_agy_block_reason(
         }
     }
 
-    None
+    Ok(None)
 }
 
 fn active_account_id_for_target(
@@ -1054,7 +1009,7 @@ pub async fn check_and_auto_switch_all(
 
         // 遵循 #3509 并保护共享系统钥匙串与 Windows WSL 同步路径：按目标逐次现查宿主机及 WSL 活跃 `agy` 状态，
         // 无法确认 WSL 安全时采取保守跳过（fail-closed）并输出可观测原因。
-        if let Some(reason) = check_active_agy_block_reason(
+        if let Err(reason) = check_active_agy_block_reason(
             &runtime,
             &target,
             wsl_sync_enabled,
@@ -1118,30 +1073,38 @@ pub async fn check_and_auto_switch_all(
             continue;
         };
 
-        // 紧贴写入共享凭据前再次确认宿主机与 WSL 均无活跃 `agy`（且探测状态安全），收窄选号与前一端 `.await` 之间的 TOCTOU 竞态窗口。
+        // 紧贴写入共享凭据前再次确认宿主机与 WSL 均无活跃 `agy`（且探测状态安全），收窄选号与前一端 `.await` 之间的 TOCTOU 竞态窗口，
+        // 并固定本次探测核准的 WSL 同步作用域传给 `wsl_sync` 执行边界校验。
         // 注：对于应用外独立启动的 `agy` 进程，系统无法提供跨进程原子事务锁，极短瞬态窗口受 OS 调度限制。
-        if let Some(reason) = check_active_agy_block_reason(
+        let verified_wsl_scope = match check_active_agy_block_reason(
             &runtime,
             &target,
             wsl_sync_enabled,
             wsl_custom_home.as_deref(),
         ) {
-            logger::log_warn(&format!(
-                "[AutoSwitch] Aborting '{}' switch before credential write: {}.",
-                target, reason
-            ));
-            continue;
-        }
+            Ok(scope) => scope,
+            Err(reason) => {
+                logger::log_warn(&format!(
+                    "[AutoSwitch] Aborting '{}' switch before credential write: {}.",
+                    target, reason
+                ));
+                continue;
+            }
+        };
 
         logger::log_info(&format!(
             "[AutoSwitch] Auto-switching target '{}' from {} to candidate {} (ID: {})",
             target, current_email, candidate.email, candidate.id
         ));
 
-        match runtime
+        let wsl_scope_guard =
+            verified_wsl_scope.map(crate::modules::wsl_sync::pin_auto_switch_wsl_scope);
+        let switch_result = runtime
             .switch_account(&candidate.id, Some(target.as_str()), &integration)
-            .await
-        {
+            .await;
+        drop(wsl_scope_guard);
+
+        match switch_result {
             Ok(()) => {
                 record_target_switch_now(&target);
                 if target == "classic" {
@@ -2640,25 +2603,55 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn make_bounded_echo_command() -> std::process::Command {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("findstr.exe");
+        cmd.args(["/R", "^"]);
+        cmd.creation_flags(0x08000000);
+        cmd
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn make_bounded_echo_command() -> std::process::Command {
+        std::process::Command::new("cat")
+    }
+
+    #[cfg(target_os = "windows")]
+    fn make_bounded_sleep_command() -> std::process::Command {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("ping.exe");
+        cmd.args(["-n", "31", "127.0.0.1"]);
+        cmd.creation_flags(0x08000000);
+        cmd
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn make_bounded_sleep_command() -> std::process::Command {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        cmd
+    }
+
     #[test]
     fn test_wsl_agy_probe_outcome_and_distro_selection_fail_closed() {
         use std::cell::Cell;
 
         assert_eq!(
             interpret_wsl_distro_probe_outcome("ubuntu-f", Some(0)),
-            WslAgyStatus::ActiveInDistro("ubuntu-f".to_string())
+            WslDistroProbeOutcome::ActiveInDistro("ubuntu-f".to_string())
         );
         assert_eq!(
             interpret_wsl_distro_probe_outcome("ubuntu-f", Some(1)),
-            WslAgyStatus::SafeIdle
+            WslDistroProbeOutcome::SafeIdle
         );
         assert!(matches!(
             interpret_wsl_distro_probe_outcome("ubuntu-f", None),
-            WslAgyStatus::ProbeUnavailable(_)
+            WslDistroProbeOutcome::ProbeUnavailable(_)
         ));
         assert!(matches!(
             interpret_wsl_distro_probe_outcome("ubuntu-f", Some(127)),
-            WslAgyStatus::ProbeUnavailable(_)
+            WslDistroProbeOutcome::ProbeUnavailable(_)
         ));
 
         let running = vec![
@@ -2733,7 +2726,7 @@ mod tests {
             WslAgyStatus::ActiveInDistro("DistroB".to_string())
         );
 
-        // DistroA running (idle) with valid existing custom path -> scoped strictly to DistroA (matches wsl_sync).
+        // DistroA running (idle) with valid existing custom path -> pinned strictly to DistroA.
         assert_eq!(
             probe_wsl_agy_status_with(
                 Some(r"\\wsl.localhost\DistroA\home\dev"),
@@ -2741,7 +2734,12 @@ mod tests {
                 |_| true,
                 |d| Ok(Some(if d == "DistroB" { 0 } else { 1 })),
             ),
-            WslAgyStatus::SafeIdle
+            WslAgyStatus::SafeIdle(
+                crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+                    path: std::path::PathBuf::from(r"\\wsl.localhost\DistroA\home\dev"),
+                    verified_distros_lower: HashSet::from(["distroa".to_string()]),
+                }
+            )
         );
 
         // Failure to enumerate running distros fails closed.
@@ -2761,8 +2759,11 @@ mod tests {
                 wsl_status: Mutex::new(WslAgyStatus::ProbeUnavailable("timeout".to_string())),
             })),
         };
-        assert!(check_active_agy_block_reason(&env_unavailable, "acp", false, None).is_none());
-        assert!(check_active_agy_block_reason(&env_unavailable, "acp", true, None).is_some());
+        assert_eq!(
+            check_active_agy_block_reason(&env_unavailable, "acp", false, None),
+            Ok(None)
+        );
+        assert!(check_active_agy_block_reason(&env_unavailable, "acp", true, None).is_err());
     }
 
     #[test]
@@ -2770,16 +2771,8 @@ mod tests {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
         // 1. Verify normal completion with piped stdin and stdout capture.
-        let mut ok_cmd = if cfg!(target_os = "windows") {
-            use std::os::windows::process::CommandExt;
-            let mut c = std::process::Command::new("findstr.exe");
-            c.args(["/R", "^"]);
-            c.creation_flags(0x08000000);
-            c
-        } else {
-            std::process::Command::new("cat")
-        };
-        let ok_out = run_command_bounded(
+        let mut ok_cmd = make_bounded_echo_command();
+        let ok_out = crate::modules::wsl_sync::run_command_bounded(
             &mut ok_cmd,
             Some(b"bounded_ok\n"),
             std::time::Duration::from_secs(3),
@@ -2791,21 +2784,10 @@ mod tests {
         // 2. Verify repeated timeouts forcefully kill and reap the spawned child without lingering processes.
         let mut system = System::new();
         for iter in 0..3 {
-            let mut timeout_cmd = if cfg!(target_os = "windows") {
-                use std::os::windows::process::CommandExt;
-                let mut c = std::process::Command::new("ping.exe");
-                c.args(["-n", "31", "127.0.0.1"]);
-                c.creation_flags(0x08000000);
-                c
-            } else {
-                let mut c = std::process::Command::new("sleep");
-                c.arg("30");
-                c
-            };
-
+            let mut timeout_cmd = make_bounded_sleep_command();
             let mut observed_pid: Option<u32> = None;
             let started = std::time::Instant::now();
-            let res = run_command_bounded_observing_pid(
+            let res = crate::modules::wsl_sync::run_command_bounded_observing_pid(
                 &mut timeout_cmd,
                 None,
                 std::time::Duration::from_millis(150),
@@ -2847,6 +2829,290 @@ mod tests {
                 iter
             );
         }
+    }
+
+    #[test]
+    fn test_check_and_auto_switch_all_aborts_wsl_sync_when_scope_drifts_between_probe_and_sync() {
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.blocking_lock();
+
+        let root_tmp =
+            std::env::temp_dir().join(format!("abv_wsl_scope_drift_{}", uuid::Uuid::new_v4()));
+        let tmp_data = root_tmp.join("data");
+        let tmp_gemini = root_tmp.join("gemini");
+        let distro_a_home = root_tmp.join("distro_a_home");
+        let distro_b_home = root_tmp.join("distro_b_home");
+        std::fs::create_dir_all(tmp_data.join("accounts")).unwrap();
+        std::fs::create_dir_all(&tmp_gemini).unwrap();
+        std::fs::create_dir_all(distro_a_home.join(".vscode-server/data/User/globalStorage"))
+            .unwrap();
+        std::fs::create_dir_all(distro_b_home.join(".vscode-server/data/User/globalStorage"))
+            .unwrap();
+        for db_dir in [&distro_a_home, &distro_b_home] {
+            let db_path = db_dir.join(".vscode-server/data/User/globalStorage/state.vscdb");
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);",
+                [],
+            )
+            .unwrap();
+        }
+        let _root_guard = TempDirGuard(root_tmp);
+        let _abv_guard = EnvVarGuard::set("ABV_DATA_DIR", &tmp_data);
+        let _gemini_guard = EnvVarGuard::set("GEMINI_HOME", &tmp_gemini);
+
+        #[derive(Clone, Copy)]
+        enum DriftScenario {
+            UncDistroAFlipsStoppedFallbackToActiveB,
+            WritableHomeDriftsToOtherDir,
+        }
+
+        struct ScopeDriftSeam {
+            scenario: Mutex<DriftScenario>,
+            distro_a_home: std::path::PathBuf,
+            distro_b_home: std::path::PathBuf,
+            observed_aborts: std::sync::atomic::AtomicUsize,
+            observed_valid_syncs: std::sync::atomic::AtomicUsize,
+        }
+
+        impl AutoSwitchTestSeam for ScopeDriftSeam {
+            fn load_app_config(&self) -> Result<crate::models::AppConfig, String> {
+                config::load_app_config()
+            }
+
+            fn is_antigravity_running(&self, _client: Option<&str>) -> bool {
+                false
+            }
+
+            fn is_process_running_by_name(&self, _name: &str) -> bool {
+                false
+            }
+
+            fn probe_wsl_agy_status(&self, custom_home: Option<&str>) -> WslAgyStatus {
+                let scenario = *self.scenario.lock().unwrap();
+                match scenario {
+                    DriftScenario::UncDistroAFlipsStoppedFallbackToActiveB => {
+                        probe_wsl_agy_status_with(
+                            custom_home,
+                            || Ok(vec!["DistroA".to_string(), "DistroB".to_string()]),
+                            |_| true,
+                            |distro| Ok(Some(if distro == "DistroB" { 0 } else { 1 })),
+                        )
+                    }
+                    DriftScenario::WritableHomeDriftsToOtherDir => probe_wsl_agy_status_with(
+                        custom_home,
+                        || Ok(vec!["DistroB".to_string()]),
+                        |p| p == self.distro_a_home,
+                        |_| Ok(Some(1)),
+                    ),
+                }
+            }
+
+            fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
+                account::detect_active_clients_status()
+            }
+
+            fn list_accounts(&self) -> Result<Vec<Account>, String> {
+                account::list_accounts()
+            }
+
+            fn switch_account<'a>(
+                &'a self,
+                account_id: &'a str,
+                target: Option<&'a str>,
+                _integration: &'a crate::modules::integration::SystemManager,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async move {
+                    let acc = account::load_account(account_id)?;
+                    let pinned = crate::modules::wsl_sync::current_pinned_auto_switch_wsl_scope();
+                    let scenario = *self.scenario.lock().unwrap();
+
+                    match scenario {
+                        DriftScenario::UncDistroAFlipsStoppedFallbackToActiveB => {
+                            // Pre-flight verified DistroA (custom_home present & running) without probing
+                            // DistroB (active agy). Suppose during sync DistroA is treated as stopped/
+                            // unavailable and re-resolution falls back to AllRunningDistros -> DistroB.
+                            assert!(matches!(
+                                pinned,
+                                Some(crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome { .. })
+                            ));
+                            let second_target =
+                                crate::modules::wsl_sync::resolve_wsl_sync_target_with(
+                                    Some(r"\\wsl.localhost\DistroA\home\dev"),
+                                    |d| d.eq_ignore_ascii_case("DistroB"),
+                                    |_| true,
+                                );
+                            assert_eq!(
+                                second_target,
+                                crate::modules::wsl_sync::WslSyncTarget::AllRunningDistros
+                            );
+                            let drifted_homes = vec![std::path::PathBuf::from(
+                                r"\\wsl.localhost\DistroB\home\alice",
+                            )];
+                            let synced =
+                                crate::modules::wsl_sync::sync_account_to_wsl_with_resolved_homes(
+                                    &acc,
+                                    &drifted_homes,
+                                    pinned.as_ref(),
+                                );
+                            assert!(!synced, "drifted fallback onto DistroB must abort");
+                            self.observed_aborts
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        DriftScenario::WritableHomeDriftsToOtherDir => {
+                            assert_eq!(
+                                pinned.as_ref(),
+                                Some(
+                                    &crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+                                        path: self.distro_a_home.clone(),
+                                        verified_distros_lower: HashSet::from([
+                                            "distrob".to_string()
+                                        ]),
+                                    }
+                                )
+                            );
+                            // If second resolution drifts to distro_b_home, abort before any write or DB injection.
+                            let synced_drifted =
+                                crate::modules::wsl_sync::sync_account_to_wsl_with_resolved_homes(
+                                    &acc,
+                                    std::slice::from_ref(&self.distro_b_home),
+                                    pinned.as_ref(),
+                                );
+                            assert!(!synced_drifted);
+                            self.observed_aborts
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+                            // Matching the pinned custom home proceeds normally.
+                            let synced_matching =
+                                crate::modules::wsl_sync::sync_account_to_wsl_with_resolved_homes(
+                                    &acc,
+                                    std::slice::from_ref(&self.distro_a_home),
+                                    pinned.as_ref(),
+                                );
+                            assert!(synced_matching);
+                            self.observed_valid_syncs
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+
+                    let _ = target;
+                    Ok(())
+                })
+            }
+        }
+
+        let seam = std::sync::Arc::new(ScopeDriftSeam {
+            scenario: Mutex::new(DriftScenario::UncDistroAFlipsStoppedFallbackToActiveB),
+            distro_a_home: distro_a_home.clone(),
+            distro_b_home: distro_b_home.clone(),
+            observed_aborts: std::sync::atomic::AtomicUsize::new(0),
+            observed_valid_syncs: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let _seam_guard = install_test_seam(seam.clone());
+
+        let mut app_cfg = crate::models::AppConfig::new();
+        app_cfg.wsl_sync_enabled = true;
+        app_cfg.wsl_custom_home = Some(r"\\wsl.localhost\DistroA\home\dev".to_string());
+        app_cfg.classic_auto_switch.enabled = true;
+        app_cfg.classic_auto_switch.threshold_percentage = 10;
+        app_cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        app_cfg.classic_auto_switch.targets = vec!["acp".to_string()];
+        config::save_app_config(&app_cfg).unwrap();
+
+        let acp_cur =
+            make_account_with_refresh("acp_cur", "acp_cur@test.com", "rt_acp_cur", 0, 100);
+        let cand_ok =
+            make_account_with_refresh("cand_ok", "cand_ok@test.com", "rt_cand_ok", 80, 100);
+        account::save_account(&acp_cur).unwrap();
+        account::save_account(&cand_ok).unwrap();
+
+        let to_summary = |acc: &Account| crate::models::AccountSummary {
+            id: acc.id.clone(),
+            email: acc.email.clone(),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: acc.created_at,
+            last_used: acc.last_used,
+        };
+        let index = crate::models::AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![to_summary(&acp_cur), to_summary(&cand_ok)],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: Some("acp_cur".to_string()),
+        };
+        account::save_account_index(&index).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        let _ = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("UNC drift check timed out")
+            .unwrap();
+        assert_eq!(
+            seam.observed_aborts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(crate::modules::wsl_sync::current_pinned_auto_switch_wsl_scope().is_none());
+
+        clear_target_cooldowns_for_test();
+        *seam.scenario.lock().unwrap() = DriftScenario::WritableHomeDriftsToOtherDir;
+        app_cfg.wsl_custom_home = Some(distro_a_home.to_string_lossy().to_string());
+        config::save_app_config(&app_cfg).unwrap();
+
+        let _ = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("writable drift check timed out")
+            .unwrap();
+        assert_eq!(
+            seam.observed_aborts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(
+            seam.observed_valid_syncs
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(crate::modules::wsl_sync::current_pinned_auto_switch_wsl_scope().is_none());
+
+        // Drifted distro_b_home must remain completely untouched, while pinned distro_a_home synced.
+        assert!(!distro_b_home
+            .join(".gemini/jetski-standalone-oauth-token")
+            .exists());
+        assert!(!distro_b_home
+            .join(".vscode-server/data/User/globalStorage/state.vscdb.backup")
+            .exists());
+        assert!(distro_a_home
+            .join(".gemini/jetski-standalone-oauth-token")
+            .exists());
+        assert!(distro_a_home
+            .join(".vscode-server/data/User/globalStorage/state.vscdb.backup")
+            .exists());
     }
 
     #[test]
@@ -3168,7 +3434,12 @@ mod tests {
 
         // Subcase 3: Even when WSL probe confirms SafeIdle, if Windows host has agy.exe running
         // and wsl_sync_enabled=true, ACP is still skipped on Windows.
-        *seam.wsl_status.lock().unwrap() = WslAgyStatus::SafeIdle;
+        *seam.wsl_status.lock().unwrap() = WslAgyStatus::SafeIdle(
+            crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+                path: tmp_wsl_home.clone(),
+                verified_distros_lower: HashSet::new(),
+            },
+        );
         #[cfg(target_os = "windows")]
         {
             seam.agy_running
@@ -3224,13 +3495,23 @@ mod tests {
             let wsl_db_backup = wsl_db_path.with_extension("vscdb.backup");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 
+            let mut user_state = None;
             while std::time::Instant::now() < deadline {
                 if wsl_standalone.exists()
                     && wsl_oauth_creds.exists()
                     && wsl_google_accounts.exists()
                     && wsl_db_backup.exists()
                 {
-                    break;
+                    if let Ok(conn) = rusqlite::Connection::open(&wsl_db_path) {
+                        if let Ok(val) = conn.query_row(
+                            "SELECT value FROM ItemTable WHERE key = 'cloudcode.userState'",
+                            [],
+                            |row| row.get::<_, String>(0),
+                        ) {
+                            user_state = Some(val);
+                            break;
+                        }
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
@@ -3246,14 +3527,7 @@ mod tests {
             );
             assert!(wsl_db_backup.exists(), "expected WSL state.vscdb backup");
 
-            let conn = rusqlite::Connection::open(&wsl_db_path).unwrap();
-            let user_state: String = conn
-                .query_row(
-                    "SELECT value FROM ItemTable WHERE key = 'cloudcode.userState'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let user_state = user_state.expect("expected WSL state.vscdb cloudcode.userState");
             assert!(user_state.contains("cand_ok@test.com"));
 
             assert!(!tmp_wsl_home
@@ -3541,7 +3815,16 @@ mod tests {
             "[WSL_VERIFY] after_wsl_agy_exit live_wsl_probe={:?}",
             wsl_probe_idle
         );
-        assert_eq!(wsl_probe_idle, WslAgyStatus::SafeIdle);
+        assert!(matches!(
+            wsl_probe_idle,
+            WslAgyStatus::SafeIdle(
+                crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+                    ref path,
+                    ref verified_distros_lower,
+                }
+            ) if path == &wsl_home_unc_path
+                && verified_distros_lower.contains(&distro.to_ascii_lowercase())
+        ));
 
         let switched = rt
             .block_on(async {
