@@ -345,13 +345,34 @@ pid=${p%/comm}; kill -TERM \"${pid##*/}\" 2>/dev/null || true; done; true";
 /// 仅对凭据写入成功的 WSL 主目录所在分发版发送重载信号。
 /// [FIX #4240] 凭据写入失败的主目录依赖的是旧凭据，终止其进程会导致旧凭据进程被杀后
 /// 仍以旧账号回写/重连；写入失败时必须跳过对应分发版的进程重载，仅重载写入成功者。
+///
+/// 火焰信号按 /proc 全量匹配进程名派发，无法只命中某个用户 home 下的进程，因此重载
+/// 判定必须按分发版聚合：同一分发版发现多个用户 home 时（`resolve_wsl_home_dirs` 可返回
+/// 同发行版的 `\home\alice`、`\home\bob`、`\root`），只要其中任一 home 写入失败，该
+/// 分发版就整体跳过，避免写入失败那个 home 的旧凭据进程被误杀。
 fn resolve_reload_signal_distros(homes: &[PathBuf], write_results: &[bool]) -> Vec<String> {
-    let synced: Vec<PathBuf> = homes
-        .iter()
-        .zip(write_results.iter())
-        .filter_map(|(home, ok)| if *ok { Some(home.clone()) } else { None })
-        .collect();
-    collect_unique_wsl_distros(&synced)
+    use std::collections::HashMap;
+
+    // 按分发版（大小写不敏感）聚合：所有 home 都写入成功才进入重载列表。
+    let mut distro_written: HashMap<String, bool> = HashMap::new();
+    let mut distro_display: Vec<(String, String)> = Vec::new();
+    for (home, ok) in homes.iter().zip(write_results.iter()) {
+        let Some(distro) = extract_wsl_distro(&home.to_string_lossy()) else {
+            continue;
+        };
+        let key = distro.to_ascii_lowercase();
+        let entry = distro_written.entry(key.clone()).or_insert(true);
+        *entry = *entry && *ok;
+        if !distro_display.iter().any(|(k, _)| *k == key) {
+            distro_display.push((key, distro));
+        }
+    }
+
+    distro_display
+        .into_iter()
+        .filter(|(key, _)| distro_written.get(key).copied().unwrap_or(false))
+        .map(|(_, distro)| distro)
+        .collect()
 }
 
 /// 将账号凭据同步至 WSL 环境的核心执行体
@@ -718,6 +739,51 @@ mod tests {
         assert!(!is_agy_target_process("language_server_agy"));
         // 5. 脚本自身（sh）不得命中
         assert!(!is_agy_target_process("sh"));
+    }
+
+    #[test]
+    fn test_resolve_reload_signal_distros_skips_distro_on_partial_home_failure() {
+        // 同一分发版存在多个用户 home 时，重载信号按 /proc 全量派发，无法按 home 过滤：
+        // 只要其中一个 home 写入失败，该分发版就必须整体跳过，避免误杀那条旧凭据进程。
+        let homes = vec![
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice"),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\bob"),
+            PathBuf::from(r"\\wsl$\Debian\home\carol"),
+        ];
+
+        // Ubuntu: alice 成功、bob 失败 → Ubuntu 整体跳过，仅重载 Debian
+        let mixed = vec![true, false, true];
+        assert_eq!(
+            resolve_reload_signal_distros(&homes, &mixed),
+            vec!["Debian".to_string()],
+            "a distro with any failed home write must not be reloaded"
+        );
+
+        // 顺序无关：失败在前、成功在后，结论相同
+        let mixed_rev = vec![false, true, true];
+        assert_eq!(
+            resolve_reload_signal_distros(&homes, &mixed_rev),
+            vec!["Debian".to_string()],
+            "failure ordering must not matter"
+        );
+
+        // 同分发版全部成功时正常重载，且按分发版去重
+        let all_ok = vec![true, true, true];
+        assert_eq!(
+            resolve_reload_signal_distros(&homes, &all_ok),
+            vec!["Ubuntu".to_string(), "Debian".to_string()],
+            "a fully synced distro keeps exactly one reload entry"
+        );
+
+        // 仅 Ubuntu 两个 home 都成功 → Ubuntu 可重载
+        let ubuntu_only = vec![
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice"),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\bob"),
+        ];
+        assert_eq!(
+            resolve_reload_signal_distros(&ubuntu_only, &[true, true]),
+            vec!["Ubuntu".to_string()]
+        );
     }
 
     #[test]
