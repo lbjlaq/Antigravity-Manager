@@ -250,12 +250,16 @@ pub fn is_account_depleted(account: &Account, threshold: i32, monitored_models: 
         .collect();
 
     if !gemini_models.is_empty() {
-        let has_available_gemini = gemini_models.iter().any(|m| m.percentage > threshold);
+        let has_available_gemini = gemini_models.iter().any(|m| {
+            find_model_percentage(q, &m.name).is_some_and(|percentage| percentage > threshold)
+        });
         if !has_available_gemini {
             return true;
         }
     } else if !q.models.is_empty() {
-        let has_any = q.models.iter().any(|m| m.percentage > threshold);
+        let has_any = q.models.iter().any(|m| {
+            find_model_percentage(q, &m.name).is_some_and(|percentage| percentage > threshold)
+        });
         if !has_any {
             return true;
         }
@@ -586,6 +590,34 @@ mod tests {
             10,
             &["gemini-3.8-flash".to_string(), "claude".to_string()]
         ));
+    }
+
+    #[test]
+    fn test_find_best_candidate_rejects_exhausted_weekly_quota_without_monitored_models() {
+        let mut exhausted =
+            make_test_account("exhausted", "empty@example.test", 100, 80, Some("PRO"));
+        let quota = exhausted.quota.as_mut().unwrap();
+        quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: [("5h", 1.0), ("weekly", 0.0)]
+                .into_iter()
+                .map(|(window, remaining_fraction)| QuotaBucket {
+                    bucket_id: format!("gemini-{window}"),
+                    window: window.to_string(),
+                    remaining_fraction,
+                    reset_time: String::new(),
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                })
+                .collect(),
+        }]);
+        let available = make_test_account("available", "ok@example.test", 40, 40, Some("FREE"));
+
+        let candidate = find_best_candidate("current", &[exhausted, available], 0, &[]).unwrap();
+        assert_eq!(candidate.id, "available");
     }
 
     #[test]
