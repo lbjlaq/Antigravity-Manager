@@ -3830,11 +3830,21 @@ pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
     save_account_index(&index)
 }
 
-/// Switch current account (Core Logic)
+/// Switch current account (Core Logic; manual callers pass `verified_wsl_scope = None`)
 pub async fn switch_account(
     account_id: &str,
     target_ide: Option<&str>,
     integration: &(impl modules::integration::SystemIntegration + ?Sized),
+) -> Result<(), String> {
+    switch_account_with_wsl_scope(account_id, target_ide, integration, None).await
+}
+
+/// Switch current account with an explicit pre-flight verified WSL sync scope.
+pub async fn switch_account_with_wsl_scope(
+    account_id: &str,
+    target_ide: Option<&str>,
+    integration: &(impl modules::integration::SystemIntegration + ?Sized),
+    verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
 ) -> Result<(), String> {
     use crate::modules::oauth;
 
@@ -3891,7 +3901,9 @@ pub async fn switch_account(
     }
 
     // 3. Execute platform-specific system integration (Close proc, Inject DB, Start proc, etc.)
-    integration.on_account_switch(&account, target_ide).await?;
+    integration
+        .on_account_switch_with_wsl_scope(&account, target_ide, verified_wsl_scope.clone())
+        .await?;
 
     // 4. Update tool internal state
     set_current_account_id_with_target(account_id, target_ide)?;
@@ -3903,10 +3915,10 @@ pub async fn switch_account(
     let wsl_synced_by_integration = integration.handles_wsl_sync(target_ide);
     #[cfg(target_os = "windows")]
     if !wsl_synced_by_integration {
-        crate::modules::wsl_sync::sync_account_to_wsl(&account);
+        crate::modules::wsl_sync::sync_account_to_wsl_with_scope(&account, verified_wsl_scope);
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = wsl_synced_by_integration;
+    let _ = (wsl_synced_by_integration, verified_wsl_scope);
 
     crate::modules::logger::log_info(&format!(
         "Account switch core logic completed: {}",

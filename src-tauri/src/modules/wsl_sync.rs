@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 #[cfg(target_os = "windows")]
 use std::collections::HashMap;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::{LazyLock, Mutex};
 #[cfg(target_os = "windows")]
 use std::time::Instant;
 
@@ -427,37 +428,6 @@ pub fn validate_wsl_homes_against_verified_scope(
     }
 }
 
-static PINNED_AUTO_SWITCH_WSL_SCOPE: LazyLock<Mutex<Option<VerifiedWslSyncScope>>> =
-    LazyLock::new(|| Mutex::new(None));
-
-pub(crate) struct PinnedWslSyncScopeGuard {
-    previous: Option<VerifiedWslSyncScope>,
-}
-
-impl Drop for PinnedWslSyncScopeGuard {
-    fn drop(&mut self) {
-        let mut guard = PINNED_AUTO_SWITCH_WSL_SCOPE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = self.previous.take();
-    }
-}
-
-pub(crate) fn pin_auto_switch_wsl_scope(scope: VerifiedWslSyncScope) -> PinnedWslSyncScopeGuard {
-    let mut guard = PINNED_AUTO_SWITCH_WSL_SCOPE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let previous = guard.replace(scope);
-    PinnedWslSyncScopeGuard { previous }
-}
-
-pub(crate) fn current_pinned_auto_switch_wsl_scope() -> Option<VerifiedWslSyncScope> {
-    PINNED_AUTO_SWITCH_WSL_SCOPE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
 /// 解析有效的 WSL 用户主目录路径（供凭据写入）
 pub fn resolve_wsl_home_dirs(custom_home: Option<&str>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
@@ -638,10 +608,19 @@ fn sync_account_to_wsl_inner(
     let _ = sync_account_to_wsl_with_resolved_homes(account, &target_homes, verified_scope);
 }
 
-/// 将账号凭据有界阻塞同步至 WSL 环境（用于桌面端重启重连 WSL 前确保新凭据已落盘）
+/// 将账号凭据有界阻塞同步至 WSL 环境（手动入口保持无范围限制；自动切号路径使用 `_with_scope` 传入预检范围）
 pub fn sync_account_to_wsl_blocking(
     account: &crate::models::Account,
     timeout: std::time::Duration,
+) {
+    sync_account_to_wsl_blocking_with_scope(account, timeout, None);
+}
+
+/// 将账号凭据有界阻塞同步至 WSL 环境，并显式传入本次切号预检核准的 WSL 同步作用域（用于桌面端重启重连 WSL 前确保新凭据已落盘）
+pub fn sync_account_to_wsl_blocking_with_scope(
+    account: &crate::models::Account,
+    timeout: std::time::Duration,
+    verified_scope: Option<VerifiedWslSyncScope>,
 ) {
     let Ok(config) = crate::modules::config::load_app_config() else {
         return;
@@ -653,9 +632,6 @@ pub fn sync_account_to_wsl_blocking(
 
     let account_clone = account.clone();
     let custom_home = config.wsl_custom_home.clone();
-    // Capture pinned auto-switch scope synchronously before spawning the background worker so the
-    // worker still enforces it even if the async guard drops early on timeout.
-    let verified_scope = current_pinned_auto_switch_wsl_scope();
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
@@ -675,8 +651,16 @@ pub fn sync_account_to_wsl_blocking(
     }
 }
 
-/// 将账号凭据异步同步至 WSL 环境（尽力而为，非阻塞）
+/// 将账号凭据异步同步至 WSL 环境（手动入口保持无范围限制；自动切号路径使用 `_with_scope` 传入预检范围）
 pub fn sync_account_to_wsl(account: &crate::models::Account) {
+    sync_account_to_wsl_with_scope(account, None);
+}
+
+/// 将账号凭据异步同步至 WSL 环境，并显式传入本次切号预检核准的 WSL 同步作用域（尽力而为，非阻塞）
+pub fn sync_account_to_wsl_with_scope(
+    account: &crate::models::Account,
+    verified_scope: Option<VerifiedWslSyncScope>,
+) {
     let Ok(config) = crate::modules::config::load_app_config() else {
         return;
     };
@@ -687,8 +671,6 @@ pub fn sync_account_to_wsl(account: &crate::models::Account) {
 
     let account_clone = account.clone();
     let custom_home = config.wsl_custom_home.clone();
-    // Capture pinned auto-switch scope synchronously before returning to the caller.
-    let verified_scope = current_pinned_auto_switch_wsl_scope();
 
     // 在独立后台线程中执行跨环境文件写入，彻底与宿主机主切号流程隔离
     std::thread::spawn(move || {

@@ -1282,6 +1282,16 @@ pub trait SystemIntegration: Send + Sync {
         target_ide: Option<&str>,
     ) -> Result<(), String>;
 
+    /// 带显式已核准 WSL 同步作用域的系统层切换（默认透传给 `on_account_switch`）
+    async fn on_account_switch_with_wsl_scope(
+        &self,
+        account: &crate::models::Account,
+        target_ide: Option<&str>,
+        _verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+    ) -> Result<(), String> {
+        self.on_account_switch(account, target_ide).await
+    }
+
     /// 更新系统托盘（如果适用）
     fn update_tray(&self);
 
@@ -1609,7 +1619,10 @@ fn execute_desktop_account_switch(
     app_handle: &tauri::AppHandle,
     account: &crate::models::Account,
     target_ide: Option<&str>,
+    verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
 ) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = &verified_wsl_scope;
     crate::modules::logger::log_info(&format!(
         "[Desktop] Executing system switch for: {} (target_ide: {:?})",
         account.email, target_ide
@@ -1813,9 +1826,10 @@ fn execute_desktop_account_switch(
             &killed_subprocesses,
         ) {
             #[cfg(target_os = "windows")]
-            crate::modules::wsl_sync::sync_account_to_wsl_blocking(
+            crate::modules::wsl_sync::sync_account_to_wsl_blocking_with_scope(
                 account,
                 std::time::Duration::from_secs(5),
+                verified_wsl_scope.clone(),
             );
             crate::modules::logger::log_info(&format!(
                 "[Desktop] Hot switch completed for {}: language_server respawned with the new credentials.",
@@ -1842,9 +1856,10 @@ fn execute_desktop_account_switch(
     // 在 Windows 宿主机重新拉起 IDE 之前先有界同步 WSL 凭据（Ref #4032），
     // 避免 Remote-WSL 窗口启动瞬间抢先连接并使用旧凭据。
     #[cfg(target_os = "windows")]
-    crate::modules::wsl_sync::sync_account_to_wsl_blocking(
+    crate::modules::wsl_sync::sync_account_to_wsl_blocking_with_scope(
         account,
         std::time::Duration::from_secs(5),
+        verified_wsl_scope,
     );
 
     if let Err(e) = process::start_antigravity_with_fallback_path(
@@ -1876,12 +1891,27 @@ impl SystemIntegration for DesktopIntegration {
         account: &crate::models::Account,
         target_ide: Option<&str>,
     ) -> Result<(), String> {
+        self.on_account_switch_with_wsl_scope(account, target_ide, None)
+            .await
+    }
+
+    async fn on_account_switch_with_wsl_scope(
+        &self,
+        account: &crate::models::Account,
+        target_ide: Option<&str>,
+        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+    ) -> Result<(), String> {
         let app_handle = self.app_handle.clone();
         let account_owned = account.clone();
         let target_owned = target_ide.map(str::to_string);
 
         tokio::task::spawn_blocking(move || {
-            execute_desktop_account_switch(&app_handle, &account_owned, target_owned.as_deref())
+            execute_desktop_account_switch(
+                &app_handle,
+                &account_owned,
+                target_owned.as_deref(),
+                verified_wsl_scope,
+            )
         })
         .await
         .map_err(|e| format!("Account switch blocking task failed: {}", e))?
@@ -3187,20 +3217,36 @@ impl SystemManager {
         account: &Account,
         target_ide: Option<&str>,
     ) -> Result<(), String> {
+        self.on_account_switch_with_wsl_scope(account, target_ide, None)
+            .await
+    }
+
+    pub async fn on_account_switch_with_wsl_scope(
+        &self,
+        account: &Account,
+        target_ide: Option<&str>,
+        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+    ) -> Result<(), String> {
         match self {
             SystemManager::Desktop(handle) => {
                 let integration = DesktopIntegration {
                     app_handle: handle.clone(),
                 };
-                integration.on_account_switch(account, target_ide).await
+                integration
+                    .on_account_switch_with_wsl_scope(account, target_ide, verified_wsl_scope)
+                    .await
             }
             SystemManager::Headless => {
                 let integration = HeadlessIntegration;
-                integration.on_account_switch(account, target_ide).await
+                integration
+                    .on_account_switch_with_wsl_scope(account, target_ide, verified_wsl_scope)
+                    .await
             }
             SystemManager::Cli => {
                 let integration = CliIntegration;
-                integration.on_account_switch(account, target_ide).await
+                integration
+                    .on_account_switch_with_wsl_scope(account, target_ide, verified_wsl_scope)
+                    .await
             }
         }
     }
@@ -3248,6 +3294,16 @@ impl SystemIntegration for SystemManager {
         target_ide: Option<&str>,
     ) -> Result<(), String> {
         self.on_account_switch(account, target_ide).await
+    }
+
+    async fn on_account_switch_with_wsl_scope(
+        &self,
+        account: &crate::models::Account,
+        target_ide: Option<&str>,
+        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+    ) -> Result<(), String> {
+        self.on_account_switch_with_wsl_scope(account, target_ide, verified_wsl_scope)
+            .await
     }
 
     fn update_tray(&self) {

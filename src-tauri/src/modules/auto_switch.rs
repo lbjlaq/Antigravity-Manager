@@ -97,6 +97,7 @@ trait AutoSwitchTestSeam: Send + Sync {
         account_id: &'a str,
         target: Option<&'a str>,
         integration: &'a crate::modules::integration::SystemManager,
+        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
     ) -> BoxFuture<'a, Result<(), String>>;
 }
 
@@ -182,8 +183,10 @@ impl RuntimeEnv {
         account_id: &str,
         target: Option<&str>,
         integration: &crate::modules::integration::SystemManager,
+        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
     ) -> Result<(), String> {
-        account::switch_account(account_id, target, integration).await
+        account::switch_account_with_wsl_scope(account_id, target, integration, verified_wsl_scope)
+            .await
     }
 }
 
@@ -249,10 +252,22 @@ impl RuntimeEnv {
         account_id: &str,
         target: Option<&str>,
         integration: &crate::modules::integration::SystemManager,
+        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
     ) -> Result<(), String> {
         match self.seam {
-            Some(ref seam) => seam.switch_account(account_id, target, integration).await,
-            None => account::switch_account(account_id, target, integration).await,
+            Some(ref seam) => {
+                seam.switch_account(account_id, target, integration, verified_wsl_scope)
+                    .await
+            }
+            None => {
+                account::switch_account_with_wsl_scope(
+                    account_id,
+                    target,
+                    integration,
+                    verified_wsl_scope,
+                )
+                .await
+            }
         }
     }
 }
@@ -1097,12 +1112,14 @@ pub async fn check_and_auto_switch_all(
             target, current_email, candidate.email, candidate.id
         ));
 
-        let wsl_scope_guard =
-            verified_wsl_scope.map(crate::modules::wsl_sync::pin_auto_switch_wsl_scope);
         let switch_result = runtime
-            .switch_account(&candidate.id, Some(target.as_str()), &integration)
+            .switch_account(
+                &candidate.id,
+                Some(target.as_str()),
+                &integration,
+                verified_wsl_scope,
+            )
             .await;
-        drop(wsl_scope_guard);
 
         match switch_result {
             Ok(()) => {
@@ -1682,6 +1699,7 @@ mod tests {
             account_id: &'a str,
             target: Option<&'a str>,
             _integration: &'a crate::modules::integration::SystemManager,
+            _verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
         ) -> BoxFuture<'a, Result<(), String>> {
             let target_name = target.unwrap_or("classic").to_string();
             let account_id_owned = account_id.to_string();
@@ -2598,8 +2616,14 @@ mod tests {
             account_id: &'a str,
             target: Option<&'a str>,
             integration: &'a crate::modules::integration::SystemManager,
+            verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
         ) -> BoxFuture<'a, Result<(), String>> {
-            Box::pin(account::switch_account(account_id, target, integration))
+            Box::pin(account::switch_account_with_wsl_scope(
+                account_id,
+                target,
+                integration,
+                verified_wsl_scope,
+            ))
         }
     }
 
@@ -2926,10 +2950,10 @@ mod tests {
                 account_id: &'a str,
                 target: Option<&'a str>,
                 _integration: &'a crate::modules::integration::SystemManager,
+                verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
             ) -> BoxFuture<'a, Result<(), String>> {
                 Box::pin(async move {
                     let acc = account::load_account(account_id)?;
-                    let pinned = crate::modules::wsl_sync::current_pinned_auto_switch_wsl_scope();
                     let scenario = *self.scenario.lock().unwrap();
 
                     match scenario {
@@ -2938,7 +2962,7 @@ mod tests {
                             // DistroB (active agy). Suppose during sync DistroA is treated as stopped/
                             // unavailable and re-resolution falls back to AllRunningDistros -> DistroB.
                             assert!(matches!(
-                                pinned,
+                                verified_wsl_scope,
                                 Some(crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome { .. })
                             ));
                             let second_target =
@@ -2958,7 +2982,7 @@ mod tests {
                                 crate::modules::wsl_sync::sync_account_to_wsl_with_resolved_homes(
                                     &acc,
                                     &drifted_homes,
-                                    pinned.as_ref(),
+                                    verified_wsl_scope.as_ref(),
                                 );
                             assert!(!synced, "drifted fallback onto DistroB must abort");
                             self.observed_aborts
@@ -2966,7 +2990,7 @@ mod tests {
                         }
                         DriftScenario::WritableHomeDriftsToOtherDir => {
                             assert_eq!(
-                                pinned.as_ref(),
+                                verified_wsl_scope.as_ref(),
                                 Some(
                                     &crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
                                         path: self.distro_a_home.clone(),
@@ -2981,7 +3005,7 @@ mod tests {
                                 crate::modules::wsl_sync::sync_account_to_wsl_with_resolved_homes(
                                     &acc,
                                     std::slice::from_ref(&self.distro_b_home),
-                                    pinned.as_ref(),
+                                    verified_wsl_scope.as_ref(),
                                 );
                             assert!(!synced_drifted);
                             self.observed_aborts
@@ -2992,7 +3016,7 @@ mod tests {
                                 crate::modules::wsl_sync::sync_account_to_wsl_with_resolved_homes(
                                     &acc,
                                     std::slice::from_ref(&self.distro_a_home),
-                                    pinned.as_ref(),
+                                    verified_wsl_scope.as_ref(),
                                 );
                             assert!(synced_matching);
                             self.observed_valid_syncs
@@ -3071,7 +3095,6 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        assert!(crate::modules::wsl_sync::current_pinned_auto_switch_wsl_scope().is_none());
 
         clear_target_cooldowns_for_test();
         *seam.scenario.lock().unwrap() = DriftScenario::WritableHomeDriftsToOtherDir;
@@ -3098,7 +3121,6 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        assert!(crate::modules::wsl_sync::current_pinned_auto_switch_wsl_scope().is_none());
 
         // Drifted distro_b_home must remain completely untouched, while pinned distro_a_home synced.
         assert!(!distro_b_home
@@ -3113,6 +3135,313 @@ mod tests {
         assert!(distro_a_home
             .join(".vscode-server/data/User/globalStorage/state.vscdb.backup")
             .exists());
+    }
+
+    #[test]
+    fn test_check_and_auto_switch_all_concurrent_manual_switch_does_not_inherit_auto_wsl_scope() {
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.blocking_lock();
+
+        let root_tmp = std::env::temp_dir().join(format!(
+            "abv_concurrent_manual_wsl_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let tmp_data = root_tmp.join("data");
+        let tmp_gemini = root_tmp.join("gemini");
+        let drifted_wsl_home = root_tmp.join("drifted_wsl_home");
+        let manual_wsl_home = root_tmp.join("manual_wsl_home");
+        std::fs::create_dir_all(tmp_data.join("accounts")).unwrap();
+        std::fs::create_dir_all(&tmp_gemini).unwrap();
+        for home_dir in [&drifted_wsl_home, &manual_wsl_home] {
+            let db_dir = home_dir.join(".vscode-server/data/User/globalStorage");
+            std::fs::create_dir_all(&db_dir).unwrap();
+            let conn = rusqlite::Connection::open(db_dir.join("state.vscdb")).unwrap();
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);",
+                [],
+            )
+            .unwrap();
+        }
+        let _root_guard = TempDirGuard(root_tmp);
+        let _abv_guard = EnvVarGuard::set("ABV_DATA_DIR", &tmp_data);
+        let _gemini_guard = EnvVarGuard::set("GEMINI_HOME", &tmp_gemini);
+
+        struct ManualProbeIntegration {
+            manual_wsl_home: std::path::PathBuf,
+            recorded_scopes: Mutex<Vec<Option<crate::modules::wsl_sync::VerifiedWslSyncScope>>>,
+            synced_results: Mutex<Vec<bool>>,
+        }
+
+        impl crate::modules::integration::SystemIntegration for ManualProbeIntegration {
+            async fn on_account_switch(
+                &self,
+                _account: &Account,
+                _target_ide: Option<&str>,
+            ) -> Result<(), String> {
+                Err("expected on_account_switch_with_wsl_scope to be invoked".to_string())
+            }
+
+            async fn on_account_switch_with_wsl_scope(
+                &self,
+                account: &Account,
+                _target_ide: Option<&str>,
+                verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+            ) -> Result<(), String> {
+                self.recorded_scopes
+                    .lock()
+                    .unwrap()
+                    .push(verified_wsl_scope.clone());
+                let synced = crate::modules::wsl_sync::sync_account_to_wsl_with_resolved_homes(
+                    account,
+                    std::slice::from_ref(&self.manual_wsl_home),
+                    verified_wsl_scope.as_ref(),
+                );
+                self.synced_results.lock().unwrap().push(synced);
+                Ok(())
+            }
+
+            fn update_tray(&self) {}
+            fn show_notification(&self, _title: &str, _body: &str) {}
+
+            fn handles_wsl_sync(&self, target_ide: Option<&str>) -> bool {
+                target_ide != Some("agy") && !crate::modules::integration::is_acp_target(target_ide)
+            }
+        }
+
+        struct OverlappingAutoSeam {
+            auto_in_switch: std::sync::Arc<tokio::sync::Notify>,
+            manual_done: std::sync::Arc<tokio::sync::Notify>,
+            drifted_wsl_home: std::path::PathBuf,
+            auto_aborts: std::sync::atomic::AtomicUsize,
+        }
+
+        impl AutoSwitchTestSeam for OverlappingAutoSeam {
+            fn load_app_config(&self) -> Result<crate::models::AppConfig, String> {
+                config::load_app_config()
+            }
+
+            fn is_antigravity_running(&self, _client: Option<&str>) -> bool {
+                false
+            }
+
+            fn is_process_running_by_name(&self, _name: &str) -> bool {
+                false
+            }
+
+            fn probe_wsl_agy_status(&self, custom_home: Option<&str>) -> WslAgyStatus {
+                probe_wsl_agy_status_with(
+                    custom_home,
+                    || Ok(vec!["DistroA".to_string(), "DistroB".to_string()]),
+                    |_| true,
+                    |distro| Ok(Some(if distro == "DistroB" { 0 } else { 1 })),
+                )
+            }
+
+            fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
+                account::detect_active_clients_status()
+            }
+
+            fn list_accounts(&self) -> Result<Vec<Account>, String> {
+                account::list_accounts()
+            }
+
+            fn switch_account<'a>(
+                &'a self,
+                account_id: &'a str,
+                _target: Option<&'a str>,
+                _integration: &'a crate::modules::integration::SystemManager,
+                verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async move {
+                    let expected_auto_scope =
+                        crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+                            path: std::path::PathBuf::from(r"\\wsl.localhost\DistroA\home\dev"),
+                            verified_distros_lower: HashSet::from(["distroa".to_string()]),
+                        };
+                    assert_eq!(verified_wsl_scope.as_ref(), Some(&expected_auto_scope));
+
+                    // Pause auto-switch mid-await and wake the concurrent manual switch.
+                    self.auto_in_switch.notify_one();
+                    self.manual_done.notified().await;
+
+                    let acc = account::load_account(account_id)?;
+                    // Drifted UNC DistroB fallback aborts.
+                    assert!(
+                        !crate::modules::wsl_sync::sync_account_to_wsl_with_resolved_homes(
+                            &acc,
+                            &[std::path::PathBuf::from(
+                                r"\\wsl.localhost\DistroB\home\alice"
+                            )],
+                            verified_wsl_scope.as_ref(),
+                        )
+                    );
+                    // Drifted writable home also aborts and writes zero files.
+                    assert!(
+                        !crate::modules::wsl_sync::sync_account_to_wsl_with_resolved_homes(
+                            &acc,
+                            std::slice::from_ref(&self.drifted_wsl_home),
+                            verified_wsl_scope.as_ref(),
+                        )
+                    );
+                    self.auto_aborts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        }
+
+        let auto_in_switch = std::sync::Arc::new(tokio::sync::Notify::new());
+        let manual_done = std::sync::Arc::new(tokio::sync::Notify::new());
+        let seam = std::sync::Arc::new(OverlappingAutoSeam {
+            auto_in_switch: auto_in_switch.clone(),
+            manual_done: manual_done.clone(),
+            drifted_wsl_home: drifted_wsl_home.clone(),
+            auto_aborts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let _seam_guard = install_test_seam(seam.clone());
+
+        let mut app_cfg = crate::models::AppConfig::new();
+        app_cfg.wsl_sync_enabled = true;
+        app_cfg.wsl_custom_home = Some(r"\\wsl.localhost\DistroA\home\dev".to_string());
+        app_cfg.classic_auto_switch.enabled = true;
+        app_cfg.classic_auto_switch.threshold_percentage = 10;
+        app_cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        app_cfg.classic_auto_switch.targets = vec!["acp".to_string()];
+        config::save_app_config(&app_cfg).unwrap();
+
+        let acp_cur =
+            make_account_with_refresh("acp_cur", "acp_cur@test.com", "rt_acp_cur", 0, 100);
+        let cand_ok =
+            make_account_with_refresh("cand_ok", "cand_ok@test.com", "rt_cand_ok", 80, 100);
+        let manual_acc =
+            make_account_with_refresh("manual_acc", "manual@test.com", "rt_manual_acc", 90, 100);
+        account::save_account(&acp_cur).unwrap();
+        account::save_account(&cand_ok).unwrap();
+        account::save_account(&manual_acc).unwrap();
+
+        let to_summary = |acc: &Account| crate::models::AccountSummary {
+            id: acc.id.clone(),
+            email: acc.email.clone(),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: acc.created_at,
+            last_used: acc.last_used,
+        };
+        let index = crate::models::AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![
+                to_summary(&acp_cur),
+                to_summary(&cand_ok),
+                to_summary(&manual_acc),
+            ],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: Some("acp_cur".to_string()),
+        };
+        account::save_account_index(&index).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+        let manual_integration = ManualProbeIntegration {
+            manual_wsl_home: manual_wsl_home.clone(),
+            recorded_scopes: Mutex::new(Vec::new()),
+            synced_results: Mutex::new(Vec::new()),
+        };
+
+        let (auto_res, manual_res) = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let auto_fut = check_and_auto_switch_all(&proxy_state, None);
+                    let manual_fut = async {
+                        auto_in_switch.notified().await;
+                        let res = account::switch_account(
+                            "manual_acc",
+                            Some("classic"),
+                            &manual_integration,
+                        )
+                        .await;
+                        manual_done.notify_one();
+                        res
+                    };
+                    tokio::join!(auto_fut, manual_fut)
+                })
+                .await
+            })
+            .expect("concurrent auto + manual switch timed out");
+
+        assert!(auto_res.is_ok());
+        assert!(manual_res.is_ok());
+        assert_eq!(
+            seam.auto_aborts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Concurrent manual switch received verified_wsl_scope = None (did not inherit auto scope)
+        // and completed its own WSL write.
+        assert_eq!(
+            *manual_integration.recorded_scopes.lock().unwrap(),
+            vec![None]
+        );
+        assert_eq!(
+            *manual_integration.synced_results.lock().unwrap(),
+            vec![true]
+        );
+
+        // Verify drifted_wsl_home remained untouched while manual_wsl_home received credentials.
+        assert!(!drifted_wsl_home
+            .join(".gemini/jetski-standalone-oauth-token")
+            .exists());
+        assert!(!drifted_wsl_home
+            .join(".vscode-server/data/User/globalStorage/state.vscdb.backup")
+            .exists());
+        let manual_token_path = manual_wsl_home.join(".gemini/jetski-standalone-oauth-token");
+        assert!(manual_token_path.exists());
+        assert!(std::fs::read_to_string(&manual_token_path)
+            .unwrap()
+            .contains("rt_manual_acc"));
+        assert!(manual_wsl_home
+            .join(".vscode-server/data/User/globalStorage/state.vscdb.backup")
+            .exists());
+
+        // Also confirm explicit `switch_account_with_wsl_scope` propagates `Some(scope)` while
+        // `switch_account` propagates `None` through `account` -> `SystemIntegration`.
+        let explicit_scope = crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+            path: manual_wsl_home.clone(),
+            verified_distros_lower: HashSet::new(),
+        };
+        let explicit_res = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    account::switch_account_with_wsl_scope(
+                        "manual_acc",
+                        Some("classic"),
+                        &manual_integration,
+                        Some(explicit_scope.clone()),
+                    ),
+                )
+                .await
+            })
+            .expect("explicit scope switch timed out");
+        assert!(explicit_res.is_ok());
+        assert_eq!(
+            *manual_integration.recorded_scopes.lock().unwrap(),
+            vec![None, Some(explicit_scope)]
+        );
+        assert_eq!(
+            *manual_integration.synced_results.lock().unwrap(),
+            vec![true, true]
+        );
     }
 
     #[test]
@@ -3190,8 +3519,14 @@ mod tests {
                 account_id: &'a str,
                 target: Option<&'a str>,
                 integration: &'a crate::modules::integration::SystemManager,
+                verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
             ) -> BoxFuture<'a, Result<(), String>> {
-                Box::pin(account::switch_account(account_id, target, integration))
+                Box::pin(account::switch_account_with_wsl_scope(
+                    account_id,
+                    target,
+                    integration,
+                    verified_wsl_scope,
+                ))
             }
         }
 
@@ -3691,8 +4026,14 @@ mod tests {
                 account_id: &'a str,
                 target: Option<&'a str>,
                 integration: &'a crate::modules::integration::SystemManager,
+                verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
             ) -> BoxFuture<'a, Result<(), String>> {
-                Box::pin(account::switch_account(account_id, target, integration))
+                Box::pin(account::switch_account_with_wsl_scope(
+                    account_id,
+                    target,
+                    integration,
+                    verified_wsl_scope,
+                ))
             }
         }
 
