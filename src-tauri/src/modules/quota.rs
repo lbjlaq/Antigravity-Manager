@@ -763,7 +763,10 @@ async fn fetch_quota_from_endpoints(
                 )
                 .await
                 {
-                    QuotaSummaryOutcome::Groups(groups) => (Some(groups), false),
+                    QuotaSummaryOutcome::Groups {
+                        groups,
+                        prior_denial,
+                    } => (Some(groups), prior_denial),
                     QuotaSummaryOutcome::AccountBlocked {
                         body,
                         is_validation,
@@ -1210,8 +1213,14 @@ async fn fetch_quota_from_endpoints(
 
 #[derive(Debug)]
 enum QuotaSummaryOutcome {
-    Groups(Vec<crate::models::quota::QuotaGroup>),
-    AccountBlocked { body: String, is_validation: bool },
+    Groups {
+        groups: Vec<crate::models::quota::QuotaGroup>,
+        prior_denial: bool,
+    },
+    AccountBlocked {
+        body: String,
+        is_validation: bool,
+    },
     Denied,
     Unavailable,
 }
@@ -1379,7 +1388,11 @@ async fn fetch_quota_summary(
                     .collect();
 
                 tracing::debug!("[{}] QuotaSummary fetched {} groups", email, groups.len());
-                return QuotaSummaryOutcome::Groups(groups);
+                // The fallback can omit quota for some models, even when its HTTP request succeeds.
+                return QuotaSummaryOutcome::Groups {
+                    groups,
+                    prior_denial: denied,
+                };
             }
             Err(e) => {
                 health_tracker.mark_failure(ep_url);
@@ -2253,6 +2266,10 @@ mod tests {
                 }),
             )
             .route(
+                "/summary-empty",
+                post(|| async { axum::Json(json!({"groups": []})) }),
+            )
+            .route(
                 "/models/:quota",
                 post(|Path(case): Path<String>| async move {
                     let model = match case.as_str() {
@@ -2271,11 +2288,17 @@ mod tests {
         let health =
             crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
         let summary = format!("http://{address}/summary");
+        let empty_summary = format!("http://{address}/summary-empty");
 
-        for (case, expected) in [
-            ("exhausted", Some(0)),
-            ("full", Some(100)),
-            ("unknown", None),
+        for (case, expected, summaries) in [
+            ("exhausted", Some(0), vec![summary.as_str()]),
+            ("full", Some(100), vec![summary.as_str()]),
+            ("unknown", None, vec![summary.as_str()]),
+            (
+                "unknown",
+                None,
+                vec![summary.as_str(), empty_summary.as_str()],
+            ),
         ] {
             let models = format!("http://{address}/models/{case}");
             let result = tokio::time::timeout(
@@ -2284,7 +2307,7 @@ mod tests {
                     &client,
                     &health,
                     &[&models],
-                    &[&summary],
+                    &summaries,
                     "fixture-token",
                     "quota-test@example.invalid",
                     None,
