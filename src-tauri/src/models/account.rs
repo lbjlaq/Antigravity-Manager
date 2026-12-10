@@ -681,15 +681,20 @@ pub(crate) fn forbidden_model_scope(reason: &str) -> Option<String> {
         .filter(|word| !word.is_empty())
         .collect();
     for family in MODEL_FAMILIES {
-        let family_access_denied = words
-            .windows(3)
-            .any(|window| window[0] == family && window[1] == "access" && window[2] == "denied")
-            || words.windows(4).any(|window| {
+        let family_access_denied =
+            words.windows(3).any(|window| {
+                window[0] == family && window[1] == "access" && window[2] == "denied"
+            }) || words.windows(4).any(|window| {
                 window[0] == "access"
                     && window[1] == "to"
                     && window[2] == family
                     && window[3] == "denied"
-            });
+            }) || words
+                .windows(5)
+                .any(|window| window == ["not", "authorized", "to", "access", family])
+                || words
+                    .windows(6)
+                    .any(|window| window == ["do", "not", "have", "access", "to", family]);
         if family_access_denied {
             return Some(family.to_string());
         }

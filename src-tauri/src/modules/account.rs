@@ -2142,7 +2142,18 @@ mod tests {
         assert!(reloaded.forbidden_models.contains("claude-3-5-sonnet"));
         assert!(!reloaded.quota.as_ref().is_some_and(|q| q.is_forbidden));
 
+        let family_outcome =
+            mark_account_forbidden(acc_id, "Forbidden (403): You do not have access to Claude.")
+                .unwrap();
+        let reloaded = load_account(acc_id).unwrap();
         std::env::remove_var("ABV_DATA_DIR");
+
+        assert_eq!(
+            family_outcome,
+            ForbiddenApplyResult::ModelLocked("claude".to_string())
+        );
+        assert!(reloaded.forbidden_models.contains("claude"));
+        assert!(!reloaded.proxy_disabled);
     }
 
     #[test]
