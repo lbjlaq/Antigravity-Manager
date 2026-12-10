@@ -2331,7 +2331,10 @@ mod tests {
 
             if has_fallback {
                 let (quota, _) = result.unwrap();
-                assert!(!quota.is_forbidden, "HTML 403 is not an account restriction");
+                assert!(
+                    !quota.is_forbidden,
+                    "HTML 403 is not an account restriction"
+                );
                 assert_eq!(quota.models[0].percentage, 100);
                 continue;
             }
