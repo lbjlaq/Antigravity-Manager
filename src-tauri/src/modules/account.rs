@@ -2226,6 +2226,39 @@ mod tests {
     }
 
     #[test]
+    fn test_mark_account_forbidden_does_not_escalate_incidental_family_name() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let result = (|| {
+            let account_id = "test-incidental-family";
+            create_account_file(
+                &dir.path().clone(),
+                account_id,
+                "incidental-family@example.com",
+            );
+            let outcome = mark_account_forbidden_with_models(
+                account_id,
+                "Forbidden (403): the proxy mentioned gemini in its diagnostic",
+                Some("gemini-3.8-flash"),
+                None,
+            )
+            .unwrap();
+            (outcome, load_account(account_id).unwrap())
+        })();
+        std::env::remove_var("ABV_DATA_DIR");
+
+        let (outcome, account) = result;
+        assert_eq!(outcome, ForbiddenApplyResult::Skipped);
+        assert!(!account.proxy_disabled);
+        assert!(!account.quota.is_some_and(|q| q.is_forbidden));
+        assert!(account.forbidden_models.is_empty());
+    }
+
+    #[test]
     fn test_clear_account_forbidden_and_validation_only_removes_matching_model_scope() {
         let _guard = SHARED_TEST_ENV_LOCK
             .lock()
@@ -6197,10 +6230,24 @@ pub fn mark_account_forbidden_with_models(
     }
 
     // 2. 模型作用域提取：优先从报错文本提取
-    let model_scope = forbidden_model_scope(reason).or_else(|| {
+    let explicit_model_scope = forbidden_model_scope(reason);
+    let lower = reason.to_ascii_lowercase();
+    if explicit_model_scope.is_none()
+        && !lower.contains("caller does not have permission")
+        && !lower.contains("quota project")
+        && !lower.contains("not eligible")
+        && !lower.contains("code assist")
+        && !lower.contains("account access denied")
+        && lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(|word| crate::models::account::MODEL_FAMILIES.contains(&word))
+    {
+        // A family name in a diagnostic is neither a model denial nor grounds to lock the account.
+        return Ok(ForbiddenApplyResult::Skipped);
+    }
+    let model_scope = explicit_model_scope.or_else(|| {
         // 关键守卫（审查项 6）：只有当报错文本具备明确的模型访问语义时，才允许利用当前 target_model 辅助提取为模型级冻结！
         // 纯粹的 OAuth 凭据失效、项目级权限不足（如 "The caller does not have permission"）按账号级 403 处理，避免掩盖真实的账号级权限问题。
-        let lower = reason.to_lowercase();
         let has_model_access_semantic = lower.contains("model")
             || lower.contains("publisher")
             || lower.contains("not authorized to access")
