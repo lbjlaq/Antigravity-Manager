@@ -9016,6 +9016,11 @@ impl TokenManager {
         block_until: i64,
         reason: &str,
     ) -> Result<(), String> {
+        if crate::models::account::is_html_error_page(reason) {
+            tracing::debug!(account_id, "Ignoring HTML response for account validation");
+            return Ok(());
+        }
+
         let path = self
             .data_dir
             .join("accounts")
@@ -9284,6 +9289,77 @@ mod tests {
             .unwrap();
         assert_eq!(loaded, 1);
         assert!(manager.tokens.contains_key("test"));
+    }
+
+    #[tokio::test]
+    async fn test_gateway_validation_block_keeps_account_when_error_is_html() {
+        let sandbox = crate::modules::config::TestDataDirGuard::new("gateway_html_validation");
+        let accounts = sandbox.dir.join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let path = accounts.join("validation-test.json");
+        let token = crate::models::TokenData::new(
+            "fixture-access".into(),
+            "fixture-refresh".into(),
+            3600,
+            Some("validation@example.invalid".into()),
+            None,
+            None,
+            true,
+            None,
+        );
+        let account = crate::models::Account::new(
+            "validation-test".into(),
+            "validation@example.invalid".into(),
+            token,
+        );
+        let original = serde_json::to_vec(&account).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let manager = TokenManager::new(sandbox.dir.clone());
+            manager.load_accounts().await.unwrap();
+            assert!(manager.tokens.contains_key("validation-test"));
+            let until = chrono::Utc::now().timestamp() + 600;
+            manager
+                .set_validation_block_public(
+                    "validation-test",
+                    until,
+                    "<!doctype html><html><title>Gateway error</title></html>",
+                )
+                .await
+                .unwrap();
+            let html_preserved_pool = manager.tokens.contains_key("validation-test");
+            let html_preserved_file = std::fs::read(&path).unwrap() == original;
+
+            manager
+                .set_validation_block_public(
+                    "validation-test",
+                    until,
+                    r#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}"#,
+                )
+                .await
+                .unwrap();
+            let persisted: crate::models::Account =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            (
+                html_preserved_pool,
+                html_preserved_file,
+                persisted.validation_blocked,
+                manager.tokens.contains_key("validation-test"),
+            )
+        })
+        .await;
+
+        let (html_preserved_pool, html_preserved_file, json_blocked, json_in_pool) =
+            result.expect("gateway validation block must not deadlock");
+        assert!(
+            html_preserved_pool && html_preserved_file,
+            "HTML must not change the account file or token pool"
+        );
+        assert!(
+            json_blocked && !json_in_pool,
+            "a real validation response must still block the account"
+        );
     }
 
     #[tokio::test]
