@@ -3,6 +3,16 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.6 (2026-12-10)**:
+        -   **[Account State & List Reliability] Probe-First State, Validation Lock Fixes & Selection Scroll Regression (Ref #3630, Fixes #4252, Thanks to @jeikl)**:
+            -   **Probe Results Take Precedence Over Quota Persistence**: Data-plane inference probes are now authoritative for account state. A quota HTTP 200 cannot clear validation locks, re-probe cooldown expiry does not mean recovery, and stale or concurrent probe outcomes cannot overwrite newly observed validation or ban locks. (Ref #3630, Thanks to @jeikl)
+            -   **Accounts List No Longer Scrolls or Appears Collapsed After Selection**: Capture scroll position before checkbox focus and restore it after selection-driven toolbar insertion and dynamic pagination changes; expanded the checkbox hit area while retaining the existing toolbar layout and keyboard accessibility. (Fixes #4252, Ref #4171, Thanks to @jeikl)
+        -   **[Responses Logs] Complete Non-Streaming Tool Calls & Namespaces (Ref #1643, PR #4249, Thanks to @cubelikeplayDaniel)**:
+            -   **Non-Streaming Responses Tool Calls**: The structured response viewer now renders messages, reasoning summaries, function calls, and custom tool calls in order while preserving IDs and inputs; historical tool `namespace` values are no longer collapsed. This only affects log presentation, not gateway responses or storage. (PR #4249, Thanks to @cubelikeplayDaniel)
+        -   **[Probe Reliability & Desktop Credentials] Beta Probe Cooldown, Model Selection & Hub Fallback Restored (PR #4253, PR #4254, Ref #4201, #4218, #4221, #4149, #4169, Thanks to @cubelikeplayDaniel, @koeria)**:
+            -   **Ban-Probe Cooldown & Model Selection**: Inconclusive probes retain the previous conclusive timestamp to avoid premature retries; the background probe model is selected from the official available-model catalog while preserving validation/ban lock precedence and concurrency protection. (PR #4253, Ref #4201, #4218, #4221, Thanks to @cubelikeplayDaniel)
+            -   **Hub Credential Fallback Sync**: Hub account switching now synchronizes the shared fallback credential for existing profiles using the Beta atomic-write path, while keeping agy, WSL, and Keyring write paths isolated. Native Windows Hub verification remains open for community feedback. (PR #4254, Ref #4149, #4169, Thanks to @cubelikeplayDaniel, @koeria)
+
     *   **v5.0.6-beta.5 (2026-12-08)**:
         -   **[Accounts & Tag Management] Customizable Preset Quick Tags & Account Persistence Hardening (Fixes #4242, PR #4246, PR #4228, PR #4233)**:
             -   **Preset Quick Tag Management**: Added an inline "Manage / Done" mode with `localStorage` persistence to add, remove, and reset preset quick tags in the account tag editor, complete with 12-language i18n translations. (Fixes #4242, PR #4246)
