@@ -611,9 +611,18 @@ async fn fetch_quota_from_endpoints(
                         health_tracker.mark_failure(ep_url);
                     }
 
-                    // 403 说明该账号本身不可用（未验证 / 被限制）。
                     if status == rquest::StatusCode::FORBIDDEN {
                         let text = response.text().await.unwrap_or_default();
+                        // HTML 网关错误不代表账号受限；让备用端点接手，不生成封禁快照。
+                        if crate::models::account::is_html_error_page(&text) {
+                            health_tracker.mark_failure(ep_url);
+                            last_error = Some(AppError::Network(
+                                format!("Quota API {ep_url} returned an HTML 403"),
+                                None,
+                            ));
+                            continue;
+                        }
+
                         crate::modules::logger::log_warn(&format!(
                             "Account unauthorized (403 Forbidden): {}",
                             text
@@ -1226,7 +1235,9 @@ fn is_account_ineligible_body(body: &str) -> bool {
 /// 4. Account-level ineligibility (`Some(false)` -> `mark_account_forbidden`);
 /// 5. Generic permission error (`None` for GCP/Vertex fallback).
 pub(crate) fn classify_quota_summary_403(body: &str) -> Option<bool> {
-    if crate::models::account::is_location_unsupported_error(body) {
+    if crate::models::account::is_html_error_page(body)
+        || crate::models::account::is_location_unsupported_error(body)
+    {
         None
     } else if crate::models::AccountBanInfo::classify_upstream(403, body).is_some() {
         Some(false)
@@ -2220,8 +2231,22 @@ mod tests {
 
         let app = Router::new()
             .route(
+                "/models-html",
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "<!doctype html><html>Forbidden</html>",
+                    )
+                }),
+            )
+            .route(
                 "/summary",
-                post(|| async { (StatusCode::FORBIDDEN, "Access denied") }),
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "<!doctype html><html>Verify your account</html>",
+                    )
+                }),
             )
             .route(
                 "/models/:quota",
@@ -2277,6 +2302,42 @@ mod tests {
             assert!(
                 matches!(result, Err(crate::error::AppError::Network(_, None))),
                 "a denied summary and absent model quota must fail the refresh, got {result:?}",
+            );
+        }
+
+        let html_models = format!("http://{address}/models-html");
+        let valid_models = format!("http://{address}/models/full");
+        for (endpoints, has_fallback) in [
+            (vec![html_models.as_str(), valid_models.as_str()], true),
+            (vec![html_models.as_str()], false),
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                fetch_quota_from_endpoints(
+                    &client,
+                    &health,
+                    &endpoints,
+                    &[&summary],
+                    "fixture-token",
+                    "quota-test@example.invalid",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("loopback quota refresh timed out");
+
+            if has_fallback {
+                let (quota, _) = result.unwrap();
+                assert!(!quota.is_forbidden, "HTML 403 is not an account restriction");
+                assert_eq!(quota.models[0].percentage, 100);
+                continue;
+            }
+            assert!(
+                matches!(result, Err(crate::error::AppError::Network(_, None))),
+                "an HTML 403 with no fallback must fail the refresh, got {result:?}",
             );
         }
 
