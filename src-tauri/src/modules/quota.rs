@@ -176,6 +176,10 @@ const BAN_PROBE_ENDPOINTS: [&str; 2] = [
 /// 验证挑战是独立于封禁的账号级阻断证据，必须落验证锁，不能被压缩成 `Unknown`
 /// 后交给控制面配额接口决定；地区限制、模型级 403、429、5xx 等仍保持 `Unknown`。
 pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOutcome {
+    if crate::models::account::is_html_error_page(body) {
+        return BanProbeOutcome::Unknown;
+    }
+
     if (200..300).contains(&status) {
         if body.contains("\"candidates\"") {
             return BanProbeOutcome::Healthy;
@@ -2509,6 +2513,26 @@ mod tests {
             classify_ban_probe_response(400, "{}"),
             BanProbeOutcome::Unknown
         );
+    }
+
+    #[test]
+    fn test_ban_probe_ignores_html_responses() {
+        for (status, body) in [
+            (
+                200,
+                r#"<!doctype html><html>Unexpected response: "candidates"</html>"#,
+            ),
+            (403, "<!doctype html><html>Verify your account</html>"),
+            (
+                403,
+                "<!doctype html><html>Account has been suspended</html>",
+            ),
+        ] {
+            assert_eq!(
+                classify_ban_probe_response(status, body),
+                BanProbeOutcome::Unknown
+            );
+        }
     }
 
     #[test]
