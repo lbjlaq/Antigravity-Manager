@@ -358,6 +358,22 @@ pub async fn check_and_auto_switch_classic(
     proxy_state: &crate::commands::proxy::ProxyServiceState,
     app_handle: Option<&tauri::AppHandle>,
 ) -> Result<Option<String>, String> {
+    check_and_auto_switch_classic_with_client(
+        proxy_state,
+        app_handle,
+        || process::is_antigravity_running(None),
+        || account::detect_active_clients_status().map(|status| status.classic_account_id),
+    )
+    .await
+}
+
+// Keep host process and credential discovery separate from the stateful switch.
+async fn check_and_auto_switch_classic_with_client(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<&tauri::AppHandle>,
+    classic_is_running: impl FnOnce() -> bool,
+    load_classic_account_id: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
     // 1. 配置检查
     let Ok(cfg) = config::load_app_config() else {
         return Ok(None);
@@ -399,14 +415,12 @@ pub async fn check_and_auto_switch_classic(
     }
 
     // 3. 仅当经典款正在运行（运行态）时执行热切换
-    let classic_running = process::is_antigravity_running(None);
-    if !classic_running {
+    if !classic_is_running() {
         return Ok(None);
     }
 
     // 4. 获取经典款当前生效的账号 ID
-    let status = account::detect_active_clients_status()?;
-    let Some(current_classic_id) = status.classic_account_id else {
+    let Some(current_classic_id) = load_classic_account_id()? else {
         return Ok(None);
     };
 
@@ -592,10 +606,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_find_best_candidate_rejects_exhausted_weekly_quota_without_monitored_models() {
-        let mut exhausted =
-            make_test_account("exhausted", "empty@example.test", 100, 80, Some("PRO"));
+    fn make_weekly_exhausted_account(id: &str, email: &str, tier: &str) -> Account {
+        let mut exhausted = make_test_account(id, email, 100, 80, Some(tier));
+        let reset_time = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
         let quota = exhausted.quota.as_mut().unwrap();
         quota.quota_groups = Some(vec![QuotaGroup {
             display_name: "Gemini Models".to_string(),
@@ -606,7 +619,7 @@ mod tests {
                     bucket_id: format!("gemini-{window}"),
                     window: window.to_string(),
                     remaining_fraction,
-                    reset_time: String::new(),
+                    reset_time: reset_time.clone(),
                     observed_at: None,
                     cycle_tokens: None,
                     display_name: None,
@@ -614,10 +627,70 @@ mod tests {
                 })
                 .collect(),
         }]);
+        exhausted
+    }
+
+    #[test]
+    fn test_find_best_candidate_rejects_exhausted_weekly_quota_without_monitored_models() {
+        let exhausted = make_weekly_exhausted_account("exhausted", "empty@example.test", "PRO");
         let available = make_test_account("available", "ok@example.test", 40, 40, Some("FREE"));
 
         let candidate = find_best_candidate("current", &[exhausted, available], 0, &[]).unwrap();
         assert_eq!(candidate.id, "available");
+    }
+
+    // The Windows switch also synchronizes credentials to WSL, even in headless mode.
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn test_classic_auto_switch_respects_weekly_quota_for_current_and_candidates() {
+        let _sandbox = config::TestDataDirGuard::new("classic_weekly_quota");
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+        let current = make_weekly_exhausted_account("current", "current@example.test", "PRO");
+        let exhausted = make_weekly_exhausted_account("exhausted", "empty@example.test", "ULTRA");
+        let available = make_test_account("available", "ok@example.test", 40, 40, Some("FREE"));
+        let [current_id, _, available_id] = [current, exhausted, available].map(|fixture| {
+            let mut saved = account::add_account(fixture.email, None, fixture.token).unwrap();
+            saved.quota = fixture.quota;
+            account::save_account(&saved).unwrap();
+            saved.id
+        });
+
+        for monitored_models in [vec!["gemini".to_string(), "claude".to_string()], vec![]] {
+            account::set_current_account_id_with_target(&current_id, Some("classic")).unwrap();
+            let mut cfg = config::load_app_config().unwrap();
+            cfg.classic_auto_switch.enabled = true;
+            cfg.classic_auto_switch.threshold_percentage = 0;
+            cfg.classic_auto_switch.monitored_models = monitored_models.clone();
+            config::save_generic_app_config(cfg).unwrap();
+
+            let switched = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                check_and_auto_switch_classic_with_client(
+                    &proxy_state,
+                    None,
+                    || true,
+                    || account::load_account_index().map(|index| index.current_classic_account_id),
+                ),
+            )
+            .await;
+            // Isolate the two configurations from the process-wide cooldown.
+            *LAST_CLASSIC_AUTO_SWITCH.lock().unwrap() = None;
+
+            assert_eq!(
+                switched
+                    .expect("Classic switch timed out")
+                    .unwrap()
+                    .as_deref(),
+                Some("ok@example.test"),
+                "monitored_models={monitored_models:?}",
+            );
+            let index = account::load_account_index().unwrap();
+            assert_eq!(
+                index.current_classic_account_id.as_ref(),
+                Some(&available_id)
+            );
+            assert_eq!(index.current_target_ide.as_deref(), Some("classic"));
+        }
     }
 
     #[test]
