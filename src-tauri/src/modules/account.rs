@@ -2200,6 +2200,32 @@ mod tests {
     }
 
     #[test]
+    fn test_mark_account_forbidden_skips_html_gateway_error_pages() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let acc_id = "test-html-403-acc";
+        let path_buf = dir.path().clone();
+        create_account_file(&path_buf, acc_id, "html-403@example.com");
+
+        let html_error = r#"<!DOCTYPE html><html><title>ÜberProxy: Error 403</title><body>model gemini-4-hydrogen denied <a id="columbo403-link"></a></body></html>"#;
+        let outcome =
+            mark_account_forbidden_with_models(acc_id, html_error, Some("gemini-4-hydrogen"), None)
+                .unwrap();
+        assert_eq!(outcome, ForbiddenApplyResult::Skipped);
+
+        let reloaded = load_account(acc_id).unwrap();
+        assert!(!reloaded.proxy_disabled);
+        assert!(!reloaded.quota.as_ref().is_some_and(|q| q.is_forbidden));
+        assert!(reloaded.forbidden_models.is_empty());
+
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[test]
     fn test_clear_account_forbidden_and_validation_only_removes_matching_model_scope() {
         let _guard = SHARED_TEST_ENV_LOCK
             .lock()
@@ -6090,6 +6116,14 @@ pub fn mark_account_forbidden_with_models(
     target_model: Option<&str>,
     alt_model: Option<&str>,
 ) -> Result<ForbiddenApplyResult, String> {
+    if crate::models::account::is_html_error_page(reason) {
+        crate::modules::logger::log_warn(&format!(
+            "🌐 [Gateway] Account {} received an HTML error page; skipping account and model lock",
+            account_id
+        ));
+        return Ok(ForbiddenApplyResult::Skipped);
+    }
+
     // 假 403 守卫：如果报错原因属于出口 IP 地区不支持，严禁标记账号禁用或模型冻结
     if crate::models::account::is_location_unsupported_error(reason) {
         crate::modules::logger::log_warn(&format!(
