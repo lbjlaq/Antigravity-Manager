@@ -458,10 +458,10 @@ impl NonStreamingProcessor {
             candidate_safety_ratings,
         );
 
-        let stop_reason = if self.has_tool_call {
-            "tool_use"
-        } else if safety_rejection.is_some() {
+        let stop_reason = if safety_rejection.is_some() {
             "refusal"
+        } else if self.has_tool_call {
+            "tool_use"
         } else if finish_reason.is_some_and(|fr| fr.eq_ignore_ascii_case("MAX_TOKENS")) {
             "max_tokens"
         } else {

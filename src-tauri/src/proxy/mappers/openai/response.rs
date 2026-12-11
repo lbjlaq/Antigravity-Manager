@@ -294,11 +294,14 @@ pub fn transform_openai_response_with_anchor(
                 candidate_safety_ratings,
             );
 
-            // 规范化 finish_reason：若包含工具调用，强制遵循 OpenAI 规范映射为 tool_calls
-            let finish_reason = if !tool_calls.is_empty() {
-                "tool_calls"
-            } else if candidate_rejection.is_some() {
+            // 规范化 finish_reason：明确安全拒绝优先于工具调用；正常完成且包含工具调用映射为 tool_calls
+            let finish_reason = if candidate_rejection.is_some()
+                || raw_finish_reason
+                    .is_some_and(crate::proxy::pipeline::is_safety_rejection_finish_reason)
+            {
                 "content_filter"
+            } else if !tool_calls.is_empty() {
+                "tool_calls"
             } else {
                 raw_finish_reason
                     .map(|f| {

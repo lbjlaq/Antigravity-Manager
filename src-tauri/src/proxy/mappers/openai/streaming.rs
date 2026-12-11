@@ -454,12 +454,20 @@ impl ProtocolStreamHandler for OpenAIChatStreamHandler {
                         }
                     });
 
-                    let finish_reason =
-                        if !self.emitted_tool_calls.is_empty() && gemini_finish_reason.is_some() {
-                            Some("tool_calls")
-                        } else {
-                            gemini_finish_reason
-                        };
+                    let is_explicit_safety_rejection = gemini_finish_reason
+                        == Some("content_filter")
+                        || candidate_rejection.is_some()
+                        || self.safety_rejection.is_some();
+                    let finish_reason = if gemini_finish_reason.is_some()
+                        && is_explicit_safety_rejection
+                    {
+                        Some("content_filter")
+                    } else if !self.emitted_tool_calls.is_empty() && gemini_finish_reason.is_some()
+                    {
+                        Some("tool_calls")
+                    } else {
+                        gemini_finish_reason
+                    };
 
                     if !thought_out.is_empty() {
                         self.has_thinking = true;
@@ -625,10 +633,10 @@ impl ProtocolStreamHandler for OpenAIChatStreamHandler {
                 || self.safety_rejection.is_some())
         {
             self.has_emitted_finish_reason = true;
-            let final_reason = if !self.emitted_tool_calls.is_empty() {
-                "tool_calls"
-            } else if self.safety_rejection.is_some() {
+            let final_reason = if self.safety_rejection.is_some() {
                 "content_filter"
+            } else if !self.emitted_tool_calls.is_empty() {
+                "tool_calls"
             } else {
                 "stop"
             };

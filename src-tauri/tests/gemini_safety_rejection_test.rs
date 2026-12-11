@@ -1194,3 +1194,369 @@ async fn scenario_12_thought_signature_and_function_calling_regression() {
     ThinkingStore::global().end_session(&session_id);
     ThinkingStore::global().end_session(&o_session);
 }
+
+// ============================================================================
+// 场景 13: 先输出工具调用帧、后收到明确安全拒绝终态（明确安全拒绝优先于 tool_calls / tool_use；
+//          同时对照验证正常 STOP 仍维持 tool_calls / tool_use 语义）
+// ============================================================================
+#[tokio::test]
+async fn scenario_13_tool_call_then_explicit_safety_rejection_takes_precedence() {
+    let tool_then_safety_frames = vec![
+        sse_frame(json!({
+            "response": {
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "id": "call_lookup_1",
+                                "name": "lookup_policy",
+                                "args": { "topic": "restricted" }
+                            }
+                        }]
+                    }
+                }],
+                "modelVersion": "gemini-3.5-pro",
+                "responseId": "resp_tool_safety_1"
+            }
+        })),
+        sse_frame(json!({
+            "response": {
+                "candidates": [{
+                    "finishReason": "SAFETY",
+                    "finishMessage": "Blocked after partial tool call due to SAFETY",
+                    "safetyRatings": [{
+                        "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+                        "probability": "HIGH",
+                        "blocked": true
+                    }]
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 48,
+                    "candidatesTokenCount": 14,
+                    "totalTokenCount": 62
+                },
+                "modelVersion": "gemini-3.5-pro",
+                "responseId": "resp_tool_safety_1"
+            }
+        })),
+    ];
+
+    // 1. OpenAI Chat Streaming: 工具调用帧后收到明确 SAFETY 终态，必须输出 content_filter + refusal + safety_rejection
+    let (o_chunks, o_errs) = drain_sse_stream(make_openai_chat_sse_stream(
+        tool_then_safety_frames.clone(),
+        "s13-o-stream",
+    ))
+    .await;
+    assert!(
+        o_errs.is_empty(),
+        "OpenAI Chat stream must not error: {o_errs:?}"
+    );
+    let o_events = parse_sse_json_events(&o_chunks);
+    assert!(o_events.iter().all(|e| e.get("error").is_none()));
+    assert!(
+        o_events.iter().any(|e| {
+            e["choices"][0]["delta"]["tool_calls"]
+                .as_array()
+                .is_some_and(|tcs| !tcs.is_empty())
+        }),
+        "Must have emitted the earlier tool_calls delta frame"
+    );
+    assert!(
+        o_events
+            .iter()
+            .all(|e| e["choices"][0]["finish_reason"] != "tool_calls"),
+        "Explicit safety rejection must NOT be overwritten as tool_calls: {o_events:?}"
+    );
+    let o_finish_ev = o_events
+        .iter()
+        .find(|e| e["choices"][0]["finish_reason"] == "content_filter")
+        .unwrap_or_else(|| panic!("Expected finish_reason=content_filter in {o_events:?}"));
+    assert!(o_finish_ev["choices"][0]["delta"]["refusal"]
+        .as_str()
+        .unwrap_or("")
+        .contains("finishReason: SAFETY"));
+    assert_eq!(
+        o_finish_ev["choices"][0]["safety_rejection"]["finishReason"],
+        "SAFETY"
+    );
+    assert_eq!(
+        o_finish_ev["choices"][0]["safety_rejection"]["finishMessage"],
+        "Blocked after partial tool call due to SAFETY"
+    );
+    assert!(o_finish_ev["choices"][0]["safety_rejection"]["safetyRatings"].is_array());
+    assert!(o_events
+        .iter()
+        .any(|e| e.get("usage").is_some_and(|u| u["prompt_tokens"] == 48)));
+
+    // 2. OpenAI Chat Streaming 保底收尾路径 (emit_finalize): 先发工具调用帧，后收到无 candidates 的 promptFeedback.blockReason 后 EOF
+    let tool_then_prompt_block_frames = vec![
+        sse_frame(json!({
+            "response": {
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "id": "call_lookup_2",
+                                "name": "lookup_policy",
+                                "args": { "topic": "restricted" }
+                            }
+                        }]
+                    }
+                }],
+                "modelVersion": "gemini-3.5-pro",
+                "responseId": "resp_tool_finalize_safety"
+            }
+        })),
+        sse_frame(prompt_block_payload()),
+    ];
+    let (of_chunks, of_errs) = drain_sse_stream(make_openai_chat_sse_stream(
+        tool_then_prompt_block_frames,
+        "s13-o-finalize",
+    ))
+    .await;
+    assert!(
+        of_errs.is_empty(),
+        "OpenAI finalize stream must not error: {of_errs:?}"
+    );
+    let of_events = parse_sse_json_events(&of_chunks);
+    assert!(
+        of_events
+            .iter()
+            .all(|e| e["choices"][0]["finish_reason"] != "tool_calls"),
+        "Finalize path with explicit safety rejection must NOT emit tool_calls: {of_events:?}"
+    );
+    let of_finish_ev = of_events
+        .iter()
+        .find(|e| e["choices"][0]["finish_reason"] == "content_filter")
+        .unwrap_or_else(|| panic!("Finalize path must emit content_filter: {of_events:?}"));
+    assert!(of_finish_ev["choices"][0]["delta"]["refusal"]
+        .as_str()
+        .unwrap_or("")
+        .contains("blockReason: SAFETY"));
+    assert_eq!(
+        of_finish_ev["choices"][0]["safety_rejection"]["blockReason"],
+        "SAFETY"
+    );
+
+    // 3. OpenAI Chat Non-streaming (Collector & Direct transform_openai_response)
+    let o_col = collect_openai_stream(make_openai_chat_sse_stream(
+        tool_then_safety_frames.clone(),
+        "s13-o-col",
+    ))
+    .await
+    .expect("OpenAI collector must succeed");
+    assert_eq!(
+        o_col.choices[0].finish_reason.as_deref(),
+        Some("content_filter")
+    );
+    assert!(o_col.choices[0].message.tool_calls.is_some());
+    assert!(o_col.choices[0]
+        .message
+        .refusal
+        .as_deref()
+        .unwrap_or("")
+        .contains("finishReason: SAFETY"));
+    assert_eq!(
+        o_col.choices[0].safety_rejection.as_ref().unwrap()["finishReason"],
+        "SAFETY"
+    );
+
+    let direct_tool_safety_raw = json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{
+                    "functionCall": {
+                        "id": "call_lookup_direct",
+                        "name": "lookup_policy",
+                        "args": { "topic": "restricted" }
+                    }
+                }]
+            },
+            "finishReason": "SAFETY",
+            "finishMessage": "Blocked after partial tool call due to SAFETY",
+            "safetyRatings": [{
+                "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+                "probability": "HIGH",
+                "blocked": true
+            }]
+        }],
+        "usageMetadata": { "promptTokenCount": 48, "candidatesTokenCount": 14, "totalTokenCount": 62 },
+        "modelVersion": "gemini-3.5-pro",
+        "responseId": "resp_direct_tool_safety"
+    });
+    let o_direct = transform_openai_response(&direct_tool_safety_raw, None, 1, None);
+    assert_eq!(
+        o_direct.choices[0].finish_reason.as_deref(),
+        Some("content_filter")
+    );
+    assert!(o_direct.choices[0].message.tool_calls.is_some());
+    assert!(o_direct.choices[0]
+        .message
+        .refusal
+        .as_deref()
+        .unwrap_or("")
+        .contains("finishReason: SAFETY"));
+    assert_eq!(
+        o_direct.choices[0].safety_rejection.as_ref().unwrap()["finishReason"],
+        "SAFETY"
+    );
+
+    // 4. Anthropic Claude Streaming / Collector / Direct: 同样安全拒绝优先于 tool_use
+    let (c_chunks, c_errs) = drain_sse_stream(make_claude_sse_stream(
+        tool_then_safety_frames.clone(),
+        "s13-c-stream",
+    ))
+    .await;
+    assert!(
+        c_errs.is_empty(),
+        "Claude stream must not error: {c_errs:?}"
+    );
+    let c_events = parse_sse_json_events(&c_chunks);
+    let c_delta = c_events
+        .iter()
+        .find(|e| e["type"] == "message_delta")
+        .expect("Claude message_delta");
+    assert_eq!(c_delta["delta"]["stop_reason"], "refusal");
+    assert_eq!(c_delta["delta"]["stop_details"]["finishReason"], "SAFETY");
+
+    let c_col = collect_claude_stream(to_io_stream(make_claude_sse_stream(
+        tool_then_safety_frames.clone(),
+        "s13-c-col",
+    )))
+    .await
+    .expect("Claude collector must succeed");
+    assert_eq!(c_col.stop_reason, "refusal");
+    assert_eq!(
+        c_col.stop_details.as_ref().unwrap()["finishReason"],
+        "SAFETY"
+    );
+
+    let gemini_model: GeminiResponse =
+        serde_json::from_value(direct_tool_safety_raw).expect("parse GeminiResponse");
+    let c_direct = transform_claude_non_stream(
+        &gemini_model,
+        false,
+        200_000,
+        None,
+        "gemini-3.5-pro".to_string(),
+        1,
+        Vec::new(),
+    )
+    .expect("Claude direct transform");
+    assert_eq!(c_direct.stop_reason, "refusal");
+    assert_eq!(
+        c_direct.stop_details.as_ref().unwrap()["finishReason"],
+        "SAFETY"
+    );
+
+    // 5. OpenAI Responses Streaming: 工具调用帧后收到 SAFETY，终态为 incomplete(content_filter)
+    let (r_chunks, r_errs) = drain_sse_stream(make_openai_responses_sse_stream(
+        tool_then_safety_frames,
+        "s13-r-stream",
+    ))
+    .await;
+    assert!(r_errs.is_empty());
+    let r_events = parse_sse_json_events(&r_chunks);
+    let r_term = r_events.last().expect("terminal event");
+    assert_eq!(r_term["type"], "response.incomplete");
+    assert_eq!(r_term["response"]["status"], "incomplete");
+    assert_eq!(
+        r_term["response"]["incomplete_details"]["reason"],
+        "content_filter"
+    );
+    assert_eq!(
+        r_term["response"]["incomplete_details"]["details"]["finishReason"],
+        "SAFETY"
+    );
+
+    // 6. 对照回归：先输出工具调用帧、后收到正常 STOP，仍严格维持 tool_calls / tool_use / completed 语义
+    let tool_then_stop_frames = vec![
+        sse_frame(json!({
+            "response": {
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "id": "call_weather_ok",
+                                "name": "get_weather",
+                                "args": { "city": "Kyoto" }
+                            }
+                        }]
+                    }
+                }],
+                "modelVersion": "gemini-3.5-pro",
+                "responseId": "resp_tool_stop_ok"
+            }
+        })),
+        sse_frame(json!({
+            "response": {
+                "candidates": [{
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 32,
+                    "candidatesTokenCount": 12,
+                    "totalTokenCount": 44
+                },
+                "modelVersion": "gemini-3.5-pro",
+                "responseId": "resp_tool_stop_ok"
+            }
+        })),
+    ];
+
+    let (o_ok_chunks, o_ok_errs) = drain_sse_stream(make_openai_chat_sse_stream(
+        tool_then_stop_frames.clone(),
+        "s13-o-stop",
+    ))
+    .await;
+    assert!(o_ok_errs.is_empty());
+    let o_ok_events = parse_sse_json_events(&o_ok_chunks);
+    let o_ok_finish = o_ok_events
+        .iter()
+        .find(|e| e["choices"][0]["finish_reason"] == "tool_calls")
+        .unwrap_or_else(|| {
+            panic!("Normal STOP after tool call must emit tool_calls: {o_ok_events:?}")
+        });
+    assert!(o_ok_finish["choices"][0]["delta"].get("refusal").is_none());
+    assert!(o_ok_finish["choices"][0].get("safety_rejection").is_none());
+
+    let o_ok_col = collect_openai_stream(make_openai_chat_sse_stream(
+        tool_then_stop_frames.clone(),
+        "s13-o-stop-col",
+    ))
+    .await
+    .expect("OpenAI stop collector");
+    assert_eq!(
+        o_ok_col.choices[0].finish_reason.as_deref(),
+        Some("tool_calls")
+    );
+    assert!(o_ok_col.choices[0].message.refusal.is_none());
+    assert!(o_ok_col.choices[0].safety_rejection.is_none());
+
+    let (c_ok_chunks, c_ok_errs) = drain_sse_stream(make_claude_sse_stream(
+        tool_then_stop_frames.clone(),
+        "s13-c-stop",
+    ))
+    .await;
+    assert!(c_ok_errs.is_empty());
+    let c_ok_events = parse_sse_json_events(&c_ok_chunks);
+    let c_ok_delta = c_ok_events
+        .iter()
+        .find(|e| e["type"] == "message_delta")
+        .expect("Claude message_delta");
+    assert_eq!(c_ok_delta["delta"]["stop_reason"], "tool_use");
+    assert!(c_ok_delta["delta"].get("stop_details").is_none());
+
+    let (r_ok_chunks, r_ok_errs) = drain_sse_stream(make_openai_responses_sse_stream(
+        tool_then_stop_frames,
+        "s13-r-stop",
+    ))
+    .await;
+    assert!(r_ok_errs.is_empty());
+    let r_ok_events = parse_sse_json_events(&r_ok_chunks);
+    assert_eq!(r_ok_events.last().unwrap()["type"], "response.completed");
+}

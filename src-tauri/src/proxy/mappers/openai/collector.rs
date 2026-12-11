@@ -251,7 +251,11 @@ where
         Some(calls.into_iter().map(|(_, tc)| tc).collect())
     };
 
-    let final_finish_reason = if final_tool_calls.is_some() {
+    let final_finish_reason = if state.finish_reason.as_deref() == Some("content_filter")
+        || state.safety_rejection.is_some()
+    {
+        Some("content_filter".to_string())
+    } else if final_tool_calls.is_some() {
         Some("tool_calls".to_string())
     } else {
         state.finish_reason.or(Some("stop".to_string()))

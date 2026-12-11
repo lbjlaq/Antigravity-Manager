@@ -398,15 +398,15 @@ impl StreamingState {
         }
 
         // 确定 stop_reason：
-        // - 工具调用优先 tool_use；
-        // - 明确内容安全/策略拒绝必须映射为 Anthropic 标准 refusal，绝不可伪装成 end_turn；
+        // - 明确内容安全/策略拒绝优先映射为 Anthropic 标准 refusal，绝不可被 tool_use 或 end_turn 覆盖；
+        // - 正常工具调用映射为 tool_use；
         // - 最大长度或异常截断标记 max_tokens；
         let is_safety_rejection = self.safety_rejection.is_some()
             || finish_reason.is_some_and(crate::proxy::pipeline::is_safety_rejection_finish_reason);
-        let stop_reason = if self.used_tool {
-            "tool_use"
-        } else if is_safety_rejection {
+        let stop_reason = if is_safety_rejection {
             "refusal"
+        } else if self.used_tool {
+            "tool_use"
         } else if finish_reason.is_some_and(|fr| fr.eq_ignore_ascii_case("MAX_TOKENS"))
             || self.saw_max_tokens_finish
         {
