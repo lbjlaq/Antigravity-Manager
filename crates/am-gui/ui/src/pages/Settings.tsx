@@ -114,6 +114,10 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
 
   // 通用偏好状态
   const [pollInterval, setPollInterval] = useState<'5m' | '15m' | '30m' | 'manual'>('15m');
+  const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(false);
+  const [autoSwitchThreshold, setAutoSwitchThreshold] = useState<number>(5);
+  const [autoSwitchTargets, setAutoSwitchTargets] = useState<('app' | 'ide' | 'plugin' | 'agy')[]>(['app', 'ide']);
+  const [autoSwitchNotify, setAutoSwitchNotify] = useState(true);
   const [defaultStrategy, setDefaultStrategy] = useState<'max-quota' | 'expiring-soon' | 'tier-first' | 'least-used'>('max-quota');
   const [defaultPool, setDefaultPool] = useState<'balanced' | 'claude' | 'gemini'>('balanced');
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
@@ -184,6 +188,37 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
         }
 
         if (cfg.auto_switch) {
+          setAutoSwitchEnabled(Boolean(cfg.auto_switch.enabled));
+
+          const rawThreshold = cfg.auto_switch.trigger_exhaustion_threshold;
+          if (typeof rawThreshold === 'number' && Number.isFinite(rawThreshold)) {
+            const pct = rawThreshold > 0 && rawThreshold < 1 ? rawThreshold * 100 : rawThreshold;
+            setAutoSwitchThreshold(Math.round(Math.min(50, Math.max(1, pct))));
+          } else {
+            setAutoSwitchThreshold(5);
+          }
+
+          if (Array.isArray(cfg.auto_switch.targets) && cfg.auto_switch.targets.length > 0) {
+            const normalizedTargets = Array.from(
+              new Set(
+                cfg.auto_switch.targets
+                  .map((t) => {
+                    const low = String(t).toLowerCase();
+                    if (low === 'cli') return 'agy';
+                    return low;
+                  })
+                  .filter((t): t is 'app' | 'ide' | 'plugin' | 'agy' =>
+                    t === 'app' || t === 'ide' || t === 'plugin' || t === 'agy'
+                  )
+              )
+            );
+            if (normalizedTargets.length > 0) {
+              setAutoSwitchTargets(normalizedTargets);
+            }
+          }
+
+          setAutoSwitchNotify(cfg.auto_switch.desktop_notification ?? true);
+
           const s = (cfg.auto_switch.strategy || 'max-quota').toLowerCase();
           if (s === 'expiring-soon' || s === 'expiring_soon') setDefaultStrategy('expiring-soon');
           else if (s === 'tier-first' || s === 'tier_first') setDefaultStrategy('tier-first');
@@ -312,6 +347,10 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
   // 当用户调节设置时，自动持久化写回 config.json
   const persistConfig = useCallback(async (overrides?: {
     pollInterval?: '5m' | '15m' | '30m' | 'manual';
+    autoSwitchEnabled?: boolean;
+    autoSwitchThreshold?: number;
+    autoSwitchTargets?: ('app' | 'ide' | 'plugin' | 'agy')[];
+    autoSwitchNotify?: boolean;
     strategy?: 'max-quota' | 'expiring-soon' | 'tier-first' | 'least-used';
     pool?: 'balanced' | 'claude' | 'gemini';
     trayEnabled?: boolean;
@@ -331,6 +370,16 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
     if (isInitialLoad.current) return;
 
     const effPoll = overrides?.pollInterval ?? pollInterval;
+    const effAutoSwitchEnabled = overrides?.autoSwitchEnabled ?? autoSwitchEnabled;
+    const effAutoSwitchThreshold = Math.min(
+      50,
+      Math.max(1, Math.round(overrides?.autoSwitchThreshold ?? autoSwitchThreshold))
+    );
+    const effAutoSwitchTargets =
+      overrides?.autoSwitchTargets && overrides.autoSwitchTargets.length > 0
+        ? overrides.autoSwitchTargets
+        : autoSwitchTargets;
+    const effAutoSwitchNotify = overrides?.autoSwitchNotify ?? autoSwitchNotify;
     const effStrategy = overrides?.strategy ?? defaultStrategy;
     const effPool = overrides?.pool ?? defaultPool;
     const effTrayEnabled = overrides?.trayEnabled ?? trayMode;
@@ -354,13 +403,13 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
         active_only: existing?.quota_polling?.active_only ?? true,
       },
       auto_switch: {
-        enabled: existing?.auto_switch?.enabled ?? false,
-        targets: existing?.auto_switch?.targets ?? ['app', 'ide'],
-        trigger_exhaustion_threshold: existing?.auto_switch?.trigger_exhaustion_threshold ?? 5.0,
+        enabled: effAutoSwitchEnabled,
+        targets: effAutoSwitchTargets,
+        trigger_exhaustion_threshold: effAutoSwitchThreshold,
         trigger_on_rate_limit: existing?.auto_switch?.trigger_on_rate_limit ?? true,
         strategy: effStrategy,
         pool: effPool,
-        desktop_notification: existing?.auto_switch?.desktop_notification ?? true,
+        desktop_notification: effAutoSwitchNotify,
       },
       custom_paths: {
         app: effPaths.app.trim() || undefined,
@@ -393,7 +442,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
       console.warn('Failed to save config:', e);
       setSaveError(String(e));
     }
-  }, [pollInterval, defaultStrategy, defaultPool, trayMode, trayClickAction, closeToTray, launchAtLogin, quietAutostart, lightweightMode, autoCheckUpdates, customPaths, triggerSaved]);
+  }, [pollInterval, autoSwitchEnabled, autoSwitchThreshold, autoSwitchTargets, autoSwitchNotify, defaultStrategy, defaultPool, trayMode, trayClickAction, closeToTray, launchAtLogin, quietAutostart, lightweightMode, autoCheckUpdates, customPaths, triggerSaved]);
 
   const handleCopy = (cmd: string) => {
     navigator.clipboard?.writeText(cmd);
@@ -612,6 +661,156 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* 配额耗尽自动切号 */}
+              <div className="flex flex-col gap-2.5 pt-2 border-t border-gray-100 dark:border-white/5">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-[11.5px] font-semibold text-gray-800 dark:text-zinc-200">
+                      {tUi(lang, 'settings_auto_switch_title')}
+                    </div>
+                    <div className="text-[10px] text-gray-400">
+                      {tUi(lang, 'settings_auto_switch_desc')}
+                    </div>
+                  </div>
+                  <Toggle
+                    checked={autoSwitchEnabled}
+                    onChange={(v) => {
+                      setAutoSwitchEnabled(v);
+                      persistConfig({ autoSwitchEnabled: v });
+                    }}
+                  />
+                </div>
+
+                {autoSwitchEnabled && (
+                  <div className="ml-3 pl-3 border-l-2 border-blue-500/20 dark:border-blue-400/20 flex flex-col gap-2.5">
+                    {/* 触发切号阈值 */}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-[11px] font-medium text-gray-700 dark:text-zinc-300">
+                          {tUi(lang, 'settings_auto_switch_threshold_title')}
+                        </div>
+                        <div className="text-[9.5px] text-gray-400">
+                          {tUi(lang, 'settings_auto_switch_threshold_desc')}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <div className="inline-flex p-0.5 rounded-lg bg-gray-100 dark:bg-white/[0.05]">
+                          {([5, 10, 15, 20] as const).map((pct) => (
+                            <button
+                              key={pct}
+                              type="button"
+                              onClick={() => {
+                                setAutoSwitchThreshold(pct);
+                                persistConfig({ autoSwitchThreshold: pct });
+                              }}
+                              className={`px-2 py-1 rounded-md text-[10px] font-mono font-semibold transition-all cursor-pointer ${
+                                autoSwitchThreshold === pct
+                                  ? 'bg-white dark:bg-[#22242b] text-blue-600 dark:text-blue-400 shadow-2xs'
+                                  : 'text-gray-500 dark:text-zinc-400'
+                              }`}
+                            >
+                              {pct}%
+                            </button>
+                          ))}
+                        </div>
+                        <div className="inline-flex items-center gap-0.5 px-2 py-1 rounded-lg bg-gray-100 dark:bg-[#22242b] border border-gray-200/80 dark:border-white/[0.08]">
+                          <input
+                            type="number"
+                            min={1}
+                            max={50}
+                            step={1}
+                            aria-label={tUi(lang, 'settings_auto_switch_threshold_title')}
+                            value={autoSwitchThreshold}
+                            onChange={(e) => {
+                              const val = Number(e.target.value);
+                              if (!Number.isNaN(val)) {
+                                setAutoSwitchThreshold(Math.min(50, Math.max(1, Math.round(val))));
+                              }
+                            }}
+                            onBlur={() => {
+                              const clamped = Math.min(50, Math.max(1, Math.round(autoSwitchThreshold || 5)));
+                              setAutoSwitchThreshold(clamped);
+                              persistConfig({ autoSwitchThreshold: clamped });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                const clamped = Math.min(50, Math.max(1, Math.round(autoSwitchThreshold || 5)));
+                                setAutoSwitchThreshold(clamped);
+                                persistConfig({ autoSwitchThreshold: clamped });
+                              }
+                            }}
+                            className="w-8 bg-transparent text-right text-[10.5px] font-mono font-semibold text-gray-800 dark:text-zinc-100 focus:outline-none"
+                          />
+                          <span className="text-[10px] font-mono text-gray-400">%</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 生效目标宿主 */}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-[11px] font-medium text-gray-700 dark:text-zinc-300">
+                          {tUi(lang, 'settings_auto_switch_targets_title')}
+                        </div>
+                        <div className="text-[9.5px] text-gray-400">
+                          {tUi(lang, 'settings_auto_switch_targets_desc')}
+                        </div>
+                      </div>
+                      <div className="inline-flex p-0.5 rounded-lg bg-gray-100 dark:bg-white/[0.05] gap-0.5">
+                        {([
+                          { id: 'app', label: tUi(lang, 'host_app') },
+                          { id: 'ide', label: tUi(lang, 'host_ide') },
+                          { id: 'plugin', label: tUi(lang, 'host_plugin') },
+                          { id: 'agy', label: tUi(lang, 'host_cli') },
+                        ] as const).map((host) => {
+                          const active = autoSwitchTargets.includes(host.id);
+                          return (
+                            <button
+                              key={host.id}
+                              type="button"
+                              onClick={() => {
+                                const next = active
+                                  ? autoSwitchTargets.filter((t) => t !== host.id)
+                                  : [...autoSwitchTargets, host.id];
+                                if (next.length === 0) return;
+                                setAutoSwitchTargets(next);
+                                persistConfig({ autoSwitchTargets: next });
+                              }}
+                              className={`px-2.5 py-1 rounded-md text-[10px] font-semibold transition-all cursor-pointer ${
+                                active
+                                  ? 'bg-white dark:bg-[#22242b] text-blue-600 dark:text-blue-400 shadow-2xs'
+                                  : 'text-gray-500 dark:text-zinc-400 hover:text-gray-700 dark:hover:text-zinc-200'
+                              }`}
+                            >
+                              {host.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* 自动切号系统通知 */}
+                    <div className="flex items-center justify-between gap-4 pt-1 border-t border-gray-100/80 dark:border-white/[0.04]">
+                      <div>
+                        <div className="text-[11px] font-medium text-gray-700 dark:text-zinc-300">
+                          {tUi(lang, 'settings_auto_switch_notify_title')}
+                        </div>
+                        <div className="text-[9.5px] text-gray-400">
+                          {tUi(lang, 'settings_auto_switch_notify_desc')}
+                        </div>
+                      </div>
+                      <Toggle
+                        checked={autoSwitchNotify}
+                        onChange={(v) => {
+                          setAutoSwitchNotify(v);
+                          persistConfig({ autoSwitchNotify: v });
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* 默认智能选号策略 */}
