@@ -81,6 +81,11 @@ enum WslAgyStatus {
 }
 
 #[cfg(test)]
+type PreWriteCheckFn = Box<
+    dyn FnOnce() -> Result<Option<crate::modules::wsl_sync::VerifiedWslSyncScope>, String> + Send,
+>;
+
+#[cfg(test)]
 trait AutoSwitchTestSeam: Send + Sync {
     fn load_app_config(&self) -> Result<crate::models::AppConfig, String>;
     fn is_antigravity_running(&self, client: Option<&str>) -> bool;
@@ -97,7 +102,7 @@ trait AutoSwitchTestSeam: Send + Sync {
         account_id: &'a str,
         target: Option<&'a str>,
         integration: &'a crate::modules::integration::SystemManager,
-        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+        pre_write_check: PreWriteCheckFn,
     ) -> BoxFuture<'a, Result<(), String>>;
 }
 
@@ -138,6 +143,7 @@ fn install_test_seam(seam: std::sync::Arc<dyn AutoSwitchTestSeam>) -> TestSeamGu
 }
 
 #[cfg(not(test))]
+#[derive(Clone)]
 struct RuntimeEnv;
 
 #[cfg(not(test))]
@@ -178,19 +184,29 @@ impl RuntimeEnv {
     }
 
     #[inline]
-    async fn switch_account(
+    async fn switch_account<F>(
         &self,
         account_id: &str,
         target: Option<&str>,
         integration: &crate::modules::integration::SystemManager,
-        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
-    ) -> Result<(), String> {
-        account::switch_account_with_wsl_scope(account_id, target, integration, verified_wsl_scope)
-            .await
+        pre_write_check: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<Option<crate::modules::wsl_sync::VerifiedWslSyncScope>, String>
+            + Send,
+    {
+        account::switch_account_with_pre_write_check(
+            account_id,
+            target,
+            integration,
+            pre_write_check,
+        )
+        .await
     }
 }
 
 #[cfg(test)]
+#[derive(Clone)]
 struct RuntimeEnv {
     seam: Option<std::sync::Arc<dyn AutoSwitchTestSeam>>,
 }
@@ -247,24 +263,29 @@ impl RuntimeEnv {
         }
     }
 
-    async fn switch_account(
+    async fn switch_account<F>(
         &self,
         account_id: &str,
         target: Option<&str>,
         integration: &crate::modules::integration::SystemManager,
-        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
-    ) -> Result<(), String> {
+        pre_write_check: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<Option<crate::modules::wsl_sync::VerifiedWslSyncScope>, String>
+            + Send
+            + 'static,
+    {
         match self.seam {
             Some(ref seam) => {
-                seam.switch_account(account_id, target, integration, verified_wsl_scope)
+                seam.switch_account(account_id, target, integration, Box::new(pre_write_check))
                     .await
             }
             None => {
-                account::switch_account_with_wsl_scope(
+                account::switch_account_with_pre_write_check(
                     account_id,
                     target,
                     integration,
-                    verified_wsl_scope,
+                    pre_write_check,
                 )
                 .await
             }
@@ -510,12 +531,14 @@ fn probe_wsl_agy_status_live(_custom_home: Option<&str>) -> WslAgyStatus {
     )
 }
 
+const PRE_WRITE_ABORT_PREFIX: &str = "__AUTO_SWITCH_PRE_WRITE_ABORT__:";
+
 fn check_active_agy_block_reason(
     runtime: &RuntimeEnv,
     target: &str,
     wsl_sync_enabled: bool,
     wsl_custom_home: Option<&str>,
-) -> Result<Option<crate::modules::wsl_sync::VerifiedWslSyncScope>, String> {
+) -> Result<crate::modules::wsl_sync::VerifiedWslSyncScope, String> {
     if target_conflicts_with_active_agy(target, wsl_sync_enabled)
         && runtime.is_process_running_by_name("agy")
     {
@@ -527,7 +550,7 @@ fn check_active_agy_block_reason(
     // and sends reload signals (`pkill`) to WSL processes.
     if wsl_sync_enabled {
         match runtime.probe_wsl_agy_status(wsl_custom_home) {
-            WslAgyStatus::SafeIdle(verified_scope) => return Ok(Some(verified_scope)),
+            WslAgyStatus::SafeIdle(verified_scope) => return Ok(verified_scope),
             WslAgyStatus::ActiveInDistro(distro) => {
                 return Err(format!(
                     "active agy CLI session detected inside WSL distro '{}'",
@@ -543,7 +566,9 @@ fn check_active_agy_block_reason(
         }
     }
 
-    Ok(None)
+    Ok(crate::modules::wsl_sync::VerifiedWslSyncScope::Denied {
+        reason: "WSL sync was disabled during auto-switch pre-flight".to_string(),
+    })
 }
 
 fn active_account_id_for_target(
@@ -1087,22 +1112,23 @@ pub async fn check_and_auto_switch_all(
             continue;
         };
 
-        // 紧贴写入共享凭据前再次确认宿主机与 WSL 均无活跃 `agy`（且探测状态安全），收窄选号与前一端 `.await` 之间的 TOCTOU 竞态窗口，
-        // 并固定本次探测核准的 WSL 同步作用域传给 `wsl_sync` 执行边界校验。
-        // 注：对于应用外独立启动的 `agy` 进程，系统无法提供跨进程原子事务锁，极短瞬态窗口受 OS 调度限制。
-        let verified_wsl_scope = match check_active_agy_block_reason(
-            &runtime,
-            &target,
-            wsl_sync_enabled,
-            wsl_custom_home.as_deref(),
-        ) {
-            Ok(scope) => scope,
-            Err(reason) => {
-                logger::log_warn(&format!(
-                    "[AutoSwitch] Aborting '{}' switch before credential write: {}.",
-                    target, reason
-                ));
-                continue;
+        // Run final active-`agy`/WSL safety gate inside `switch_account_with_pre_write_check` after
+        // async account preparation (token refresh / project resolution / fingerprint setup) completes
+        // and strictly before any client credential, index pointer, or WSL write occurs.
+        // Auto-switch always passes `Some(VerifiedWslSyncScope)` (using `Denied` when `wsl_sync_enabled`
+        // was `false`) so `wsl_sync` never falls back to manual unrestricted sync if config flips.
+        let pre_write_check = {
+            let runtime = runtime.clone();
+            let target = target.clone();
+            let wsl_custom_home = wsl_custom_home.clone();
+            move || match check_active_agy_block_reason(
+                &runtime,
+                &target,
+                wsl_sync_enabled,
+                wsl_custom_home.as_deref(),
+            ) {
+                Ok(scope) => Ok(Some(scope)),
+                Err(reason) => Err(format!("{}{}", PRE_WRITE_ABORT_PREFIX, reason)),
             }
         };
 
@@ -1116,7 +1142,7 @@ pub async fn check_and_auto_switch_all(
                 &candidate.id,
                 Some(target.as_str()),
                 &integration,
-                verified_wsl_scope,
+                pre_write_check,
             )
             .await;
 
@@ -1142,10 +1168,17 @@ pub async fn check_and_auto_switch_all(
                 switched.push((target, candidate.email));
             }
             Err(e) => {
-                logger::log_error(&format!(
-                    "[AutoSwitch] Failed to switch target '{}' from {} to {}: {}",
-                    target, current_email, candidate.email, e
-                ));
+                if let Some(reason) = e.strip_prefix(PRE_WRITE_ABORT_PREFIX) {
+                    logger::log_warn(&format!(
+                        "[AutoSwitch] Aborting '{}' switch before credential write: {}.",
+                        target, reason
+                    ));
+                } else {
+                    logger::log_error(&format!(
+                        "[AutoSwitch] Failed to switch target '{}' from {} to {}: {}",
+                        target, current_email, candidate.email, e
+                    ));
+                }
             }
         }
     }
@@ -1698,7 +1731,7 @@ mod tests {
             account_id: &'a str,
             target: Option<&'a str>,
             _integration: &'a crate::modules::integration::SystemManager,
-            _verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+            pre_write_check: PreWriteCheckFn,
         ) -> BoxFuture<'a, Result<(), String>> {
             let target_name = target.unwrap_or("classic").to_string();
             let account_id_owned = account_id.to_string();
@@ -1726,6 +1759,15 @@ mod tests {
                 if let Some(ref release) = self.release_notify {
                     release.notified().await;
                 }
+
+                let _verified_wsl_scope = match pre_write_check() {
+                    Ok(scope) => scope,
+                    Err(err) => {
+                        self.in_flight
+                            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        return Err(err);
+                    }
+                };
 
                 if let Some(ref cred_dir) = self.credential_dir {
                     let acc = self
@@ -2617,13 +2659,13 @@ mod tests {
             account_id: &'a str,
             target: Option<&'a str>,
             integration: &'a crate::modules::integration::SystemManager,
-            verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+            pre_write_check: PreWriteCheckFn,
         ) -> BoxFuture<'a, Result<(), String>> {
-            Box::pin(account::switch_account_with_wsl_scope(
+            Box::pin(account::switch_account_with_pre_write_check(
                 account_id,
                 target,
                 integration,
-                verified_wsl_scope,
+                pre_write_check,
             ))
         }
     }
@@ -2786,7 +2828,9 @@ mod tests {
         };
         assert_eq!(
             check_active_agy_block_reason(&env_unavailable, "acp", false, None),
-            Ok(None)
+            Ok(crate::modules::wsl_sync::VerifiedWslSyncScope::Denied {
+                reason: "WSL sync was disabled during auto-switch pre-flight".to_string(),
+            })
         );
         assert!(check_active_agy_block_reason(&env_unavailable, "acp", true, None).is_err());
     }
@@ -2951,9 +2995,10 @@ mod tests {
                 account_id: &'a str,
                 target: Option<&'a str>,
                 _integration: &'a crate::modules::integration::SystemManager,
-                verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+                pre_write_check: PreWriteCheckFn,
             ) -> BoxFuture<'a, Result<(), String>> {
                 Box::pin(async move {
+                    let verified_wsl_scope = pre_write_check()?;
                     let acc = account::load_account(account_id)?;
                     let scenario = *self.scenario.lock().unwrap();
 
@@ -3256,9 +3301,10 @@ mod tests {
                 account_id: &'a str,
                 _target: Option<&'a str>,
                 _integration: &'a crate::modules::integration::SystemManager,
-                verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+                pre_write_check: PreWriteCheckFn,
             ) -> BoxFuture<'a, Result<(), String>> {
                 Box::pin(async move {
+                    let verified_wsl_scope = pre_write_check()?;
                     let expected_auto_scope =
                         crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
                             path: std::path::PathBuf::from(r"\\wsl.localhost\DistroA\home\dev"),
@@ -3520,13 +3566,13 @@ mod tests {
                 account_id: &'a str,
                 target: Option<&'a str>,
                 integration: &'a crate::modules::integration::SystemManager,
-                verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+                pre_write_check: PreWriteCheckFn,
             ) -> BoxFuture<'a, Result<(), String>> {
-                Box::pin(account::switch_account_with_wsl_scope(
+                Box::pin(account::switch_account_with_pre_write_check(
                     account_id,
                     target,
                     integration,
-                    verified_wsl_scope,
+                    pre_write_check,
                 ))
             }
         }
@@ -4027,13 +4073,13 @@ mod tests {
                 account_id: &'a str,
                 target: Option<&'a str>,
                 integration: &'a crate::modules::integration::SystemManager,
-                verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+                pre_write_check: PreWriteCheckFn,
             ) -> BoxFuture<'a, Result<(), String>> {
-                Box::pin(account::switch_account_with_wsl_scope(
+                Box::pin(account::switch_account_with_pre_write_check(
                     account_id,
                     target,
                     integration,
-                    verified_wsl_scope,
+                    pre_write_check,
                 ))
             }
         }
@@ -4311,11 +4357,12 @@ mod tests {
                 account_id: &'a str,
                 target: Option<&'a str>,
                 _integration: &'a crate::modules::integration::SystemManager,
-                _verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+                pre_write_check: PreWriteCheckFn,
             ) -> BoxFuture<'a, Result<(), String>> {
                 let account_id = account_id.to_string();
                 let target = target.map(str::to_string);
                 Box::pin(async move {
+                    let _verified_wsl_scope = pre_write_check()?;
                     assert_eq!(target.as_deref(), Some("classic"));
                     account::set_current_account_id_with_target(&account_id, target.as_deref())
                 })
@@ -4372,5 +4419,691 @@ mod tests {
             );
             assert_eq!(index.current_target_ide.as_deref(), Some("classic"));
         }
+    }
+
+    #[test]
+    fn test_check_and_auto_switch_all_config_flips_wsl_enabled_between_preflight_and_write_stays_denied(
+    ) {
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.blocking_lock();
+
+        let root_tmp =
+            std::env::temp_dir().join(format!("abv_cfg_flip_wsl_{}", uuid::Uuid::new_v4()));
+        let tmp_data = root_tmp.join("data");
+        let tmp_gemini = root_tmp.join("gemini");
+        let unverified_wsl_home = root_tmp.join("unverified_wsl_home");
+        std::fs::create_dir_all(tmp_data.join("accounts")).unwrap();
+        std::fs::create_dir_all(&tmp_gemini).unwrap();
+        std::fs::create_dir_all(unverified_wsl_home.join(".vscode-server/data/User/globalStorage"))
+            .unwrap();
+        let wsl_db = unverified_wsl_home.join(".vscode-server/data/User/globalStorage/state.vscdb");
+        let conn = rusqlite::Connection::open(&wsl_db).unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);",
+            [],
+        )
+        .unwrap();
+        let _root_guard = TempDirGuard(root_tmp);
+        let _abv_guard = EnvVarGuard::set("ABV_DATA_DIR", &tmp_data);
+        let _gemini_guard = EnvVarGuard::set("GEMINI_HOME", &tmp_gemini);
+
+        let seam = std::sync::Arc::new(RealDispatchProcessSeam {
+            agy_running: std::sync::atomic::AtomicBool::new(false),
+            wsl_status: Mutex::new(WslAgyStatus::ActiveInDistro("Ubuntu".to_string())),
+        });
+        let _seam_guard = install_test_seam(seam);
+
+        let mut app_cfg = crate::models::AppConfig::new();
+        app_cfg.wsl_sync_enabled = false;
+        app_cfg.classic_auto_switch.enabled = true;
+        app_cfg.classic_auto_switch.threshold_percentage = 10;
+        app_cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        app_cfg.classic_auto_switch.targets = vec!["acp".to_string()];
+        config::save_app_config(&app_cfg).unwrap();
+
+        let acp_cur =
+            make_account_with_refresh("acp_cur", "acp_cur@test.com", "rt_acp_cur", 0, 100);
+        let cand_ok =
+            make_account_with_refresh("cand_ok", "cand_ok@test.com", "rt_cand_ok", 80, 100);
+        account::save_account(&acp_cur).unwrap();
+        account::save_account(&cand_ok).unwrap();
+        let to_summary = |acc: &Account| crate::models::AccountSummary {
+            id: acc.id.clone(),
+            email: acc.email.clone(),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: acc.created_at,
+            last_used: acc.last_used,
+        };
+        let index = crate::models::AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![to_summary(&acp_cur), to_summary(&cand_ok)],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: Some("acp_cur".to_string()),
+        };
+        account::save_account_index(&index).unwrap();
+
+        let wsl_home_str = unverified_wsl_home.to_string_lossy().to_string();
+        let hook_triggered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_triggered_clone = hook_triggered.clone();
+        let _hook_guard = account::install_post_prepare_test_hook(move |acc_id, _target| {
+            if acc_id == "cand_ok" {
+                let mut flipped = config::load_app_config().unwrap();
+                flipped.wsl_sync_enabled = true;
+                flipped.wsl_custom_home = Some(wsl_home_str.clone());
+                config::save_app_config(&flipped).unwrap();
+                hook_triggered_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+        let switched = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("config flip transition timed out")
+            .unwrap();
+        assert_eq!(
+            switched,
+            vec![("acp".to_string(), "cand_ok@test.com".to_string())]
+        );
+        assert!(hook_triggered.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Give any background WSL thread time to flush if a fallback regression ever occurred.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+
+        let host_acp_token = tmp_gemini.join("antigravity-acp").join("acp_token.json");
+        assert!(host_acp_token.exists());
+        assert!(std::fs::read_to_string(&host_acp_token)
+            .unwrap()
+            .contains("rt_cand_ok"));
+
+        let wsl_standalone = unverified_wsl_home.join(".gemini/jetski-standalone-oauth-token");
+        let wsl_db_backup = wsl_db.with_extension("vscdb.backup");
+        assert!(!wsl_standalone.exists());
+        assert!(!wsl_db_backup.exists());
+
+        // Cross-platform verification of writer enforcement when disk config flipped enabled:
+        // automated `Denied` stays blocked, while manual `None` syncs normally.
+        crate::modules::wsl_sync::sync_account_to_wsl_blocking_with_scope(
+            &cand_ok,
+            std::time::Duration::from_secs(2),
+            Some(crate::modules::wsl_sync::VerifiedWslSyncScope::Denied {
+                reason: "WSL sync was disabled during auto-switch pre-flight".to_string(),
+            }),
+        );
+        assert!(!wsl_standalone.exists());
+        assert!(!wsl_db_backup.exists());
+
+        crate::modules::wsl_sync::sync_account_to_wsl_blocking_with_scope(
+            &cand_ok,
+            std::time::Duration::from_secs(2),
+            None,
+        );
+        assert!(wsl_standalone.exists());
+        assert!(wsl_db_backup.exists());
+    }
+
+    #[test]
+    fn test_check_and_auto_switch_all_aborts_before_credential_write_when_agy_becomes_active_during_prepare(
+    ) {
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.blocking_lock();
+
+        let root_tmp =
+            std::env::temp_dir().join(format!("abv_prepare_busy_abort_{}", uuid::Uuid::new_v4()));
+        let tmp_data = root_tmp.join("data");
+        let tmp_gemini = root_tmp.join("gemini");
+        let wsl_home = root_tmp.join("wsl_home");
+        std::fs::create_dir_all(tmp_data.join("accounts")).unwrap();
+        std::fs::create_dir_all(&tmp_gemini).unwrap();
+        std::fs::create_dir_all(wsl_home.join(".vscode-server/data/User/globalStorage")).unwrap();
+        let wsl_db = wsl_home.join(".vscode-server/data/User/globalStorage/state.vscdb");
+        let conn = rusqlite::Connection::open(&wsl_db).unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);",
+            [],
+        )
+        .unwrap();
+        let _root_guard = TempDirGuard(root_tmp);
+        let _abv_guard = EnvVarGuard::set("ABV_DATA_DIR", &tmp_data);
+        let _gemini_guard = EnvVarGuard::set("GEMINI_HOME", &tmp_gemini);
+
+        let seam = std::sync::Arc::new(RealDispatchProcessSeam {
+            agy_running: std::sync::atomic::AtomicBool::new(false),
+            wsl_status: Mutex::new(WslAgyStatus::SafeIdle(
+                crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+                    path: wsl_home.clone(),
+                    verified_distros_lower: HashSet::new(),
+                },
+            )),
+        });
+        let _seam_guard = install_test_seam(seam.clone());
+
+        let mut app_cfg = crate::models::AppConfig::new();
+        app_cfg.wsl_sync_enabled = true;
+        app_cfg.wsl_custom_home = Some(wsl_home.to_string_lossy().to_string());
+        app_cfg.classic_auto_switch.enabled = true;
+        app_cfg.classic_auto_switch.threshold_percentage = 10;
+        app_cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        app_cfg.classic_auto_switch.targets = vec!["acp".to_string()];
+        config::save_app_config(&app_cfg).unwrap();
+
+        let acp_cur =
+            make_account_with_refresh("acp_cur", "acp_cur@test.com", "rt_acp_cur", 0, 100);
+        let cand_ok =
+            make_account_with_refresh("cand_ok", "cand_ok@test.com", "rt_cand_ok", 80, 100);
+        account::save_account(&acp_cur).unwrap();
+        account::save_account(&cand_ok).unwrap();
+        let to_summary = |acc: &Account| crate::models::AccountSummary {
+            id: acc.id.clone(),
+            email: acc.email.clone(),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: acc.created_at,
+            last_used: acc.last_used,
+        };
+        let index = crate::models::AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![to_summary(&acp_cur), to_summary(&cand_ok)],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: Some("acp_cur".to_string()),
+        };
+        account::save_account_index(&index).unwrap();
+
+        let host_acp_token = tmp_gemini.join("antigravity-acp").join("acp_token.json");
+        let wsl_standalone = wsl_home.join(".gemini/jetski-standalone-oauth-token");
+        let wsl_db_backup = wsl_db.with_extension("vscdb.backup");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        // Subcase A: Host `agy` turns active during async account preparation.
+        {
+            let seam_a = seam.clone();
+            let _hook_a = account::install_post_prepare_test_hook(move |acc_id, _| {
+                if acc_id == "cand_ok" {
+                    seam_a
+                        .agy_running
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            let switched = rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        check_and_auto_switch_all(&proxy_state, None),
+                    )
+                    .await
+                })
+                .expect("subcase A timed out")
+                .unwrap();
+            assert!(switched.is_empty());
+            assert!(!host_acp_token.exists());
+            assert!(!wsl_standalone.exists());
+            assert!(!wsl_db_backup.exists());
+            assert_eq!(
+                account::load_account_index()
+                    .unwrap()
+                    .current_acp_account_id
+                    .as_deref(),
+                Some("acp_cur")
+            );
+        }
+
+        // Subcase B: WSL distro turns busy during async account preparation.
+        seam.agy_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let seam_b = seam.clone();
+            let _hook_b = account::install_post_prepare_test_hook(move |acc_id, _| {
+                if acc_id == "cand_ok" {
+                    *seam_b.wsl_status.lock().unwrap() =
+                        WslAgyStatus::ActiveInDistro("Ubuntu".to_string());
+                }
+            });
+            let switched = rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        check_and_auto_switch_all(&proxy_state, None),
+                    )
+                    .await
+                })
+                .expect("subcase B timed out")
+                .unwrap();
+            assert!(switched.is_empty());
+            assert!(!host_acp_token.exists());
+            assert!(!wsl_standalone.exists());
+            assert!(!wsl_db_backup.exists());
+            assert_eq!(
+                account::load_account_index()
+                    .unwrap()
+                    .current_acp_account_id
+                    .as_deref(),
+                Some("acp_cur")
+            );
+        }
+
+        // Subcase C: Recovery once idle confirms aborts did not record a target cooldown.
+        *seam.wsl_status.lock().unwrap() = WslAgyStatus::SafeIdle(
+            crate::modules::wsl_sync::VerifiedWslSyncScope::PinnedCustomHome {
+                path: wsl_home,
+                verified_distros_lower: HashSet::new(),
+            },
+        );
+        let switched_ok = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("subcase C timed out")
+            .unwrap();
+        assert_eq!(
+            switched_ok,
+            vec![("acp".to_string(), "cand_ok@test.com".to_string())]
+        );
+        assert!(host_acp_token.exists());
+        assert_eq!(
+            account::load_account_index()
+                .unwrap()
+                .current_acp_account_id
+                .as_deref(),
+            Some("cand_ok")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "Requires Windows host with a running WSL2 distro (e.g. ubuntu-f)"]
+    fn test_real_windows_wsl2_transition_config_flip_and_busy_during_prepare() {
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.blocking_lock();
+
+        let distro = std::env::var("ABV_WSL_TEST_DISTRO")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "ubuntu-f".to_string());
+        let tag = uuid::Uuid::new_v4().to_string();
+        let wsl_verify_root = format!("/tmp/abv_wsl_transition_{}", tag);
+        let wsl_home_posix = format!("{}/home", wsl_verify_root);
+        let wsl_custom_home_unc = format!(
+            r"\\wsl.localhost\{}\tmp\abv_wsl_transition_{}\home",
+            distro, tag
+        );
+
+        struct WslTransitionCleanup {
+            distro: String,
+            wsl_root: String,
+            pid: std::sync::Arc<Mutex<Option<u32>>>,
+        }
+
+        impl Drop for WslTransitionCleanup {
+            fn drop(&mut self) {
+                let mut cmd_str = String::new();
+                if let Some(pid) = *self.pid.lock().unwrap() {
+                    cmd_str.push_str(&format!("kill -TERM {} 2>/dev/null || true; ", pid));
+                }
+                cmd_str.push_str(&format!("rm -rf '{}'\n", self.wsl_root));
+                let _ = run_wsl_command_bounded(
+                    &["-d", &self.distro, "--", "sh", "-s"],
+                    Some(cmd_str.as_bytes()),
+                    std::time::Duration::from_secs(5),
+                );
+            }
+        }
+
+        let live_pid = std::sync::Arc::new(Mutex::new(None));
+        let _wsl_cleanup = WslTransitionCleanup {
+            distro: distro.clone(),
+            wsl_root: wsl_verify_root.clone(),
+            pid: live_pid.clone(),
+        };
+
+        let prep_cmd = format!(
+            "mkdir -p '{home}/.vscode-server/data/User/globalStorage' '{root}/bin' && cp /bin/sleep '{root}/bin/agy' && chmod +x '{root}/bin/agy'\n",
+            home = wsl_home_posix,
+            root = wsl_verify_root
+        );
+        let prep_out = run_wsl_command_bounded(
+            &["-d", &distro, "--", "sh", "-s"],
+            Some(prep_cmd.as_bytes()),
+            std::time::Duration::from_secs(25),
+        )
+        .expect("prepare isolated WSL2 transition dirs failed");
+        assert!(prep_out.status.success());
+
+        let wsl_db_posix = format!(
+            "{}/.vscode-server/data/User/globalStorage/state.vscdb",
+            wsl_home_posix
+        );
+        let init_db_cmd = format!(
+            "python3 -c \"import sqlite3; c=sqlite3.connect('{}'); c.execute('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)'); c.commit(); c.close()\"\n",
+            wsl_db_posix
+        );
+        assert!(run_wsl_command_bounded(
+            &["-d", &distro, "--", "sh", "-s"],
+            Some(init_db_cmd.as_bytes()),
+            std::time::Duration::from_secs(5),
+        )
+        .expect("init isolated WSL state.vscdb failed")
+        .status
+        .success());
+        let wsl_db_unc = std::path::PathBuf::from(&wsl_custom_home_unc)
+            .join(".vscode-server/data/User/globalStorage/state.vscdb");
+
+        let root_tmp =
+            std::env::temp_dir().join(format!("abv_real_wsl_transition_{}", uuid::Uuid::new_v4()));
+        let tmp_data = root_tmp.join("data");
+        let tmp_gemini = root_tmp.join("gemini");
+        std::fs::create_dir_all(tmp_data.join("accounts")).unwrap();
+        std::fs::create_dir_all(&tmp_gemini).unwrap();
+        let _root_guard = TempDirGuard(root_tmp);
+        let _abv_guard = EnvVarGuard::set("ABV_DATA_DIR", &tmp_data);
+        let _gemini_guard = EnvVarGuard::set("GEMINI_HOME", &tmp_gemini);
+
+        struct LiveWslTransitionSeam;
+
+        impl AutoSwitchTestSeam for LiveWslTransitionSeam {
+            fn load_app_config(&self) -> Result<crate::models::AppConfig, String> {
+                config::load_app_config()
+            }
+
+            fn is_antigravity_running(&self, _client: Option<&str>) -> bool {
+                false
+            }
+
+            fn is_process_running_by_name(&self, _name: &str) -> bool {
+                false
+            }
+
+            fn probe_wsl_agy_status(&self, custom_home: Option<&str>) -> WslAgyStatus {
+                probe_wsl_agy_status_live(custom_home)
+            }
+
+            fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
+                account::detect_active_clients_status()
+            }
+
+            fn list_accounts(&self) -> Result<Vec<Account>, String> {
+                account::list_accounts()
+            }
+
+            fn switch_account<'a>(
+                &'a self,
+                account_id: &'a str,
+                target: Option<&'a str>,
+                integration: &'a crate::modules::integration::SystemManager,
+                pre_write_check: PreWriteCheckFn,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(account::switch_account_with_pre_write_check(
+                    account_id,
+                    target,
+                    integration,
+                    pre_write_check,
+                ))
+            }
+        }
+
+        let _seam_guard = install_test_seam(std::sync::Arc::new(LiveWslTransitionSeam));
+
+        let spawn_wsl_agy = || -> u32 {
+            let spawn_cmd = format!(
+                "python3 -c \"import subprocess; p=subprocess.Popen(['{root}/bin/agy','60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); print(p.pid)\"\n",
+                root = wsl_verify_root
+            );
+            let out = run_wsl_command_bounded(
+                &["-d", &distro, "--", "sh", "-s"],
+                Some(spawn_cmd.as_bytes()),
+                std::time::Duration::from_secs(5),
+            )
+            .expect("spawn dummy WSL agy process failed");
+            assert!(out.status.success());
+            let pid: u32 = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .expect("parse WSL agy PID");
+            *live_pid.lock().unwrap() = Some(pid);
+            pid
+        };
+
+        let kill_wsl_agy = |pid: u32| {
+            let kill_cmd = format!(
+                "kill -TERM {} 2>/dev/null || true; for i in $(seq 1 40); do kill -0 {} 2>/dev/null || break; sleep 0.05; done\n",
+                pid, pid
+            );
+            let _ = run_wsl_command_bounded(
+                &["-d", &distro, "--", "sh", "-s"],
+                Some(kill_cmd.as_bytes()),
+                std::time::Duration::from_secs(5),
+            );
+            *live_pid.lock().unwrap() = None;
+        };
+
+        let is_wsl_pid_alive = |pid: u32| -> bool {
+            let cmd = format!("kill -0 {} && echo ALIVE\n", pid);
+            let out = run_wsl_command_bounded(
+                &["-d", &distro, "--", "sh", "-s"],
+                Some(cmd.as_bytes()),
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+            String::from_utf8_lossy(&out.stdout).contains("ALIVE")
+        };
+
+        let acp_cur =
+            make_account_with_refresh("acp_cur", "acp_cur@test.com", "rt_acp_cur", 0, 100);
+        let cand_ok =
+            make_account_with_refresh("cand_ok", "cand_ok@test.com", "rt_cand_ok", 80, 100);
+        account::save_account(&acp_cur).unwrap();
+        account::save_account(&cand_ok).unwrap();
+        let to_summary = |acc: &Account| crate::models::AccountSummary {
+            id: acc.id.clone(),
+            email: acc.email.clone(),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: acc.created_at,
+            last_used: acc.last_used,
+        };
+        let reset_state = |wsl_enabled: bool| {
+            let mut app_cfg = crate::models::AppConfig::new();
+            app_cfg.wsl_sync_enabled = wsl_enabled;
+            app_cfg.wsl_custom_home = Some(wsl_custom_home_unc.clone());
+            app_cfg.classic_auto_switch.enabled = true;
+            app_cfg.classic_auto_switch.threshold_percentage = 10;
+            app_cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+            app_cfg.classic_auto_switch.targets = vec!["acp".to_string()];
+            config::save_app_config(&app_cfg).unwrap();
+            let index = crate::models::AccountIndex {
+                version: "2.0".to_string(),
+                accounts: vec![to_summary(&acp_cur), to_summary(&cand_ok)],
+                current_account_id: None,
+                current_target_ide: None,
+                current_classic_account_id: None,
+                current_ide_account_id: None,
+                current_agy_account_id: None,
+                current_acp_account_id: Some("acp_cur".to_string()),
+            };
+            account::save_account_index(&index).unwrap();
+            clear_target_cooldowns_for_test();
+        };
+
+        let host_acp_token = tmp_gemini.join("antigravity-acp").join("acp_token.json");
+        let wsl_home_unc_path = std::path::PathBuf::from(&wsl_custom_home_unc);
+        let wsl_standalone = wsl_home_unc_path.join(".gemini/jetski-standalone-oauth-token");
+        let wsl_db_backup = wsl_db_unc.with_extension("vscdb.backup");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        // Transition 1: Disk `wsl_sync_enabled` flips false -> true between pre-flight and write
+        // while live WSL2 `agy` runs in `ubuntu-f`. Automated `Denied` stays blocked (no WSL writes).
+        let pid_t1 = spawn_wsl_agy();
+        reset_state(false);
+        {
+            let custom_home_clone = wsl_custom_home_unc.clone();
+            let _hook_t1 = account::install_post_prepare_test_hook(move |acc_id, _| {
+                if acc_id == "cand_ok" {
+                    let mut flipped = config::load_app_config().unwrap();
+                    flipped.wsl_sync_enabled = true;
+                    flipped.wsl_custom_home = Some(custom_home_clone.clone());
+                    config::save_app_config(&flipped).unwrap();
+                }
+            });
+            let switched_t1 = rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        check_and_auto_switch_all(&proxy_state, None),
+                    )
+                    .await
+                })
+                .expect("transition 1 timed out")
+                .unwrap();
+            println!("[WSL_TRANSITION] config_flip switched={:?}", switched_t1);
+            assert_eq!(
+                switched_t1,
+                vec![("acp".to_string(), "cand_ok@test.com".to_string())]
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(std::fs::read_to_string(&host_acp_token)
+            .unwrap()
+            .contains("rt_cand_ok"));
+        assert!(!wsl_standalone.exists());
+        assert!(!wsl_db_backup.exists());
+        assert!(is_wsl_pid_alive(pid_t1));
+        kill_wsl_agy(pid_t1);
+
+        // Transition 2: Pre-flight sees WSL2 SafeIdle, then live WSL2 `agy` spawns during
+        // account preparation in `account.rs` before `pre_write_check` runs.
+        let _ = std::fs::remove_file(&host_acp_token);
+        reset_state(true);
+        assert!(matches!(
+            probe_wsl_agy_status_live(Some(&wsl_custom_home_unc)),
+            WslAgyStatus::SafeIdle(_)
+        ));
+        {
+            let distro_c = distro.clone();
+            let root_c = wsl_verify_root.clone();
+            let pid_slot = live_pid.clone();
+            let _hook_t2 = account::install_post_prepare_test_hook(move |acc_id, _| {
+                if acc_id == "cand_ok" {
+                    let spawn_cmd = format!(
+                        "python3 -c \"import subprocess; p=subprocess.Popen(['{root}/bin/agy','60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); print(p.pid)\"\n",
+                        root = root_c
+                    );
+                    let out = run_wsl_command_bounded(
+                        &["-d", &distro_c, "--", "sh", "-s"],
+                        Some(spawn_cmd.as_bytes()),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .expect("hook spawn WSL agy failed");
+                    assert!(out.status.success());
+                    let pid: u32 = String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .parse()
+                        .expect("parse hook WSL agy PID");
+                    *pid_slot.lock().unwrap() = Some(pid);
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            });
+
+            let switched_t2 = rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        check_and_auto_switch_all(&proxy_state, None),
+                    )
+                    .await
+                })
+                .expect("transition 2 timed out")
+                .unwrap();
+            println!(
+                "[WSL_TRANSITION] idle_to_busy_during_prepare switched={:?}",
+                switched_t2
+            );
+            assert!(switched_t2.is_empty());
+        }
+        assert!(!host_acp_token.exists());
+        assert!(!wsl_standalone.exists());
+        assert!(!wsl_db_backup.exists());
+        assert_eq!(
+            account::load_account_index()
+                .unwrap()
+                .current_acp_account_id
+                .as_deref(),
+            Some("acp_cur")
+        );
+        let pid_t2 = live_pid.lock().unwrap().expect("expected hook spawned PID");
+        assert!(is_wsl_pid_alive(pid_t2));
+
+        // Cleanup WSL2 `agy` and confirm subsequent run completes cleanly.
+        kill_wsl_agy(pid_t2);
+        let recovered = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    check_and_auto_switch_all(&proxy_state, None),
+                )
+                .await
+            })
+            .expect("transition recovery timed out")
+            .unwrap();
+        println!(
+            "[WSL_TRANSITION] recovery_after_idle switched={:?}",
+            recovered
+        );
+        assert_eq!(
+            recovered,
+            vec![("acp".to_string(), "cand_ok@test.com".to_string())]
+        );
+        assert!(std::fs::read_to_string(&host_acp_token)
+            .unwrap()
+            .contains("rt_cand_ok"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if wsl_standalone.exists() && wsl_db_backup.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(wsl_standalone.exists());
+        assert!(wsl_db_backup.exists());
     }
 }

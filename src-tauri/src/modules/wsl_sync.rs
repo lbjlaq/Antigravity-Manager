@@ -361,8 +361,16 @@ where
 }
 
 /// Verified WSL sync scope captured during pre-flight active-`agy` probing.
-/// When pinned around a switch, `wsl_sync` rejects any drifted or fallback home resolution
-/// that exceeds what was actually verified idle.
+///
+/// Automated callers (such as `auto_switch`) must pass `Some(...)`:
+/// - `PinnedCustomHome` / `VerifiedDistrosOnly`: pre-flight approved syncing only within that
+///   verified scope.
+/// - `Denied`: automated pre-flight did not approve WSL writes (e.g. `wsl_sync_enabled` was
+///   `false` during pre-flight). `wsl_sync` must never treat this like a manual `None` call and
+///   fall back to unrestricted disk-config sync if `wsl_sync_enabled` flips before write time.
+///
+/// `Option::None` is reserved strictly for manual switch callers, which are allowed to sync per the
+/// current disk configuration without pre-flight scope pinning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifiedWslSyncScope {
     /// Pre-flight probe resolved a specific custom home (`CustomWslHome` or `CustomLocalPath`)
@@ -375,6 +383,8 @@ pub enum VerifiedWslSyncScope {
     /// Pre-flight probe fell back to enumerating all running distros and verified each one as
     /// `SafeIdle`. Sync may only touch WSL UNC homes whose distro is in this verified set.
     VerifiedDistrosOnly(HashSet<String>),
+    /// Automated caller did not approve WSL writes during pre-flight checks.
+    Denied { reason: String },
 }
 
 /// 校验本次待同步的 WSL 主目录列表是否仍完全落在预检放行的作用域内。
@@ -383,6 +393,10 @@ pub fn validate_wsl_homes_against_verified_scope(
     scope: &VerifiedWslSyncScope,
 ) -> Result<(), String> {
     match scope {
+        VerifiedWslSyncScope::Denied { reason } => Err(format!(
+            "WSL sync was not approved by pre-flight check: {}",
+            reason
+        )),
         VerifiedWslSyncScope::PinnedCustomHome {
             path,
             verified_distros_lower,
@@ -608,6 +622,30 @@ fn sync_account_to_wsl_inner(
     let _ = sync_account_to_wsl_with_resolved_homes(account, &target_homes, verified_scope);
 }
 
+/// Loads current disk WSL sync settings and enforces automated caller opt-out (`Denied`) before
+/// spawning background sync work. `None` remains unrestricted per disk config for manual callers.
+fn load_enabled_wsl_custom_home(
+    verified_scope: Option<&VerifiedWslSyncScope>,
+) -> Option<Option<String>> {
+    let Ok(config) = crate::modules::config::load_app_config() else {
+        return None;
+    };
+
+    if !config.wsl_sync_enabled {
+        return None;
+    }
+
+    if let Some(VerifiedWslSyncScope::Denied { reason }) = verified_scope {
+        crate::modules::logger::log_warn(&format!(
+            "[WSL Sync] Skipping WSL sync because caller did not approve WSL writes: {}",
+            reason
+        ));
+        return None;
+    }
+
+    Some(config.wsl_custom_home)
+}
+
 /// 将账号凭据有界阻塞同步至 WSL 环境（手动入口保持无范围限制；自动切号路径使用 `_with_scope` 传入预检范围）
 pub fn sync_account_to_wsl_blocking(
     account: &crate::models::Account,
@@ -622,16 +660,11 @@ pub fn sync_account_to_wsl_blocking_with_scope(
     timeout: std::time::Duration,
     verified_scope: Option<VerifiedWslSyncScope>,
 ) {
-    let Ok(config) = crate::modules::config::load_app_config() else {
+    let Some(custom_home) = load_enabled_wsl_custom_home(verified_scope.as_ref()) else {
         return;
     };
 
-    if !config.wsl_sync_enabled {
-        return;
-    }
-
     let account_clone = account.clone();
-    let custom_home = config.wsl_custom_home.clone();
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
@@ -661,16 +694,11 @@ pub fn sync_account_to_wsl_with_scope(
     account: &crate::models::Account,
     verified_scope: Option<VerifiedWslSyncScope>,
 ) {
-    let Ok(config) = crate::modules::config::load_app_config() else {
+    let Some(custom_home) = load_enabled_wsl_custom_home(verified_scope.as_ref()) else {
         return;
     };
 
-    if !config.wsl_sync_enabled {
-        return;
-    }
-
     let account_clone = account.clone();
-    let custom_home = config.wsl_custom_home.clone();
 
     // 在独立后台线程中执行跨环境文件写入，彻底与宿主机主切号流程隔离
     std::thread::spawn(move || {
@@ -961,5 +989,74 @@ mod tests {
             &verified_set
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_verified_wsl_sync_scope_denied_blocks_sync_even_when_config_enabled() {
+        let _sandbox = crate::modules::config::TestDataDirGuard::new("wsl_sync_denied");
+        let wsl_home = _sandbox.dir.join("simulated_wsl_home");
+        std::fs::create_dir_all(&wsl_home).unwrap();
+
+        let mut cfg = crate::modules::config::load_app_config().unwrap();
+        cfg.wsl_sync_enabled = true;
+        cfg.wsl_custom_home = Some(wsl_home.to_string_lossy().to_string());
+        crate::modules::config::save_app_config(&cfg).unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let token = crate::models::TokenData {
+            access_token: "at_denied_test".to_string(),
+            refresh_token: "1//rt_denied_test".to_string(),
+            expires_in: 3600,
+            expiry_timestamp: now + 3600,
+            token_type: "Bearer".to_string(),
+            email: Some("denied@test.com".to_string()),
+            project_id: None,
+            oauth_client_key: None,
+            session_id: None,
+            is_gcp_tos: false,
+            id_token: None,
+        };
+        let account = crate::models::Account::new(
+            "denied_test".to_string(),
+            "denied@test.com".to_string(),
+            token,
+        );
+
+        let denied = VerifiedWslSyncScope::Denied {
+            reason: "WSL sync was disabled during auto-switch pre-flight".to_string(),
+        };
+        assert!(validate_wsl_homes_against_verified_scope(
+            std::slice::from_ref(&wsl_home),
+            &denied
+        )
+        .is_err());
+        assert!(!sync_account_to_wsl_with_resolved_homes(
+            &account,
+            std::slice::from_ref(&wsl_home),
+            Some(&denied)
+        ));
+        assert!(!wsl_home.join(".gemini").exists());
+
+        // Blocking entrypoint must also refuse to fall back to unrestricted disk config sync.
+        sync_account_to_wsl_blocking_with_scope(
+            &account,
+            std::time::Duration::from_secs(2),
+            Some(denied),
+        );
+        assert!(
+            !wsl_home
+                .join(".gemini/jetski-standalone-oauth-token")
+                .exists(),
+            "Denied automated scope must not write WSL credentials when disk config flips enabled"
+        );
+
+        // Manual callers pass `None`, which remains permitted to sync per disk config.
+        sync_account_to_wsl_blocking_with_scope(&account, std::time::Duration::from_secs(2), None);
+        assert!(
+            wsl_home
+                .join(".gemini/jetski-standalone-oauth-token")
+                .exists(),
+            "Manual None scope must continue honoring disk wsl_sync_enabled = true"
+        );
     }
 }
