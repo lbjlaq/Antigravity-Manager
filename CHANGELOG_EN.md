@@ -3,6 +3,36 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.6 (2026-12-10)**:
+        -   **[Account State & List Reliability] Probe-First State, Validation Lock Fixes & Selection Scroll Regression (Ref #3630, Fixes #4252, Thanks to @jeikl)**:
+            -   **Probe Results Take Precedence Over Quota Persistence**: Data-plane inference probes are now authoritative for account state. A quota HTTP 200 cannot clear validation locks, re-probe cooldown expiry does not mean recovery, and stale or concurrent probe outcomes cannot overwrite newly observed validation or ban locks. (Ref #3630, Thanks to @jeikl)
+            -   **Accounts List No Longer Scrolls or Appears Collapsed After Selection**: Capture scroll position before checkbox focus and restore it after selection-driven toolbar insertion and dynamic pagination changes; expanded the checkbox hit area while retaining the existing toolbar layout and keyboard accessibility. (Fixes #4252, Ref #4171, Thanks to @jeikl)
+        -   **[Responses Logs] Complete Non-Streaming Tool Calls & Namespaces (Ref #1643, PR #4249, Thanks to @cubelikeplayDaniel)**:
+            -   **Non-Streaming Responses Tool Calls**: The structured response viewer now renders messages, reasoning summaries, function calls, and custom tool calls in order while preserving IDs and inputs; historical tool `namespace` values are no longer collapsed. This only affects log presentation, not gateway responses or storage. (PR #4249, Thanks to @cubelikeplayDaniel)
+        -   **[Probe Reliability & Desktop Credentials] Beta Probe Cooldown, Model Selection & Hub Fallback Restored (PR #4253, PR #4254, Ref #4201, #4218, #4221, #4149, #4169, Thanks to @cubelikeplayDaniel, @koeria)**:
+            -   **Ban-Probe Cooldown & Model Selection**: Inconclusive probes retain the previous conclusive timestamp to avoid premature retries; the background probe model is selected from the official available-model catalog while preserving validation/ban lock precedence and concurrency protection. (PR #4253, Ref #4201, #4218, #4221, Thanks to @cubelikeplayDaniel)
+            -   **Hub Credential Fallback Sync**: Hub account switching now synchronizes the shared fallback credential for existing profiles using the Beta atomic-write path, while keeping agy, WSL, and Keyring write paths isolated. Native Windows Hub verification remains open for community feedback. (PR #4254, Ref #4149, #4169, Thanks to @cubelikeplayDaniel, @koeria)
+
+    *   **v5.0.6-beta.5 (2026-12-08)**:
+        -   **[Accounts & Tag Management] Customizable Preset Quick Tags & Account Persistence Hardening (Fixes #4242, PR #4246, PR #4228, PR #4233)**:
+            -   **Preset Quick Tag Management**: Added an inline "Manage / Done" mode with `localStorage` persistence to add, remove, and reset preset quick tags in the account tag editor, complete with 12-language i18n translations. (Fixes #4242, PR #4246)
+            -   **Tier Derivation & Atomic Saves**: Derived subscription tier from quota instead of OAuth client and separated 403 from ban appeals (PR #4228); serialized account settings updates and preserved credentials on failed writes (PR #4233).
+        -   **[Linux & Proxy Pool Fixes] Electron ASAR Index Parsing, Self-Signed HTTPS Proxy & Tool Call Logs (Fixes #4234, PR #4244, PR #4235, PR #4243, Thanks to @ThermalEng)**:
+            -   **Linux Hub Fingerprint Detection**: Implemented Electron ASAR (Chromium Pickle) header & index parsing to locate root `package.json`/`product.json` and added symlink fallback for `language_server` CL extraction. (PR #4244, Thanks to @ThermalEng)
+            -   **Proxy Pool & Monitor Logs**: Added self-signed HTTPS proxy connection support and partial request read handling (Fixes #4234, PR #4235); surfaced tool calls in response logs (PR #4243).
+        -   **[CLI, Config & Frontend Stability] Proxy-Aware Switching, Config Serialization & Accessibility (PR #4232, PR #4229, PR #4227, PR #4230, PR #4222, PR #4219, PR #4220)**:
+            -   **CLI & Config Persistence**: Added proxy-aware switching and reuse strategy for `agy` (PR #4232); serialized proxy config mutations while preserving queued edits (PR #4229); preserved update channel state across config saves (PR #4227).
+            -   **Frontend & Accessibility**: Discarded stale async responses in Token Stats (PR #4230); added Traditional Chinese local usage translations (PR #4222); associated General settings selects with labels and exposed selected Token Stats views (PR #4219, PR #4220).
+
+    *   **v5.0.6-beta.4 (2026-12-05)**:
+        -   **[Token Stats] Local Token Usage Report (shared collector with Antigravity Manager) (PR #4217)**:
+            -   **New "Gateway / Local" Source Switch**: Token Stats gains a data-source switch (defaults to Gateway). Local mode reads on-device usage history from `antigravity`, `agy` (Antigravity Tools) and `gemini_cli` clients and aggregates totals, sources and per-model breakdowns for the selected range; missing breakdowns render as "—" rather than 0, and local totals do not represent billing, quotas, or gateway account attribution.
+            -   **Read-Only Collection & Privacy Hardening**: The collector is a byte-for-byte snapshot of the canonical Manager implementation (per-file inventory and SHA-256 verification) and only scans source history read-only; SQLite is read from a private temporary copy (`0700` directory, `0600` files, current-user LocalAppData on Windows) with continuous fingerprint checks that reject concurrent changes.
+            -   **Desktop and Web/Headless Entry Points**: The desktop app reads the system HOME over Tauri IPC (optional `GEMINI_CLI_HOME`); Web/Headless is served by the admin-authenticated `GET /api/stats/token/local`, enabled only when an absolute `ABV_LOCAL_USAGE_HOME` (and optional `ABV_LOCAL_USAGE_GEMINI_HOME`) is explicitly configured — unconfigured roots return an empty unconfigured report and never fall back to the ambient HOME. Docker docs, `.env.example` and a compose example are included.
+        -   **[Accessibility] Selected-State Semantics for Settings Sections & Dashboard Views (PR #4208, PR #4209)**:
+            -   **Settings Side Navigation**: Added current-section semantics (`aria-current` / selected state) to the Settings sidebar for keyboard and screen-reader users. (PR #4208)
+            -   **Dashboard Display Views**: Added `aria-pressed` to the Dashboard display-view switch so the active view is exposed to assistive technology. (PR #4209)
+
     *   **v5.0.6-beta.3 (2026-12-05)**:
         -   **[Quota Billing & Risk-Control Hardening] End-to-End `requestType` Mode, Persistent 6h Ban-Probe Cooldown & Split Auto-Refresh Intervals (Fixes #4160, Fixes #4201, Fixes #4206, PR #4170, PR #4202, Thanks to @koeria)**:
             -   **End-to-End Configurable `requestType`**: Added `experimental.request_type_mode` (`agent` | `standard` | `none`, default `agent`) and fixed hardcoded `"agent"` overrides in OpenAI / Claude / Gemini envelope builders, `inbound.rs` fallback, and Headless/Docker startup so tool-bearing requests properly honor `standard` / `none` (1× billing). (Fixes #4160, PR #4170, Thanks to @koeria)

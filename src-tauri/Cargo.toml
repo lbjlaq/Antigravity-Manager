@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-tools"
-version = "5.0.6-beta.3"
+version = "5.0.6-beta.6"
 description = "Antigravity Tools"
 authors = ["you"]
 license = "CC-BY-NC-SA-4.0"
@@ -28,6 +28,7 @@ path = "src/bin/server.rs"
 tauri-build = { version = "^2.2.5", features = [] }
 
 [dependencies]
+am-local-usage = { path = "vendor/am-local-usage" }
 tauri = { version = "^2.2.5", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
@@ -104,3 +105,5 @@ custom-protocol = ["tauri/custom-protocol"]
 [dev-dependencies]
 tempfile = "3.10"
 tokio = { version = "1", features = ["test-util"] }
+rcgen = "0.13"
+tokio-rustls = "0.26.4"

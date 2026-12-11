@@ -6,8 +6,8 @@ pub mod token;
 
 pub use account::{
     Account, AccountBanInfo, AccountExportItem, AccountExportResponse, AccountIndex,
-    AccountSummary, ActiveClientsStatus, BatchImportProgress, BatchImportResult, DeviceProfile,
-    DeviceProfileVersion, ImportAccountEntry,
+    AccountProbeState, AccountSummary, ActiveClientsStatus, BatchImportProgress, BatchImportResult,
+    DeviceProfile, DeviceProfileVersion, ImportAccountEntry,
 };
 pub use config::{AppConfig, CircuitBreakerConfig, QuotaProtectionConfig};
 pub use official_model::{OfficialModelCatalog, OfficialModelInfo};

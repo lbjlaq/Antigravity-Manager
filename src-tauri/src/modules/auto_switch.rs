@@ -805,7 +805,7 @@ pub fn find_model_percentage(quota: &QuotaData, model_pattern: &str) -> Option<i
 /// * `threshold`: 触发阈值百分比 (0-99)。当监控模型配额 <= threshold 时判定为耗尽
 /// * `monitored_models`: 监控模型列表。若非空，任一监控模型低于阈值即判定为耗尽；若为空，则全部核心模型归零才触发
 pub fn is_account_depleted(account: &Account, threshold: i32, monitored_models: &[String]) -> bool {
-    // 1. 禁用或封禁；验证锁按 until 判断，过期后不再判死。
+    // 1. 禁用或封禁；验证锁只有权威探针成功或用户显式解除才能清除。
     if account.disabled
         || account.banned
         || account.is_validation_block_active(chrono::Utc::now().timestamp())
@@ -857,17 +857,16 @@ pub fn is_account_depleted(account: &Account, threshold: i32, monitored_models: 
         .collect();
 
     if !gemini_models.is_empty() {
-        let has_available_gemini = gemini_models
-            .iter()
-            .any(|m| find_model_percentage(q, &m.name).unwrap_or(m.percentage) > threshold);
+        let has_available_gemini = gemini_models.iter().any(|m| {
+            find_model_percentage(q, &m.name).is_some_and(|percentage| percentage > threshold)
+        });
         if !has_available_gemini {
             return true;
         }
     } else if !q.models.is_empty() {
-        let has_any = q
-            .models
-            .iter()
-            .any(|m| find_model_percentage(q, &m.name).unwrap_or(m.percentage) > threshold);
+        let has_any = q.models.iter().any(|m| {
+            find_model_percentage(q, &m.name).is_some_and(|percentage| percentage > threshold)
+        });
         if !has_any {
             return true;
         }
@@ -1738,7 +1737,9 @@ mod tests {
                         .cloned()
                         .ok_or_else(|| format!("Account not found: {}", account_id_owned))?;
                     crate::modules::integration::write_to_file_credentials_to_dir(
-                        cred_dir, &acc, false,
+                        cred_dir,
+                        &acc,
+                        crate::modules::integration::FileCredentialTarget::Shared,
                     )?;
                 }
 
@@ -4235,5 +4236,141 @@ mod tests {
             user_state
         );
         drop(_seam_guard);
+    }
+
+    fn make_weekly_exhausted_account(id: &str, email: &str, tier: &str) -> Account {
+        let mut exhausted = make_test_account(id, email, 100, 80, Some(tier));
+        let reset_time = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let quota = exhausted.quota.as_mut().unwrap();
+        quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".to_string(),
+            description: None,
+            buckets: [("5h", 1.0), ("weekly", 0.0)]
+                .into_iter()
+                .map(|(window, remaining_fraction)| QuotaBucket {
+                    bucket_id: format!("gemini-{window}"),
+                    window: window.to_string(),
+                    remaining_fraction,
+                    reset_time: reset_time.clone(),
+                    observed_at: None,
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                })
+                .collect(),
+        }]);
+        exhausted
+    }
+
+    #[test]
+    fn test_find_best_candidate_rejects_exhausted_weekly_quota_without_monitored_models() {
+        let exhausted = make_weekly_exhausted_account("exhausted", "empty@example.test", "PRO");
+        let available = make_test_account("available", "ok@example.test", 40, 40, Some("FREE"));
+
+        let candidate = find_best_candidate("current", &[exhausted, available], 0, &[]).unwrap();
+        assert_eq!(candidate.id, "available");
+    }
+
+    #[test]
+    fn test_classic_auto_switch_respects_weekly_quota_for_current_and_candidates() {
+        struct ClassicWeeklyQuotaSeam;
+
+        impl AutoSwitchTestSeam for ClassicWeeklyQuotaSeam {
+            fn load_app_config(&self) -> Result<crate::models::AppConfig, String> {
+                config::load_app_config()
+            }
+
+            fn is_antigravity_running(&self, client: Option<&str>) -> bool {
+                client != Some("ide")
+            }
+
+            fn is_process_running_by_name(&self, _name: &str) -> bool {
+                false
+            }
+
+            fn detect_active_clients_status(&self) -> Result<ActiveClientsStatus, String> {
+                let index = account::load_account_index()?;
+                Ok(ActiveClientsStatus {
+                    classic_account_id: index.current_classic_account_id,
+                    classic_email: None,
+                    ide_account_id: None,
+                    ide_email: None,
+                    agy_account_id: None,
+                    agy_email: None,
+                    acp_account_id: None,
+                    acp_email: None,
+                })
+            }
+
+            fn list_accounts(&self) -> Result<Vec<Account>, String> {
+                account::list_accounts()
+            }
+
+            fn switch_account<'a>(
+                &'a self,
+                account_id: &'a str,
+                target: Option<&'a str>,
+                _integration: &'a crate::modules::integration::SystemManager,
+                _verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                let account_id = account_id.to_string();
+                let target = target.map(str::to_string);
+                Box::pin(async move {
+                    assert_eq!(target.as_deref(), Some("classic"));
+                    account::set_current_account_id_with_target(&account_id, target.as_deref())
+                })
+            }
+        }
+
+        let _sandbox = config::TestDataDirGuard::new("classic_weekly_quota");
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.blocking_lock();
+        let _seam_guard = install_test_seam(std::sync::Arc::new(ClassicWeeklyQuotaSeam));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        let current = make_weekly_exhausted_account("current", "current@example.test", "PRO");
+        let exhausted = make_weekly_exhausted_account("exhausted", "empty@example.test", "ULTRA");
+        let available = make_test_account("available", "ok@example.test", 40, 40, Some("FREE"));
+        let [current_id, _, available_id] = [current, exhausted, available].map(|fixture| {
+            let mut saved = account::add_account(fixture.email, None, fixture.token).unwrap();
+            saved.quota = fixture.quota;
+            account::save_account(&saved).unwrap();
+            saved.id
+        });
+
+        for monitored_models in [vec!["gemini".to_string(), "claude".to_string()], vec![]] {
+            account::set_current_account_id_with_target(&current_id, Some("classic")).unwrap();
+            let mut cfg = config::load_app_config().unwrap();
+            cfg.classic_auto_switch.enabled = true;
+            cfg.classic_auto_switch.threshold_percentage = 0;
+            cfg.classic_auto_switch.monitored_models = monitored_models.clone();
+            cfg.classic_auto_switch.targets = vec!["classic".to_string()];
+            cfg.wsl_sync_enabled = false;
+            config::save_generic_app_config(cfg).unwrap();
+            clear_target_cooldowns_for_test();
+
+            let switched = rt
+                .block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        check_and_auto_switch_all(&proxy_state, None),
+                    )
+                    .await
+                })
+                .expect("Classic switch timed out")
+                .unwrap();
+
+            assert_eq!(
+                switched,
+                vec![("classic".to_string(), "ok@example.test".to_string())],
+                "monitored_models={monitored_models:?}",
+            );
+            let index = account::load_account_index().unwrap();
+            assert_eq!(
+                index.current_classic_account_id.as_ref(),
+                Some(&available_id)
+            );
+            assert_eq!(index.current_target_ide.as_deref(), Some("classic"));
+        }
     }
 }

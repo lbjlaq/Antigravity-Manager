@@ -67,6 +67,28 @@ jobs:
           workspaces: "src-tauri"
           save-if: ${{ github.event_name == 'push' }}
 
+      - name: Node.js setup for vendoring checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Verify the pinned local usage crate
+        run: |
+          node --test scripts/sync-local-usage.test.mjs
+          node scripts/sync-local-usage.mjs --check
+
+      - name: Test the verified local usage crate outside the checkout
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $copy = Join-Path $env:RUNNER_TEMP "am-local-usage-$([guid]::NewGuid())"
+          Copy-Item -Path src-tauri/vendor/am-local-usage -Destination $copy -Recurse
+          try {
+            cargo test --manifest-path (Join-Path $copy 'Cargo.toml') -- --test-threads=1
+          } finally {
+            Remove-Item -LiteralPath $copy -Recurse -Force
+          }
+
       - name: Ensure frontend dist directory exists
         shell: pwsh
         run: |
@@ -94,6 +116,13 @@ jobs:
         run: |
           cd src-tauri
           cargo test --lib -- --test-threads=1 models::official_model::tests models::account::tests modules::config::tests modules::integration::tests proxy::config::tests proxy::middleware::auth::tests proxy::common::model_mapping::tests proxy::common::model_gate::tests proxy::mappers::common_utils::tests proxy::mappers::prompt_sanitizer::tests proxy::upstream::client::prompt_rewrite_tests proxy::tests::quota_protection proxy::tests::ultra_priority_tests utils::fs::tests utils::crypto::tests
+
+      - name: Run proxy TLS regressions
+        timeout-minutes: 15
+        run: |
+          cd src-tauri
+          cargo test --lib proxy::proxy_pool::tests -- --test-threads=1
+          cargo test --test proxy_pool_tls -- --test-threads=1
 
       - name: Run admin & deep-health parity tests (Linux)
         if: startsWith(matrix.platform, 'ubuntu')

@@ -1,13 +1,11 @@
 import type { Account } from '../types/account';
 
-/** 验证锁是否仍在有效窗口内；0 / 缺失表示无明确截止时间。 */
 export function isValidationBlockActive(
     account: Account,
-    nowSeconds: number = Math.floor(Date.now() / 1000)
+    _nowSeconds: number = Math.floor(Date.now() / 1000)
 ): boolean {
-    if (!account.validation_blocked) return false;
-    const until = account.validation_blocked_until;
-    return until === undefined || until === null || until === 0 || until > nowSeconds;
+    // until 只是自动重探冷却时间，不是恢复时间；只有权威探针成功或用户显式解除才清除。
+    return account.validation_blocked === true;
 }
 
 /**
@@ -125,6 +123,36 @@ export function canClearForbiddenLock(account: Account): boolean {
             !account.manual_proxy_disabled &&
             isClearableProxyLockReason(account.proxy_disabled_reason)
     );
+}
+
+const EXPLICIT_TOS_BAN_CODE_RE =
+    /(?:^|[^a-z0-9_])(tos_violation|terms_of_service_violation|account_suspended|account_banned|account_disabled|user_disabled)(?:$|[^a-z0-9_])/;
+const EXPLICIT_TOS_BAN_PHRASE_RE =
+    /(?:violation of (?:the )?terms of service|terms of service violation|violat(?:ed|ing) (?:the )?terms of service|service has been disabled in this account|account has been suspended|account is suspended|account has been disabled)/;
+
+/**
+ * 判定账号是否存在上游确认的 TOS 违规封禁（与 403 PERMISSION_DENIED 权限不足区分）。
+ */
+export function isAccountTosViolation(
+    account: Pick<Account, 'banned'>,
+    rawReason?: string | null
+): boolean {
+    if (account.banned) return true;
+    const lower = (rawReason ?? '').trim().toLowerCase();
+    if (!lower) return false;
+    if (lower.startsWith('banned:')) return true;
+    return EXPLICIT_TOS_BAN_CODE_RE.test(lower) || EXPLICIT_TOS_BAN_PHRASE_RE.test(lower);
+}
+
+/**
+ * 仅在未提取到直接验证/申诉链接且确实属于封禁或 TOS 违规时，才兜底展示 Google 官方申诉表单。
+ */
+export function shouldOfferFallbackBanAppeal(
+    account: Pick<Account, 'banned'>,
+    rawReason?: string | null,
+    hasExplicitActionUrl = false
+): boolean {
+    return !hasExplicitActionUrl && isAccountTosViolation(account, rawReason);
 }
 
 /**

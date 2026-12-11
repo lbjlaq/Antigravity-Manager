@@ -919,7 +919,7 @@ impl ShardedClientPool {
 pub struct UpstreamClient {
     default_client: RwLock<Arc<ShardedClientPool>>,
     proxy_pool: Option<Arc<crate::proxy::proxy_pool::ProxyPoolManager>>,
-    client_cache: DashMap<String, Arc<ShardedClientPool>>, // proxy_id -> sharded pool
+    client_cache: DashMap<(String, bool), Arc<ShardedClientPool>>, // (proxy_id, skip_tls_verify) -> sharded pool
     /// Fixed at construction from `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` (not hot-reloadable; restart required).
     shard_count: usize,
     user_agent_override: RwLock<Option<String>>,
@@ -1109,9 +1109,13 @@ impl UpstreamClient {
     fn build_client_pool_with_proxy(
         &self,
         proxy: rquest::Proxy,
+        skip_tls_verify: bool,
     ) -> Result<Arc<ShardedClientPool>, rquest::Error> {
         let pool = ShardedClientPool::build_with(self.shard_count, || {
-            Self::base_client_builder().proxy(proxy.clone()).build()
+            Self::base_client_builder()
+                .proxy(proxy.clone())
+                .cert_verification(!skip_tls_verify)
+                .build()
         })?;
         Ok(Arc::new(pool))
     }
@@ -1173,18 +1177,18 @@ impl UpstreamClient {
                 match pool.get_proxy_for_account(acc_id).await {
                     Ok(Some(proxy_cfg)) => {
                         let in_flight_guard = proxy_cfg.in_flight_guard.clone();
+                        let cache_key = (proxy_cfg.entry_id.clone(), proxy_cfg.skip_tls_verify);
                         // Check cache
-                        if let Some(sharded) = self.client_cache.get(&proxy_cfg.entry_id) {
+                        if let Some(sharded) = self.client_cache.get(&cache_key) {
                             return Ok((sharded.acquire(), in_flight_guard));
                         }
                         // Build new sharded pool and cache it atomically via entry API
                         let entry_id = proxy_cfg.entry_id.clone();
-                        match self.build_client_pool_with_proxy(proxy_cfg.proxy) {
+                        let skip_tls_verify = proxy_cfg.skip_tls_verify;
+                        match self.build_client_pool_with_proxy(proxy_cfg.proxy, skip_tls_verify) {
                             Ok(sharded) => {
-                                let entry = self
-                                    .client_cache
-                                    .entry(entry_id.clone())
-                                    .or_insert_with(|| {
+                                let entry =
+                                    self.client_cache.entry(cache_key).or_insert_with(|| {
                                         tracing::info!(
                                             shards = self.shard_count,
                                             "Using ProxyPool proxy ID: {} for account: {}",

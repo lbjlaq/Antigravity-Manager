@@ -5,6 +5,7 @@ const isTauri = typeof window !== 'undefined' && (!!(window as any).__TAURI_INTE
 const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'DELETE' | 'PATCH' }> = {
   // Accounts
   'list_accounts': { url: '/api/accounts', method: 'GET' },
+  'list_unreadable_accounts': { url: '/api/accounts/unreadable', method: 'GET' },
   'get_current_account': { url: '/api/accounts/current', method: 'GET' },
   'switch_account': { url: '/api/accounts/switch', method: 'POST' },
   'add_account': { url: '/api/accounts', method: 'POST' },
@@ -115,6 +116,7 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_droid_config_content': { url: '/api/proxy/droid/config', method: 'POST' },
 
   // Stats
+  'get_local_recorded_usage': { url: '/api/stats/token/local', method: 'GET' },
   'get_token_stats_minute': { url: '/api/stats/token/minute', method: 'GET' },
   'get_token_stats_hourly': { url: '/api/stats/token/hourly', method: 'GET' },
   'get_token_stats_daily': { url: '/api/stats/token/daily', method: 'GET' },

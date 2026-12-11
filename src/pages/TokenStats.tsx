@@ -41,6 +41,7 @@ import type { ModelShareItem } from '../components/token_stats/TopModelsShareCar
 import { AppleBentoView } from '../components/token_stats/AppleBentoView';
 import { CyberCockpitView } from '../components/token_stats/CyberCockpitView';
 import { PricingModal } from '../components/token_stats/PricingModal';
+import { LocalUsagePanel } from '../components/token_stats/LocalUsagePanel';
 import {
     resolvePricingRule,
     groupModelTokenStatsByFamily,
@@ -56,6 +57,8 @@ import {
 import {
     resolveTokenStatsRange,
     formatTokenStatsAxisTick,
+    createLatestRequestGuard,
+    type LatestRequestGuard,
     type MinuteSpan,
     type TimeRange,
 } from '../utils/tokenStatsRange';
@@ -161,6 +164,8 @@ const formatCurrency = (val: number): string => {
 
 const TokenStats: React.FC = () => {
     const { t } = useTranslation();
+    const [statsSource, setStatsSource] = useState<'gateway' | 'local'>('gateway');
+    const isGateway = statsSource === 'gateway';
 
     const [timeRange, setTimeRange] = useState<TimeRange>(() => {
         try {
@@ -389,7 +394,10 @@ const TokenStats: React.FC = () => {
         return { hitRate, savings };
     }, [summary]);
 
+    const fetchGuardRef = useRef<LatestRequestGuard>(createLatestRequestGuard());
+
     const fetchData = async () => {
+        const reqToken = fetchGuardRef.current.next();
         setLoading(true);
         try {
             const range = resolveTokenStatsRange(timeRange, minuteSpan);
@@ -398,18 +406,18 @@ const TokenStats: React.FC = () => {
                 startTs: range.startTs,
                 seq: (prev?.seq ?? 0) + 1,
             }));
-            let modelTrend: ModelTrendPoint[] = [];
-            let accountTrend: AccountTrendPoint[] = [];
+            let modelTrendPromise: Promise<ModelTrendPoint[]>;
+            let accountTrendPromise: Promise<AccountTrendPoint[]>;
             let classicDataPromise: Promise<TokenStatsAggregated[]>;
 
             if (range.bucket === 'minute') {
-                modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_minute', {
+                modelTrendPromise = invoke<ModelTrendPoint[]>('get_token_stats_model_trend_minute', {
                     minutes: range.minutes,
                     stepMinutes: range.stepMinutes,
                     startTs: range.startTs,
                     viewMode: modelPerspective,
                 });
-                accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_minute', {
+                accountTrendPromise = invoke<AccountTrendPoint[]>('get_token_stats_account_trend_minute', {
                     minutes: range.minutes,
                     stepMinutes: range.stepMinutes,
                     startTs: range.startTs,
@@ -420,12 +428,12 @@ const TokenStats: React.FC = () => {
                     startTs: range.startTs,
                 });
             } else if (range.bucket === 'hourly') {
-                modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_hourly', {
+                modelTrendPromise = invoke<ModelTrendPoint[]>('get_token_stats_model_trend_hourly', {
                     hours: range.hours,
                     startTs: range.startTs,
                     viewMode: modelPerspective,
                 });
-                accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_hourly', {
+                accountTrendPromise = invoke<AccountTrendPoint[]>('get_token_stats_account_trend_hourly', {
                     hours: range.hours,
                     startTs: range.startTs,
                 });
@@ -434,12 +442,12 @@ const TokenStats: React.FC = () => {
                     startTs: range.startTs,
                 });
             } else {
-                modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_daily', {
+                modelTrendPromise = invoke<ModelTrendPoint[]>('get_token_stats_model_trend_daily', {
                     days: range.days,
                     startTs: range.startTs,
                     viewMode: modelPerspective,
                 });
-                accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_daily', {
+                accountTrendPromise = invoke<AccountTrendPoint[]>('get_token_stats_account_trend_daily', {
                     days: range.days,
                     startTs: range.startTs,
                 });
@@ -448,6 +456,20 @@ const TokenStats: React.FC = () => {
                     startTs: range.startTs,
                 });
             }
+
+            // 并行拉取模型趋势、账号趋势、账户统计、模型统计、全局概览、经典看板堆叠数据，以及洞察看板的 91 天热力图与 24 小时柱状图
+            const [modelTrend, accountTrend, accounts, models_stats, summaryData, classicData, raw91Days, raw24Hours] = await Promise.all([
+                modelTrendPromise,
+                accountTrendPromise,
+                invoke<AccountTokenStats[]>('get_token_stats_by_account', { hours: range.hours, startTs: range.startTs }),
+                invoke<ModelTokenStats[]>('get_token_stats_by_model', { hours: range.hours, startTs: range.startTs, viewMode: modelPerspective }),
+                invoke<TokenStatsSummary>('get_token_stats_summary', { hours: range.hours, startTs: range.startTs }),
+                classicDataPromise,
+                invoke<TokenStatsAggregated[]>('get_token_stats_daily', { days: 91 }),
+                invoke<TokenStatsAggregated[]>('get_token_stats_hourly', { hours: 24 }),
+            ]);
+
+            if (!fetchGuardRef.current.isCurrent(reqToken)) return;
 
             // 处理模型趋势数据：按模型家族聚合并提取 Top 5 家族，长尾自动归并到 Other
             const otherModelKey = t('token_stats.other_models', 'Other Models');
@@ -471,16 +493,6 @@ const TokenStats: React.FC = () => {
                 return row;
             });
             setAccountTrendData(transformedAccountTrend);
-
-            // 并行拉取账户统计、模型统计、全局概览、经典看板堆叠数据，以及洞察看板的 91 天热力图与 24 小时柱状图
-            const [accounts, models_stats, summaryData, classicData, raw91Days, raw24Hours] = await Promise.all([
-                invoke<AccountTokenStats[]>('get_token_stats_by_account', { hours: range.hours, startTs: range.startTs }),
-                invoke<ModelTokenStats[]>('get_token_stats_by_model', { hours: range.hours, startTs: range.startTs, viewMode: modelPerspective }),
-                invoke<TokenStatsSummary>('get_token_stats_summary', { hours: range.hours, startTs: range.startTs }),
-                classicDataPromise,
-                invoke<TokenStatsAggregated[]>('get_token_stats_daily', { days: 91 }),
-                invoke<TokenStatsAggregated[]>('get_token_stats_hourly', { hours: 24 }),
-            ]);
 
             setAccountData(accounts);
             setModelData(models_stats);
@@ -526,15 +538,27 @@ const TokenStats: React.FC = () => {
                 }))
             );
         } catch (error) {
-            console.error('Failed to fetch token stats:', error);
+            if (fetchGuardRef.current.isCurrent(reqToken)) {
+                console.error('Failed to fetch token stats:', error);
+            }
         } finally {
-            setLoading(false);
+            if (fetchGuardRef.current.isCurrent(reqToken)) {
+                setLoading(false);
+            }
         }
     };
 
     useEffect(() => {
+        if (!isGateway) {
+            fetchGuardRef.current.invalidate();
+            setLoading(false);
+            return;
+        }
         fetchData();
-    }, [timeRange, minuteSpan, modelPerspective]);
+        return () => {
+            fetchGuardRef.current.invalidate();
+        };
+    }, [isGateway, timeRange, minuteSpan, modelPerspective]);
 
     // 计算单个模型家族的有效单价 ($ / Token)
     const getModelEffectiveRate = useCallback((modelKey: string): number => {
@@ -727,18 +751,32 @@ const TokenStats: React.FC = () => {
     };
 
     return (
-        <div className={`h-full w-full text-gray-800 dark:text-base-content [scrollbar-gutter:stable] ${dashboardMode === 'cockpit' ? 'overflow-hidden flex flex-col' : 'overflow-y-auto'
+        <div className={`h-full w-full text-gray-800 dark:text-base-content [scrollbar-gutter:stable] ${isGateway && dashboardMode === 'cockpit' ? 'overflow-hidden flex flex-col' : 'overflow-y-auto'
             }`}>
             <motion.div
                 initial={{ opacity: 0, y: 4 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
                 style={{ willChange: 'opacity, transform' }}
-                className={`w-full max-w-7xl mx-auto p-4 sm:p-5 ${dashboardMode === 'cockpit'
+                className={`w-full max-w-7xl mx-auto p-4 sm:p-5 ${isGateway && dashboardMode === 'cockpit'
                         ? 'h-full flex flex-col gap-3 overflow-hidden'
                         : 'space-y-4'
                     }`}
             >
+                <div className="flex shrink-0">
+                    <div className="inline-flex flex-wrap rounded-xl border border-gray-200/80 bg-gray-100/90 p-0.5 dark:border-base-300/80 dark:bg-base-200/90" role="group" aria-label={t('token_stats.local_usage.source')}>
+                        {(['gateway', 'local'] as const).map(source => (
+                            <button key={source} type="button" aria-pressed={statsSource === source}
+                                onClick={() => setStatsSource(source)}
+                                className={`rounded-lg px-2.5 py-1.5 text-xs font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500 ${statsSource === source
+                                    ? 'bg-white font-semibold text-blue-700 shadow-sm dark:bg-base-100 dark:text-blue-400'
+                                    : 'text-gray-600 hover:text-gray-900 dark:text-base-content/70 dark:hover:text-base-content'}`}>
+                                {t(source === 'gateway' ? 'token_stats.local_usage.gateway' : 'token_stats.local_usage.title')}
+                            </button>
+                        ))}
+                    </div>
+                </div>
+                {!isGateway ? <LocalUsagePanel /> : <>
                 {/* 顶部多功能紧凑控制栏 (已精简冗余大标题，留出更多垂直空间) */}
                 <div className="flex flex-wrap items-center justify-between gap-2.5 py-0.5">
                     {/* 左侧组：三看板模式切换器 + 模型视角切换器 */}
@@ -747,6 +785,7 @@ const TokenStats: React.FC = () => {
                         <div className="flex bg-gray-100/90 dark:bg-base-200/90 border border-gray-200/80 dark:border-base-300/80 rounded-xl p-0.5 shadow-xs">
                             <button
                                 onClick={() => switchDashboardMode('cockpit')}
+                                aria-pressed={dashboardMode === 'cockpit'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     dashboardMode === 'cockpit'
                                         ? 'bg-white dark:bg-base-100 text-emerald-600 dark:text-emerald-400 shadow-sm font-semibold'
@@ -758,6 +797,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchDashboardMode('insights')}
+                                aria-pressed={dashboardMode === 'insights'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     dashboardMode === 'insights'
                                         ? 'bg-white dark:bg-base-100 text-amber-600 dark:text-amber-400 shadow-sm font-semibold'
@@ -769,6 +809,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchDashboardMode('classic')}
+                                aria-pressed={dashboardMode === 'classic'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     dashboardMode === 'classic'
                                         ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm font-semibold'
@@ -784,6 +825,7 @@ const TokenStats: React.FC = () => {
                         <div className="flex bg-gray-100/90 dark:bg-base-200/90 border border-gray-200/80 dark:border-base-300/80 rounded-xl p-0.5 shadow-xs">
                             <button
                                 onClick={() => switchModelPerspective('routed')}
+                                aria-pressed={modelPerspective === 'routed'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     modelPerspective === 'routed'
                                         ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm font-semibold'
@@ -796,6 +838,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchModelPerspective('requested')}
+                                aria-pressed={modelPerspective === 'requested'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                                     modelPerspective === 'requested'
                                         ? 'bg-white dark:bg-base-100 text-purple-600 dark:text-purple-400 shadow-sm font-semibold'
@@ -815,6 +858,7 @@ const TokenStats: React.FC = () => {
                         <div className="flex items-center bg-gray-100/90 dark:bg-base-200/90 border border-gray-200/80 dark:border-base-300/80 rounded-xl p-0.5 shadow-xs">
                             <button
                                 onClick={() => switchTimeRange('minute')}
+                                aria-pressed={timeRange === 'minute'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'minute'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -831,6 +875,7 @@ const TokenStats: React.FC = () => {
                                 <div className="flex items-center mx-0.5 bg-gray-200/80 dark:bg-base-300 rounded-md p-0.5 animate-in fade-in duration-150">
                                     <button
                                         onClick={() => switchMinuteSpan('1h')}
+                                        aria-pressed={minuteSpan === '1h'}
                                         className={`px-1.5 py-0.5 rounded text-[11px] font-mono font-medium transition-all ${
                                             minuteSpan === '1h'
                                                 ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-xs font-bold'
@@ -842,6 +887,7 @@ const TokenStats: React.FC = () => {
                                     </button>
                                     <button
                                         onClick={() => switchMinuteSpan('24h')}
+                                        aria-pressed={minuteSpan === '24h'}
                                         className={`px-1.5 py-0.5 rounded text-[11px] font-mono font-medium transition-all ${
                                             minuteSpan === '24h'
                                                 ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-xs font-bold'
@@ -856,6 +902,7 @@ const TokenStats: React.FC = () => {
 
                             <button
                                 onClick={() => switchTimeRange('daily')}
+                                aria-pressed={timeRange === 'daily'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'daily'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -868,6 +915,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchTimeRange('hourly')}
+                                aria-pressed={timeRange === 'hourly'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'hourly'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -880,6 +928,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchTimeRange('weekly')}
+                                aria-pressed={timeRange === 'weekly'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'weekly'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -892,6 +941,7 @@ const TokenStats: React.FC = () => {
                             </button>
                             <button
                                 onClick={() => switchTimeRange('all')}
+                                aria-pressed={timeRange === 'all'}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'all'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
@@ -1110,6 +1160,7 @@ const TokenStats: React.FC = () => {
                                     <div className="flex bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 rounded-xl p-0.5">
                                         <button
                                             onClick={() => switchChartType('bar')}
+                                            aria-pressed={chartType === 'bar'}
                                             className={`px-2 py-1 text-xs font-medium rounded-lg transition-all flex items-center gap-1 ${chartType === 'bar'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1120,6 +1171,7 @@ const TokenStats: React.FC = () => {
                                         </button>
                                         <button
                                             onClick={() => switchChartType('area')}
+                                            aria-pressed={chartType === 'area'}
                                             className={`px-2 py-1 text-xs font-medium rounded-lg transition-all flex items-center gap-1 ${chartType === 'area'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1134,6 +1186,7 @@ const TokenStats: React.FC = () => {
                                     <div className="flex bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 rounded-xl p-0.5">
                                         <button
                                             onClick={() => switchMetricType('tokens')}
+                                            aria-pressed={metricType === 'tokens'}
                                             className={`px-2 py-1 text-xs font-medium rounded-lg transition-all flex items-center gap-1 ${metricType === 'tokens'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1144,6 +1197,7 @@ const TokenStats: React.FC = () => {
                                         </button>
                                         <button
                                             onClick={() => switchMetricType('cost')}
+                                            aria-pressed={metricType === 'cost'}
                                             className={`px-2 py-1 text-xs font-medium rounded-lg transition-all flex items-center gap-1 ${metricType === 'cost'
                                                     ? 'bg-white dark:bg-base-100 text-emerald-600 dark:text-emerald-400 shadow-sm font-semibold'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1158,6 +1212,7 @@ const TokenStats: React.FC = () => {
                                     <div className="flex bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 rounded-xl p-0.5">
                                         <button
                                             onClick={() => switchViewMode('model')}
+                                            aria-pressed={viewMode === 'model'}
                                             className={`px-2.5 py-1 text-xs font-medium rounded-lg transition-all ${viewMode === 'model'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1167,6 +1222,7 @@ const TokenStats: React.FC = () => {
                                         </button>
                                         <button
                                             onClick={() => switchViewMode('account')}
+                                            aria-pressed={viewMode === 'account'}
                                             className={`px-2.5 py-1 text-xs font-medium rounded-lg transition-all ${viewMode === 'account'
                                                     ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm'
                                                     : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
@@ -1672,6 +1728,7 @@ const TokenStats: React.FC = () => {
                         setShowPricingModal(false);
                     }}
                 />
+                </>}
             </motion.div>
         </div>
     );

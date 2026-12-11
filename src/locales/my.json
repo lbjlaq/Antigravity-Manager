@@ -547,7 +547,13 @@
         "selected_count": "{{count}} dipilih",
         "clear_selection": "Kosongkan",
         "select_all": "Pilih semua akaun",
-        "select_account": "Pilih {{email}}"
+        "select_account": "Pilih {{email}}",
+        "tag_editor": {
+            "preset_manage": "စီမံရန်",
+            "preset_done": "ပြီးပါပြီ",
+            "preset_reset": "မူလအတိုင်းပြန်ထားရန်",
+            "preset_add_placeholder": "အမြန်တဂ်အသစ်..."
+        }
     },
     "settings": {
         "save": "Simpan Tetapan",

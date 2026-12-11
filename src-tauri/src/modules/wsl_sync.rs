@@ -529,7 +529,7 @@ pub(crate) fn sync_account_to_wsl_with_resolved_homes(
         if let Err(e) = crate::modules::integration::write_to_file_credentials_to_dir(
             &wsl_gemini_dir,
             account,
-            false,
+            crate::modules::integration::FileCredentialTarget::Shared,
         ) {
             crate::modules::logger::log_warn(&format!(
                 "[WSL Sync] Failed to write file credentials to {}: {}",

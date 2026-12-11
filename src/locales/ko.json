@@ -549,7 +549,13 @@
         "selected_count": "{{count}}개 선택됨",
         "clear_selection": "선택 해제",
         "select_all": "모든 계정 선택",
-        "select_account": "{{email}} 선택"
+        "select_account": "{{email}} 선택",
+        "tag_editor": {
+            "preset_manage": "관리",
+            "preset_done": "완료",
+            "preset_reset": "초기화",
+            "preset_add_placeholder": "새 빠른 태그..."
+        }
     },
     "settings": {
         "save": "설정 저장",

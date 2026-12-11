@@ -9,8 +9,11 @@ import {
     isAccountAbnormal,
     isAccountHealthy,
     isAccountRestricted,
+    isAccountTosViolation,
     isClearableProxyLockReason,
     isLocationUnsupportedReason,
+    isValidationBlockActive,
+    shouldOfferFallbackBanAppeal,
 } from '../accountStatus';
 
 let passed = 0;
@@ -323,6 +326,106 @@ test('isAccountAbnormal includes disabled accounts while excluding plain manual 
     const healthy = makeAccount();
     assertEqual(isAccountAbnormal(healthy), false, 'healthy account is not abnormal');
     assertEqual(isAccountHealthy(healthy), true, 'healthy account is healthy');
+});
+
+test('non-banned 403 PERMISSION_DENIED does NOT trigger ban appeal fallback (#4226)', () => {
+    const permissionDenied = makeAccount({
+        banned: false,
+        quota: {
+            models: [],
+            last_updated: 1700000000,
+            is_forbidden: true,
+            forbidden_reason: 'HTTP 403 PERMISSION_DENIED: Caller does not have permission',
+        },
+    });
+    assertEqual(
+        isAccountTosViolation(permissionDenied, permissionDenied.quota?.forbidden_reason),
+        false,
+        '403 permission denial is not a TOS violation'
+    );
+    assertEqual(
+        shouldOfferFallbackBanAppeal(permissionDenied, permissionDenied.quota?.forbidden_reason, false),
+        false,
+        '403 permission denial must not show ban appeal form fallback'
+    );
+
+    const confirmedBan = makeAccount({
+        banned: true,
+        banned_reason: 'TOS_VIOLATION',
+    });
+    assertEqual(isAccountTosViolation(confirmedBan, confirmedBan.banned_reason), true, 'banned account is TOS violation');
+    assertEqual(shouldOfferFallbackBanAppeal(confirmedBan, confirmedBan.banned_reason, false), true, 'banned account without URL uses appeal fallback');
+    assertEqual(shouldOfferFallbackBanAppeal(confirmedBan, confirmedBan.banned_reason, true), false, 'explicit appeal URL suppresses fallback');
+
+    const tosReasonOnly = makeAccount({ banned: false });
+    assertEqual(
+        shouldOfferFallbackBanAppeal(tosReasonOnly, 'Disabled for violation of Terms of Service.', false),
+        true,
+        'explicit TOS violation reason offers appeal fallback'
+    );
+});
+
+test('non-TOS violation substrings do NOT trigger TOS classification or ban appeal fallback', () => {
+    const nonBanned = makeAccount({ banned: false });
+
+    const nonTosReasons = [
+        'HTTP 403: Quota violation / rate limit exceeded',
+        'HTTP 403: Request blocked by VPC Service Controls org policy violation',
+        'SCHEMA_VIOLATION: invalid request payload',
+        'Please accept the Terms of Service to continue',
+    ];
+    for (const reason of nonTosReasons) {
+        assertEqual(
+            isAccountTosViolation(nonBanned, reason),
+            false,
+            `non-TOS reason should be false: ${reason}`
+        );
+        assertEqual(
+            shouldOfferFallbackBanAppeal(nonBanned, reason, false),
+            false,
+            `non-TOS reason must not offer appeal fallback: ${reason}`
+        );
+    }
+
+    const explicitTosReasons = [
+        'Disabled for violation of Terms of Service.',
+        'Terms of Service violation',
+        'Forbidden (403): {"reason": "TOS_VIOLATION"}',
+        'banned: TOS_VIOLATION',
+        'This service has been disabled in this account.',
+        'Account has been suspended',
+    ];
+    for (const reason of explicitTosReasons) {
+        assertEqual(
+            isAccountTosViolation(nonBanned, reason),
+            true,
+            `explicit TOS/ban reason should be true: ${reason}`
+        );
+        assertEqual(
+            shouldOfferFallbackBanAppeal(nonBanned, reason, false),
+            true,
+            `explicit TOS/ban reason should offer appeal fallback: ${reason}`
+        );
+    }
+});
+
+test('validation lock stays active after re-probe cooldown expires', () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const acc = makeAccount({
+        validation_blocked: true,
+        validation_blocked_until: nowSeconds - 1,
+        validation_blocked_reason: 'VALIDATION_REQUIRED',
+        proxy_disabled: true,
+        proxy_disabled_reason: 'validation_required',
+    });
+    assertEqual(isValidationBlockActive(acc, nowSeconds), true);
+    assertEqual(isAccountRestricted(acc), true);
+    assertEqual(isAccountAbnormal(acc), true);
+    assertEqual(isAccountHealthy(acc), false);
+
+    acc.validation_blocked = false;
+    acc.validation_blocked_until = undefined;
+    assertEqual(isValidationBlockActive(acc, nowSeconds), false);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -3,6 +3,36 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.6-beta.6 (2026-12-10)**:
+        -   **[账号状态与列表体验] 探针状态优先、验证锁修复与勾选滚动回归 (Ref #3630, Fixes #4252, Thanks to @jeikl)**:
+            -   **推理探针优先于配额落盘**: 将数据面推理探针结论作为账号状态权威来源，配额接口返回 200 不再清除验证锁，重探冷却到期也不代表账号恢复；旧探针或并发结果不得覆盖新增的验证与封禁状态。(Ref #3630, Thanks to @jeikl)
+            -   **修复勾选账号后列表滚动/塌陷**: 在复选框聚焦前保存列表滚动位置，并在选择状态引起工具栏插入、动态分页等布局变化后恢复；扩大复选框点击区域，保持原工具栏布局与键盘可访问性。(Fixes #4252, Ref #4171, Thanks to @jeikl)
+        -   **[Responses 日志] 非流式工具调用与命名空间完整展示 (Ref #1643, PR #4249, Thanks to @cubelikeplayDaniel)**:
+            -   **非流式 Responses 工具调用**: 结构化响应查看器按顺序展示消息、推理摘要、普通函数调用及自定义工具调用，保留调用 ID 与输入；修复历史工具调用 `namespace` 折叠，仅影响日志展示，不改变网关响应或存储。(PR #4249, Thanks to @cubelikeplayDaniel)
+        -   **[账号探针与桌面凭据] 恢复 Beta 探针冷却、模型选择与 Hub 回退写入 (PR #4253, PR #4254, Ref #4201, #4218, #4221, #4149, #4169, Thanks to @cubelikeplayDaniel, @koeria)**:
+            -   **封禁探针冷却与模型选择**: 无结论探针保留上次确定探针时间，避免过早重试；从官方可用模型目录动态选择后台探针模型，同时保留验证挑战与封禁锁优先级及并发保护。(PR #4253, Ref #4201, #4218, #4221, Thanks to @cubelikeplayDaniel)
+            -   **Hub 凭据回退同步**: Hub 切号时同步已有配置的共享回退凭据，并沿用 Beta 原子写入；agy、WSL 与 Keyring 共享写入路径保持隔离。Windows Hub 真机验证仍待社区反馈。(PR #4254, Ref #4149, #4169, Thanks to @cubelikeplayDaniel, @koeria)
+
+    *   **v5.0.6-beta.5 (2026-12-08)**:
+        -   **[账号与标签管理] 支持自定义管理常用快捷标签与账号状态/等级判定加固 (Fixes #4242, PR #4246, PR #4228, PR #4233)**:
+            -   **常用快捷标签管理**: 账号标签编辑器新增「管理 / 完成」切换与 `localStorage` 持久化，支持新增、删除自定义常用快捷标签及一键恢复默认，并补全 12 国语言翻译。(Fixes #4242, PR #4246)
+            -   **订阅等级与原子保存**: 改为根据配额而非 OAuth 客户端推导订阅等级，区分 403 与封禁申诉；序列化账号设置更新并在写入失败时保留凭据。(PR #4228, PR #4233)
+        -   **[Linux 与代理池修复] Electron ASAR 索引解析、自签名 HTTPS 代理与工具日志展示 (Fixes #4234, PR #4244, PR #4235, PR #4243, Thanks to @ThermalEng)**:
+            -   **Linux Hub 指纹探测**: 解析 Electron ASAR (Chromium Pickle) 索引直接定位根 `package.json`/`product.json`，修复大 ASAR 文件与软链接可执行文件下的版本号及 CL 提取失败。(PR #4244, Thanks to @ThermalEng)
+            -   **代理池与监控日志**: 支持自签名 HTTPS 代理连接与分片请求读取（Fixes #4234, PR #4235）；在响应日志中展示工具调用记录（PR #4243）。
+        -   **[CLI、配置与前端稳定性] 代理感知切号、配置并发保护与无障碍优化 (PR #4232, PR #4229, PR #4227, PR #4230, PR #4222, PR #4219, PR #4220)**:
+            -   **CLI 与配置持久化**: 新增 `agy` 代理感知切号与复用策略（PR #4232）；序列化代理配置变更并保留排队编辑（PR #4229）；保存配置时保留更新通道状态（PR #4227）。
+            -   **前端与无障碍**: 丢弃 Token 统计过期异步响应（PR #4230）；补全繁体中文局部用量翻译（PR #4222）；为通用设置下拉框关联 `<label>` 并暴露 Token 统计选中视图语义（PR #4219, PR #4220）。
+
+    *   **v5.0.6-beta.4 (2026-12-05)**:
+        -   **[Token 统计] 本地 Token 用量报告（与 Antigravity Manager 共享采集实现）(PR #4217)**:
+            -   **新增「网关 / 本地」数据源切换**: Token 统计页新增数据源切换（默认仍为网关），本地模式读取本机 `antigravity`、`agy`（Antigravity Tools）与 `gemini_cli` 三类客户端的历史用量，按区间聚合总量、来源与模型明细；缺失的细分项显示为「—」而非 0，本地总量不代表计费、配额或网关账号归属。
+            -   **只读采集与隐私加固**: 采集器为 Manager 规范实现的原样快照（逐文件 SHA-256 与清单校验），仅只读扫描源历史；SQLite 读取使用私有临时副本（`0700` 目录、`0600` 文件，Windows 走当前用户 LocalAppData），并在打开期间持续校验源指纹以拒绝并发变更。
+            -   **桌面与 Web/Headless 双入口**: 桌面端经 Tauri IPC 读取系统 HOME（可选 `GEMINI_CLI_HOME`）；Web/Headless 端经管理员鉴权的 `GET /api/stats/token/local` 提供，仅当显式配置绝对路径的 `ABV_LOCAL_USAGE_HOME`（及可选的 `ABV_LOCAL_USAGE_GEMINI_HOME`）时启用，未配置时返回未配置状态的空报告，不回退到环境 HOME。Docker 侧提供 `.env.example`、README 与 compose 示例说明。
+        -   **[无障碍] 设置区与仪表盘展示视图的选中语义 (PR #4208, PR #4209)**:
+            -   **设置区当前分区**: 为设置页侧边导航补充当前分区选中语义（`aria-current` / 选中态），提升键盘与读屏可感知性。(PR #4208)
+            -   **仪表盘展示视图**: 为仪表盘展示视图切换补充 `aria-pressed` 选中状态，使当前视图对辅助技术可辨识。(PR #4209)
+
     *   **v5.0.6-beta.3 (2026-12-05)**:
         -   **[配额计费与风控优化] `requestType` 全链路可配置、封禁探针 6h 冷却落盘与分级自动刷新 (Fixes #4160, Fixes #4201, Fixes #4206, PR #4170, PR #4202, Thanks to @koeria)**:
             -   **非联网请求 `requestType` 模式全链路生效**: 新增 `experimental.request_type_mode`（`agent` | `standard` | `none`，默认 `agent`），并修复 OpenAI / Claude / Gemini 出站信封组装、`inbound.rs` 兜底及 Headless/Docker 冷启动未读取该配置导致带工具请求仍被覆写为 `agent`（4× 计费）的问题。(Fixes #4160, PR #4170, Thanks to @koeria)

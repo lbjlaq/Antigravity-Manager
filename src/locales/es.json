@@ -549,7 +549,13 @@
         "selected_count": "{{count}} seleccionados",
         "clear_selection": "Limpiar",
         "select_all": "Seleccionar todas las cuentas",
-        "select_account": "Seleccionar {{email}}"
+        "select_account": "Seleccionar {{email}}",
+        "tag_editor": {
+            "preset_manage": "Gestionar",
+            "preset_done": "Listo",
+            "preset_reset": "Restablecer",
+            "preset_add_placeholder": "Nueva etiqueta rápida..."
+        }
     },
     "settings": {
         "save": "Guardar Configuración",

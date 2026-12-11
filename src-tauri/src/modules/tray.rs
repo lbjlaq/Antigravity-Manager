@@ -787,8 +787,10 @@ pub fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                             if let Ok(Some(account_id)) = modules::get_current_account_id() {
                                 let _ = app_handle.emit("tray://refresh-current", ());
                                 if let Ok(mut account) = modules::load_account(&account_id) {
-                                    match modules::account::fetch_quota_with_retry(&mut account)
-                                        .await
+                                    match modules::account::fetch_quota_with_retry_forced(
+                                        &mut account,
+                                    )
+                                    .await
                                     {
                                         Ok(quota) => {
                                             let _ =

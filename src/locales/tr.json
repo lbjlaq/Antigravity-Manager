@@ -549,7 +549,13 @@
         "selected_count": "{{count}} seçildi",
         "clear_selection": "Temizle",
         "select_all": "Tüm hesapları seç",
-        "select_account": "{{email}} hesabını seç"
+        "select_account": "{{email}} hesabını seç",
+        "tag_editor": {
+            "preset_manage": "Yönet",
+            "preset_done": "Bitti",
+            "preset_reset": "Sıfırla",
+            "preset_add_placeholder": "Yeni hızlı etiket..."
+        }
     },
     "settings": {
         "save": "Ayarları Kaydet",

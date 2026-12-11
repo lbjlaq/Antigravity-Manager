@@ -549,7 +549,13 @@
         "selected_count": "Đã chọn {{count}}",
         "clear_selection": "Bỏ chọn",
         "select_all": "Chọn tất cả tài khoản",
-        "select_account": "Chọn {{email}}"
+        "select_account": "Chọn {{email}}",
+        "tag_editor": {
+            "preset_manage": "Quản lý",
+            "preset_done": "Xong",
+            "preset_reset": "Đặt lại",
+            "preset_add_placeholder": "Thẻ nhanh mới..."
+        }
     },
     "settings": {
         "save": "Lưu Cài đặt",

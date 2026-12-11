@@ -660,8 +660,8 @@ impl AxumServer {
         // 构建路由 - 使用新架构的 handlers！
         use crate::proxy::handlers;
         use crate::proxy::middleware::{
-            admin_auth_middleware, auth_middleware, cors_layer, ip_filter_middleware,
-            monitor_middleware, service_status_middleware,
+            auth_middleware, cors_layer, ip_filter_middleware, monitor_middleware,
+            service_status_middleware,
         };
         use crate::proxy::stage_trace::stage_trace_middleware;
 
@@ -797,13 +797,169 @@ impl AxumServer {
             // 且客户端中途断开时由 Drop 守卫落一条 canceled 到 error.log。
             .layer(axum::middleware::from_fn(stage_trace_middleware));
 
+        let admin_routes = Self::build_admin_routes(&state);
+
+        // 3. 整合并应用全局层
+        // 从环境变量读取 body 大小限制，默认 256MB
+        let max_body_size = resolve_max_body_size();
+        tracing::info!("请求体大小限制: {} MB", max_body_size / 1024 / 1024);
+
+        let app = Router::new()
+            .nest("/api", admin_routes)
+            .merge(proxy_routes)
+            // 公开路由 (无需鉴权)
+            .route("/auth/callback", get(handle_oauth_callback))
+            // 应用全局监控与状态层 (外层)
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                service_status_middleware,
+            ))
+            .layer(cors_layer())
+            .layer(DefaultBodyLimit::max(max_body_size)) // 放宽 body 大小限制
+            .with_state(state.clone());
+
+        // 静态文件托管 (用于 Headless/Docker 模式，可通过 ABV_DISABLE_WEB 显式关闭)
+        let disable_web = std::env::var("ABV_DISABLE_WEB")
+            .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+
+        let app = if disable_web {
+            tracing::info!("Web 管理控制台已通过配置或入参关闭 (Pure-Proxy 纯代理模式)");
+            app
+        } else {
+            let dist_path = resolve_static_dist_path();
+            if let Some(path_buf) = dist_path {
+                let path_str = path_buf.to_string_lossy().to_string();
+                tracing::info!("正在托管静态资源: {}", path_str);
+                app.fallback_service(tower_http::services::ServeDir::new(&path_buf).fallback(
+                    tower_http::services::ServeFile::new(path_buf.join("index.html")),
+                ))
+            } else {
+                tracing::warn!("未找到前端静态资源目录 (dist)，Web 仪表盘静态托管未激活");
+                app
+            }
+        };
+
+        // 绑定地址（使用 socket2 开启 SO_REUSEADDR，通配地址自动开启 IPv6/IPv4 双栈支持）
+        let listener = bind_tcp_listener(&host, port)?;
+        let display_host = if host == "0.0.0.0" || host == "::" || host == "[::]" {
+            "0.0.0.0 / [::] (IPv4/IPv6 Dual-Stack)".to_string()
+        } else if host.contains(':') && !host.starts_with('[') {
+            format!("[{}]", host)
+        } else {
+            host.to_string()
+        };
+        tracing::info!("反代服务器启动在 http://{}:{}", display_host, port);
+
+        // 创建统一取消令牌
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+
+        let server_instance = Self {
+            cancel_token: cancel_token.clone(),
+            custom_mapping: custom_mapping_state.clone(),
+            proxy_state,
+            upstream: state.upstream.clone(),
+            security_state,
+            experimental: experimental_state.clone(),
+            debug_logging: debug_logging_state.clone(),
+            cloudflared_state,
+            is_running: is_running_state,
+            host,
+            port,
+            token_manager: token_manager.clone(),
+            proxy_pool_state,
+            proxy_pool_manager,
+            only_raw_quota_models: only_raw_quota_models_state,
+        };
+
+        let server_cancel_token = cancel_token.clone();
+        // 在新任务中启动服务器
+        let handle = tokio::spawn(async move {
+            use hyper::server::conn::http1;
+            use hyper_util::rt::TokioIo;
+            use hyper_util::service::TowerToHyperService;
+
+            loop {
+                tokio::select! {
+                    _ = server_cancel_token.cancelled() => {
+                        tracing::info!("反代服务器收到终止信号，停止监听并释放端口");
+                        break;
+                    }
+                    res = listener.accept() => {
+                        match res {
+                            Ok((stream, remote_addr)) => {
+                                let io = TokioIo::new(stream);
+
+                                // 若为 IPv4 映射的 IPv6 地址 (如 ::ffff:192.168.1.1)，将其规范化为原生 IPv4 地址
+                                let normalized_remote_addr = match remote_addr {
+                                    std::net::SocketAddr::V6(v6_addr) => {
+                                        if let Some(v4) = v6_addr.ip().to_ipv4_mapped() {
+                                            std::net::SocketAddr::V4(std::net::SocketAddrV4::new(v4, v6_addr.port()))
+                                        } else {
+                                            std::net::SocketAddr::V6(v6_addr)
+                                        }
+                                    }
+                                    v4_addr => v4_addr,
+                                };
+
+                                // 注入 ConnectInfo (用于获取真实 IP)
+                                use tower::ServiceExt;
+                                use hyper::body::Incoming;
+                                let app_with_info = app.clone().map_request(move |mut req: axum::http::Request<Incoming>| {
+                                    req.extensions_mut().insert(axum::extract::ConnectInfo(normalized_remote_addr));
+                                    req
+                                });
+
+                                let service = TowerToHyperService::new(app_with_info);
+                                let conn_cancel_token = server_cancel_token.clone();
+
+                                tokio::task::spawn(async move {
+                                    let conn = http1::Builder::new()
+                                        .serve_connection(io, service)
+                                        .with_upgrades();
+                                    tokio::pin!(conn);
+
+                                    tokio::select! {
+                                        res = conn.as_mut() => {
+                                            if let Err(err) = res {
+                                                debug!("连接处理结束或出错: {:?}", err);
+                                            }
+                                        }
+                                        _ = conn_cancel_token.cancelled() => {
+                                            // 收到全局关闭通知，通知 Hyper 优雅终止连接
+                                            conn.as_mut().graceful_shutdown();
+                                            // 给予请求最多 500ms 缓冲，超时后自动强行断开并关闭底层套接字
+                                            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), conn).await;
+                                        }
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                if server_cancel_token.is_cancelled() {
+                                    break;
+                                }
+                                error!("接收连接失败: {:?}", e);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok((server_instance, handle))
+    }
+
+    /// 停止服务器
+    fn build_admin_routes(state: &AppState) -> Router<AppState> {
+        use crate::proxy::middleware::{admin_auth_middleware, ip_filter_middleware};
         // 2. 构建管理 API (强制鉴权)
-        let admin_routes = Router::new()
+        Router::new()
             .route("/health", get(admin_health_check_handler))
             .route(
                 "/accounts",
                 get(admin_list_accounts).post(admin_add_account),
             )
+            .route("/accounts/unreadable", get(admin_list_unreadable_accounts))
             .route("/accounts/current", get(admin_get_current_account))
             .route("/accounts/switch", post(admin_switch_account))
             .route("/accounts/refresh", post(admin_refresh_all_quotas))
@@ -999,6 +1155,7 @@ impl AxumServer {
             .route("/debug/logs", get(admin_get_debug_console_logs))
             .route("/debug/logs/clear", post(admin_clear_debug_console_logs))
             .route("/stats/token/clear", post(admin_clear_token_stats))
+            .route("/stats/token/local", get(admin_get_local_recorded_usage))
             .route("/stats/token/minute", get(admin_get_token_stats_minute))
             .route("/stats/token/hourly", get(admin_get_token_stats_hourly))
             .route("/stats/token/daily", get(admin_get_token_stats_daily))
@@ -1171,159 +1328,9 @@ impl AxumServer {
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 ip_filter_middleware,
-            ));
-
-        // 3. 整合并应用全局层
-        // 从环境变量读取 body 大小限制，默认 256MB
-        let max_body_size = resolve_max_body_size();
-        tracing::info!("请求体大小限制: {} MB", max_body_size / 1024 / 1024);
-
-        let app = Router::new()
-            .nest("/api", admin_routes)
-            .merge(proxy_routes)
-            // 公开路由 (无需鉴权)
-            .route("/auth/callback", get(handle_oauth_callback))
-            // 应用全局监控与状态层 (外层)
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                service_status_middleware,
             ))
-            .layer(cors_layer())
-            .layer(DefaultBodyLimit::max(max_body_size)) // 放宽 body 大小限制
-            .with_state(state.clone());
-
-        // 静态文件托管 (用于 Headless/Docker 模式，可通过 ABV_DISABLE_WEB 显式关闭)
-        let disable_web = std::env::var("ABV_DISABLE_WEB")
-            .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
-
-        let app = if disable_web {
-            tracing::info!("Web 管理控制台已通过配置或入参关闭 (Pure-Proxy 纯代理模式)");
-            app
-        } else {
-            let dist_path = resolve_static_dist_path();
-            if let Some(path_buf) = dist_path {
-                let path_str = path_buf.to_string_lossy().to_string();
-                tracing::info!("正在托管静态资源: {}", path_str);
-                app.fallback_service(tower_http::services::ServeDir::new(&path_buf).fallback(
-                    tower_http::services::ServeFile::new(path_buf.join("index.html")),
-                ))
-            } else {
-                tracing::warn!("未找到前端静态资源目录 (dist)，Web 仪表盘静态托管未激活");
-                app
-            }
-        };
-
-        // 绑定地址（使用 socket2 开启 SO_REUSEADDR，通配地址自动开启 IPv6/IPv4 双栈支持）
-        let listener = bind_tcp_listener(&host, port)?;
-        let display_host = if host == "0.0.0.0" || host == "::" || host == "[::]" {
-            "0.0.0.0 / [::] (IPv4/IPv6 Dual-Stack)".to_string()
-        } else if host.contains(':') && !host.starts_with('[') {
-            format!("[{}]", host)
-        } else {
-            host.to_string()
-        };
-        tracing::info!("反代服务器启动在 http://{}:{}", display_host, port);
-
-        // 创建统一取消令牌
-        let cancel_token = tokio_util::sync::CancellationToken::new();
-
-        let server_instance = Self {
-            cancel_token: cancel_token.clone(),
-            custom_mapping: custom_mapping_state.clone(),
-            proxy_state,
-            upstream: state.upstream.clone(),
-            security_state,
-            experimental: experimental_state.clone(),
-            debug_logging: debug_logging_state.clone(),
-            cloudflared_state,
-            is_running: is_running_state,
-            host,
-            port,
-            token_manager: token_manager.clone(),
-            proxy_pool_state,
-            proxy_pool_manager,
-            only_raw_quota_models: only_raw_quota_models_state,
-        };
-
-        let server_cancel_token = cancel_token.clone();
-        // 在新任务中启动服务器
-        let handle = tokio::spawn(async move {
-            use hyper::server::conn::http1;
-            use hyper_util::rt::TokioIo;
-            use hyper_util::service::TowerToHyperService;
-
-            loop {
-                tokio::select! {
-                    _ = server_cancel_token.cancelled() => {
-                        tracing::info!("反代服务器收到终止信号，停止监听并释放端口");
-                        break;
-                    }
-                    res = listener.accept() => {
-                        match res {
-                            Ok((stream, remote_addr)) => {
-                                let io = TokioIo::new(stream);
-
-                                // 若为 IPv4 映射的 IPv6 地址 (如 ::ffff:192.168.1.1)，将其规范化为原生 IPv4 地址
-                                let normalized_remote_addr = match remote_addr {
-                                    std::net::SocketAddr::V6(v6_addr) => {
-                                        if let Some(v4) = v6_addr.ip().to_ipv4_mapped() {
-                                            std::net::SocketAddr::V4(std::net::SocketAddrV4::new(v4, v6_addr.port()))
-                                        } else {
-                                            std::net::SocketAddr::V6(v6_addr)
-                                        }
-                                    }
-                                    v4_addr => v4_addr,
-                                };
-
-                                // 注入 ConnectInfo (用于获取真实 IP)
-                                use tower::ServiceExt;
-                                use hyper::body::Incoming;
-                                let app_with_info = app.clone().map_request(move |mut req: axum::http::Request<Incoming>| {
-                                    req.extensions_mut().insert(axum::extract::ConnectInfo(normalized_remote_addr));
-                                    req
-                                });
-
-                                let service = TowerToHyperService::new(app_with_info);
-                                let conn_cancel_token = server_cancel_token.clone();
-
-                                tokio::task::spawn(async move {
-                                    let conn = http1::Builder::new()
-                                        .serve_connection(io, service)
-                                        .with_upgrades();
-                                    tokio::pin!(conn);
-
-                                    tokio::select! {
-                                        res = conn.as_mut() => {
-                                            if let Err(err) = res {
-                                                debug!("连接处理结束或出错: {:?}", err);
-                                            }
-                                        }
-                                        _ = conn_cancel_token.cancelled() => {
-                                            // 收到全局关闭通知，通知 Hyper 优雅终止连接
-                                            conn.as_mut().graceful_shutdown();
-                                            // 给予请求最多 500ms 缓冲，超时后自动强行断开并关闭底层套接字
-                                            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), conn).await;
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                if server_cancel_token.is_cancelled() {
-                                    break;
-                                }
-                                error!("接收连接失败: {:?}", e);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok((server_instance, handle))
     }
 
-    /// 停止服务器
     pub fn stop(&self) {
         self.cancel_token.cancel();
         self.proxy_pool_manager.stop_health_check_loop();
@@ -1731,6 +1738,28 @@ async fn silent_ok_handler() -> Response {
 // ============================================================================
 
 // [整合清理] 旧模型定义与映射器已上移
+
+async fn admin_list_unreadable_accounts(
+) -> Result<Json<Vec<crate::modules::account::UnreadableAccount>>, (StatusCode, Json<ErrorResponse>)>
+{
+    let accounts = tokio::task::spawn_blocking(crate::modules::account::list_unreadable_accounts)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: error.to_string(),
+                }),
+            )
+        })?
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error }),
+            )
+        })?;
+    Ok(Json(accounts))
+}
 
 async fn admin_list_accounts(
     State(state): State<AppState>,
@@ -3546,6 +3575,56 @@ async fn admin_clear_log_cache() -> Result<impl IntoResponse, (StatusCode, Json<
 }
 
 // Token Stats Handlers
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalUsageQuery {
+    #[serde(alias = "start_ts_ms")]
+    start_ts_ms: Option<i64>,
+    #[serde(alias = "end_ts_ms")]
+    end_ts_ms: Option<i64>,
+}
+
+async fn admin_get_local_recorded_usage(
+    query: Result<Query<LocalUsageQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    use crate::modules::local_usage::{get_report_async, LocalUsageAccess, ReportError};
+    let result = match query {
+        Ok(Query(query)) => {
+            get_report_async(
+                LocalUsageAccess::Server,
+                am_local_usage::UsageRange {
+                    start_ts_ms: query.start_ts_ms,
+                    end_ts_ms: query.end_ts_ms,
+                },
+            )
+            .await
+        }
+        Err(_) => Err(ReportError::InvalidRange),
+    };
+    let mut response = match result {
+        Ok(report) => Json(report).into_response(),
+        Err(error) => {
+            let status = match error {
+                ReportError::InvalidRange => StatusCode::BAD_REQUEST,
+                ReportError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                ReportError::ScanFailed => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (
+                status,
+                Json(ErrorResponse {
+                    error: error.to_string(),
+                }),
+            )
+                .into_response()
+        }
+    };
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 struct StatsPeriodQuery {
@@ -4096,7 +4175,7 @@ async fn admin_fetch_account_quota(
         )
     })?;
 
-    let quota = crate::modules::account::fetch_quota_with_retry(&mut account)
+    let quota = crate::modules::account::fetch_quota_with_retry_forced(&mut account)
         .await
         .map_err(|e| {
             (
@@ -6640,6 +6719,220 @@ pub(crate) mod admin_parity_tests {
         DroidSyncRequest, DroidSyncStatusRequest, LogsFilterQuery, SetPreferredAccountRequest,
         StatsPeriodQuery,
     };
+
+    async fn local_stats_fixture_subprocess(test: &str, home_mode: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let chats = home.join(".gemini/tmp/project/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(
+            chats.join("session-fixture.jsonl"),
+            concat!(
+                "{\"sessionId\":\"fixture\"}\n",
+                r#"{"type":"gemini","id":"turn","timestamp":"2026-12-05T00:00:00.000Z","model":"fixture-model","tokens":{"input":100,"output":30,"cached":65,"thoughts":5,"tool":2,"total":137}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                &format!("{}::{test}", module_path!().split_once("::").unwrap().1),
+                "--nocapture",
+            ])
+            .env("ABV_LOCAL_STATS_FIXTURE_CHILD", home_mode)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", &home)
+            .env("LOCALAPPDATA", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("ABV_DATA_DIR", temp.path().join("gateway"))
+            .env("GEMINI_CLI_HOME", &home)
+            .env("TZ", "UTC")
+            .env_remove("ABV_LOCAL_USAGE_HOME")
+            // A Gemini override alone must not enable Web access.
+            .env("ABV_LOCAL_USAGE_GEMINI_HOME", &home)
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        match home_mode {
+            "unconfigured" => {}
+            "configured" => {
+                child.env("ABV_LOCAL_USAGE_HOME", &home);
+            }
+            "invalid-primary" => {
+                child.env("ABV_LOCAL_USAGE_HOME", "relative-fixture-home");
+                // Even a valid Gemini override cannot enable scans without an absolute opt-in.
+            }
+            "invalid-gemini" => {
+                child.env("ABV_LOCAL_USAGE_HOME", &home);
+                child.env("ABV_LOCAL_USAGE_GEMINI_HOME", "relative-fixture-home");
+            }
+            _ => unreachable!("unknown local usage fixture mode"),
+        }
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.output())
+            .await
+            .expect("isolated local stats test timed out")
+            .expect("launch isolated local stats test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn local_stats_test_app() -> axum::Router {
+        let state = build_test_app_state(crate::modules::account::get_data_dir().unwrap());
+        {
+            let mut security = state.security.try_write().unwrap();
+            security.auth_mode = crate::proxy::config::ProxyAuthMode::Off;
+            security.api_key = "fixture-gateway-key".into();
+            security.admin_password = Some("fixture-admin-key".into());
+        }
+        axum::Router::new()
+            .nest("/api", super::AxumServer::build_admin_routes(&state))
+            .with_state(state)
+    }
+
+    async fn get_stats(
+        app: &axum::Router,
+        path: &str,
+        credential: Option<&str>,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::builder().uri(path);
+        if let Some(credential) = credential {
+            request = request.header("authorization", format!("Bearer {credential}"));
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.clone()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap()),
+        )
+        .await
+        .expect("local stats router timed out")
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_stats_unconfigured_never_scans_home() {
+        const TEST: &str = "local_stats_unconfigured_never_scans_home";
+        let Ok(mode) = std::env::var("ABV_LOCAL_STATS_FIXTURE_CHILD") else {
+            local_stats_fixture_subprocess(TEST, "unconfigured").await;
+            return;
+        };
+        assert_eq!(mode, "unconfigured");
+        let app = local_stats_test_app();
+        let response = get_stats(&app, "/api/stats/token/local", Some("fixture-admin-key")).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let (_, body) = response_json(response).await;
+        let sources = body["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 3);
+        for source in sources {
+            assert_eq!(source["status"], "unconfigured");
+            assert_eq!(source["summary"]["recorded_turns"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_stats_invalid_roots_never_fall_back() {
+        const TEST: &str = "local_stats_invalid_roots_never_fall_back";
+        let Ok(mode) = std::env::var("ABV_LOCAL_STATS_FIXTURE_CHILD") else {
+            local_stats_fixture_subprocess(TEST, "invalid-primary").await;
+            local_stats_fixture_subprocess(TEST, "invalid-gemini").await;
+            return;
+        };
+        let app = local_stats_test_app();
+        let response = get_stats(&app, "/api/stats/token/local", Some("fixture-admin-key")).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let (_, body) = response_json(response).await;
+        let sources = body["sources"].as_array().unwrap();
+        let expected = if mode == "invalid-primary" {
+            ["partial"; 3]
+        } else {
+            ["complete", "complete", "partial"]
+        };
+        assert_eq!(sources.len(), expected.len());
+        for (source, status) in sources.iter().zip(expected) {
+            assert_eq!(source["status"], status);
+            assert_eq!(source["summary"]["recorded_turns"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_stats_web_requires_admin() {
+        if std::env::var_os("ABV_LOCAL_STATS_FIXTURE_CHILD").is_none() {
+            local_stats_fixture_subprocess("local_stats_web_requires_admin", "configured").await;
+            return;
+        }
+        use crate::modules::token_stats;
+        use axum::http::StatusCode;
+        token_stats::init_db().unwrap();
+        token_stats::record_usage(
+            "test@example.invalid",
+            "test-model",
+            None,
+            17,
+            3,
+            2,
+            0,
+            None,
+        )
+        .unwrap();
+        let app = local_stats_test_app();
+        let admin = Some("fixture-admin-key");
+        let uri = "/api/stats/token/local";
+        let gateway = "/api/stats/token/summary";
+        for credential in [None, Some("incorrect"), Some("fixture-gateway-key")] {
+            assert_eq!(
+                get_stats(&app, uri, credential).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let (status, before) = response_json(get_stats(&app, gateway, admin).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["total_tokens"], 20);
+
+        let desktop = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::commands::get_local_recorded_usage(
+                Some(1_796_428_800_000),
+                Some(1_796_428_800_000),
+            ),
+        )
+        .await
+        .expect("desktop local usage timed out")
+        .unwrap();
+        assert_eq!(desktop.sources[2].summary.tokens.total, Some(137));
+        let resp = get_stats(
+            &app,
+            &format!(
+                "{uri}?startTsMs=1796428800000&end_ts_ms=1796428800000&home=ignored&root=ignored"
+            ),
+            admin,
+        )
+        .await;
+        assert_eq!(resp.headers()["cache-control"], "private, no-store");
+        let (status, web) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(web, serde_json::to_value(desktop).unwrap());
+        for query in [
+            "startTsMs=not-a-date",
+            "start_ts_ms=2&endTsMs=1",
+            "endTsMs=9223372036854775807",
+        ] {
+            let (status, body) =
+                response_json(get_stats(&app, &format!("{uri}?{query}"), admin).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"], "invalid local usage time range");
+        }
+        let (status, after) = response_json(get_stats(&app, gateway, admin).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(after, before);
+    }
 
     #[test]
     fn stats_period_query_accepts_camel_and_snake_case_params() {
