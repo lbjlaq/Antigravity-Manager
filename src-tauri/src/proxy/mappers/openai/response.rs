@@ -274,31 +274,62 @@ pub fn transform_openai_response_with_anchor(
                 }
             }
 
-            let raw_finish_reason = candidate.get("finishReason").and_then(|f| f.as_str());
+            let raw_finish_reason = candidate
+                .get("finishReason")
+                .or_else(|| candidate.get("finish_reason"))
+                .and_then(|f| f.as_str());
+            let finish_message = candidate
+                .get("finishMessage")
+                .or_else(|| candidate.get("finish_message"))
+                .and_then(|f| f.as_str());
+            let candidate_safety_ratings = candidate
+                .get("safetyRatings")
+                .or_else(|| candidate.get("safety_ratings"));
+
+            let candidate_rejection = crate::proxy::pipeline::GeminiSafetyRejection::from_parts(
+                raw.get("promptFeedback")
+                    .or_else(|| raw.get("prompt_feedback")),
+                raw_finish_reason,
+                finish_message,
+                candidate_safety_ratings,
+            );
 
             // 规范化 finish_reason：若包含工具调用，强制遵循 OpenAI 规范映射为 tool_calls
             let finish_reason = if !tool_calls.is_empty() {
                 "tool_calls"
+            } else if candidate_rejection.is_some() {
+                "content_filter"
             } else {
                 raw_finish_reason
-                    .map(|f| match f {
-                        "STOP" => "stop",
-                        "MAX_TOKENS" => "length",
-                        "SAFETY" | "RECITATION" => "content_filter",
-                        "MALFORMED_FUNCTION_CALL" => "stop",
-                        _ => "stop",
+                    .map(|f| {
+                        if f.eq_ignore_ascii_case("STOP") {
+                            "stop"
+                        } else if f.eq_ignore_ascii_case("MAX_TOKENS") {
+                            "length"
+                        } else if crate::proxy::pipeline::is_safety_rejection_finish_reason(f) {
+                            "content_filter"
+                        } else if f.eq_ignore_ascii_case("MALFORMED_FUNCTION_CALL") {
+                            "stop"
+                        } else {
+                            "stop"
+                        }
                     })
                     .unwrap_or("stop")
             };
 
-            let refusal_val = if finish_reason == "content_filter" {
-                Some(
-                    "Generation was terminated due to safety policy or recitation checks."
-                        .to_string(),
-                )
-            } else {
-                None
-            };
+            let refusal_val = candidate_rejection
+                .as_ref()
+                .map(|r| r.summary_message())
+                .or_else(|| {
+                    if finish_reason == "content_filter" {
+                        Some(
+                            "Generation was terminated due to safety policy or recitation checks."
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    }
+                });
 
             choices.push(Choice {
                 index: idx as u32,
@@ -325,21 +356,16 @@ pub fn transform_openai_response_with_anchor(
                     refusal: refusal_val,
                 },
                 finish_reason: Some(finish_reason.to_string()),
+                safety_rejection: candidate_rejection.as_ref().map(|r| r.diagnostic_details()),
             });
         }
     }
 
-    // 如果 candidates 为空，但存在 promptFeedback（被安全拦截），伪造一个被拒绝的 choice
+    // 如果 candidates 为空，但存在 promptFeedback.blockReason（输入阶段被安全拦截），构造被拒绝的 choice
     if choices.is_empty() {
-        if let Some(feedback) = raw.get("promptFeedback") {
-            let reason = feedback
-                .get("blockReason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("UNKNOWN");
-            let refusal_msg = format!(
-                "Request was blocked due to safety policy (blockReason: {}).",
-                reason
-            );
+        if let Some(rejection) =
+            crate::proxy::pipeline::GeminiSafetyRejection::extract_prompt_feedback(raw)
+        {
             choices.push(Choice {
                 index: 0,
                 message: OpenAIMessage {
@@ -350,9 +376,10 @@ pub fn transform_openai_response_with_anchor(
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
-                    refusal: Some(refusal_msg),
+                    refusal: Some(rejection.summary_message()),
                 },
                 finish_reason: Some("content_filter".to_string()),
+                safety_rejection: Some(rejection.diagnostic_details()),
             });
         }
     }

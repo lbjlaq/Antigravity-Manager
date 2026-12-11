@@ -56,23 +56,23 @@ pub fn extract_image_generation_diagnostic(json: &Value) -> ImageDiagnostic {
     }
 
     // 2. 检查 promptFeedback (提示词级别安全/策略拦截)
-    if let Some(feedback) = raw.get("promptFeedback") {
-        let block_reason = feedback
-            .get("blockReason")
-            .and_then(Value::as_str)
-            .unwrap_or("SAFETY")
-            .to_string();
-        return ImageDiagnostic {
-            status: StatusCode::BAD_REQUEST,
-            is_safety_or_policy: true,
-            message: format!(
-                "Prompt blocked by upstream safety policy (blockReason: {})",
-                block_reason
-            ),
-            block_reason: Some(block_reason),
-            finish_reason: None,
-            refusal_text: None,
-        };
+    if let Some(feedback) = raw
+        .get("promptFeedback")
+        .or_else(|| raw.get("prompt_feedback"))
+    {
+        if let Some(block_reason) = crate::proxy::pipeline::extract_prompt_block_reason(feedback) {
+            return ImageDiagnostic {
+                status: StatusCode::BAD_REQUEST,
+                is_safety_or_policy: true,
+                message: format!(
+                    "Prompt blocked by upstream safety policy (blockReason: {})",
+                    block_reason
+                ),
+                block_reason: Some(block_reason.to_string()),
+                finish_reason: None,
+                refusal_text: None,
+            };
+        }
     }
 
     // 3. 检查 candidates
@@ -90,14 +90,12 @@ pub fn extract_image_generation_diagnostic(json: &Value) -> ImageDiagnostic {
 
         if let Some(cand) = candidates.first() {
             // 检查 candidate 级别的 finishReason
-            let finish_reason = cand.get("finishReason").and_then(Value::as_str);
+            let finish_reason = cand
+                .get("finishReason")
+                .or_else(|| cand.get("finish_reason"))
+                .and_then(Value::as_str);
             if let Some(fr) = finish_reason {
-                let fr_upper = fr.to_ascii_uppercase();
-                if fr_upper == "SAFETY"
-                    || fr_upper == "BLOCKLIST"
-                    || fr_upper == "PROHIBITED_CONTENT"
-                    || fr_upper == "SPII"
-                {
+                if crate::proxy::pipeline::is_safety_rejection_finish_reason(fr) {
                     return ImageDiagnostic {
                         status: StatusCode::BAD_REQUEST,
                         is_safety_or_policy: true,

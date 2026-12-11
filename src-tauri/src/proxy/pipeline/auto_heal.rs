@@ -498,6 +498,7 @@ fn inspect_and_buffer_sse_json(
     saw_content: &mut bool,
     saw_tool_call: &mut bool,
     saw_finish_reason: &mut bool,
+    saw_safety_rejection: &mut bool,
     finish_reason_val: &mut Option<String>,
     last_usage_val: &mut Option<Value>,
     pending_empty_frames: &mut Vec<Bytes>,
@@ -518,6 +519,9 @@ fn inspect_and_buffer_sse_json(
     if let Some(usage) = inner.get("usageMetadata").or_else(|| inner.get("usage")) {
         *last_usage_val = Some(usage.clone());
     }
+    if crate::proxy::pipeline::GeminiSafetyRejection::extract_from_gemini_payload(inner).is_some() {
+        *saw_safety_rejection = true;
+    }
     let mut chunk_has_finish = false;
     let mut chunk_finish_is_stop = false;
     let mut chunk_has_parts = false;
@@ -534,7 +538,11 @@ fn inspect_and_buffer_sse_json(
                     chunk_has_parts = true;
                 }
             }
-            if let Some(fr) = cand.get("finishReason").and_then(|f| f.as_str()) {
+            if let Some(fr) = cand
+                .get("finishReason")
+                .or_else(|| cand.get("finish_reason"))
+                .and_then(|f| f.as_str())
+            {
                 chunk_has_finish = true;
                 *saw_finish_reason = true;
                 *finish_reason_val = Some(fr.to_string());
@@ -545,7 +553,11 @@ fn inspect_and_buffer_sse_json(
         }
     }
 
-    let has_any_signal = *saw_thought || *saw_content || *saw_tool_call || *saw_finish_reason;
+    let has_any_signal = *saw_thought
+        || *saw_content
+        || *saw_tool_call
+        || *saw_finish_reason
+        || *saw_safety_rejection;
     if !has_any_signal {
         pending_empty_frames.push(Bytes::from(format!("data: {}\n\n", json_part)));
         if pending_empty_frames.len() >= MAX_PENDING_EMPTY_FRAMES {
@@ -670,6 +682,7 @@ where
         let mut saw_content = false;
         let mut saw_tool_call = false;
         let mut saw_finish_reason = false;
+        let mut saw_safety_rejection = false;
         let mut finish_reason_val: Option<String> = None;
         let mut last_usage_val: Option<Value> = None;
         let mut pending_empty_frames: Vec<Bytes> = Vec::new();
@@ -715,6 +728,7 @@ where
                                 &mut saw_content,
                                 &mut saw_tool_call,
                                 &mut saw_finish_reason,
+                                &mut saw_safety_rejection,
                                 &mut finish_reason_val,
                                 &mut last_usage_val,
                                 &mut pending_empty_frames,
@@ -761,6 +775,7 @@ where
                                 &mut saw_content,
                                 &mut saw_tool_call,
                                 &mut saw_finish_reason,
+                                &mut saw_safety_rejection,
                                 &mut finish_reason_val,
                                 &mut last_usage_val,
                                 &mut pending_empty_frames,
@@ -782,9 +797,13 @@ where
         }
 
         // 1. 早退空流 / signature-only EOF 自愈 (Fixes #4055)
-        // 触发条件：上游在未产出任何思考、正文、工具调用或 finishReason 的情况下直接 EOF
-        let is_premature_empty_eof =
-            !saw_thought && !saw_content && !saw_tool_call && !saw_finish_reason;
+        // 触发条件：上游在未产出任何思考、正文、工具调用、finishReason 或明确安全拒绝（如 promptFeedback.blockReason）的情况下直接 EOF。
+        // 明确内容安全拒绝严禁自动重试。
+        let is_premature_empty_eof = !saw_thought
+            && !saw_content
+            && !saw_tool_call
+            && !saw_finish_reason
+            && !saw_safety_rejection;
 
         if is_premature_empty_eof {
             // 丢弃孤立的 signature-only 空壳帧，防止污染下游或缓存
@@ -839,6 +858,7 @@ where
                             let mut r_content = false;
                             let mut r_tool = false;
                             let mut r_finish = false;
+                            let mut r_safety = false;
                             let mut r_finish_val: Option<String> = None;
                             let mut r_usage: Option<Value> = None;
                             let mut r_pending: Vec<Bytes> = Vec::new();
@@ -868,7 +888,7 @@ where
                                                 let json_part =
                                                     line.trim_start_matches("data: ").trim();
                                                 if json_part == "[DONE]" {
-                                                    if (r_thought || r_content || r_tool || r_finish)
+                                                    if (r_thought || r_content || r_tool || r_finish || r_safety)
                                                         && !is_empty_stop(r_content, r_tool, r_finish_val.as_deref())
                                                     {
                                                         for p in r_pending.drain(..) {
@@ -884,6 +904,7 @@ where
                                                     &mut r_content,
                                                     &mut r_tool,
                                                     &mut r_finish,
+                                                    &mut r_safety,
                                                     &mut r_finish_val,
                                                     &mut r_usage,
                                                     &mut r_pending,
@@ -917,7 +938,7 @@ where
                                             let json_part =
                                                 line.trim_start_matches("data: ").trim();
                                             if json_part == "[DONE]" {
-                                                if (r_thought || r_content || r_tool || r_finish)
+                                                if (r_thought || r_content || r_tool || r_finish || r_safety)
                                                     && !is_empty_stop(r_content, r_tool, r_finish_val.as_deref()) {
                                                     for p in r_pending.drain(..) {
                                                         yield Ok(p);
@@ -931,6 +952,7 @@ where
                                                     &mut r_content,
                                                     &mut r_tool,
                                                     &mut r_finish,
+                                                    &mut r_safety,
                                                     &mut r_finish_val,
                                                     &mut r_usage,
                                                     &mut r_pending,
@@ -962,7 +984,7 @@ where
                                 current_body = next_body;
                                 continue;
                             }
-                            if r_thought || r_content || r_tool || r_finish {
+                            if r_thought || r_content || r_tool || r_finish || r_safety {
                                 tracing::info!(
                                     "[{}] [Stream-AutoHeal] ✓ Premature empty EOF healed on retry {}/{}",
                                     trace_id,
@@ -1007,6 +1029,7 @@ where
         let is_empty_thought_stop_collapse = saw_thought
             && !saw_content
             && !saw_tool_call
+            && !saw_safety_rejection
             && saw_finish_reason
             && finish_reason_val.as_deref() == Some("STOP");
 
@@ -2256,5 +2279,118 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), MAX_PREMATURE_EMPTY_RETRIES);
         assert_eq!(errors, vec![EMPTY_STOP_ERROR.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_safety_prompt_feedback_block_never_triggers_auto_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let blocked_sse = "data: {\"response\":{\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"Blocked by safety policy\",\"safetyRatings\":[{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"probability\":\"HIGH\"}]},\"usageMetadata\":{\"promptTokenCount\":25,\"totalTokenCount\":25}}}\n\n";
+        let stream1 = Box::pin(async_stream::stream! {
+            yield Ok::<Bytes, String>(Bytes::from(blocked_sse));
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        let mut healed = wrap_stream_with_auto_heal_inner(
+            stream1,
+            json!({
+                "requestId": "req_safety_prompt_block",
+                "model": "gemini-3.5-pro",
+                "request": {
+                    "contents": [{ "role": "user", "parts": [{ "text": "blocked prompt" }] }]
+                }
+            }),
+            "trace_safety_prompt_block".to_string(),
+            None,
+            move |_req_body| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Err::<Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>, String>(
+                        "retry must never be called for explicit safety rejection".to_string(),
+                    )
+                }
+            },
+        );
+
+        let mut output = String::new();
+        let mut errors = Vec::new();
+        while let Some(item) = healed.next().await {
+            match item {
+                Ok(bytes) => output.push_str(&String::from_utf8_lossy(&bytes)),
+                Err(err) => errors.push(err),
+            }
+        }
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "Explicit promptFeedback safety block must never trigger auto-heal retry"
+        );
+        assert!(errors.is_empty(), "Unexpected errors: {errors:?}");
+        assert!(output.contains("\"blockReason\":\"SAFETY\""));
+        assert!(output.contains("Blocked by safety policy"));
+    }
+
+    #[tokio::test]
+    async fn test_thinking_then_safety_finish_reason_never_triggers_auto_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for reason in ["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "RECITATION"] {
+            let chunk1 = "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Checking policy...\",\"thought\":true}]}}]}}\n\n";
+            let chunk2 = format!(
+                "data: {{\"response\":{{\"candidates\":[{{\"finishReason\":\"{}\",\"finishMessage\":\"Blocked output\"}}],\"usageMetadata\":{{\"promptTokenCount\":30,\"candidatesTokenCount\":5,\"totalTokenCount\":35}}}}}}\n\n",
+                reason
+            );
+            let stream1 = Box::pin(async_stream::stream! {
+                yield Ok::<Bytes, String>(Bytes::from(chunk1));
+                yield Ok::<Bytes, String>(Bytes::from(chunk2));
+            });
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = Arc::clone(&calls);
+
+            let mut healed = wrap_stream_with_auto_heal_inner(
+                stream1,
+                json!({
+                    "requestId": format!("req_safety_{reason}"),
+                    "model": "gemini-3.5-pro",
+                    "request": {
+                        "contents": [{ "role": "user", "parts": [{ "text": "test" }] }]
+                    }
+                }),
+                format!("trace_safety_{reason}"),
+                None,
+                move |_req_body| {
+                    calls_clone.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        Err::<Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>, String>(
+                            "retry must never be called for explicit safety rejection".to_string(),
+                        )
+                    }
+                },
+            );
+
+            let mut output = String::new();
+            let mut errors = Vec::new();
+            while let Some(item) = healed.next().await {
+                match item {
+                    Ok(bytes) => output.push_str(&String::from_utf8_lossy(&bytes)),
+                    Err(err) => errors.push(err),
+                }
+            }
+
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "finishReason={reason} must never trigger auto-heal retry"
+            );
+            assert!(
+                errors.is_empty(),
+                "Unexpected errors for {reason}: {errors:?}"
+            );
+            assert!(output.contains(&format!("\"finishReason\":\"{reason}\"")));
+        }
     }
 }

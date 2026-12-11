@@ -97,6 +97,7 @@ pub struct OpenAIChatStreamHandler {
     pub has_emitted_finish_reason: bool,
     pub has_emitted_done: bool,
     pub saw_max_tokens_finish: bool,
+    pub safety_rejection: Option<crate::proxy::pipeline::GeminiSafetyRejection>,
     pub is_structured_output: bool,
     pub fence_prefix_stripped: bool,
     pub fence_tail_buffer: String,
@@ -220,6 +221,17 @@ impl ProtocolStreamHandler for OpenAIChatStreamHandler {
             };
             if let Some(u) = actual_data.get("usageMetadata") {
                 self.final_usage = extract_usage_metadata(u);
+            }
+
+            if let Some(prompt_rejection) =
+                crate::proxy::pipeline::GeminiSafetyRejection::extract_prompt_feedback(&actual_data)
+            {
+                if let Some(existing) = self.safety_rejection.as_mut() {
+                    existing.merge_from(prompt_rejection);
+                } else {
+                    self.safety_rejection = Some(prompt_rejection);
+                }
+                self.is_thinking_active = false;
             }
 
             if let Some(candidates) = actual_data.get("candidates").and_then(|c| c.as_array()) {
@@ -402,19 +414,44 @@ impl ProtocolStreamHandler for OpenAIChatStreamHandler {
                         .get("finishReason")
                         .or_else(|| candidate.get("finish_reason"))
                         .and_then(|f| f.as_str());
+                    let finish_message = candidate
+                        .get("finishMessage")
+                        .or_else(|| candidate.get("finish_message"))
+                        .and_then(|f| f.as_str());
+                    let candidate_safety_ratings = candidate
+                        .get("safetyRatings")
+                        .or_else(|| candidate.get("safety_ratings"));
 
-                    let gemini_finish_reason = raw_finish_reason.map(|f| match f {
-                        "STOP" => "stop",
-                        "MAX_TOKENS" => {
+                    let candidate_rejection =
+                        crate::proxy::pipeline::GeminiSafetyRejection::from_parts(
+                            None,
+                            raw_finish_reason,
+                            finish_message,
+                            candidate_safety_ratings,
+                        );
+                    if let Some(rejection) = candidate_rejection.clone() {
+                        if let Some(existing) = self.safety_rejection.as_mut() {
+                            existing.merge_from(rejection);
+                        } else {
+                            self.safety_rejection = Some(rejection);
+                        }
+                    }
+
+                    let gemini_finish_reason = raw_finish_reason.map(|f| {
+                        if f.eq_ignore_ascii_case("STOP") {
+                            "stop"
+                        } else if f.eq_ignore_ascii_case("MAX_TOKENS") {
                             // [FIX #4019] 标记上游已合法下发 MAX_TOKENS 截断（thinking 耗尽预算），
                             // 供生命周期守卫放行，避免将语义截断误报为流中断。
                             self.saw_max_tokens_finish = true;
                             "length"
+                        } else if crate::proxy::pipeline::is_safety_rejection_finish_reason(f) {
+                            "content_filter"
+                        } else if f.eq_ignore_ascii_case("MALFORMED_FUNCTION_CALL") {
+                            "stop"
+                        } else {
+                            "stop"
                         }
-                        "SAFETY" => "content_filter",
-                        "RECITATION" => "content_filter",
-                        "MALFORMED_FUNCTION_CALL" => "stop",
-                        _ => "stop",
                     });
 
                     let finish_reason =
@@ -463,21 +500,41 @@ impl ProtocolStreamHandler for OpenAIChatStreamHandler {
                         if finish_reason.is_some() {
                             self.has_emitted_finish_reason = true;
                         }
-                        let delta = if !content_out.is_empty() {
+                        let is_content_filter = finish_reason == Some("content_filter");
+                        let active_rejection = candidate_rejection
+                            .as_ref()
+                            .or(self.safety_rejection.as_ref());
+                        let mut delta = if !content_out.is_empty() {
                             json!({ "content": content_out })
                         } else {
                             json!({})
                         };
+                        if is_content_filter {
+                            if let Some(rejection) = active_rejection {
+                                if let Some(delta_obj) = delta.as_object_mut() {
+                                    delta_obj.insert(
+                                        "refusal".to_string(),
+                                        json!(rejection.summary_message()),
+                                    );
+                                }
+                            }
+                        }
+                        let mut choice_obj = json!({
+                            "index": idx as u32,
+                            "delta": delta,
+                            "finish_reason": finish_reason
+                        });
+                        if is_content_filter {
+                            if let Some(rejection) = active_rejection {
+                                choice_obj["safety_rejection"] = rejection.diagnostic_details();
+                            }
+                        }
                         let mut openai_chunk = json!({
                             "id": &self.stream_id,
                             "object": "chat.completion.chunk",
                             "created": self.created_ts,
                             "model": &self.model,
-                            "choices": [{
-                                "index": idx as u32,
-                                "delta": delta,
-                                "finish_reason": finish_reason
-                            }]
+                            "choices": [choice_obj]
                         });
                         if finish_reason.is_some() && !self.include_usage {
                             if let Some(ref usage) = self.final_usage {
@@ -528,6 +585,10 @@ impl ProtocolStreamHandler for OpenAIChatStreamHandler {
         self.saw_max_tokens_finish
     }
 
+    fn safety_rejection(&self) -> Option<&crate::proxy::pipeline::GeminiSafetyRejection> {
+        self.safety_rejection.as_ref()
+    }
+
     fn emit_finalize(&mut self) -> Vec<Bytes> {
         let mut chunks = Vec::new();
 
@@ -559,24 +620,38 @@ impl ProtocolStreamHandler for OpenAIChatStreamHandler {
         // 严格遵循 OpenAI 流式契约，在发射 [DONE] 之前补发带有终态 finish_reason ("stop" 或 "tool_calls") 的收尾块。
         // 防止下游客户端（如 OpenCode、Cline）判定为 finish=unknown 并错误触发空 assistant 续步导致上游 400 报错。
         if !self.has_emitted_finish_reason
-            && (self.has_content || !self.emitted_tool_calls.is_empty())
+            && (self.has_content
+                || !self.emitted_tool_calls.is_empty()
+                || self.safety_rejection.is_some())
         {
             self.has_emitted_finish_reason = true;
             let final_reason = if !self.emitted_tool_calls.is_empty() {
                 "tool_calls"
+            } else if self.safety_rejection.is_some() {
+                "content_filter"
             } else {
                 "stop"
             };
+            let mut choice_obj = json!({
+                "index": 0,
+                "delta": {},
+                "finish_reason": final_reason
+            });
+            if final_reason == "content_filter" {
+                if let Some(ref rejection) = self.safety_rejection {
+                    choice_obj["delta"] = json!({
+                        "role": "assistant",
+                        "refusal": rejection.summary_message()
+                    });
+                    choice_obj["safety_rejection"] = rejection.diagnostic_details();
+                }
+            }
             let mut finish_chunk = json!({
                 "id": &self.stream_id,
                 "object": "chat.completion.chunk",
                 "created": self.created_ts,
                 "model": &self.model,
-                "choices": [{
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": final_reason
-                }]
+                "choices": [choice_obj]
             });
             if !self.include_usage {
                 if let Some(usage) = self.final_usage.take() {
@@ -761,6 +836,7 @@ where
         has_emitted_finish_reason: false,
         has_emitted_done: false,
         saw_max_tokens_finish: false,
+        safety_rejection: None,
         is_structured_output,
         fence_prefix_stripped: false,
         fence_tail_buffer: String::new(),
@@ -788,6 +864,8 @@ pub struct LegacyCompletionStreamHandler {
     has_content: bool,
     has_thinking: bool,
     is_thinking_active: bool,
+    saw_max_tokens_finish: bool,
+    safety_rejection: Option<crate::proxy::pipeline::GeminiSafetyRejection>,
     thinking_committed: bool,
 }
 
@@ -825,6 +903,17 @@ impl ProtocolStreamHandler for LegacyCompletionStreamHandler {
         };
         if let Some(u) = actual_data.get("usageMetadata") {
             self.final_usage = extract_usage_metadata(u);
+        }
+
+        if let Some(rejection) =
+            crate::proxy::pipeline::GeminiSafetyRejection::extract_from_gemini_payload(&actual_data)
+        {
+            if let Some(existing) = self.safety_rejection.as_mut() {
+                existing.merge_from(rejection);
+            } else {
+                self.safety_rejection = Some(rejection);
+            }
+            self.is_thinking_active = false;
         }
 
         let mut content_out = String::new();
@@ -874,26 +963,48 @@ impl ProtocolStreamHandler for LegacyCompletionStreamHandler {
             }
         }
 
-        let finish_reason = actual_data
+        let raw_finish_reason = actual_data
             .get("candidates")
             .and_then(|c| c.as_array())
             .and_then(|c| c.first())
-            .and_then(|c| c.get("finishReason"))
-            .and_then(|f| f.as_str())
-            .map(|f| match f {
-                "STOP" => "stop",
-                "MAX_TOKENS" => "length",
-                "SAFETY" => "content_filter",
-                "RECITATION" => "content_filter",
-                _ => "stop",
-            });
+            .and_then(|c| c.get("finishReason").or_else(|| c.get("finish_reason")))
+            .and_then(|f| f.as_str());
+
+        let finish_reason = if let Some(f) = raw_finish_reason {
+            if f.eq_ignore_ascii_case("STOP") {
+                Some("stop")
+            } else if f.eq_ignore_ascii_case("MAX_TOKENS") {
+                self.saw_max_tokens_finish = true;
+                Some("length")
+            } else if crate::proxy::pipeline::is_safety_rejection_finish_reason(f) {
+                Some("content_filter")
+            } else {
+                Some("stop")
+            }
+        } else if self.safety_rejection.is_some() {
+            Some("content_filter")
+        } else {
+            None
+        };
+
+        let mut choice_obj = json!({
+            "text": content_out,
+            "index": 0,
+            "logprobs": null,
+            "finish_reason": finish_reason
+        });
+        if finish_reason == Some("content_filter") {
+            if let Some(ref rejection) = self.safety_rejection {
+                choice_obj["safety_rejection"] = rejection.diagnostic_details();
+            }
+        }
 
         let mut legacy_chunk = json!({
             "id": &self.stream_id,
             "object": "text_completion",
             "created": self.created_ts,
             "model": &self.model,
-            "choices": [{ "text": content_out, "index": 0, "logprobs": null, "finish_reason": finish_reason }]
+            "choices": [choice_obj]
         });
         if let Some(ref usage) = self.final_usage {
             legacy_chunk["usage"] = serde_json::to_value(usage).unwrap();
@@ -918,6 +1029,14 @@ impl ProtocolStreamHandler for LegacyCompletionStreamHandler {
 
     fn is_thinking_active(&self) -> bool {
         self.is_thinking_active
+    }
+
+    fn saw_max_tokens_finish(&self) -> bool {
+        self.saw_max_tokens_finish
+    }
+
+    fn safety_rejection(&self) -> Option<&crate::proxy::pipeline::GeminiSafetyRejection> {
+        self.safety_rejection.as_ref()
     }
 
     fn finalize_without_content(&self) -> bool {
@@ -1015,6 +1134,8 @@ where
         has_content: false,
         has_thinking: false,
         is_thinking_active: false,
+        saw_max_tokens_finish: false,
+        safety_rejection: None,
         thinking_committed: false,
     };
     let config =
@@ -1127,6 +1248,8 @@ pub struct CodexResponsesStreamHandler {
     has_thinking: bool,
     has_seen_tool_calls: bool,
     final_finish_reason: Option<String>,
+    saw_max_tokens_finish: bool,
+    safety_rejection: Option<crate::proxy::pipeline::GeminiSafetyRejection>,
     final_outputs_map: std::collections::BTreeMap<u32, Value>,
     next_output_index: u32,
     message_output_index: u32,
@@ -1183,6 +1306,8 @@ impl CodexResponsesStreamHandler {
             has_thinking: false,
             has_seen_tool_calls: false,
             final_finish_reason: None,
+            saw_max_tokens_finish: false,
+            safety_rejection: None,
             final_outputs_map: std::collections::BTreeMap::new(),
             next_output_index: 0,
             message_output_index: 0,
@@ -1649,44 +1774,133 @@ impl CodexResponsesStreamHandler {
                 .insert(self.message_output_index, message_item);
         }
 
+        let is_safety_rejection = self.safety_rejection.is_some()
+            || self
+                .final_finish_reason
+                .as_deref()
+                .is_some_and(crate::proxy::pipeline::is_safety_rejection_finish_reason);
+        let is_max_tokens = self.saw_max_tokens_finish
+            || self
+                .final_finish_reason
+                .as_deref()
+                .is_some_and(|fr| fr.eq_ignore_ascii_case("MAX_TOKENS"));
+
+        // 若上游明确安全拒绝且尚无正文输出，按 OpenAI Responses 规范补充 refusal output item
+        if is_safety_rejection && !self.message_item_emitted && !self.has_seen_tool_calls {
+            let refusal_text = self
+                .safety_rejection
+                .as_ref()
+                .map(|r| r.summary_message())
+                .unwrap_or_else(|| {
+                    format!(
+                        "Content generation was blocked by safety policy (finishReason: {}).",
+                        self.final_finish_reason.as_deref().unwrap_or("SAFETY")
+                    )
+                });
+            let output_index = self.next_output_index;
+            self.next_output_index += 1;
+            let refusal_item = json!({
+                "id": &self.message_item_id,
+                "type": "message",
+                "status": "incomplete",
+                "role": "assistant",
+                "content": [{
+                    "type": "refusal",
+                    "refusal": refusal_text
+                }]
+            });
+            self.push_event(
+                &mut frames,
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": output_index,
+                    "item": {
+                        "id": &self.message_item_id,
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": []
+                    }
+                }),
+            );
+            self.push_event(
+                &mut frames,
+                json!({
+                    "type": "response.content_part.added",
+                    "item_id": &self.message_item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": { "type": "refusal", "refusal": "" }
+                }),
+            );
+            self.push_event(
+                &mut frames,
+                json!({
+                    "type": "response.refusal.delta",
+                    "item_id": &self.message_item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "delta": refusal_text
+                }),
+            );
+            self.push_event(
+                &mut frames,
+                json!({
+                    "type": "response.refusal.done",
+                    "item_id": &self.message_item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "refusal": refusal_text
+                }),
+            );
+            self.push_event(
+                &mut frames,
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": output_index,
+                    "item": refusal_item.clone()
+                }),
+            );
+            self.final_outputs_map.insert(output_index, refusal_item);
+        }
+
         let final_outputs: Vec<Value> = std::mem::take(&mut self.final_outputs_map)
             .into_values()
             .collect();
 
-        let missing_actionable_output = !self.message_item_emitted && !self.has_seen_tool_calls;
-        let mut terminal_status = if missing_actionable_output {
-            "incomplete"
-        } else {
-            match self.final_finish_reason.as_deref() {
-                Some("MAX_TOKENS")
-                | Some("SAFETY")
-                | Some("RECITATION")
-                | Some("BLOCKLIST")
-                | Some("PROHIBITED_CONTENT")
-                | Some("SPII")
-                | Some("IMAGE_SAFETY")
-                | Some("IMAGE_PROHIBITED_CONTENT")
-                | None => "incomplete",
-                _ => "completed",
-            }
-        };
-        let mut incomplete_details = if terminal_status == "incomplete" {
-            let reason = match self.final_finish_reason.as_deref() {
-                Some("MAX_TOKENS") => "max_output_tokens",
-                Some("SAFETY")
-                | Some("RECITATION")
-                | Some("BLOCKLIST")
-                | Some("PROHIBITED_CONTENT")
-                | Some("SPII")
-                | Some("IMAGE_SAFETY")
-                | Some("IMAGE_PROHIBITED_CONTENT") => "content_filter",
-                _ => "interrupted",
+        let missing_actionable_output =
+            !self.message_item_emitted && !self.has_seen_tool_calls && !is_safety_rejection;
+        let mut terminal_status =
+            if is_safety_rejection || is_max_tokens || missing_actionable_output {
+                "incomplete"
+            } else if self.final_finish_reason.is_none() {
+                "incomplete"
+            } else {
+                "completed"
             };
-            json!({"reason": reason})
+        let mut incomplete_details = if terminal_status == "incomplete" {
+            if is_safety_rejection {
+                let mut details = json!({ "reason": "content_filter" });
+                if let Some(ref rejection) = self.safety_rejection {
+                    details["details"] = rejection.diagnostic_details();
+                } else if let Some(ref fr) = self.final_finish_reason {
+                    details["details"] = json!({
+                        "source": "candidate_finish_reason",
+                        "finishReason": fr
+                    });
+                }
+                details
+            } else if is_max_tokens {
+                json!({ "reason": "max_output_tokens" })
+            } else {
+                json!({ "reason": "interrupted" })
+            }
         } else {
             Value::Null
         };
-        let mut terminal_error = if missing_actionable_output {
+        let mut terminal_error = if is_safety_rejection || is_max_tokens {
+            Value::Null
+        } else if missing_actionable_output {
             json!({
                 "code": "empty_response",
                 "message": "Gemini stream ended without a final assistant message or tool call."
@@ -1835,12 +2049,29 @@ impl ProtocolStreamHandler for CodexResponsesStreamHandler {
             self.final_usage = extract_usage_metadata(u);
         }
 
+        if let Some(rejection) =
+            crate::proxy::pipeline::GeminiSafetyRejection::extract_from_gemini_payload(&actual_data)
+        {
+            if let Some(existing) = self.safety_rejection.as_mut() {
+                existing.merge_from(rejection);
+            } else {
+                self.safety_rejection = Some(rejection);
+            }
+        }
+
         if let Some(candidates) = actual_data.get("candidates").and_then(|c| c.as_array()) {
             if !candidates.is_empty() {
                 tracing::debug!("[Codex-Stream-Debug] Raw Candidate: {:?}", candidates[0]);
             }
             if let Some(candidate) = candidates.first() {
-                if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+                if let Some(reason) = candidate
+                    .get("finishReason")
+                    .or_else(|| candidate.get("finish_reason"))
+                    .and_then(Value::as_str)
+                {
+                    if reason.eq_ignore_ascii_case("MAX_TOKENS") {
+                        self.saw_max_tokens_finish = true;
+                    }
                     self.final_finish_reason = Some(reason.to_string());
                 }
                 if let Some(parts) = candidate
@@ -1873,6 +2104,14 @@ impl ProtocolStreamHandler for CodexResponsesStreamHandler {
 
     fn is_thinking_active(&self) -> bool {
         self.reasoning_open
+    }
+
+    fn saw_max_tokens_finish(&self) -> bool {
+        self.saw_max_tokens_finish
+    }
+
+    fn safety_rejection(&self) -> Option<&crate::proxy::pipeline::GeminiSafetyRejection> {
+        self.safety_rejection.as_ref()
     }
 
     fn finalize_without_content(&self) -> bool {
