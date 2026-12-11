@@ -5898,6 +5898,21 @@ pub async fn handle_completions(
             retry_after.as_deref(),
         );
 
+        if is_responses_api
+            && crate::proxy::pipeline::UpstreamClassification::is_structured_validation_challenge(
+                status_code,
+                &error_text,
+            )
+        {
+            let block_until = chrono::Utc::now().timestamp() + 10 * 60;
+            if let Err(error) = token_manager
+                .set_validation_block_public(&account_id, block_until, &error_text)
+                .await
+            {
+                tracing::error!(%error, "Failed to persist upstream account validation challenge");
+            }
+        }
+
         // [FIX session-1M / #4024] 上游按 sessionId 在服务端累计会话输入，最多升代同账号重试 1 次
         if crate::proxy::pipeline::UpstreamClassification::is_input_token_limit_exceeded(
             status_code,
