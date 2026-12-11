@@ -575,6 +575,11 @@ pub fn is_location_unsupported_error(error_text: &str) -> bool {
 
 pub const MODEL_FAMILIES: [&str; 7] = ["claude", "gpt", "gemini", "o1", "o3", "o4", "imagen"];
 
+pub(crate) fn is_html_error_page(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("<!doctype html") || lower.contains("<html") || lower.contains("</html>")
+}
+
 /// 从任意文本 token 中清洗并提取有效的模型 ID。
 /// 支持处理 Google Vertex / Cloud Code 资源路径（如 `projects/.../models/gemini-3-pro`）。
 pub(crate) fn clean_model_token(token: &str) -> Option<String> {
@@ -599,9 +604,12 @@ pub(crate) fn clean_model_token(token: &str) -> Option<String> {
     if token.contains('@') {
         return None;
     }
-    // 大小写无关地校验是否包含已知模型家族
+    // 大小写无关地校验模型名是否以已知家族名开头并遵循模型名边界
     let token_lower = token.to_lowercase();
-    if MODEL_FAMILIES.iter().any(|f| token_lower.contains(f)) {
+    if MODEL_FAMILIES
+        .iter()
+        .any(|family| token_lower == *family || token_lower.starts_with(&format!("{}-", family)))
+    {
         return Some(token.to_string());
     }
     None
@@ -612,6 +620,10 @@ pub(crate) fn clean_model_token(token: &str) -> Option<String> {
 /// 只有能明确指向模型家族或模型 token 时才返回 Some；区域/验证/配额项目等
 /// 账号级限制返回 None，避免把整号 403 误记成模型级。
 pub(crate) fn forbidden_model_scope(reason: &str) -> Option<String> {
+    if is_html_error_page(reason) {
+        return None;
+    }
+
     let lower = reason.to_lowercase();
     if lower.contains("validation_required")
         || lower.contains("challenge")
@@ -663,9 +675,27 @@ pub(crate) fn forbidden_model_scope(reason: &str) -> Option<String> {
         }
     }
 
-    // 3. 只有纯家族名时按家族冻结
+    // 3. Family-only scopes require an explicit denial next to the family name.
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
     for family in MODEL_FAMILIES {
-        if lower.contains(family) {
+        let family_access_denied =
+            words.windows(3).any(|window| {
+                window[0] == family && window[1] == "access" && window[2] == "denied"
+            }) || words.windows(4).any(|window| {
+                window[0] == "access"
+                    && window[1] == "to"
+                    && window[2] == family
+                    && window[3] == "denied"
+            }) || words
+                .windows(5)
+                .any(|window| window == ["not", "authorized", "to", "access", family])
+                || words
+                    .windows(6)
+                    .any(|window| window == ["do", "not", "have", "access", "to", family]);
+        if family_access_denied {
             return Some(family.to_string());
         }
     }
@@ -2108,6 +2138,16 @@ mod tests {
         assert_eq!(
             forbidden_model_scope("Forbidden (403): claude access denied"),
             Some("claude".to_string())
+        );
+        assert_eq!(
+            clean_model_token("columbo403-link"),
+            None,
+            "HTML IDs must not match model families as arbitrary substrings"
+        );
+        assert_eq!(
+            forbidden_model_scope("Forbidden (403): the proxy mentioned gemini in its diagnostic"),
+            None,
+            "a family name mentioned in unrelated prose must not freeze that family"
         );
         // 关键防护（审查项 3）：资源路径含 /locations/ 与反引号，绝不能被 location 误杀为 None
         assert_eq!(

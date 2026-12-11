@@ -176,6 +176,10 @@ const BAN_PROBE_ENDPOINTS: [&str; 2] = [
 /// 验证挑战是独立于封禁的账号级阻断证据，必须落验证锁，不能被压缩成 `Unknown`
 /// 后交给控制面配额接口决定；地区限制、模型级 403、429、5xx 等仍保持 `Unknown`。
 pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOutcome {
+    if crate::models::account::is_html_error_page(body) {
+        return BanProbeOutcome::Unknown;
+    }
+
     if (200..300).contains(&status) {
         if body.contains("\"candidates\"") {
             return BanProbeOutcome::Healthy;
@@ -515,8 +519,6 @@ pub async fn fetch_quota_with_cache(
     cached_project_id: Option<&str>,
     account_id: Option<&str>,
 ) -> crate::error::AppResult<(QuotaData, Option<String>)> {
-    use crate::error::AppError;
-
     // `loadCodeAssist` 是订阅等级的唯一权威来源，必须每次都调用。
     //
     // 历史实现为了「省一次 API 调用」，在 project_id 已缓存且账号已有 tier 时直接跳过
@@ -548,6 +550,36 @@ pub async fn fetch_quota_with_cache(
     // We keep project_id to store in the DB, but we NO LONGER force inject it into payload if it's absent
 
     let client = create_standard_client(account_id).await;
+    fetch_quota_from_endpoints(
+        &client,
+        get_quota_endpoint_health(),
+        &QUOTA_API_ENDPOINTS,
+        &QUOTA_SUMMARY_ENDPOINTS,
+        access_token,
+        email,
+        account_id,
+        project_id,
+        subscription_tier,
+        raw_tier,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_quota_from_endpoints(
+    client: &rquest::Client,
+    health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
+    quota_endpoints: &[&str],
+    summary_endpoints: &[&str],
+    access_token: &str,
+    email: &str,
+    account_id: Option<&str>,
+    project_id: Option<String>,
+    subscription_tier: Option<String>,
+    raw_tier: Option<String>,
+) -> crate::error::AppResult<(QuotaData, Option<String>)> {
+    use crate::error::AppError;
+
     let payload = if let Some(ref pid) = project_id {
         json!({ "project": pid })
     } else {
@@ -555,8 +587,7 @@ pub async fn fetch_quota_with_cache(
     };
 
     let mut last_error: Option<AppError> = None;
-    let health_tracker = get_quota_endpoint_health();
-    let candidate_endpoints = health_tracker.get_ordered_endpoints(&QUOTA_API_ENDPOINTS);
+    let candidate_endpoints = health_tracker.get_ordered_endpoints(quota_endpoints);
 
     for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
         let has_next = ep_idx + 1 < candidate_endpoints.len();
@@ -584,9 +615,18 @@ pub async fn fetch_quota_with_cache(
                         health_tracker.mark_failure(ep_url);
                     }
 
-                    // 403 说明该账号本身不可用（未验证 / 被限制）。
                     if status == rquest::StatusCode::FORBIDDEN {
                         let text = response.text().await.unwrap_or_default();
+                        // HTML 网关错误不代表账号受限；让备用端点接手，不生成封禁快照。
+                        if crate::models::account::is_html_error_page(&text) {
+                            health_tracker.mark_failure(ep_url);
+                            last_error = Some(AppError::Network(
+                                format!("Quota API {ep_url} returned an HTML 403"),
+                                None,
+                            ));
+                            continue;
+                        }
+
                         crate::modules::logger::log_warn(&format!(
                             "Account unauthorized (403 Forbidden): {}",
                             text
@@ -713,15 +753,20 @@ pub async fn fetch_quota_with_cache(
                 // Best-effort: 先行获取分组配额摘要 (weekly + 5h windows)。
                 // 若 retrieveUserQuotaSummary 返回明确的人机验证或封禁 403，直接中止配额构建并标记账号受限，
                 // 防止静态目录 fetchAvailableModels 200 OK 被误判为 100% 健康账号。
-                let mut quota_groups = match fetch_quota_summary(
+                let (mut quota_groups, summary_denied) = match fetch_quota_summary(
+                    client,
+                    health_tracker,
+                    summary_endpoints,
                     access_token,
                     email,
-                    project_id.as_deref(),
-                    account_id,
+                    &payload,
                 )
                 .await
                 {
-                    QuotaSummaryOutcome::Groups(groups) => Some(groups),
+                    QuotaSummaryOutcome::Groups {
+                        groups,
+                        prior_denial,
+                    } => (Some(groups), prior_denial),
                     QuotaSummaryOutcome::AccountBlocked {
                         body,
                         is_validation,
@@ -735,7 +780,8 @@ pub async fn fetch_quota_with_cache(
                         );
                         return Ok((q, project_id.clone()));
                     }
-                    QuotaSummaryOutcome::Unavailable => None,
+                    QuotaSummaryOutcome::Denied => (None, true),
+                    QuotaSummaryOutcome::Unavailable => (None, false),
                 };
 
                 // Pre-collect any active Gemini 4+ codenames returned by fetchAvailableModels
@@ -899,7 +945,8 @@ pub async fn fetch_quota_with_cache(
                     // 3. 综合模型级与分组级额度：
                     // - 若上游不再下发模型级 quotaInfo（如当前 Gemini 系）：自动回退使用分组额度
                     // - 若两者皆存在：取两者更严格的额度，但模型级显式为 0% 时绝不被正数分组覆盖
-                    // - 若两者皆缺失：保留模型记录（100% 缺省，但不虚构耗尽重置时间），允许调度并由上游做最终鉴权
+                    // - 分组接口拒绝访问且没有模型读数时，保留旧快照，不把未知写成 100%
+                    // - 其余缺省情况保留模型记录，由上游做最终鉴权
                     let (final_percentage, final_reset) = match (model_pct, group_pct) {
                         (Some(m_p), Some(g_p)) => {
                             if m_p <= 0 {
@@ -916,6 +963,14 @@ pub async fn fetch_quota_with_cache(
                         }
                         (Some(m_p), None) => (m_p, model_reset.unwrap_or_default()),
                         (None, Some(g_p)) => (g_p, group_reset.unwrap_or_default()),
+                        (None, None) if summary_denied => {
+                            return Err(AppError::Network(
+                                format!(
+                                    "Quota summary denied and no model quota reported for {name}"
+                                ),
+                                None,
+                            ));
+                        }
                         (None, None) => (100, String::new()),
                     };
 
@@ -1158,8 +1213,15 @@ pub async fn fetch_quota_with_cache(
 
 #[derive(Debug)]
 enum QuotaSummaryOutcome {
-    Groups(Vec<crate::models::quota::QuotaGroup>),
-    AccountBlocked { body: String, is_validation: bool },
+    Groups {
+        groups: Vec<crate::models::quota::QuotaGroup>,
+        prior_denial: bool,
+    },
+    AccountBlocked {
+        body: String,
+        is_validation: bool,
+    },
+    Denied,
     Unavailable,
 }
 
@@ -1186,7 +1248,9 @@ fn is_account_ineligible_body(body: &str) -> bool {
 /// 4. Account-level ineligibility (`Some(false)` -> `mark_account_forbidden`);
 /// 5. Generic permission error (`None` for GCP/Vertex fallback).
 pub(crate) fn classify_quota_summary_403(body: &str) -> Option<bool> {
-    if crate::models::account::is_location_unsupported_error(body) {
+    if crate::models::account::is_html_error_page(body)
+        || crate::models::account::is_location_unsupported_error(body)
+    {
         None
     } else if crate::models::AccountBanInfo::classify_upstream(403, body).is_some() {
         Some(false)
@@ -1231,25 +1295,19 @@ fn record_quota_403_forbidden(
 
 /// Fetch grouped quota summary (weekly + 5h windows) via retrieveUserQuotaSummary.
 ///
-/// Best-effort on transient or unsupported endpoint errors (`Unavailable`), while
-/// explicitly propagating `VALIDATION_REQUIRED` and high-confidence ban `403`s so
-/// inaccessible accounts are not treated as 100% healthy.
+/// Try the fallback endpoint before treating a generic 403 as a denied quota read.
+/// Explicit account restrictions remain distinct from quota read failures.
 async fn fetch_quota_summary(
+    client: &rquest::Client,
+    health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
+    endpoints: &[&str],
     access_token: &str,
     email: &str,
-    project_id: Option<&str>,
-    account_id: Option<&str>,
+    payload: &serde_json::Value,
 ) -> QuotaSummaryOutcome {
-    let client = create_standard_client(account_id).await;
-    let payload = if let Some(pid) = project_id {
-        json!({ "project": pid })
-    } else {
-        json!({})
-    };
+    let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
 
-    let health_tracker = get_quota_endpoint_health();
-    let candidate_endpoints = health_tracker.get_ordered_endpoints(&QUOTA_SUMMARY_ENDPOINTS);
-
+    let mut denied = false;
     for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
         let res = client
             .post(*ep_url)
@@ -1259,7 +1317,7 @@ async fn fetch_quota_summary(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
             )
-            .json(&payload)
+            .json(payload)
             .send()
             .await;
 
@@ -1279,6 +1337,7 @@ async fn fetch_quota_summary(
                                 is_validation,
                             };
                         }
+                        denied = true;
                     }
 
                     if crate::proxy::upstream::client::should_try_next_endpoint_for_url(
@@ -1309,7 +1368,7 @@ async fn fetch_quota_summary(
                             "QuotaSummary JSON parse failed for {}: {}",
                             email, e
                         ));
-                        return QuotaSummaryOutcome::Unavailable;
+                        continue;
                     }
                 };
 
@@ -1329,7 +1388,11 @@ async fn fetch_quota_summary(
                     .collect();
 
                 tracing::debug!("[{}] QuotaSummary fetched {} groups", email, groups.len());
-                return QuotaSummaryOutcome::Groups(groups);
+                // The fallback can omit quota for some models, even when its HTTP request succeeds.
+                return QuotaSummaryOutcome::Groups {
+                    groups,
+                    prior_denial: denied,
+                };
             }
             Err(e) => {
                 health_tracker.mark_failure(ep_url);
@@ -1342,6 +1405,9 @@ async fn fetch_quota_summary(
         }
     }
 
+    if denied {
+        return QuotaSummaryOutcome::Denied;
+    }
     QuotaSummaryOutcome::Unavailable
 }
 
@@ -2173,6 +2239,141 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_quota_refresh_does_not_publish_full_quota_when_summary_is_denied() {
+        use axum::{
+            extract::Path, http::StatusCode, response::IntoResponse, routing::post, Router,
+        };
+        use std::time::Duration;
+
+        let app = Router::new()
+            .route(
+                "/models-html",
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "<!doctype html><html>Forbidden</html>",
+                    )
+                }),
+            )
+            .route(
+                "/summary",
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "<!doctype html><html>Verify your account</html>",
+                    )
+                }),
+            )
+            .route(
+                "/summary-empty",
+                post(|| async { axum::Json(json!({"groups": []})) }),
+            )
+            .route(
+                "/models/:quota",
+                post(|Path(case): Path<String>| async move {
+                    let model = match case.as_str() {
+                        "unknown" => json!({}),
+                        "exhausted" => json!({"quotaInfo": {"resetTime": "2026-12-11T00:00:00Z"}}),
+                        "full" => json!({"quotaInfo": {"remainingFraction": 1.0}}),
+                        _ => unreachable!(),
+                    };
+                    axum::Json(json!({"models": {"gemini-3.8-flash": model}})).into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+        let summary = format!("http://{address}/summary");
+        let empty_summary = format!("http://{address}/summary-empty");
+
+        for (case, expected, summaries) in [
+            ("exhausted", Some(0), vec![summary.as_str()]),
+            ("full", Some(100), vec![summary.as_str()]),
+            ("unknown", None, vec![summary.as_str()]),
+            (
+                "unknown",
+                None,
+                vec![summary.as_str(), empty_summary.as_str()],
+            ),
+        ] {
+            let models = format!("http://{address}/models/{case}");
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                fetch_quota_from_endpoints(
+                    &client,
+                    &health,
+                    &[&models],
+                    &summaries,
+                    "fixture-token",
+                    "quota-test@example.invalid",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("loopback quota refresh timed out");
+
+            if let Some(percentage) = expected {
+                let (quota, _) = result.unwrap();
+                assert_eq!(quota.models.len(), 1);
+                assert_eq!(quota.models[0].percentage, percentage);
+                assert!(!quota.is_forbidden);
+                continue;
+            }
+            assert!(
+                matches!(result, Err(crate::error::AppError::Network(_, None))),
+                "a denied summary and absent model quota must fail the refresh, got {result:?}",
+            );
+        }
+
+        let html_models = format!("http://{address}/models-html");
+        let valid_models = format!("http://{address}/models/full");
+        for (endpoints, has_fallback) in [
+            (vec![html_models.as_str(), valid_models.as_str()], true),
+            (vec![html_models.as_str()], false),
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                fetch_quota_from_endpoints(
+                    &client,
+                    &health,
+                    &endpoints,
+                    &[&summary],
+                    "fixture-token",
+                    "quota-test@example.invalid",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("loopback quota refresh timed out");
+
+            if has_fallback {
+                let (quota, _) = result.unwrap();
+                assert!(
+                    !quota.is_forbidden,
+                    "HTML 403 is not an account restriction"
+                );
+                assert_eq!(quota.models[0].percentage, 100);
+                continue;
+            }
+            assert!(
+                matches!(result, Err(crate::error::AppError::Network(_, None))),
+                "an HTML 403 with no fallback must fail the refresh, got {result:?}",
+            );
+        }
+
+        server.abort();
+    }
+
     #[test]
     fn test_quota_and_load_project_endpoints_health_reordering() {
         let tracker = crate::proxy::upstream::client::EndpointHealthTracker::new(
@@ -2335,6 +2536,26 @@ mod tests {
             classify_ban_probe_response(400, "{}"),
             BanProbeOutcome::Unknown
         );
+    }
+
+    #[test]
+    fn test_ban_probe_ignores_html_responses() {
+        for (status, body) in [
+            (
+                200,
+                r#"<!doctype html><html>Unexpected response: "candidates"</html>"#,
+            ),
+            (403, "<!doctype html><html>Verify your account</html>"),
+            (
+                403,
+                "<!doctype html><html>Account has been suspended</html>",
+            ),
+        ] {
+            assert_eq!(
+                classify_ban_probe_response(status, body),
+                BanProbeOutcome::Unknown
+            );
+        }
     }
 
     #[test]
