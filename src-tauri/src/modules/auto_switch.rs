@@ -4570,6 +4570,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _scheduler_guard = TEST_SCHEDULER_LOCK.blocking_lock();
+        clear_target_cooldowns_for_test();
 
         let root_tmp =
             std::env::temp_dir().join(format!("abv_prepare_busy_abort_{}", uuid::Uuid::new_v4()));
@@ -4644,7 +4645,10 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let proxy_state = crate::commands::proxy::ProxyServiceState::new();
 
-        // Subcase A: Host `agy` turns active during async account preparation.
+        // Subcase A: On Windows, host `agy` turns active during async account preparation.
+        // ACP only conflicts with host `agy` there when its fallback WSL sync is enabled;
+        // on other platforms ACP credentials are isolated and no WSL write path exists.
+        #[cfg(target_os = "windows")]
         {
             let seam_a = seam.clone();
             let _hook_a = account::install_post_prepare_test_hook(move |acc_id, _| {
