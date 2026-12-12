@@ -82,6 +82,31 @@ export function getTimeRemainingColor(dateStr: string | undefined): string {
     return 'neutral';                   // > 6h: 灰色 (长等待)
 }
 
+export type WeeklyResetHighlight = 'none' | 'expiring_quota' | 'refreshing_soon';
+
+const WEEKLY_HIGHLIGHT_THRESHOLD_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Classifies weekly (7d) quota countdown urgency when reset is strictly under 24h away.
+ * Remaining quota > 0 signals "expiring_quota" (use before reset); 0% signals "refreshing_soon".
+ */
+export function getWeeklyResetHighlight(
+    dateStr: string | undefined,
+    remainingPercentage: number,
+    nowMs: number = Date.now()
+): WeeklyResetHighlight {
+    if (!dateStr) return 'none';
+    const targetDate = parseFlexibleDate(dateStr);
+    if (!targetDate) return 'none';
+
+    const diffMs = targetDate.getTime() - nowMs;
+    if (diffMs <= 0 || diffMs >= WEEKLY_HIGHLIGHT_THRESHOLD_MS) {
+        return 'none';
+    }
+
+    return remainingPercentage <= 0 ? 'refreshing_soon' : 'expiring_quota';
+}
+
 export function formatDate(timestamp: string | number | undefined | null): string | null {
     if (!timestamp) return null;
     const date = typeof timestamp === 'number'
