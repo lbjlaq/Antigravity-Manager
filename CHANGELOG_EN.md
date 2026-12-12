@@ -3,6 +3,13 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.7 (2026-12-12)**:
+        -   **[Account Validation & Quota Handling] Prevent false account locks and preserve explicit validation state (Fixes #4257, #4261; PR #4259, #4262)**:
+            -   **Distinguish Error Types**: HTML error pages and indeterminate quota probe results are no longer treated as model bans or account validation outcomes, reducing false account locks and quota overreporting.
+            -   **Preserve Upstream Validation Requirements**: Explicit account validation challenges persist across request fallback so subsequent requests do not keep using an account that requires verification.
+        -   **[Automatic Account Switching] Respect Claude weekly quota state (PR #4260)**:
+            -   **Weekly Quota Filtering**: Automatic account selection now excludes candidates whose weekly quota is exhausted.
+
     *   **v5.0.6-beta.6 (2026-12-10)**:
         -   **[Account State & List Reliability] Probe-First State, Validation Lock Fixes & Selection Scroll Regression (Ref #3630, Fixes #4252, Thanks to @jeikl)**:
             -   **Probe Results Take Precedence Over Quota Persistence**: Data-plane inference probes are now authoritative for account state. A quota HTTP 200 cannot clear validation locks, re-probe cooldown expiry does not mean recovery, and stale or concurrent probe outcomes cannot overwrite newly observed validation or ban locks. (Ref #3630, Thanks to @jeikl)
