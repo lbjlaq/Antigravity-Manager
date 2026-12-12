@@ -3903,7 +3903,7 @@ pub async fn switch_account(
     let wsl_synced_by_integration = integration.handles_wsl_sync(target_ide);
     #[cfg(target_os = "windows")]
     if !wsl_synced_by_integration {
-        crate::modules::wsl_sync::sync_account_to_wsl(&account);
+        crate::modules::wsl_sync::sync_account_to_wsl(&account, target_ide);
     }
     #[cfg(not(target_os = "windows"))]
     let _ = wsl_synced_by_integration;
