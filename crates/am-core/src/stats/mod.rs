@@ -407,11 +407,103 @@ impl StatsEngine {
         let mut session_contexts: Vec<SessionContextItem> = Vec::new();
         let mut hourly_heatmap = vec![0u32; 24];
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TurnFingerprint {
+    host: &'static str,
+    step_index: u64,
+    created_at_ts: i64,
+    model: String,
+    input_tokens: u64,
+    cache_tokens: u64,
+    output_tokens: u64,
+}
+
+#[derive(Default)]
+struct TurnDedupTracker {
+    seen: HashMap<TurnFingerprint, (String, String)>,
+}
+
+impl TurnDedupTracker {
+    fn resolve_workspace(
+        &self,
+        ws_name: &str,
+        ws_path: &str,
+        fingerprints: &[TurnFingerprint],
+    ) -> (String, String) {
+        if ws_name != "default" {
+            return (ws_name.to_string(), ws_path.to_string());
+        }
+        for fp in fingerprints {
+            if let Some((parent_ws, parent_path)) = self.seen.get(fp) {
+                if parent_ws != "default" {
+                    return (parent_ws.clone(), parent_path.clone());
+                }
+            }
+        }
+        (ws_name.to_string(), ws_path.to_string())
+    }
+
+    /// 判断当前会话是否应启用分叉前缀去重：
+    /// 1) 命中了有名工作区主会话（非 default）的记录；或
+    /// 2) 与已见会话共享至少 2 条前缀指纹（避免两个独立单轮会话碰巧同时间戳同 token 被误删）。
+    fn should_dedup_session(&self, fingerprints: &[TurnFingerprint]) -> bool {
+        let mut overlap_count = 0usize;
+        for fp in fingerprints {
+            if let Some((parent_ws, _)) = self.seen.get(fp) {
+                if parent_ws != "default" {
+                    return true;
+                }
+                overlap_count += 1;
+                if overlap_count >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if this turn should be skipped as a duplicated forked-prefix step.
+    fn check_and_record(
+        &mut self,
+        fp: TurnFingerprint,
+        ws_name: &str,
+        ws_path: &str,
+        dedup_enabled: bool,
+    ) -> bool {
+        if dedup_enabled && self.seen.contains_key(&fp) {
+            return true;
+        }
+        self.seen
+            .entry(fp)
+            .or_insert_with(|| (ws_name.to_string(), ws_path.to_string()));
+        false
+    }
+}
+
         let mut cold_parsed_files = 0usize;
         let live_db_paths = sessions.values().map(|s| s.db.clone()).collect();
         let live_transcript_paths: HashSet<_> =
             sessions.values().map(|s| s.transcript.clone()).collect();
-        for (conv_id, files) in &sessions {
+
+        // 优先处理在 conversation_summaries.db 中有明确工作区映射的主会话，再处理 default 副本会话，
+        // 确保分叉/副本历史前缀去重时优先保留主会话归属，并支持分叉后新增步骤继承原工作区。
+        let mut ordered_sessions: Vec<(&String, &SessionFiles)> = sessions.iter().collect();
+        ordered_sessions.sort_by(|(id_a, _), (id_b, _)| {
+            let has_ws_a = conv_meta
+                .get(*id_a)
+                .map(|m| !m.4.is_empty() && m.4 != "default")
+                .unwrap_or(false);
+            let has_ws_b = conv_meta
+                .get(*id_b)
+                .map(|m| !m.4.is_empty() && m.4 != "default")
+                .unwrap_or(false);
+            has_ws_b.cmp(&has_ws_a).then_with(|| id_a.cmp(id_b))
+        });
+
+        let mut dedup_tracker = TurnDedupTracker::default();
+        let mut inherited_workspaces: HashMap<String, String> = HashMap::new();
+
+        for (conv_id, files) in ordered_sessions {
             let conv_id = conv_id.clone();
             let meta_ref = conv_meta.get(&conv_id);
             let ws_name = meta_ref
@@ -503,9 +595,38 @@ impl StatsEngine {
                         }
                     }
 
+                    let db_host = host_id(session_host(&db_path, TargetHost::Ide));
+                    let db_fps: Vec<TurnFingerprint> = cached
+                        .turns
+                        .iter()
+                        .map(|t| TurnFingerprint {
+                            host: db_host,
+                            step_index: t.step_index,
+                            created_at_ts: t.created_at_ts,
+                            model: t.requested_model.clone(),
+                            input_tokens: t.input_tokens,
+                            cache_tokens: t.cache_tokens,
+                            output_tokens: t.output_tokens,
+                        })
+                        .collect();
+                    let (eff_ws_name, eff_ws_path) =
+                        dedup_tracker.resolve_workspace(&ws_name, &ws_path, &db_fps);
+                    if eff_ws_name != ws_name {
+                        inherited_workspaces.insert(conv_id.clone(), eff_ws_name.clone());
+                    }
+
+                    let db_dedup_enabled = dedup_tracker.should_dedup_session(&db_fps);
                     let mut latest_ctx_turn: Option<&conv_db::DbModelTurn> = None;
 
-                    for t in &cached.turns {
+                    for (t, fp) in cached.turns.iter().zip(db_fps.into_iter()) {
+                        if dedup_tracker.check_and_record(
+                            fp,
+                            &eff_ws_name,
+                            &eff_ws_path,
+                            db_dedup_enabled,
+                        ) {
+                            continue;
+                        }
                         if !in_range(t.created_at_ts) {
                             continue;
                         }
@@ -547,13 +668,13 @@ impl StatsEngine {
                             m_agg.ttft_sum += t.ttft_ms;
                             m_agg.ttft_cnt += 1;
                         }
-                        *m_agg.ws_tokens.entry(ws_name.clone()).or_insert(0) += tot;
+                        *m_agg.ws_tokens.entry(eff_ws_name.clone()).or_insert(0) += tot;
 
                         let w_agg =
                             ws_aggs
-                                .entry(ws_name.clone())
+                                .entry(eff_ws_name.clone())
                                 .or_insert_with(|| WorkspaceAgg {
-                                    path: ws_path.clone(),
+                                    path: eff_ws_path.clone(),
                                     ..Default::default()
                                 });
                         w_agg.steps += 1;
@@ -680,7 +801,36 @@ impl StatsEngine {
                 }
             }
 
-            for t in &cached.turns {
+            let tr_host = host_id(session_host(transcript_path, TargetHost::Ide));
+            let tr_fps: Vec<TurnFingerprint> = cached
+                .turns
+                .iter()
+                .map(|t| TurnFingerprint {
+                    host: tr_host,
+                    step_index: t.step_index,
+                    created_at_ts: t.created_at_ts,
+                    model: t.model.clone(),
+                    input_tokens: t.input_tokens,
+                    cache_tokens: t.cache_tokens,
+                    output_tokens: t.output_tokens,
+                })
+                .collect();
+            let (eff_ws_name, eff_ws_path) =
+                dedup_tracker.resolve_workspace(&ws_name, &ws_path, &tr_fps);
+            if eff_ws_name != ws_name {
+                inherited_workspaces.insert(conv_id.clone(), eff_ws_name.clone());
+            }
+
+            let tr_dedup_enabled = dedup_tracker.should_dedup_session(&tr_fps);
+            for (t, fp) in cached.turns.iter().zip(tr_fps.into_iter()) {
+                if dedup_tracker.check_and_record(
+                    fp,
+                    &eff_ws_name,
+                    &eff_ws_path,
+                    tr_dedup_enabled,
+                ) {
+                    continue;
+                }
                 if !in_range(t.created_at_ts) {
                     continue;
                 }
@@ -710,12 +860,12 @@ impl StatsEngine {
                     m_agg.ttft_sum += t.ttft_ms;
                     m_agg.ttft_cnt += 1;
                 }
-                *m_agg.ws_tokens.entry(ws_name.clone()).or_insert(0) += tot;
+                *m_agg.ws_tokens.entry(eff_ws_name.clone()).or_insert(0) += tot;
 
                 let w_agg = ws_aggs
-                    .entry(ws_name.clone())
+                    .entry(eff_ws_name.clone())
                     .or_insert_with(|| WorkspaceAgg {
-                        path: ws_path.clone(),
+                        path: eff_ws_path.clone(),
                         ..Default::default()
                     });
                 w_agg.steps += 1;
@@ -1258,9 +1408,10 @@ impl StatsEngine {
                 .map(|m| m.0.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "IDE 任务会话".to_string());
-            let ws = meta
-                .map(|m| m.4.clone())
-                .filter(|s| !s.is_empty())
+            let ws = inherited_workspaces
+                .get(&turn.conv_id)
+                .cloned()
+                .or_else(|| meta.map(|m| m.4.clone()).filter(|s| !s.is_empty()))
                 .unwrap_or_else(|| "default".to_string());
 
             let (in_p, cac_p, out_p) =
@@ -1610,6 +1761,45 @@ mod tests {
             .by_host
             .iter()
             .any(|row| row.host_id == "ide" && row.total_tokens >= 11));
+        drop(storage);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn forked_session_deduplicates_shared_prefix_and_keeps_diverged_turns() {
+        let root = std::env::temp_dir().join(format!(
+            "am-stats-fork-dedup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let main_logs =
+            root.join(".gemini/antigravity/brain/conv-main/.system_generated/logs");
+        let fork_logs =
+            root.join(".gemini/antigravity/brain/conv-fork/.system_generated/logs");
+        std::fs::create_dir_all(&main_logs).unwrap();
+        std::fs::create_dir_all(&fork_logs).unwrap();
+
+        let shared_turn_1 = r#"{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-26T01:47:54Z","input_tokens":100,"output_tokens":20}"#;
+        let shared_turn_2 = r#"{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-26T01:48:10Z","input_tokens":200,"output_tokens":30}"#;
+        let diverged_turn = r#"{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-26T01:49:00Z","input_tokens":50,"output_tokens":10}"#;
+
+        std::fs::write(
+            main_logs.join("transcript.jsonl"),
+            format!("{shared_turn_1}\n{shared_turn_2}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            fork_logs.join("transcript.jsonl"),
+            format!("{shared_turn_1}\n{shared_turn_2}\n{diverged_turn}\n"),
+        )
+        .unwrap();
+
+        let storage = crate::storage::StorageManager::with_dir(root.join("manager")).unwrap();
+        let report = StatsEngine::report_for_home(&storage, &root, None, None).unwrap();
+
+        // Shared prefix (120 + 230 = 350) counted once + diverged turn (60) counted once = 3 requests, 410 tokens
+        assert_eq!(report.total_requests, 3);
+        assert_eq!(report.total_tokens, 410);
+
         drop(storage);
         std::fs::remove_dir_all(root).unwrap();
     }
