@@ -5,6 +5,34 @@
 
 ---
 
+## am-v0.0.15 (2026-12-12)
+
+### English
+
+- **Auto-Switch Settings UI** ([PR #4265](https://github.com/lbjlaq/Antigravity-Manager/pull/4265), thanks to `@xjk1223`): Add auto-switch master toggle, exhaustion threshold presets & custom input (`1%–50%` with smooth draft editing), target host multi-select (`App / IDE / Plugin / CLI`), and desktop notification toggle in **Settings → General**.
+- **Smart & Auto-Switch Improvements** ([Issue #4258](https://github.com/lbjlaq/Antigravity-Manager/issues/4258)):
+  - Use bottleneck quota (`min(claude, gemini)`) for `Balanced` minimum threshold filtering so single-pool or weekly-exhausted accounts are skipped.
+  - Exclude the current account and fall through to the next healthy candidate during auto-switch.
+  - Add **Custom Order** (`custom-order`) switch strategy following the drag-reordered account list while skipping exhausted accounts.
+  - Add **Sync CLI on Switch** (`sync_cli_on_switch` / `am config --sync-cli on|off`) to automatically sync `agy` CLI credentials when switching App or IDE accounts.
+- **No-TUN Electron Chromium Proxy Flags** ([Issue #4098](https://github.com/lbjlaq/Antigravity-Manager/issues/4098)): Pass `--proxy-server` and `--proxy-bypass-list` when launching Antigravity App / IDE in no-TUN mode (direct launch, macOS Wrapper, Windows VBS, and Linux `.desktop`) so Electron renderer requests (e.g., Plugins marketplace) route through the proxy properly.
+- **Token Stats Forked Session Deduplication** ([Issue #4263](https://github.com/lbjlaq/Antigravity-Manager/issues/4263)): Deduplicate shared prefix turns from forked/duplicated sessions across both DB and transcript paths, prioritize named-workspace primary sessions, and inherit parent workspaces for diverged turns.
+- **Windows Host Cold-Launch Fix & Email Prefix Lookup** ([Issue #4264](https://github.com/lbjlaq/Antigravity-Manager/issues/4264)): Detach stdio (`Stdio::null()`) and process group (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`) on Windows when `am switch` cold-launches a host app to prevent Electron `EPIPE` crashes after CLI exit; support case-insensitive email prefix matching in `find_account`.
+- **Dashboard Performance & Statusline Reliability** ([PR #4247](https://github.com/lbjlaq/Antigravity-Manager/pull/4247), [PR #4248](https://github.com/lbjlaq/Antigravity-Manager/pull/4248), thanks to `@Cans518`): Reduce redundant Dashboard account reads/cloning and improve CLI statusline reliability and live usage refresh.
+
+### 中文
+
+- **设置页补齐自动切号配置 UI**（[PR #4265](https://github.com/lbjlaq/Antigravity-Manager/pull/4265)，感谢 `@xjk1223`）：在「设置 → 通用偏好」新增配额耗尽自动切号总开关、触发阈值快捷档位与自定义输入（`1% ~ 50%`，优化自由退格与两位数输入体验）、生效目标宿主多选（`App / IDE / 插件 / CLI`）及系统通知开关。
+- **智能切换与自动切换全面增强**（[Issue #4258](https://github.com/lbjlaq/Antigravity-Manager/issues/4258)）：
+  - `Balanced` 模式准入门槛改用短板水位 `min(claude, gemini)`，防止单边 0% 或周额度 0% 的账号被选中。
+  - 自动切号时排除当前账号并顺延至下一可用候选，避免第 1 名仍为当前账号时卡死不切。
+  - 新增「自定义顺序」（`custom-order`）选号策略，按账号列表拖拽顺序顺延并自动跳过无额度账号。
+  - 新增「切号时同步切换 CLI」开关（`sync_cli_on_switch` / `am config --sync-cli on|off`），手动或智能切换 App / IDE 时自动同步更新 `agy` CLI 凭据。
+- **修复免 TUN 启动下 Plugins 不加载**（[Issue #4098](https://github.com/lbjlaq/Antigravity-Manager/issues/4098)）：免 TUN 启动 Antigravity App / IDE（含直接启动、macOS Wrapper、Windows VBS、Linux `.desktop`）时统一追加 Chromium `--proxy-server` 与 `--proxy-bypass-list` 参数，解决 Electron 渲染进程忽略 `HTTP_PROXY` 导致 Plugins 市场不加载的问题。
+- **Token 统计分叉会话去重与工作区继承**（[Issue #4263](https://github.com/lbjlaq/Antigravity-Manager/issues/4263)）：优先处理有名工作区主会话，在 DB 与 Transcript 双路径中对分叉/副本会话的共享历史前缀去重，并将分叉后新增步骤归属回原工作区，消除 `default` 工程与总消耗虚高。
+- **修复 Windows 冷启动 EPIPE 崩溃与邮箱前缀查询**（[Issue #4264](https://github.com/lbjlaq/Antigravity-Manager/issues/4264)）：Windows 下 `am switch` 冷启动宿主应用时重定向 `Stdio::null()` 并设置 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`，避免 CLI 退出后 Electron 写日志触发 `EPIPE` 崩溃；`find_account` 同步支持忽略大小写的邮箱前缀匹配。
+- **仪表盘性能优化与状态栏实时用量修复**（[PR #4247](https://github.com/lbjlaq/Antigravity-Manager/pull/4247)，[PR #4248](https://github.com/lbjlaq/Antigravity-Manager/pull/4248)，感谢 `@Cans518`）：减少仪表盘重复账号读取与克隆开销，提升 CLI 状态栏稳定性与实时用量刷新体验。
+
 ## am-v0.0.14 (2026-12-08)
 
 ### English
