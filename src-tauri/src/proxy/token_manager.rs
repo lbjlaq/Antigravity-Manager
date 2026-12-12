@@ -7224,7 +7224,7 @@ impl TokenManager {
             return None;
         }
         if model
-            .and_then(crate::proxy::rate_limit::normalize_image_model_id)
+            .and_then(crate::proxy::common::model_mapping::normalize_to_standard_id)
             .is_some()
         {
             match crate::modules::account::lock_account_file_updates() {
@@ -7562,7 +7562,8 @@ impl TokenManager {
         error_body: &str,
         info: &crate::proxy::rate_limit::RateLimitInfo,
     ) {
-        let Some(model_key) = model.and_then(crate::proxy::rate_limit::normalize_image_model_id)
+        let Some(model_key) =
+            model.and_then(crate::proxy::common::model_mapping::normalize_to_standard_id)
         else {
             return;
         };
@@ -10250,7 +10251,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_concurrent_image_limits_persist_and_clear_exact_bucket() {
+    async fn task_concurrent_image_and_text_limits_persist_and_clear_exact_bucket() {
         let tmp_root = std::env::temp_dir().join(format!(
             "antigravity-live-limit-test-{}",
             uuid::Uuid::new_v4()
@@ -10291,6 +10292,26 @@ mod tests {
         assert!(
             flash_limit["until"].as_i64().unwrap() - chrono::Utc::now().timestamp() > 71 * 3600
         );
+
+        let text_model = "gemini-3-flash";
+        manager.record_rate_limit_atomic(
+            account_id,
+            429,
+            None,
+            body,
+            Some(text_model),
+            &[60, 300],
+            TrackerParserMode::Current,
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&account_path).unwrap()).unwrap();
+        let text_limit = &persisted["live_limited_models"][text_model];
+        assert_eq!(text_limit["status"], 429);
+        assert!(crate::proxy::rate_limit::is_active_persisted_long_limit(
+            text_model,
+            &serde_json::from_value(text_limit.clone()).unwrap(),
+            chrono::Utc::now().timestamp(),
+        ));
 
         manager.clear_persisted_live_limit(account_id, Some("gemini-3.1-flash-image-4k"));
         std::thread::scope(|scope| {
