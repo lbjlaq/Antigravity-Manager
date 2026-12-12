@@ -684,11 +684,13 @@ pub fn create_macos_wrapper_app(
 
     let launcher_script = macos_dir.join("launcher");
     let no_proxy = crate::launcher::DEFAULT_NO_PROXY;
+    let bypass_list = crate::launcher::DEFAULT_CHROMIUM_PROXY_BYPASS_LIST;
     let script = format!(
-        "#!/bin/sh\nexec /usr/bin/open -a \"{bundle}\" \\\n  --env HTTP_PROXY=\"{url}\" \\\n  --env HTTPS_PROXY=\"{url}\" \\\n  --env ALL_PROXY=\"{url}\" \\\n  --env http_proxy=\"{url}\" \\\n  --env https_proxy=\"{url}\" \\\n  --env all_proxy=\"{url}\" \\\n  --env NO_PROXY=\"{no_proxy}\" \\\n  --env no_proxy=\"{no_proxy}\" \\\n  --env NODE_USE_ENV_PROXY=1 \\\n  --args \"$@\"\n",
+        "#!/bin/sh\nexec /usr/bin/open -a \"{bundle}\" \\\n  --env HTTP_PROXY=\"{url}\" \\\n  --env HTTPS_PROXY=\"{url}\" \\\n  --env ALL_PROXY=\"{url}\" \\\n  --env http_proxy=\"{url}\" \\\n  --env https_proxy=\"{url}\" \\\n  --env all_proxy=\"{url}\" \\\n  --env NO_PROXY=\"{no_proxy}\" \\\n  --env no_proxy=\"{no_proxy}\" \\\n  --env NODE_USE_ENV_PROXY=1 \\\n  --args --proxy-server=\"{url}\" --proxy-bypass-list=\"{bypass}\" \"$@\"\n",
         bundle = source_bundle,
         url = proxy_http_url,
-        no_proxy = no_proxy
+        no_proxy = no_proxy,
+        bypass = bypass_list
     );
     std::fs::write(&launcher_script, script)?;
     std::fs::set_permissions(&launcher_script, std::fs::Permissions::from_mode(0o755))?;
@@ -840,7 +842,8 @@ pub fn create_desktop_shortcut(
         let esc_vbs = |s: &str| s.replace('"', "\"\"");
         let bin_str = bin.to_string_lossy();
         let no_proxy = crate::launcher::DEFAULT_NO_PROXY;
-        // 通过 GUI 子系统 wscript.exe 运行，注入 9 个代理环境变量并静默启动原版 EXE（零黑窗）
+        let bypass_list = crate::launcher::DEFAULT_CHROMIUM_PROXY_BYPASS_LIST;
+        // 通过 GUI 子系统 wscript.exe 运行，注入 9 个代理环境变量与 Chromium 代理参数并静默启动原版 EXE（零黑窗）
         let vbs_content = format!(
             "Set sh = CreateObject(\"WScript.Shell\")\r\n\
 Set env = sh.Environment(\"Process\")\r\n\
@@ -853,9 +856,10 @@ env(\"all_proxy\") = \"{url}\"\r\n\
 env(\"NO_PROXY\") = \"{no_proxy}\"\r\n\
 env(\"no_proxy\") = \"{no_proxy}\"\r\n\
 env(\"NODE_USE_ENV_PROXY\") = \"1\"\r\n\
-sh.Run \"\"\"{bin}\"\"\", 1, False\r\n",
+sh.Run \"\"\"{bin}\"\" --proxy-server=\"\"{url}\"\" --proxy-bypass-list=\"\"{bypass}\"\"\", 1, False\r\n",
             url = esc_vbs(proxy_http_url),
             no_proxy = esc_vbs(no_proxy),
+            bypass = esc_vbs(bypass_list),
             bin = esc_vbs(&bin_str),
         );
         // WSH interprets unmarked text using the system ANSI code page.
@@ -920,18 +924,20 @@ sh.Run \"\"\"{bin}\"\"\", 1, False\r\n",
         let entry_name = linux_desktop_entry_name(target)?;
         let bin = crate::launcher::resolve_target_binary(target)?;
         let no_proxy = crate::launcher::DEFAULT_NO_PROXY;
+        let bypass_list = crate::launcher::DEFAULT_CHROMIUM_PROXY_BYPASS_LIST;
         let display_name = entry_name.trim_end_matches(".desktop");
         let entry_path = desktop.join(entry_name);
         let content = format!(
             "[Desktop Entry]\n\
 Type=Application\n\
 Name={name}\n\
-Exec=env HTTP_PROXY=\"{url}\" HTTPS_PROXY=\"{url}\" ALL_PROXY=\"{url}\" http_proxy=\"{url}\" https_proxy=\"{url}\" all_proxy=\"{url}\" NO_PROXY=\"{no_proxy}\" no_proxy=\"{no_proxy}\" NODE_USE_ENV_PROXY=1 \"{bin}\" %U\n\
+Exec=env HTTP_PROXY=\"{url}\" HTTPS_PROXY=\"{url}\" ALL_PROXY=\"{url}\" http_proxy=\"{url}\" https_proxy=\"{url}\" all_proxy=\"{url}\" NO_PROXY=\"{no_proxy}\" no_proxy=\"{no_proxy}\" NODE_USE_ENV_PROXY=1 \"{bin}\" --proxy-server=\"{url}\" --proxy-bypass-list=\"{bypass}\" %U\n\
 Terminal=false\n\
 Categories=Development;\n",
             name = display_name,
             url = proxy_http_url,
             no_proxy = no_proxy,
+            bypass = bypass_list,
             bin = bin.to_string_lossy(),
         );
         std::fs::write(&entry_path, content)?;
