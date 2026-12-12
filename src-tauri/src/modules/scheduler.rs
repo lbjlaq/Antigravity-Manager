@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_weekly_warmup_cooldown_survives_persisted_history_reload() {
+    fn persisted_weekly_warmup_failure_history_enforces_cooldown() {
         let key = "account@example.com:claude-weekly:weekly:2026-12-12";
         let failed_at = 1_800_000_000;
         let failure_key = warmup_failure_history_key(key);
