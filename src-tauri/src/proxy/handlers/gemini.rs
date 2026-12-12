@@ -1053,10 +1053,10 @@ pub async fn handle_generate(
 
         // [FIX] 403 时优先检测 VALIDATION_REQUIRED 并设置 is_forbidden / validation_block 状态，确保及时提取 URL 与更新 UI
         if status_code == 403 {
-            // 地区不支持属于出口 IP / 代理问题，不能判定为账号封禁
-            if crate::models::account::is_location_unsupported_error(&error_text) {
+            // 地区不支持或端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）与账号状态无关，严禁标记账号或模型冻结
+            if crate::models::account::is_non_account_403_error(&error_text) {
                 tracing::warn!(
-                    "[Gemini] 403 detected on account {} but identified as location unsupported, skipping forbidden mark",
+                    "[Gemini] 403 detected on account {} but identified as non-account error (location/endpoint), skipping forbidden mark",
                     email
                 );
             } else if let Some(acc_id) = token_manager.get_account_id_by_email(&email) {
@@ -1347,8 +1347,12 @@ pub async fn handle_generate(
             }
         }
 
-        // 404 等由于模型配置或路径错误的 HTTP 异常，直接报错，不进行无效轮换
-        if classification.abandons_sticky_account() {
+        // 404 等由于模型配置或路径错误的 HTTP 异常，直接报错，不进行无效轮换；
+        // 端点级/内部网关型 403 与账号无关，保留现有粘性会话。
+        if classification.abandons_sticky_account()
+            && !(status_code == 403
+                && crate::models::account::is_non_account_endpoint_forbidden(&error_text))
+        {
             token_manager.abandon_session(&affinity_key, &account_id);
             tracing::debug!(
                 "[Gemini] Unbound session {} from account {} due to non-retryable error (status {})",

@@ -573,11 +573,74 @@ pub fn is_location_unsupported_error(error_text: &str) -> bool {
         || lower.contains("unsupported_location")
 }
 
+/// 判定是否属于上游端点级 / 内部网关型 403（如 Google Sandbox 的 ÜberProxy / Sandbox Service Lockdown）。
+/// 该类错误由端点访问控制或内部反向代理层触发，与 OAuth 账号本身状态无关，严禁触发账号封禁或模型冻结。
+pub fn is_non_account_endpoint_forbidden(error_text: &str) -> bool {
+    let trimmed = error_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+
+    if lower.contains("uberproxy")
+        || lower.contains("&uuml;berproxy")
+        || lower.contains("überproxy")
+        || lower.contains("sandbox service lockdown")
+        || lower.contains("go/service-lockdown")
+        || lower.contains("columbo403.corp.google.com")
+        || lower.contains("acl_name=uberproxy")
+        || (lower.contains("error code 69") && lower.contains("sandbox"))
+    {
+        return true;
+    }
+
+    // 通用 HTML 网关错误页防线：Google 内部反代/沙箱锁定 HTML 错误页绝不作为 OAuth 账号封禁依据
+    let looks_like_html = lower.starts_with("<!doctype html") || lower.starts_with("<html");
+    looks_like_html
+        && (lower.contains("corp.google.com")
+            || lower.contains("google-internal")
+            || lower.contains("service-lockdown")
+            || (lower.contains("error 403") && lower.contains("google"))
+            || (lower.contains("403") && lower.contains("sandbox")))
+}
+
+/// 聚合守卫：判定 403 是否属于非账号级错误（出口地区限制 或 端点级/内部网关型 403）。
+/// 命中时不得污染账号状态、不得写入 `forbidden_models`、不得禁用账号。
+pub fn is_non_account_403_error(error_text: &str) -> bool {
+    is_html_error_page(error_text)
+        || is_location_unsupported_error(error_text)
+        || is_non_account_endpoint_forbidden(error_text)
+}
+
 pub const MODEL_FAMILIES: [&str; 7] = ["claude", "gpt", "gemini", "o1", "o3", "o4", "imagen"];
 
 pub(crate) fn is_html_error_page(reason: &str) -> bool {
     let lower = reason.to_lowercase();
     lower.contains("<!doctype html") || lower.contains("<html") || lower.contains("</html>")
+}
+
+/// 词边界校验模型 token 是否属于指定模型家族。
+///
+/// 对短家族名（`o1`/`o3`/`o4`）仅接受 token 开头词边界匹配，避免 `columbo403-link`、`foo4-bar`
+/// 或 base64 片段被裸子串误识别为模型 ID。
+fn matches_model_family_token(token_lower: &str, family: &str) -> bool {
+    if token_lower == family {
+        return true;
+    }
+    let has_delim_prefix = token_lower.starts_with(family)
+        && token_lower[family.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '-' | '_' | '.' | '@'));
+    if has_delim_prefix {
+        return true;
+    }
+    if family.len() <= 2 {
+        return false;
+    }
+    token_lower
+        .split(|c: char| matches!(c, '-' | '_' | '.' | '@'))
+        .any(|seg| seg == family)
 }
 
 /// 从任意文本 token 中清洗并提取有效的模型 ID。
@@ -604,11 +667,11 @@ pub(crate) fn clean_model_token(token: &str) -> Option<String> {
     if token.contains('@') {
         return None;
     }
-    // 大小写无关地校验模型名是否以已知家族名开头并遵循模型名边界
+    // 大小写无关地按词边界/合法前缀校验是否属于已知模型家族
     let token_lower = token.to_lowercase();
     if MODEL_FAMILIES
         .iter()
-        .any(|family| token_lower == *family || token_lower.starts_with(&format!("{}-", family)))
+        .any(|f| matches_model_family_token(&token_lower, f))
     {
         return Some(token.to_string());
     }
@@ -617,14 +680,15 @@ pub(crate) fn clean_model_token(token: &str) -> Option<String> {
 
 /// 从 403/禁用原因中提取可冻结的具体模型 scope。
 ///
-/// 只有能明确指向模型家族或模型 token 时才返回 Some；区域/验证/配额项目等
-/// 账号级限制返回 None，避免把整号 403 误记成模型级。
+/// 只有能明确指向模型家族或模型 token 时才返回 Some；区域/验证/配额项目/端点 HTML 网关错误等
+/// 非模型级限制返回 None，避免把整号或端点 403 误记成模型级。
 pub(crate) fn forbidden_model_scope(reason: &str) -> Option<String> {
-    if is_html_error_page(reason) {
+    let trimmed = reason.trim();
+    if is_non_account_403_error(trimmed) {
         return None;
     }
 
-    let lower = reason.to_lowercase();
+    let lower = trimmed.to_lowercase();
     if lower.contains("validation_required")
         || lower.contains("challenge")
         || lower.contains("verify your account")
@@ -2019,6 +2083,109 @@ mod tests {
         assert!(!is_location_unsupported_error("TOS_VIOLATION"));
         assert!(!is_location_unsupported_error("RESOURCE_EXHAUSTED"));
         assert!(!is_location_unsupported_error("VALIDATION_REQUIRED"));
+    }
+
+    #[test]
+    fn is_non_account_endpoint_forbidden_detects_uberproxy_and_ignores_real_account_403() {
+        let uberproxy_html = r#"<!DOCTYPE html>
+<html>
+<head><title>&Uuml;berProxy: Error 403</title></head>
+<body>
+<h1>Error 403 (Forbidden)</h1>
+<p>Error Code 69: Access to this sandbox service has been restricted to Google-internal users under Sandbox Service Lockdown. For more information see go/service-lockdown.</p>
+<a id="columbo403-link" href="https://columbo403.corp.google.com/up403?acl_name=uberproxy&amp;client=203.0.113.1">Debug</a>
+</body>
+</html>"#;
+
+        assert!(is_non_account_endpoint_forbidden(uberproxy_html));
+        assert!(is_non_account_403_error(uberproxy_html));
+        assert!(is_non_account_endpoint_forbidden(
+            "ÜberProxy: Error 403 - Sandbox Service Lockdown"
+        ));
+        assert!(is_non_account_endpoint_forbidden(
+            "Error Code 69: restricted sandbox service"
+        ));
+        assert!(is_non_account_endpoint_forbidden(
+            "See go/service-lockdown or https://columbo403.corp.google.com/up403?acl_name=uberproxy"
+        ));
+        assert!(is_non_account_403_error("User location is not supported"));
+
+        // 绝不误放行真实账号级 / 模型级 403
+        assert!(!is_non_account_endpoint_forbidden(
+            r#"{"error":{"code":403,"message":"Account suspended due to TOS_VIOLATION","status":"PERMISSION_DENIED"}}"#
+        ));
+        assert!(!is_non_account_403_error(
+            r#"{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}"#
+        ));
+        assert!(!is_non_account_endpoint_forbidden(
+            r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED: please verify your account"}}"#
+        ));
+        assert!(!is_non_account_403_error(
+            "Forbidden (403): Access denied to models/gemini-3-pro"
+        ));
+    }
+
+    #[test]
+    fn forbidden_model_scope_rejects_html_and_substring_false_positives() {
+        let uberproxy_html = r#"<!DOCTYPE html>
+<html>
+<head><title>&Uuml;berProxy: Error 403</title></head>
+<body>
+<p>Error Code 69: Sandbox Service Lockdown (go/service-lockdown).</p>
+<a id="columbo403-link" href="https://columbo403.corp.google.com/up403?acl_name=uberproxy&amp;sig=YWJjby1vMS1vMw==">Inspect</a>
+<div data-token="base64-payload-o1-chunk-o3-end"></div>
+</body>
+</html>"#;
+
+        assert_eq!(forbidden_model_scope(uberproxy_html), None);
+        assert_eq!(
+            forbidden_model_scope(
+                "<!doctype html><html><body><div id=\"columbo403-link\">403</div></body></html>"
+            ),
+            None
+        );
+        // 短词家族名不得因裸子串误命中
+        assert_eq!(
+            forbidden_model_scope(
+                "Forbidden (403): internal gateway rejected foo4-bar and columbo403-link"
+            ),
+            None
+        );
+        assert_eq!(
+            forbidden_model_scope("Forbidden (403): token abc-o1xyz-token and baro3-baz rejected"),
+            None
+        );
+        assert_eq!(clean_model_token("columbo403-link"), None);
+        assert_eq!(clean_model_token("foo4-bar"), None);
+        assert_eq!(clean_model_token("baro3-baz"), None);
+
+        // 既有合法模型提取 100% 不回归
+        assert_eq!(
+            forbidden_model_scope("Forbidden (403): access to gemini-3-pro denied"),
+            Some("gemini-3-pro".to_string())
+        );
+        assert_eq!(
+            forbidden_model_scope(
+                "Forbidden (403): User not authorized to access model claude-3-5-sonnet"
+            ),
+            Some("claude-3-5-sonnet".to_string())
+        );
+        assert_eq!(
+            forbidden_model_scope("Forbidden (403): access denied to model o3-mini"),
+            Some("o3-mini".to_string())
+        );
+        assert_eq!(
+            forbidden_model_scope("Forbidden (403): access denied to o4-mini"),
+            Some("o4-mini".to_string())
+        );
+        assert_eq!(
+            forbidden_model_scope("Forbidden (403): access denied to o1-preview"),
+            Some("o1-preview".to_string())
+        );
+        assert_eq!(
+            forbidden_model_scope("Forbidden (403): o3 access denied"),
+            Some("o3".to_string())
+        );
     }
 
     #[test]
