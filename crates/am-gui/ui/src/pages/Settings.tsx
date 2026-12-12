@@ -116,6 +116,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
   const [pollInterval, setPollInterval] = useState<'5m' | '15m' | '30m' | 'manual'>('15m');
   const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(false);
   const [autoSwitchThreshold, setAutoSwitchThreshold] = useState<number>(5);
+  const [autoSwitchThresholdInput, setAutoSwitchThresholdInput] = useState<string>('5');
   const [autoSwitchTargets, setAutoSwitchTargets] = useState<('app' | 'ide' | 'plugin' | 'agy')[]>(['app', 'ide']);
   const [autoSwitchNotify, setAutoSwitchNotify] = useState(true);
   const [defaultStrategy, setDefaultStrategy] = useState<'max-quota' | 'expiring-soon' | 'tier-first' | 'least-used'>('max-quota');
@@ -193,9 +194,12 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
           const rawThreshold = cfg.auto_switch.trigger_exhaustion_threshold;
           if (typeof rawThreshold === 'number' && Number.isFinite(rawThreshold)) {
             const pct = rawThreshold > 0 && rawThreshold < 1 ? rawThreshold * 100 : rawThreshold;
-            setAutoSwitchThreshold(Math.round(Math.min(50, Math.max(1, pct))));
+            const normalized = Math.round(Math.min(50, Math.max(1, pct)));
+            setAutoSwitchThreshold(normalized);
+            setAutoSwitchThresholdInput(String(normalized));
           } else {
             setAutoSwitchThreshold(5);
+            setAutoSwitchThresholdInput('5');
           }
 
           if (Array.isArray(cfg.auto_switch.targets) && cfg.auto_switch.targets.length > 0) {
@@ -703,6 +707,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                               type="button"
                               onClick={() => {
                                 setAutoSwitchThreshold(pct);
+                                setAutoSwitchThresholdInput(String(pct));
                                 persistConfig({ autoSwitchThreshold: pct });
                               }}
                               className={`px-2 py-1 rounded-md text-[10px] font-mono font-semibold transition-all cursor-pointer ${
@@ -722,23 +727,40 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                             max={50}
                             step={1}
                             aria-label={tUi(lang, 'settings_auto_switch_threshold_title')}
-                            value={autoSwitchThreshold}
+                            value={autoSwitchThresholdInput}
                             onChange={(e) => {
-                              const val = Number(e.target.value);
-                              if (!Number.isNaN(val)) {
-                                setAutoSwitchThreshold(Math.min(50, Math.max(1, Math.round(val))));
+                              const raw = e.target.value;
+                              if (raw === '' || /^\d{0,2}$/.test(raw)) {
+                                setAutoSwitchThresholdInput(raw);
                               }
                             }}
                             onBlur={() => {
-                              const clamped = Math.min(50, Math.max(1, Math.round(autoSwitchThreshold || 5)));
+                              const parsed = Number(autoSwitchThresholdInput);
+                              const clamped =
+                                autoSwitchThresholdInput.trim() === '' || Number.isNaN(parsed)
+                                  ? autoSwitchThreshold
+                                  : Math.min(50, Math.max(1, Math.round(parsed)));
                               setAutoSwitchThreshold(clamped);
-                              persistConfig({ autoSwitchThreshold: clamped });
+                              setAutoSwitchThresholdInput(String(clamped));
+                              if (clamped !== autoSwitchThreshold) {
+                                persistConfig({ autoSwitchThreshold: clamped });
+                              }
                             }}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') {
-                                const clamped = Math.min(50, Math.max(1, Math.round(autoSwitchThreshold || 5)));
+                                const parsed = Number(autoSwitchThresholdInput);
+                                const clamped =
+                                  autoSwitchThresholdInput.trim() === '' || Number.isNaN(parsed)
+                                    ? autoSwitchThreshold
+                                    : Math.min(50, Math.max(1, Math.round(parsed)));
                                 setAutoSwitchThreshold(clamped);
-                                persistConfig({ autoSwitchThreshold: clamped });
+                                setAutoSwitchThresholdInput(String(clamped));
+                                if (clamped !== autoSwitchThreshold) {
+                                  persistConfig({ autoSwitchThreshold: clamped });
+                                }
+                              } else if (e.key === 'Escape') {
+                                setAutoSwitchThresholdInput(String(autoSwitchThreshold));
+                                e.currentTarget.blur();
                               }
                             }}
                             className="w-8 bg-transparent text-right text-[10.5px] font-mono font-semibold text-gray-800 dark:text-zinc-100 focus:outline-none"
