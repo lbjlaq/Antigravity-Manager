@@ -119,7 +119,8 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
   const [autoSwitchThresholdInput, setAutoSwitchThresholdInput] = useState<string>('5');
   const [autoSwitchTargets, setAutoSwitchTargets] = useState<('app' | 'ide' | 'plugin' | 'agy')[]>(['app', 'ide']);
   const [autoSwitchNotify, setAutoSwitchNotify] = useState(true);
-  const [defaultStrategy, setDefaultStrategy] = useState<'max-quota' | 'expiring-soon' | 'tier-first' | 'least-used'>('max-quota');
+  const [syncCliOnSwitch, setSyncCliOnSwitch] = useState(false);
+  const [defaultStrategy, setDefaultStrategy] = useState<'max-quota' | 'expiring-soon' | 'tier-first' | 'least-used' | 'custom-order'>('max-quota');
   const [defaultPool, setDefaultPool] = useState<'balanced' | 'claude' | 'gemini'>('balanced');
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [quietAutostart, setQuietAutostart] = useState(true);
@@ -222,11 +223,13 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
           }
 
           setAutoSwitchNotify(cfg.auto_switch.desktop_notification ?? true);
+          setSyncCliOnSwitch(Boolean(cfg.auto_switch.sync_cli_on_switch));
 
           const s = (cfg.auto_switch.strategy || 'max-quota').toLowerCase();
           if (s === 'expiring-soon' || s === 'expiring_soon') setDefaultStrategy('expiring-soon');
           else if (s === 'tier-first' || s === 'tier_first') setDefaultStrategy('tier-first');
           else if (s === 'least-used' || s === 'least_used' || s === 'balanced') setDefaultStrategy('least-used');
+          else if (s === 'custom-order' || s === 'custom_order' || s === 'custom') setDefaultStrategy('custom-order');
           else setDefaultStrategy('max-quota');
 
           const p = (cfg.auto_switch.pool || 'balanced').toLowerCase();
@@ -355,7 +358,8 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
     autoSwitchThreshold?: number;
     autoSwitchTargets?: ('app' | 'ide' | 'plugin' | 'agy')[];
     autoSwitchNotify?: boolean;
-    strategy?: 'max-quota' | 'expiring-soon' | 'tier-first' | 'least-used';
+    syncCliOnSwitch?: boolean;
+    strategy?: 'max-quota' | 'expiring-soon' | 'tier-first' | 'least-used' | 'custom-order';
     pool?: 'balanced' | 'claude' | 'gemini';
     trayEnabled?: boolean;
     trayClick?: 'popover' | 'main' | 'menu';
@@ -384,6 +388,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
         ? overrides.autoSwitchTargets
         : autoSwitchTargets;
     const effAutoSwitchNotify = overrides?.autoSwitchNotify ?? autoSwitchNotify;
+    const effSyncCliOnSwitch = overrides?.syncCliOnSwitch ?? syncCliOnSwitch;
     const effStrategy = overrides?.strategy ?? defaultStrategy;
     const effPool = overrides?.pool ?? defaultPool;
     const effTrayEnabled = overrides?.trayEnabled ?? trayMode;
@@ -414,6 +419,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
         strategy: effStrategy,
         pool: effPool,
         desktop_notification: effAutoSwitchNotify,
+        sync_cli_on_switch: effSyncCliOnSwitch,
       },
       custom_paths: {
         app: effPaths.app.trim() || undefined,
@@ -446,7 +452,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
       console.warn('Failed to save config:', e);
       setSaveError(String(e));
     }
-  }, [pollInterval, autoSwitchEnabled, autoSwitchThreshold, autoSwitchTargets, autoSwitchNotify, defaultStrategy, defaultPool, trayMode, trayClickAction, closeToTray, launchAtLogin, quietAutostart, lightweightMode, autoCheckUpdates, customPaths, triggerSaved]);
+  }, [pollInterval, autoSwitchEnabled, autoSwitchThreshold, autoSwitchTargets, autoSwitchNotify, syncCliOnSwitch, defaultStrategy, defaultPool, trayMode, trayClickAction, closeToTray, launchAtLogin, quietAutostart, lightweightMode, autoCheckUpdates, customPaths, triggerSaved]);
 
   const handleCopy = (cmd: string) => {
     navigator.clipboard?.writeText(cmd);
@@ -835,6 +841,25 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                 )}
               </div>
 
+              {/* 切号时同步切换 CLI */}
+              <div className="flex items-center justify-between gap-4 pt-2 border-t border-gray-100 dark:border-white/5">
+                <div>
+                  <div className="text-[11.5px] font-semibold text-gray-800 dark:text-zinc-200">
+                    {tUi(lang, 'settings_sync_cli_title')}
+                  </div>
+                  <div className="text-[10px] text-gray-400">
+                    {tUi(lang, 'settings_sync_cli_desc')}
+                  </div>
+                </div>
+                <Toggle
+                  checked={syncCliOnSwitch}
+                  onChange={(v) => {
+                    setSyncCliOnSwitch(v);
+                    persistConfig({ syncCliOnSwitch: v });
+                  }}
+                />
+              </div>
+
               {/* 默认智能选号策略 */}
               <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-gray-100 dark:border-white/5">
                 <div>
@@ -845,12 +870,13 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                     {tUi(lang, 'settings_default_strategy_desc')}
                   </div>
                 </div>
-                <div className="inline-flex p-0.5 rounded-lg bg-gray-100 dark:bg-white/[0.05]">
+                <div className="inline-flex flex-wrap p-0.5 rounded-lg bg-gray-100 dark:bg-white/[0.05]">
                   {([
                     { id: 'max-quota', key: 'strategy_max_quota' },
                     { id: 'expiring-soon', key: 'strategy_expiring_soon' },
                     { id: 'tier-first', key: 'strategy_tier_first' },
                     { id: 'least-used', key: 'strategy_least_used' },
+                    { id: 'custom-order', key: 'strategy_custom_order' },
                   ] as const).map((item) => (
                     <button
                       key={item.id}

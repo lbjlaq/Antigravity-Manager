@@ -14,6 +14,8 @@ pub enum SwitchStrategy {
     LeastUsed,
     /// 优先级权重最高优先
     Priority,
+    /// 自定义拖拽顺序优先 (按账号列表自定义顺序顺延，自动跳过无额度账号)
+    CustomOrder,
     /// 随机选择
     Random,
 }
@@ -32,9 +34,10 @@ impl std::str::FromStr for SwitchStrategy {
                 Ok(SwitchStrategy::LeastUsed)
             }
             "priority" | "prio" => Ok(SwitchStrategy::Priority),
+            "custom-order" | "custom_order" | "custom" | "order" => Ok(SwitchStrategy::CustomOrder),
             "random" | "rand" => Ok(SwitchStrategy::Random),
             _ => Err(format!(
-                "Unknown strategy: '{}'. Available: max-quota, expiring-soon, tier-first, least-used, priority, random",
+                "Unknown strategy: '{}'. Available: max-quota, expiring-soon, tier-first, least-used, custom-order, priority, random",
                 s
             )),
         }

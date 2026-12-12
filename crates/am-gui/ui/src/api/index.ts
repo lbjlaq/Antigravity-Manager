@@ -114,6 +114,7 @@ export interface AutoSwitchConfig {
   strategy: string;
   pool: string;
   desktop_notification: boolean;
+  sync_cli_on_switch?: boolean;
 }
 
 export interface CustomPathsConfig {

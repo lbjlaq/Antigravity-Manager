@@ -189,6 +189,10 @@ enum Commands {
         #[arg(long)]
         auto_switch: Option<String>,
 
+        /// Sync agy CLI credentials when switching App/IDE: on / off
+        #[arg(long)]
+        sync_cli: Option<String>,
+
         /// Toggle periodic background quota polling: on / off
         #[arg(long)]
         quota_polling: Option<String>,
@@ -518,6 +522,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Commands::Config {
             show,
             auto_switch,
+            sync_cli,
             quota_polling,
             interval_minutes,
             tray,
@@ -529,6 +534,7 @@ async fn run(cli: Cli) -> Result<()> {
             handle_config(
                 show,
                 auto_switch.as_deref(),
+                sync_cli.as_deref(),
                 quota_polling.as_deref(),
                 interval_minutes,
                 tray.as_deref(),
@@ -2191,6 +2197,7 @@ async fn handle_watch(interval_secs: u64) -> Result<()> {
 fn handle_config(
     show: bool,
     auto_switch: Option<&str>,
+    sync_cli: Option<&str>,
     quota_polling: Option<&str>,
     interval_minutes: Option<u64>,
     tray: Option<&str>,
@@ -2208,6 +2215,20 @@ fn handle_config(
         modified = true;
         println!(
             "⚙️ Auto-Switch on quota exhaustion: {}",
+            if val {
+                "ENABLED".green().bold()
+            } else {
+                "DISABLED".yellow()
+            }
+        );
+    }
+
+    if let Some(sc) = sync_cli {
+        let val = sc.eq_ignore_ascii_case("on") || sc.eq_ignore_ascii_case("true") || sc == "1";
+        cfg.auto_switch.sync_cli_on_switch = val;
+        modified = true;
+        println!(
+            "⚙️ Sync agy CLI on App/IDE switch: {}",
             if val {
                 "ENABLED".green().bold()
             } else {
@@ -2312,6 +2333,7 @@ fn handle_config(
         println!("{}", "✅ Configuration saved successfully!".green());
     } else if show
         || (auto_switch.is_none()
+            && sync_cli.is_none()
             && quota_polling.is_none()
             && interval_minutes.is_none()
             && tray.is_none()

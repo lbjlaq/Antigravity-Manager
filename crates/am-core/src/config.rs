@@ -76,6 +76,9 @@ pub struct AutoSwitchConfig {
     /// 切换时是否发送系统桌面通知
     #[serde(default = "default_true")]
     pub desktop_notification: bool,
+    /// 切换 App / IDE 时是否同步切换 agy CLI 凭据 (默认 false)
+    #[serde(default)]
+    pub sync_cli_on_switch: bool,
 }
 
 impl AutoSwitchConfig {
@@ -100,6 +103,7 @@ impl Default for AutoSwitchConfig {
             strategy: default_strategy(),
             pool: default_pool(),
             desktop_notification: true,
+            sync_cli_on_switch: false,
         }
     }
 }

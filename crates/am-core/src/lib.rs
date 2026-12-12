@@ -274,6 +274,28 @@ impl AntigravityManager {
         Ok(accounts)
     }
 
+    /// 计算账号在特定偏好下的短板可用水位 (0.0 ~ 100.0)，用于触发切号与准入门槛过滤
+    pub fn calculate_account_bottleneck_quota(acc: &Account, prefer: ModelPoolPreference) -> f64 {
+        let quota = match &acc.quota {
+            Some(q) => q,
+            None => return 0.0,
+        };
+
+        match prefer {
+            ModelPoolPreference::Claude => quota.claude_percentage.unwrap_or(0.0),
+            ModelPoolPreference::Gemini => quota.gemini_percentage.unwrap_or(0.0),
+            ModelPoolPreference::Balanced => {
+                let c = quota.claude_percentage.unwrap_or(0.0);
+                let g = quota.gemini_percentage.unwrap_or(0.0);
+                if quota.claude_percentage.is_some() && quota.gemini_percentage.is_some() {
+                    c.min(g)
+                } else {
+                    c.max(g)
+                }
+            }
+        }
+    }
+
     /// 计算账号在特定偏好下的有效额度评分 (0.0 ~ 100.0)
     pub fn calculate_account_effective_quota(acc: &Account, prefer: ModelPoolPreference) -> f64 {
         let quota = match &acc.quota {
@@ -369,8 +391,8 @@ impl AntigravityManager {
                 }
             }
             if let Some(min_pct) = filter.min_quota_percentage {
-                let eff = Self::calculate_account_effective_quota(acc, prefer);
-                if eff < min_pct {
+                let bottleneck = Self::calculate_account_bottleneck_quota(acc, prefer);
+                if bottleneck < min_pct {
                     return false;
                 }
             }
@@ -415,8 +437,8 @@ impl AntigravityManager {
                 candidates.sort_by(|a, b| {
                     let qa = Self::calculate_account_effective_quota(a, prefer);
                     let qb = Self::calculate_account_effective_quota(b, prefer);
-                    let a_avail = qa > 0.0;
-                    let b_avail = qb > 0.0;
+                    let a_avail = Self::calculate_account_bottleneck_quota(a, prefer) > 0.0;
+                    let b_avail = Self::calculate_account_bottleneck_quota(b, prefer) > 0.0;
                     b_avail
                         .cmp(&a_avail)
                         .then_with(|| Self::account_tier_rank(b).cmp(&Self::account_tier_rank(a)))
@@ -428,8 +450,8 @@ impl AntigravityManager {
                 candidates.sort_by(|a, b| {
                     let qa = Self::calculate_account_effective_quota(a, prefer);
                     let qb = Self::calculate_account_effective_quota(b, prefer);
-                    let a_avail = qa > 0.0;
-                    let b_avail = qb > 0.0;
+                    let a_avail = Self::calculate_account_bottleneck_quota(a, prefer) > 0.0;
+                    let b_avail = Self::calculate_account_bottleneck_quota(b, prefer) > 0.0;
                     b_avail
                         .cmp(&a_avail)
                         .then_with(|| a.last_used.unwrap_or(0).cmp(&b.last_used.unwrap_or(0)))
@@ -437,7 +459,29 @@ impl AntigravityManager {
                 });
             }
             SwitchStrategy::Priority => {
-                candidates.sort_by(|a, b| b.priority.unwrap_or(0).cmp(&a.priority.unwrap_or(0)));
+                candidates.sort_by(|a, b| {
+                    let a_avail = Self::calculate_account_bottleneck_quota(a, prefer) > 0.0;
+                    let b_avail = Self::calculate_account_bottleneck_quota(b, prefer) > 0.0;
+                    b_avail
+                        .cmp(&a_avail)
+                        .then_with(|| b.priority.unwrap_or(0).cmp(&a.priority.unwrap_or(0)))
+                        .then_with(|| {
+                            let qa = Self::calculate_account_effective_quota(a, prefer);
+                            let qb = Self::calculate_account_effective_quota(b, prefer);
+                            qb.partial_cmp(&qa).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
+            }
+            SwitchStrategy::CustomOrder => {
+                // candidates 保持 storage.list_full_accounts() 的自定义拖拽顺序；
+                // 使用稳定排序将有可用短板额度的账号排在前面，自动跳过无额度账号。
+                candidates.sort_by_key(|a| {
+                    if Self::calculate_account_bottleneck_quota(a, prefer) > 0.0 {
+                        0u8
+                    } else {
+                        1u8
+                    }
+                });
             }
             SwitchStrategy::Random => {
                 use rand::seq::SliceRandom;
@@ -597,6 +641,22 @@ impl AntigravityManager {
         }
 
         switcher::SwitchEngine::switch(&account, target, restart)?;
+        if matches!(target, TargetHost::App | TargetHost::Ide)
+            && config::AppConfig::load().auto_switch.sync_cli_on_switch
+        {
+            match switcher::SwitchEngine::switch(&account, TargetHost::Agy, false) {
+                Ok(_) => {
+                    let _ = self.storage.set_active_account_id("agy", &account.id);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to sync agy CLI credentials during {:?} switch: {}",
+                        target,
+                        e
+                    );
+                }
+            }
+        }
         switcher::SwitchEngine::invalidate_active_hosts_cache();
 
         account.last_used = Some(chrono::Utc::now().timestamp());

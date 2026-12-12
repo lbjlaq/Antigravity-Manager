@@ -199,8 +199,12 @@ impl CoreDaemonService {
                     Arc::clone(&self.oauth),
                     Arc::clone(&self.quota_client),
                 );
-                if let Some(mut next_account) = manager.pick_best_account(filter)? {
-                    if next_account.id != current_account.id {
+                if let Some(mut next_account) = manager
+                    .pick_ranked_accounts(filter)?
+                    .into_iter()
+                    .find(|acc| acc.id != current_account.id)
+                {
+                    {
                         info!(
                             "Auto-switching target {:?} to {}",
                             target, next_account.email
