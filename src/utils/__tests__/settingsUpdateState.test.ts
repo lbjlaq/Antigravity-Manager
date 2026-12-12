@@ -8,6 +8,7 @@ import {
     clampUpdateCheckInterval,
     resolveInitialUpdateSettings,
     stripNonAppConfigUpdateFields,
+    shouldShowQuietAutostart,
 } from '../settingsUpdateState';
 
 let passed = 0;
@@ -146,6 +147,13 @@ await test('saving AppConfig where backend omits update fields preserves decoupl
     assertEqual(updateSettings.update_channel, 'beta', 'channel preserved');
     assertEqual(updateSettings.auto_check, true, 'auto_check preserved');
     assertEqual(updateSettings.check_interval_hours, 24, 'check_interval preserved');
+});
+
+await test('shouldShowQuietAutostart reveals quiet startup only in Tauri when auto-launch is enabled', () => {
+    assertEqual(shouldShowQuietAutostart(true, true), true, 'tauri + autoLaunch ON');
+    assertEqual(shouldShowQuietAutostart(true, false), false, 'tauri + autoLaunch OFF');
+    assertEqual(shouldShowQuietAutostart(false, true), false, 'web + autoLaunch ON');
+    assertEqual(shouldShowQuietAutostart(false, false), false, 'web + autoLaunch OFF');
 });
 
 console.log(`\nSettings update state tests: ${passed} passed, ${failed} failed`);
