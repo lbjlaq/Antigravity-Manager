@@ -625,26 +625,33 @@ async fn fetch_quota_from_endpoints(
                         health_tracker.mark_failure(ep_url);
                     }
 
+                    // 403 说明该账号本身不可用（未验证 / 被限制），但需排除 HTML 网关错误页与端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）。
                     if status == rquest::StatusCode::FORBIDDEN {
                         let text = response.text().await.unwrap_or_default();
-                        // HTML 网关错误不代表账号受限；让备用端点接手，不生成封禁快照。
-                        if crate::models::account::is_html_error_page(&text) {
+                        if crate::models::account::is_html_error_page(&text)
+                            || crate::models::account::is_non_account_endpoint_forbidden(&text)
+                        {
                             health_tracker.mark_failure(ep_url);
+                            crate::modules::logger::log_warn(&format!(
+                                "Quota API {} returned non-account endpoint/HTML 403, skipping forbidden snapshot",
+                                ep_url
+                            ));
                             last_error = Some(AppError::Network(
-                                format!("Quota API {ep_url} returned an HTML 403"),
+                                format!(
+                                    "Quota API {ep_url} returned a non-account endpoint/HTML 403"
+                                ),
                                 None,
                             ));
                             continue;
                         }
-
                         crate::modules::logger::log_warn(&format!(
                             "Account unauthorized (403 Forbidden): {}",
                             text
                         ));
-                        // 封禁优先于验证锁，且地区不支持 403 不应走临时验证锁定 (#3995)
+                        // 封禁优先于验证锁，且地区不支持/端点级 403 不应走临时验证锁定 (#3995)
                         let is_validation =
                             crate::models::AccountBanInfo::classify_upstream(403, &text).is_none()
-                                && !crate::models::account::is_location_unsupported_error(&text)
+                                && !crate::models::account::is_non_account_403_error(&text)
                                 && is_validation_challenge_body(&text);
                         let q = record_quota_403_forbidden(
                             account_id,
@@ -1281,9 +1288,7 @@ fn is_account_ineligible_body(body: &str) -> bool {
 /// 4. Account-level ineligibility (`Some(false)` -> `mark_account_forbidden`);
 /// 5. Generic permission error (`None` for GCP/Vertex fallback).
 pub(crate) fn classify_quota_summary_403(body: &str) -> Option<bool> {
-    if crate::models::account::is_html_error_page(body)
-        || crate::models::account::is_location_unsupported_error(body)
-    {
+    if crate::models::account::is_non_account_403_error(body) {
         None
     } else if crate::models::AccountBanInfo::classify_upstream(403, body).is_some() {
         Some(false)

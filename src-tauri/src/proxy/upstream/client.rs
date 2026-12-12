@@ -563,11 +563,21 @@ pub fn should_try_next_endpoint_for_url(status: StatusCode, endpoint_url: &str) 
     }
 }
 
+/// Sandbox 遭遇 Google 内部网关锁定（ÜberProxy / Sandbox Service Lockdown）时的扩展隔离冷却（秒）。
+const SANDBOX_LOCKDOWN_COOLDOWN_SECS: u64 = 1800;
+
+#[derive(Debug, Clone, Copy)]
+struct EndpointFailureEntry {
+    failed_at: std::time::Instant,
+    cooldown: std::time::Duration,
+    lockdown: bool,
+}
+
 /// 端点健康追踪器：记录故障端点与冷却期，动态优化上游端点 Fallback 顺序，避免无状态重复踩坑。
 #[derive(Debug, Clone)]
 pub struct EndpointHealthTracker {
-    /// 记录最近一次故障的时间戳 (host -> Instant)
-    failures: Arc<DashMap<String, std::time::Instant>>,
+    /// 记录最近一次故障的时间戳与冷却期 (host -> EndpointFailureEntry)
+    failures: Arc<DashMap<String, EndpointFailureEntry>>,
     /// 冷却观察期 (默认 30s)
     cooldown: std::time::Duration,
 }
@@ -588,25 +598,84 @@ impl EndpointHealthTracker {
         }
     }
 
+    fn base_cooldown_for_host(&self, host: &str) -> std::time::Duration {
+        if is_sandbox_endpoint(host) {
+            self.cooldown.max(std::time::Duration::from_secs(300))
+        } else {
+            self.cooldown
+        }
+    }
+
     /// 标记端点调用失败（记录当前时间戳，以 host 聚合）
     /// 特别针对沙箱端点，施加更长的隔离冷却观察期（默认至少 300s），避免高频重试导致非美环境持续 400
     pub fn mark_failure(&self, endpoint: &str) {
+        self.mark_failure_internal(endpoint, None, false);
+    }
+
+    /// 标记 Sandbox 命中 Google 内部网关锁定（ÜberProxy / Sandbox Service Lockdown），
+    /// 施加更长的隔离期（1800s），避免后续请求反复回退到必死的 Sandbox 端点。
+    pub fn mark_sandbox_lockdown(&self, endpoint: &str) {
+        self.mark_failure_internal(
+            endpoint,
+            Some(std::time::Duration::from_secs(
+                SANDBOX_LOCKDOWN_COOLDOWN_SECS,
+            )),
+            true,
+        );
+    }
+
+    fn mark_failure_internal(
+        &self,
+        endpoint: &str,
+        min_cooldown: Option<std::time::Duration>,
+        lockdown: bool,
+    ) {
         let host = extract_endpoint_host(endpoint);
         let now = std::time::Instant::now();
-        self.failures.insert(host.to_string(), now);
-        let cd_secs = if is_sandbox_endpoint(host) {
-            self.cooldown
-                .max(std::time::Duration::from_secs(300))
-                .as_secs()
-        } else {
-            self.cooldown.as_secs()
-        };
+        let mut cd = self.base_cooldown_for_host(host);
+        if let Some(min_cd) = min_cooldown {
+            cd = cd.max(min_cd);
+        }
+        // 若端点已处于更长隔离期的锁定状态，普通故障标记不缩短其隔离时间
+        let mut final_lockdown = lockdown;
+        if let Some(existing) = self.failures.get(host) {
+            if existing.lockdown && existing.failed_at.elapsed() < existing.cooldown {
+                cd = cd.max(existing.cooldown);
+                final_lockdown = true;
+            }
+        }
+        self.failures.insert(
+            host.to_string(),
+            EndpointFailureEntry {
+                failed_at: now,
+                cooldown: cd,
+                lockdown: final_lockdown,
+            },
+        );
         tracing::warn!(
             host = %host,
             endpoint = %endpoint,
-            cooldown_secs = cd_secs,
+            cooldown_secs = cd.as_secs(),
+            lockdown = final_lockdown,
             "Marked upstream endpoint host as unhealthy (entering cooldown)"
         );
+    }
+
+    /// 检查指定端点当前是否处于 Sandbox Lockdown 隔离期
+    pub fn is_in_lockdown(&self, endpoint: &str) -> bool {
+        let host = extract_endpoint_host(endpoint);
+        if let Some(entry) = self.failures.get(host) {
+            let state = *entry.value();
+            if state.failed_at.elapsed() >= state.cooldown {
+                drop(entry);
+                self.failures.remove(host);
+                false
+            } else {
+                state.lockdown
+            }
+        } else {
+            false
+        }
     }
 
     /// 标记端点调用成功（清除故障标记，立即恢复健康）
@@ -625,14 +694,9 @@ impl EndpointHealthTracker {
     #[allow(dead_code)]
     pub fn is_healthy(&self, endpoint: &str) -> bool {
         let host = extract_endpoint_host(endpoint);
-        let cd = if is_sandbox_endpoint(host) {
-            self.cooldown.max(std::time::Duration::from_secs(300))
-        } else {
-            self.cooldown
-        };
         if let Some(entry) = self.failures.get(host) {
-            let last_fail = *entry.value();
-            if last_fail.elapsed() >= cd {
+            let state = *entry.value();
+            if state.failed_at.elapsed() >= state.cooldown {
                 drop(entry);
                 self.failures.remove(host);
                 true
@@ -671,20 +735,15 @@ impl EndpointHealthTracker {
         for &ep in default_endpoints {
             let host = extract_endpoint_host(ep);
             let is_sandbox = is_sandbox_endpoint(host);
-            let cd = if is_sandbox {
-                self.cooldown.max(std::time::Duration::from_secs(300))
-            } else {
-                self.cooldown
-            };
 
             let mut fail_time = None;
             if let Some(entry) = self.failures.get(host) {
-                let last_fail = *entry.value();
-                if last_fail.elapsed() >= cd {
+                let state = *entry.value();
+                if state.failed_at.elapsed() >= state.cooldown {
                     drop(entry);
                     self.failures.remove(host);
                 } else {
-                    fail_time = Some(last_fail);
+                    fail_time = Some(state.failed_at);
                 }
             }
 
@@ -1863,9 +1922,83 @@ impl UpstreamClient {
         }
     }
 
+    /// 读取并无损重建 `rquest::Response`（用于检查 Sandbox 403 响应体是否为 ÜberProxy / Sandbox Lockdown，
+    /// 若不是端点级错误则原样透传给上层 handler）。
+    async fn inspect_and_reconstruct_response(resp: Response) -> (String, Response) {
+        use rquest::ResponseBuilderExt;
+
+        let status = resp.status();
+        let version = resp.version();
+        let headers = resp.headers().clone();
+        let url = resp.url().clone();
+        let bytes = resp.bytes().await.unwrap_or_default();
+        let body_text = String::from_utf8_lossy(&bytes).into_owned();
+
+        let mut builder = axum::http::Response::builder()
+            .status(status)
+            .version(version)
+            .url(url);
+        for (name, value) in &headers {
+            if name == header::CONTENT_ENCODING || name == header::TRANSFER_ENCODING {
+                continue;
+            }
+            builder = builder.header(name, value);
+        }
+        let rebuilt = builder
+            .body(bytes.to_vec())
+            .unwrap_or_else(|_| axum::http::Response::new(bytes.to_vec()));
+        (body_text, Response::from(rebuilt))
+    }
+
+    /// 当主端点发生传输错误后回退到 Sandbox 遭遇锁定跳过/403 时，确保还原的主端点错误带有正确终态标记，
+    /// 避免上层将其误判为可跨号重放错误或普通 403。
+    fn ensure_primary_transport_error_marker(
+        primary_err: String,
+        primary_send_stage: Option<SendStage>,
+    ) -> String {
+        if crate::proxy::pipeline::terminal::classify(&primary_err).is_some() {
+            return primary_err;
+        }
+        match primary_send_stage {
+            Some(SendStage::AwaitFirstByte) => {
+                format!("{}{}", TRANSPORT_RESET_TERMINAL_MARKER, primary_err)
+            }
+            Some(SendStage::UploadStalled) => {
+                format!("{}{}", UPLOAD_STALLED_TERMINAL_MARKER, primary_err)
+            }
+            Some(SendStage::Upload) => {
+                format!("{}{}", UPLOAD_STAGE_TERMINAL_MARKER, primary_err)
+            }
+            _ => primary_err,
+        }
+    }
+
     /// `call_v1_internal_with_headers` 的实际实现（已在外层完成请求级预算夹取）
     async fn call_v1_internal_with_headers_inner(
         &self,
+        method: &str,
+        access_token: &str,
+        body: Value,
+        query_string: Option<&str>,
+        extra_headers: std::collections::HashMap<String, String>,
+        account_id: Option<&str>, // [NEW] Account ID
+    ) -> Result<UpstreamCallResult, String> {
+        self.call_v1_internal_with_headers_on_endpoints(
+            &V1_INTERNAL_BASE_URL_FALLBACKS,
+            method,
+            access_token,
+            body,
+            query_string,
+            extra_headers,
+            account_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_v1_internal_with_headers_on_endpoints(
+        &self,
+        default_endpoints: &[&str],
         method: &str,
         access_token: &str,
         mut body: Value,
@@ -2095,6 +2228,7 @@ impl UpstreamClient {
         loop {
             let mut last_err: Option<String> = None;
             let mut last_send_stage: Option<SendStage> = None;
+            let mut last_failed_send_stage: Option<SendStage> = None;
             let mut should_retry_without_header = false;
 
             // 动态健康度排序：优先尝试健康端点，跳过处于冷却期的故障端点，避免无状态重复累积 40s 超时。
@@ -2102,10 +2236,9 @@ impl UpstreamClient {
             let prefer_healthy_sandbox =
                 matches!(method, "generateContent" | "streamGenerateContent")
                     && body_bytes.len() >= UPLOAD_HEAVY_BODY_BYTES;
-            let candidate_endpoints = self.endpoint_health.get_ordered_endpoints_with_preference(
-                &V1_INTERNAL_BASE_URL_FALLBACKS,
-                prefer_healthy_sandbox,
-            );
+            let candidate_endpoints = self
+                .endpoint_health
+                .get_ordered_endpoints_with_preference(default_endpoints, prefer_healthy_sandbox);
             let endpoints_snapshot = candidate_endpoints
                 .iter()
                 .map(|u| {
@@ -2139,6 +2272,34 @@ impl UpstreamClient {
 
             // 遍历候选端点，失败时自动切换
             for (idx, base_url) in candidate_endpoints.iter().enumerate() {
+                // 若主端点已失败且备选 Sandbox 处于 Google 内部网关锁定隔离期，直接跳过必死的 Sandbox，
+                // 还原主端点真实传输错误（附带终态标记），避免反复撞墙与触发假 403。
+                if idx > 0
+                    && is_sandbox_endpoint(base_url)
+                    && self.endpoint_health.is_in_lockdown(base_url)
+                    && last_err.is_some()
+                {
+                    tracing::warn!(
+                        endpoint = %base_url,
+                        method = %method,
+                        "Skipping Sandbox fallback because endpoint is in lockdown cooldown; preserving primary error"
+                    );
+                    crate::proxy::stage_trace::StageTrace::alert_current(
+                        "sandbox_lockdown_skip",
+                        format!(
+                            "host={} reason=lockdown_cooldown",
+                            parse_endpoint_name(base_url)
+                        ),
+                    );
+                    if let Some(primary_err) = last_err.take() {
+                        last_err = Some(Self::ensure_primary_transport_error_marker(
+                            primary_err,
+                            last_failed_send_stage,
+                        ));
+                    }
+                    break;
+                }
+
                 let url = Self::build_url(base_url, method, query_string);
 
                 // [Fixes #3763] 重传放大抑制的分层判据：
@@ -2378,6 +2539,82 @@ impl UpstreamClient {
                             });
                         }
 
+                        // [FIX] Sandbox 返回 403（尤其是 ÜberProxy / Sandbox Service Lockdown HTML 错误页）治理：
+                        // 1. 立即标记 Sandbox 不健康（Lockdown 施加 1800s 长冷却）；
+                        // 2. 若仍有后续端点，切到下一端点（绝不误触发 x-goog-user-project 降级）；
+                        // 3. 若作为主端点失败后的回退端点（idx > 0）命中 ÜberProxy / Lockdown 403，
+                        //    绝不用该 403 HTML 覆盖主端点的真实传输错误诱骗上层锁号，而是还原主端点传输错误返回。
+                        let resp = if status == StatusCode::FORBIDDEN
+                            && is_sandbox_endpoint(base_url)
+                        {
+                            let (raw_body, rebuilt_resp) =
+                                Self::inspect_and_reconstruct_response(resp).await;
+                            let is_endpoint_lockdown =
+                                crate::models::account::is_non_account_endpoint_forbidden(
+                                    &raw_body,
+                                );
+                            if is_endpoint_lockdown {
+                                self.endpoint_health.mark_sandbox_lockdown(base_url);
+                            } else {
+                                self.endpoint_health.mark_failure(base_url);
+                            }
+
+                            if is_endpoint_lockdown {
+                                last_attempt_failed_at = Some(std::time::Instant::now());
+                                let lockdown_note =
+                                    "HTTP 403 (Sandbox Service Lockdown / non-account endpoint forbidden)";
+                                tracing::warn!(
+                                    endpoint = %base_url,
+                                    method = %method,
+                                    idx = idx,
+                                    has_primary_err = last_err.is_some(),
+                                    "Sandbox endpoint returned non-account ÜberProxy/Lockdown 403; marked endpoint unhealthy"
+                                );
+                                crate::proxy::stage_trace::StageTrace::alert_current(
+                                    "sandbox_lockdown_403",
+                                    format!(
+                                        "host={} status=403 elapsed={:.1}s preserve_primary_err={}",
+                                        parse_endpoint_name(base_url),
+                                        duration_s,
+                                        idx > 0 && last_err.is_some()
+                                    ),
+                                );
+                                fallback_attempts.push(FallbackAttemptLog {
+                                    endpoint_name: parse_endpoint_name(base_url).to_string(),
+                                    endpoint_url: url.clone(),
+                                    status: Some(status.as_u16()),
+                                    duration_s,
+                                    switch_delay_s,
+                                    error: lockdown_note.to_string(),
+                                    is_effective: false,
+                                });
+                                if has_next_endpoint {
+                                    if last_err.is_none() {
+                                        last_err = Some(lockdown_note.to_string());
+                                    }
+                                    continue;
+                                }
+                                if idx > 0 {
+                                    if let Some(primary_err) = last_err.take() {
+                                        last_err =
+                                            Some(Self::ensure_primary_transport_error_marker(
+                                                primary_err,
+                                                last_failed_send_stage,
+                                            ));
+                                        break;
+                                    }
+                                }
+                                last_err = Some(format!(
+                                    "Upstream Sandbox endpoint {} rejected request: {}",
+                                    base_url, lockdown_note
+                                ));
+                                break;
+                            }
+                            rebuilt_resp
+                        } else {
+                            resp
+                        };
+
                         // [NEW] 检测 403 错误 (Issue #3074)
                         // 只要带有项目 Header 且返回 403，我们就尝试降级重试一次
                         if status == StatusCode::FORBIDDEN
@@ -2453,7 +2690,9 @@ impl UpstreamClient {
 
                         // 不可重试的错误或已是最后一个端点，直接返回
                         if is_sandbox_endpoint(base_url)
-                            && (status == StatusCode::BAD_REQUEST || status.is_server_error())
+                            && (status == StatusCode::BAD_REQUEST
+                                || status == StatusCode::FORBIDDEN
+                                || status.is_server_error())
                         {
                             self.endpoint_health.mark_failure(base_url);
                         }
@@ -2475,6 +2714,7 @@ impl UpstreamClient {
                     Err(e) => {
                         self.endpoint_health.mark_failure(base_url);
                         last_attempt_failed_at = Some(std::time::Instant::now());
+                        last_failed_send_stage = Some(send_stage);
                         // 上传未完成时 upload_elapsed 为 None，退化成整段尝试耗时估算，
                         // 否则诊断里会出现误导性的 effective_bps=0（现场实际有 437KB/s 在传）。
                         let effective_bps = upload_elapsed
@@ -2542,10 +2782,11 @@ impl UpstreamClient {
                         crate::proxy::stage_trace::StageTrace::alert_current(
                             "upstream_send_err",
                             format!(
-                                "stage={} host={} elapsed={:.1}s {}",
+                                "stage={} host={} elapsed={:.1}s err={} | {}",
                                 send_stage.as_str(),
                                 parse_endpoint_name(base_url),
                                 duration_s,
+                                e,
                                 msg
                             ),
                         );
@@ -3767,5 +4008,235 @@ mod tests {
         drop((l0, l1, l2, l3, fresh));
         let pool = upstream.default_client.read().await;
         assert_eq!(pool.in_flight_counts(), vec![0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn sandbox_uberproxy_403_marks_sandbox_unhealthy_and_preserves_primary_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let daily_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daily_addr = daily_listener.local_addr().unwrap();
+        let sandbox_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sandbox_addr = sandbox_listener.local_addr().unwrap();
+
+        let daily_hits = Arc::new(AtomicUsize::new(0));
+        let sandbox_hits = Arc::new(AtomicUsize::new(0));
+
+        // Mock Daily：接受连接后直接断开，模拟传输层断连
+        let daily_hits_task = Arc::clone(&daily_hits);
+        let daily_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = daily_listener.accept().await {
+                    daily_hits_task.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            }
+        });
+
+        // Mock Sandbox：返回 Google ÜberProxy Sandbox Service Lockdown HTML 403
+        let sandbox_hits_task = Arc::clone(&sandbox_hits);
+        let sandbox_server = tokio::spawn(async move {
+            let html = "<!DOCTYPE html><html><head><title>&Uuml;berProxy: Error 403</title></head><body><p>Error Code 69: Access to this sandbox service has been restricted to Google-internal users under Sandbox Service Lockdown. See go/service-lockdown.</p><a id=\"columbo403-link\" href=\"https://columbo403.corp.google.com/up403?acl_name=uberproxy&amp;client=203.0.113.1\">Debug</a></body></html>";
+            let raw_resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            if let Ok((mut stream, _)) = sandbox_listener.accept().await {
+                sandbox_hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(raw_resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let http_client = Client::builder()
+            .no_proxy()
+            .resolve("daily-cloudcode-pa.googleapis.com", daily_addr)
+            .resolve("daily-cloudcode-pa.sandbox.googleapis.com", sandbox_addr)
+            .build()
+            .unwrap();
+
+        let upstream = UpstreamClient {
+            default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
+                http_client,
+            ]))),
+            proxy_pool: None,
+            client_cache: DashMap::new(),
+            shard_count: 1,
+            user_agent_override: RwLock::new(None),
+            endpoint_health: EndpointHealthTracker::new(Duration::from_secs(30)),
+        };
+
+        let daily_url = format!(
+            "http://daily-cloudcode-pa.googleapis.com:{}/v1internal",
+            daily_addr.port()
+        );
+        let sandbox_url = format!(
+            "http://daily-cloudcode-pa.sandbox.googleapis.com:{}/v1internal",
+            sandbox_addr.port()
+        );
+        let endpoints = [daily_url.as_str(), sandbox_url.as_str()];
+
+        let payload = serde_json::json!({
+            "request": {
+                "contents": [
+                    { "role": "user", "parts": [{ "text": "hello" }] }
+                ]
+            }
+        });
+
+        let first_err = match upstream
+            .call_v1_internal_with_headers_on_endpoints(
+                &endpoints,
+                "generateContent",
+                "test-token",
+                payload.clone(),
+                None,
+                std::collections::HashMap::new(),
+                None,
+            )
+            .await
+        {
+            Ok(res) => panic!(
+                "Sandbox ÜberProxy 403 must not return Ok(status={}) over primary error",
+                res.response.status()
+            ),
+            Err(err) => err,
+        };
+
+        assert!(
+            !upstream.endpoint_health.is_healthy(&sandbox_url),
+            "Sandbox must be marked unhealthy after ÜberProxy 403"
+        );
+        assert!(
+            upstream.endpoint_health.is_in_lockdown(&sandbox_url),
+            "Sandbox must enter lockdown cooldown after ÜberProxy 403"
+        );
+        assert!(
+            first_err.contains("daily-cloudcode-pa.googleapis.com"),
+            "returned error must preserve primary Daily transport error: {first_err}"
+        );
+        assert!(
+            first_err.contains(TRANSPORT_RESET_TERMINAL_MARKER),
+            "restored primary transport error should retain transport_reset terminal marker: {first_err}"
+        );
+        assert_eq!(daily_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(sandbox_hits.load(Ordering::SeqCst), 1);
+
+        // 第二次请求：Sandbox 已在 lockdown 冷却中，主端点断连后应直接跳过 Sandbox 不再撞墙
+        let second_err = match upstream
+            .call_v1_internal_with_headers_on_endpoints(
+                &endpoints,
+                "generateContent",
+                "test-token",
+                payload,
+                None,
+                std::collections::HashMap::new(),
+                None,
+            )
+            .await
+        {
+            Ok(res) => panic!(
+                "second call should preserve primary transport error and skip locked sandbox, got status={}",
+                res.response.status()
+            ),
+            Err(err) => err,
+        };
+        assert!(second_err.contains("daily-cloudcode-pa.googleapis.com"));
+        assert_eq!(daily_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            sandbox_hits.load(Ordering::SeqCst),
+            1,
+            "locked-down Sandbox must not be hit repeatedly"
+        );
+
+        daily_server.abort();
+        sandbox_server.abort();
+    }
+
+    #[tokio::test]
+    async fn sandbox_business_403_marks_unhealthy_but_preserves_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let sandbox_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sandbox_addr = sandbox_listener.local_addr().unwrap();
+
+        let json_body = r#"{"error":{"code":403,"message":"Access denied to models/gemini-3-pro","status":"PERMISSION_DENIED"}}"#;
+        let server = tokio::spawn(async move {
+            let raw_resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json_body.len(),
+                json_body
+            );
+            if let Ok((mut stream, _)) = sandbox_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(raw_resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let http_client = Client::builder()
+            .no_proxy()
+            .resolve("daily-cloudcode-pa.sandbox.googleapis.com", sandbox_addr)
+            .build()
+            .unwrap();
+
+        let upstream = UpstreamClient {
+            default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
+                http_client,
+            ]))),
+            proxy_pool: None,
+            client_cache: DashMap::new(),
+            shard_count: 1,
+            user_agent_override: RwLock::new(None),
+            endpoint_health: EndpointHealthTracker::new(Duration::from_secs(30)),
+        };
+
+        let sandbox_url = format!(
+            "http://daily-cloudcode-pa.sandbox.googleapis.com:{}/v1internal",
+            sandbox_addr.port()
+        );
+        let endpoints = [sandbox_url.as_str()];
+
+        let payload = serde_json::json!({
+            "request": {
+                "contents": [
+                    { "role": "user", "parts": [{ "text": "hello" }] }
+                ]
+            }
+        });
+
+        let result = upstream
+            .call_v1_internal_with_headers_on_endpoints(
+                &endpoints,
+                "generateContent",
+                "test-token",
+                payload,
+                None,
+                std::collections::HashMap::new(),
+                None,
+            )
+            .await
+            .expect("normal business 403 must still be returned to caller");
+
+        assert_eq!(result.response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !upstream.endpoint_health.is_healthy(&sandbox_url),
+            "Sandbox 403 must still mark sandbox unhealthy"
+        );
+        assert!(
+            !upstream.endpoint_health.is_in_lockdown(&sandbox_url),
+            "normal business 403 must not trigger lockdown state"
+        );
+        let body = result.response.text().await.unwrap();
+        assert_eq!(body, json_body);
+
+        server.abort();
     }
 }
