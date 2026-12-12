@@ -2,7 +2,7 @@ import { Clock, Lock, Sparkles } from 'lucide-react';
 import { Gemini } from '@lobehub/icons';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../utils/cn';
-import { getQuotaColor, formatTimeRemaining, getTimeRemainingColor } from '../../utils/format';
+import { getQuotaColor, formatTimeRemaining, getTimeRemainingColor, getWeeklyResetHighlight } from '../../utils/format';
 import type { GroupQuotaSummary } from '../../utils/quotaDisplay';
 import type { LiveLimitStatus } from '../../types/account';
 import { getLiveLimitState } from '../../utils/liveLimit';
@@ -24,6 +24,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
     const weekly = summary.weekly;
     const fiveHourPercentage = fiveHour?.percentage ?? 0;
     const weeklyPercentage = weekly?.percentage ?? 0;
+    const weeklyHighlight = weekly ? getWeeklyResetHighlight(weekly.resetTime, weeklyPercentage) : 'none';
 
     const label =
         summary.key === 'gemini'
@@ -149,6 +150,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                     className={cn(
                         "relative min-h-[26px] py-1 flex items-center px-1.5 rounded-md overflow-hidden border border-gray-100/50 dark:border-white/5 bg-gray-50/30 dark:bg-white/5 group/quota transition-all",
                         summary.key === 'argon' && !isUnavailable && "border-indigo-300/50 dark:border-indigo-700/40 bg-indigo-50/25 dark:bg-indigo-950/25",
+                        !summary.isWeeklyExhausted && !(fiveHour === undefined && isUnavailable) && weeklyHighlight === 'expiring_quota' && "border-amber-400/60 dark:border-amber-500/50",
                         summary.isWeeklyExhausted && "border-rose-400/70 dark:border-rose-500/70 bg-rose-50/80 dark:bg-rose-950/30 ring-rose-400/30",
                         fiveHour === undefined && isUnavailable && "border-rose-400/70 dark:border-rose-500/70 bg-rose-50/80 dark:bg-rose-950/30 ring-rose-400/30"
                     )}
@@ -195,7 +197,16 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                         {/* Weekly Reset Time */}
                         <div className="min-w-[46px] flex justify-start shrink-0 whitespace-nowrap">
                             {weekly.resetTime ? (
-                                <span className={cn("flex items-center gap-0.5 font-medium transition-colors whitespace-nowrap", getTimeColorClass(weekly.resetTime))}>
+                                <span
+                                    className={cn(
+                                        "flex items-center gap-0.5 transition-colors whitespace-nowrap",
+                                        weeklyHighlight === 'expiring_quota'
+                                            ? "px-1.5 py-0.5 rounded bg-amber-500/15 dark:bg-amber-400/20 text-amber-800 dark:text-amber-300 font-bold ring-1 ring-inset ring-amber-500/35 dark:ring-amber-400/35"
+                                            : weeklyHighlight === 'refreshing_soon'
+                                                ? "px-1.5 py-0.5 rounded bg-emerald-500/15 dark:bg-emerald-400/20 text-emerald-800 dark:text-emerald-300 font-bold ring-1 ring-inset ring-emerald-500/35 dark:ring-emerald-400/35"
+                                                : cn("font-medium", getTimeColorClass(weekly.resetTime))
+                                    )}
+                                >
                                     <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                                     {formatTimeRemaining(weekly.resetTime)}
                                 </span>
