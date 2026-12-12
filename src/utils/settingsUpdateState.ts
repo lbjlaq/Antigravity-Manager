@@ -74,3 +74,10 @@ export function stripNonAppConfigUpdateFields(config: AppConfig): AppConfig {
     } = config;
     return appConfigOnly as AppConfig;
 }
+
+/**
+ * Quiet startup only applies when desktop auto-launch is enabled in Tauri.
+ */
+export function shouldShowQuietAutostart(isTauriEnv: boolean, autoLaunchEnabled: boolean): boolean {
+    return isTauriEnv && autoLaunchEnabled;
+}
