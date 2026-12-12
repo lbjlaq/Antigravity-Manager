@@ -28,6 +28,7 @@ import {
     clampUpdateCheckInterval,
     resolveInitialUpdateSettings,
     stripNonAppConfigUpdateFields,
+    shouldShowQuietAutostart,
     type UpdateSettingsState,
 } from '../utils/settingsUpdateState';
 
@@ -60,6 +61,7 @@ function Settings() {
     );
     const [updateIntervalDraft, setUpdateIntervalDraft] = useState<string>('24');
     const [autoLaunchEnabled, setAutoLaunchEnabled] = useState<boolean>(false);
+    const [autoLaunchPending, setAutoLaunchPending] = useState<boolean>(false);
     const autoLaunchLoadedRef = useRef<boolean>(false);
     const configBaseRef = useRef<AppConfig | null>(null);
     const [formData, setFormData] = useState<AppConfig>({
@@ -831,67 +833,98 @@ function Settings() {
                             </div>
 
                             {/* 开机自动启动 */}
-                            <div>
-                                <div className="flex justify-between items-center mb-2">
-                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content">{t('settings.general.auto_launch')}</label>
-                                    {!isTauri() && (
-                                        <span className="text-xs text-orange-500 dark:text-orange-400">
-                                            {t('settings.web_mode_limitation', '(Web 模式不支持)')}
-                                        </span>
-                                    )}
-                                </div>
-                                <select
-                                    className="w-full px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
-                                    value={autoLaunchEnabled ? 'enabled' : 'disabled'}
-                                    onChange={async (e) => {
-                                        const enabled = e.target.value === 'enabled';
-                                        try {
-                                            await mutateConfig(() => invoke('toggle_auto_launch', { enable: enabled }));
-                                            autoLaunchLoadedRef.current = true;
-                                            setAutoLaunchEnabled(enabled);
-                                            showToast(enabled ? t('settings.general.auto_launch_enabled') : t('settings.general.auto_launch_disabled'), 'success');
-                                        } catch (error) {
-                                            showToast(`${t('common.error')}: ${error}`, 'error');
-                                        }
-                                    }}
-                                >
-                                    <option value="disabled">{t('settings.general.auto_launch_disabled')}</option>
-                                    <option value="enabled" disabled={!isTauri()}>{t('settings.general.auto_launch_enabled')}</option>
-
-                                </select>
-                                <p className="text-sm text-gray-500 dark:text-gray-400 mt-2">{t('settings.general.auto_launch_desc')}</p>
-                            </div>
-
-                            {isTauri() && (
-                                <div className="flex items-center justify-between p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                            <div className="space-y-3">
+                                <div className="flex items-center justify-between gap-4 p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
                                     <div>
-                                        <div className="font-medium text-gray-900 dark:text-base-content">{t('settings.general.quiet_autostart')}</div>
-                                        <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">{t('settings.general.quiet_autostart_desc')}</p>
+                                        <div className="flex items-center gap-2">
+                                            <label
+                                                htmlFor="settings-general-auto-launch"
+                                                className={cn(
+                                                    "font-medium text-gray-900 dark:text-base-content",
+                                                    isTauri() && !autoLaunchPending && "cursor-pointer"
+                                                )}
+                                            >
+                                                {t('settings.general.auto_launch')}
+                                            </label>
+                                            {!isTauri() && (
+                                                <span className="text-xs text-orange-500 dark:text-orange-400">
+                                                    {t('settings.web_mode_limitation', '(Web 模式不支持)')}
+                                                </span>
+                                            )}
+                                        </div>
+                                        <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">{t('settings.general.auto_launch_desc')}</p>
                                     </div>
-                                    <label className="relative inline-flex items-center cursor-pointer">
+                                    <label
+                                        className={cn(
+                                            "relative inline-flex items-center shrink-0",
+                                            !isTauri() || autoLaunchPending ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+                                        )}
+                                    >
                                         <input
+                                            id="settings-general-auto-launch"
                                             type="checkbox"
                                             className="sr-only peer"
-                                            checked={formData.quiet_autostart !== false}
+                                            disabled={!isTauri() || autoLaunchPending}
+                                            checked={autoLaunchEnabled}
                                             onChange={async (e) => {
+                                                if (!isTauri() || autoLaunchPending) return;
                                                 const enabled = e.target.checked;
-                                                const next = { ...formData, quiet_autostart: enabled };
-                                                setFormData(next);
-                                                if (!config) {
-                                                    return;
-                                                }
+                                                setAutoLaunchPending(true);
                                                 try {
-                                                    await saveConfig(next);
-                                                    showToast(enabled ? t('settings.general.quiet_autostart_enabled') : t('settings.general.quiet_autostart_disabled'), 'success');
+                                                    await mutateConfig(() => invoke('toggle_auto_launch', { enable: enabled }));
+                                                    autoLaunchLoadedRef.current = true;
+                                                    setAutoLaunchEnabled(enabled);
+                                                    showToast(enabled ? t('settings.general.auto_launch_enabled') : t('settings.general.auto_launch_disabled'), 'success');
                                                 } catch (error) {
                                                     showToast(`${t('common.error')}: ${error}`, 'error');
+                                                } finally {
+                                                    setAutoLaunchPending(false);
                                                 }
                                             }}
                                         />
                                         <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
                                     </label>
                                 </div>
-                            )}
+
+                                {shouldShowQuietAutostart(isTauri(), autoLaunchEnabled) && (
+                                    <div className="ml-4 pl-3 border-l-2 border-gray-200 dark:border-base-300">
+                                        <div className="flex items-center justify-between gap-4 p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                                            <div>
+                                                <label
+                                                    htmlFor="settings-general-quiet-autostart"
+                                                    className="font-medium text-gray-900 dark:text-base-content cursor-pointer"
+                                                >
+                                                    {t('settings.general.quiet_autostart')}
+                                                </label>
+                                                <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">{t('settings.general.quiet_autostart_desc')}</p>
+                                            </div>
+                                            <label className="relative inline-flex items-center shrink-0 cursor-pointer">
+                                                <input
+                                                    id="settings-general-quiet-autostart"
+                                                    type="checkbox"
+                                                    className="sr-only peer"
+                                                    checked={formData.quiet_autostart !== false}
+                                                    onChange={async (e) => {
+                                                        const enabled = e.target.checked;
+                                                        const next = { ...formData, quiet_autostart: enabled };
+                                                        setFormData(next);
+                                                        if (!config) {
+                                                            return;
+                                                        }
+                                                        try {
+                                                            await saveConfig(next);
+                                                            showToast(enabled ? t('settings.general.quiet_autostart_enabled') : t('settings.general.quiet_autostart_disabled'), 'success');
+                                                        } catch (error) {
+                                                            showToast(`${t('common.error')}: ${error}`, 'error');
+                                                        }
+                                                    }}
+                                                />
+                                                <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
+                                            </label>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
 
                             {/* 自动检查更新 */}
                             <>
