@@ -407,78 +407,78 @@ impl StatsEngine {
         let mut session_contexts: Vec<SessionContextItem> = Vec::new();
         let mut hourly_heatmap = vec![0u32; 24];
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct TurnFingerprint {
-    host: &'static str,
-    step_index: u64,
-    created_at_ts: i64,
-    model: String,
-    input_tokens: u64,
-    cache_tokens: u64,
-    output_tokens: u64,
-}
-
-#[derive(Default)]
-struct TurnDedupTracker {
-    seen: HashMap<TurnFingerprint, (String, String)>,
-}
-
-impl TurnDedupTracker {
-    fn resolve_workspace(
-        &self,
-        ws_name: &str,
-        ws_path: &str,
-        fingerprints: &[TurnFingerprint],
-    ) -> (String, String) {
-        if ws_name != "default" {
-            return (ws_name.to_string(), ws_path.to_string());
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        struct TurnFingerprint {
+            host: &'static str,
+            step_index: u64,
+            created_at_ts: i64,
+            model: String,
+            input_tokens: u64,
+            cache_tokens: u64,
+            output_tokens: u64,
         }
-        for fp in fingerprints {
-            if let Some((parent_ws, parent_path)) = self.seen.get(fp) {
-                if parent_ws != "default" {
-                    return (parent_ws.clone(), parent_path.clone());
+
+        #[derive(Default)]
+        struct TurnDedupTracker {
+            seen: HashMap<TurnFingerprint, (String, String)>,
+        }
+
+        impl TurnDedupTracker {
+            fn resolve_workspace(
+                &self,
+                ws_name: &str,
+                ws_path: &str,
+                fingerprints: &[TurnFingerprint],
+            ) -> (String, String) {
+                if ws_name != "default" {
+                    return (ws_name.to_string(), ws_path.to_string());
                 }
+                for fp in fingerprints {
+                    if let Some((parent_ws, parent_path)) = self.seen.get(fp) {
+                        if parent_ws != "default" {
+                            return (parent_ws.clone(), parent_path.clone());
+                        }
+                    }
+                }
+                (ws_name.to_string(), ws_path.to_string())
             }
-        }
-        (ws_name.to_string(), ws_path.to_string())
-    }
 
-    /// 判断当前会话是否应启用分叉前缀去重：
-    /// 1) 命中了有名工作区主会话（非 default）的记录；或
-    /// 2) 与已见会话共享至少 2 条前缀指纹（避免两个独立单轮会话碰巧同时间戳同 token 被误删）。
-    fn should_dedup_session(&self, fingerprints: &[TurnFingerprint]) -> bool {
-        let mut overlap_count = 0usize;
-        for fp in fingerprints {
-            if let Some((parent_ws, _)) = self.seen.get(fp) {
-                if parent_ws != "default" {
+            /// 判断当前会话是否应启用分叉前缀去重：
+            /// 1) 命中了有名工作区主会话（非 default）的记录；或
+            /// 2) 与已见会话共享至少 2 条前缀指纹（避免两个独立单轮会话碰巧同时间戳同 token 被误删）。
+            fn should_dedup_session(&self, fingerprints: &[TurnFingerprint]) -> bool {
+                let mut overlap_count = 0usize;
+                for fp in fingerprints {
+                    if let Some((parent_ws, _)) = self.seen.get(fp) {
+                        if parent_ws != "default" {
+                            return true;
+                        }
+                        overlap_count += 1;
+                        if overlap_count >= 2 {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+
+            /// Returns `true` if this turn should be skipped as a duplicated forked-prefix step.
+            fn check_and_record(
+                &mut self,
+                fp: TurnFingerprint,
+                ws_name: &str,
+                ws_path: &str,
+                dedup_enabled: bool,
+            ) -> bool {
+                if dedup_enabled && self.seen.contains_key(&fp) {
                     return true;
                 }
-                overlap_count += 1;
-                if overlap_count >= 2 {
-                    return true;
-                }
+                self.seen
+                    .entry(fp)
+                    .or_insert_with(|| (ws_name.to_string(), ws_path.to_string()));
+                false
             }
         }
-        false
-    }
-
-    /// Returns `true` if this turn should be skipped as a duplicated forked-prefix step.
-    fn check_and_record(
-        &mut self,
-        fp: TurnFingerprint,
-        ws_name: &str,
-        ws_path: &str,
-        dedup_enabled: bool,
-    ) -> bool {
-        if dedup_enabled && self.seen.contains_key(&fp) {
-            return true;
-        }
-        self.seen
-            .entry(fp)
-            .or_insert_with(|| (ws_name.to_string(), ws_path.to_string()));
-        false
-    }
-}
 
         let mut cold_parsed_files = 0usize;
         let live_db_paths = sessions.values().map(|s| s.db.clone()).collect();
@@ -823,12 +823,8 @@ impl TurnDedupTracker {
 
             let tr_dedup_enabled = dedup_tracker.should_dedup_session(&tr_fps);
             for (t, fp) in cached.turns.iter().zip(tr_fps.into_iter()) {
-                if dedup_tracker.check_and_record(
-                    fp,
-                    &eff_ws_name,
-                    &eff_ws_path,
-                    tr_dedup_enabled,
-                ) {
+                if dedup_tracker.check_and_record(fp, &eff_ws_name, &eff_ws_path, tr_dedup_enabled)
+                {
                     continue;
                 }
                 if !in_range(t.created_at_ts) {
@@ -1767,14 +1763,10 @@ mod tests {
 
     #[test]
     fn forked_session_deduplicates_shared_prefix_and_keeps_diverged_turns() {
-        let root = std::env::temp_dir().join(format!(
-            "am-stats-fork-dedup-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let main_logs =
-            root.join(".gemini/antigravity/brain/conv-main/.system_generated/logs");
-        let fork_logs =
-            root.join(".gemini/antigravity/brain/conv-fork/.system_generated/logs");
+        let root =
+            std::env::temp_dir().join(format!("am-stats-fork-dedup-{}", uuid::Uuid::new_v4()));
+        let main_logs = root.join(".gemini/antigravity/brain/conv-main/.system_generated/logs");
+        let fork_logs = root.join(".gemini/antigravity/brain/conv-fork/.system_generated/logs");
         std::fs::create_dir_all(&main_logs).unwrap();
         std::fs::create_dir_all(&fork_logs).unwrap();
 
