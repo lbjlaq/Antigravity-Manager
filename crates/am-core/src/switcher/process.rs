@@ -628,8 +628,16 @@ impl SwitchEngine {
         Ok(move || {
             #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
+                const DETACHED_PROCESS: u32 = 0x00000008;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+
                 std::process::Command::new(executable)
                     .env_remove("ELECTRON_RUN_AS_NODE")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
                     .spawn()?;
             }
             #[cfg(not(windows))]

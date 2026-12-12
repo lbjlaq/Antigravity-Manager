@@ -255,15 +255,29 @@ impl StorageManager {
 
     /// 通过 ID 或 Email 模糊/精确查找账号
     pub fn find_account(&self, query: &str) -> Result<Option<Account>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(None);
+        }
+
         // 1. 先按精确 ID
         if let Some(acc) = self.get_account(query)? {
             return Ok(Some(acc));
         }
 
-        // 2. 按索引查找 (ID、Email、前缀)
+        let query_lower = query.to_ascii_lowercase();
+
+        // 2. 按索引查找：优先精确匹配 (ID / 完整 Email)，再回退到前缀匹配 (ID 前缀 / Email 前缀)
         let summaries = self.list_account_summaries()?;
-        for s in summaries {
-            if s.id == query || s.email.eq_ignore_ascii_case(query) || s.id.starts_with(query) {
+        for s in &summaries {
+            if s.id == query || s.email.eq_ignore_ascii_case(query) {
+                if let Ok(Some(acc)) = self.get_account(&s.id) {
+                    return Ok(Some(acc));
+                }
+            }
+        }
+        for s in &summaries {
+            if s.id.starts_with(query) || s.email.to_ascii_lowercase().starts_with(&query_lower) {
                 if let Ok(Some(acc)) = self.get_account(&s.id) {
                     return Ok(Some(acc));
                 }
@@ -274,11 +288,12 @@ impl StorageManager {
         let accounts_dir = self.base_dir.join("accounts");
         if accounts_dir.exists() {
             if let Ok(entries) = fs::read_dir(accounts_dir) {
+                let mut prefix_match: Option<Account> = None;
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().and_then(|e| e.to_str()) == Some("json") {
                         if let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            if file_stem == query || file_stem.starts_with(query) {
+                            if file_stem == query {
                                 if let Ok(Some(acc)) = self.get_account(file_stem) {
                                     return Ok(Some(acc));
                                 }
@@ -287,9 +302,18 @@ impl StorageManager {
                                 if acc.email.eq_ignore_ascii_case(query) {
                                     return Ok(Some(acc));
                                 }
+                                if prefix_match.is_none()
+                                    && (file_stem.starts_with(query)
+                                        || acc.email.to_ascii_lowercase().starts_with(&query_lower))
+                                {
+                                    prefix_match = Some(acc);
+                                }
                             }
                         }
                     }
+                }
+                if prefix_match.is_some() {
+                    return Ok(prefix_match);
                 }
             }
         }
