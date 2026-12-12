@@ -11,6 +11,9 @@ use tokio::time::{self, Duration};
 static WARMUP_HISTORY: Lazy<Mutex<HashMap<String, i64>>> =
     Lazy::new(|| Mutex::new(load_warmup_history()));
 
+const WEEKLY_WARMUP_SUCCESS_COOLDOWN_SECONDS: i64 = 6 * 86400;
+const WEEKLY_WARMUP_FAILURE_COOLDOWN_SECONDS: i64 = 60 * 60;
+
 fn get_warmup_history_path() -> Result<PathBuf, String> {
     let data_dir = account::get_data_dir()?;
     Ok(data_dir.join("warmup_history.json"))
@@ -40,9 +43,18 @@ fn save_warmup_history(history: &HashMap<String, i64>) {
 }
 
 pub fn record_warmup_history(key: &str, timestamp: i64) {
-    let mut history = WARMUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    record_warmup_history_in(&WARMUP_HISTORY, key, timestamp, save_warmup_history);
+}
+
+fn record_warmup_history_in(
+    history: &Mutex<HashMap<String, i64>>,
+    key: &str,
+    timestamp: i64,
+    persist: impl FnOnce(&HashMap<String, i64>),
+) {
+    let mut history = history.lock().unwrap_or_else(|e| e.into_inner());
     history.insert(key.to_string(), timestamp);
-    save_warmup_history(&history);
+    persist(&history);
 }
 
 pub fn check_cooldown(key: &str, cooldown_seconds: i64) -> bool {
@@ -53,6 +65,32 @@ pub fn check_cooldown(key: &str, cooldown_seconds: i64) -> bool {
     } else {
         false
     }
+}
+
+fn warmup_failure_history_key(key: &str) -> String {
+    format!("{key}:failure")
+}
+
+fn is_warmup_cooldown_active(history: &HashMap<String, i64>, key: &str, now_ts: i64) -> bool {
+    history
+        .get(key)
+        .is_some_and(|last_ts| now_ts - last_ts < WEEKLY_WARMUP_SUCCESS_COOLDOWN_SECONDS)
+        || history
+            .get(&warmup_failure_history_key(key))
+            .is_some_and(|last_ts| now_ts - last_ts < WEEKLY_WARMUP_FAILURE_COOLDOWN_SECONDS)
+}
+
+fn check_warmup_cooldown(key: &str) -> bool {
+    check_warmup_cooldown_in(&WARMUP_HISTORY, key, Utc::now().timestamp())
+}
+
+fn check_warmup_cooldown_in(history: &Mutex<HashMap<String, i64>>, key: &str, now_ts: i64) -> bool {
+    let history = history.lock().unwrap_or_else(|e| e.into_inner());
+    is_warmup_cooldown_active(&history, key, now_ts)
+}
+
+fn record_warmup_failure(key: &str, timestamp: i64) {
+    record_warmup_history(&warmup_failure_history_key(key), timestamp);
 }
 
 /// Helper to parse ISO8601 / RFC3339 or common slash/dash quota reset timestamps to UTC seconds
@@ -260,8 +298,7 @@ pub fn start_scheduler(
                                         acc.email, bucket.bucket_id, cycle_id
                                     );
 
-                                    // 6-day cooldown for the same cycle
-                                    if !check_cooldown(&history_key, 6 * 86400) {
+                                    if !check_warmup_cooldown(&history_key) {
                                         let pool_models: Vec<String> = fresh_quota
                                             .models
                                             .iter()
@@ -305,7 +342,7 @@ pub fn start_scheduler(
                                 if now_ts >= reset_ts - 60 {
                                     let history_key =
                                         format!("{}:{}:weekly:{}", acc.email, model.name, reset_ts);
-                                    if !check_cooldown(&history_key, 6 * 86400) {
+                                    if !check_warmup_cooldown(&history_key) {
                                         tasks_to_run.push((
                                             acc.id.clone(),
                                             acc.email.clone(),
@@ -357,6 +394,8 @@ pub fn start_scheduler(
                                 "[WeeklyWarmup] ✅ Successfully started weekly timer for {} @ {}",
                                 model, email
                             ));
+                        } else {
+                            record_warmup_failure(&history_key, Utc::now().timestamp());
                         }
                         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                     }
@@ -429,7 +468,7 @@ pub async fn trigger_warmup_for_account(account: &Account) {
                         let history_key =
                             format!("{}:{}:weekly:{}", account.email, bucket.bucket_id, cycle_id);
 
-                        if !check_cooldown(&history_key, 6 * 86400) {
+                        if !check_warmup_cooldown(&history_key) {
                             let pool_models: Vec<String> =
                                 fresh_quota.models.iter().map(|m| m.name.clone()).collect();
                             let model_to_ping = pick_model_for_group(
@@ -455,6 +494,8 @@ pub async fn trigger_warmup_for_account(account: &Account) {
 
                             if success {
                                 record_warmup_history(&history_key, now_ts);
+                            } else {
+                                record_warmup_failure(&history_key, Utc::now().timestamp());
                             }
                         }
                     }
@@ -467,6 +508,62 @@ pub async fn trigger_warmup_for_account(account: &Account) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_weekly_warmups_cool_down_then_retry() {
+        let key = "account@example.com:claude-weekly:weekly:2026-12-12";
+        let failed_at = 1_800_000_000;
+        let history = HashMap::from([(warmup_failure_history_key(key), failed_at)]);
+
+        assert!(is_warmup_cooldown_active(&history, key, failed_at + 5 * 60));
+        assert!(!is_warmup_cooldown_active(
+            &history,
+            key,
+            failed_at + 60 * 60 + 1
+        ));
+    }
+
+    #[test]
+    fn successful_weekly_warmups_keep_the_six_day_cooldown() {
+        let key = "account@example.com:claude-weekly:weekly:2026-12-12";
+        let succeeded_at = 1_800_000_000;
+        let history = HashMap::from([(key.to_string(), succeeded_at)]);
+
+        assert!(is_warmup_cooldown_active(
+            &history,
+            key,
+            succeeded_at + 5 * 86400
+        ));
+        assert!(!is_warmup_cooldown_active(
+            &history,
+            key,
+            succeeded_at + 6 * 86400 + 1
+        ));
+    }
+
+    #[test]
+    fn failed_weekly_warmup_cooldown_survives_persisted_history_reload() {
+        let key = "account@example.com:claude-weekly:weekly:2026-12-12";
+        let failed_at = 1_800_000_000;
+        let failure_key = warmup_failure_history_key(key);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("warmup_history.json");
+        let history = Mutex::new(HashMap::new());
+
+        record_warmup_history_in(&history, &failure_key, failed_at, |entries| {
+            let json = serde_json::to_vec(entries).unwrap();
+            crate::utils::fs::write_atomic(&path, &json).unwrap();
+        });
+        assert!(check_warmup_cooldown_in(&history, key, failed_at + 5 * 60));
+
+        let persisted: HashMap<String, i64> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(is_warmup_cooldown_active(
+            &persisted,
+            key,
+            failed_at + 5 * 60
+        ));
+    }
 
     #[test]
     fn test_pick_model_for_group_never_returns_bare_group_placeholders() {
