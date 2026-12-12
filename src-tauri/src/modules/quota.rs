@@ -46,6 +46,23 @@ const QUOTA_SUMMARY_ENDPOINTS: [&str; 2] = [
 const NEAR_READY_THRESHOLD: i32 = 95;
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY_SECS: u64 = 30;
+const DEFAULT_PROJECT_ID: &str = "bamboo-precept-lgxtn";
+
+fn active_persisted_model_limit<'a>(
+    limits: &'a std::collections::HashMap<String, crate::models::account::LiveLimitStatus>,
+    model: &str,
+    now: i64,
+) -> Option<&'a crate::models::account::LiveLimitStatus> {
+    let standard_name = crate::proxy::common::model_mapping::normalize_to_standard_id(model);
+    limits.iter().find_map(|(key, status)| {
+        (crate::proxy::rate_limit::is_active_persisted_long_limit(key, status, now)
+            && (key.eq_ignore_ascii_case(model)
+                || standard_name
+                    .as_ref()
+                    .is_some_and(|standard| key == standard)))
+        .then_some(status)
+    })
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct QuotaResponse {
@@ -525,11 +542,7 @@ pub async fn fetch_quota_with_cache(
     // loadCodeAssist。后果是：一个账号一旦被写入错误的 tier，就再也不可能被纠正
     // —— 这正是「免费账号被标记成 Pro 后永远是 Pro」无法自愈的原因。
     //
-    // 而实测三个接口（fetchAvailableModels / retrieveUserQuotaSummary / loadCodeAssist）
-    // 都完全忽略 project 字段，缓存 project_id 本身不带来任何收益，
-    // 这个「优化」只剩副作用，因此移除。
-    //
-    // 现在：始终调用；仅在上游返回空值时用缓存/已存值兜底，避免网络抖动把数据抹掉。
+    // 始终调用 loadCodeAssist；仅在上游返回空值时用缓存/已存值兜底，避免网络抖动把数据抹掉。
     let (fresh_project_id, fresh_tier, fresh_raw_tier) =
         fetch_project_id(access_token, email, account_id).await;
 
@@ -546,8 +559,6 @@ pub async fn fetch_quota_with_cache(
     // 上游值优先；上游这次没给（网络失败 / 未识别）才保留旧值。
     let subscription_tier = fresh_tier.or(existing_tier);
     let raw_tier = fresh_raw_tier.or(existing_raw_tier);
-
-    // We keep project_id to store in the DB, but we NO LONGER force inject it into payload if it's absent
 
     let client = create_standard_client(account_id).await;
     fetch_quota_from_endpoints(
@@ -580,11 +591,10 @@ async fn fetch_quota_from_endpoints(
 ) -> crate::error::AppResult<(QuotaData, Option<String>)> {
     use crate::error::AppError;
 
-    let payload = if let Some(ref pid) = project_id {
-        json!({ "project": pid })
-    } else {
-        json!({}) // Empty payload fallback
-    };
+    // The quota APIs can return a misleading full quota (and the summary endpoint can deny
+    // the request) when `project` is omitted for FREE accounts. Keep the fallback aligned
+    // with the inference gateway while retaining `None` as the account's stored project ID.
+    let payload = json!({ "project": project_id.as_deref().unwrap_or(DEFAULT_PROJECT_ID) });
 
     let mut last_error: Option<AppError> = None;
     let candidate_endpoints = health_tracker.get_ordered_endpoints(quota_endpoints);
@@ -784,6 +794,18 @@ async fn fetch_quota_from_endpoints(
                     QuotaSummaryOutcome::Unavailable => (None, false),
                 };
 
+                // A denied summary cannot invalidate a recent, explicit model-level
+                // QUOTA_EXHAUSTED response persisted from the inference path.
+                let persisted_live_limits = if summary_denied {
+                    account_id
+                        .and_then(|id| crate::modules::load_account(id).ok())
+                        .map(|account| account.live_limited_models)
+                        .unwrap_or_default()
+                } else {
+                    std::collections::HashMap::new()
+                };
+                let now = chrono::Utc::now().timestamp();
+
                 // Pre-collect any active Gemini 4+ codenames returned by fetchAvailableModels
                 // so future dedicated groups (even with short names like "Helium") are isolated
                 // from general Gemini/3P pools.
@@ -947,7 +969,7 @@ async fn fetch_quota_from_endpoints(
                     // - 若两者皆存在：取两者更严格的额度，但模型级显式为 0% 时绝不被正数分组覆盖
                     // - 分组接口拒绝访问且没有模型读数时，保留旧快照，不把未知写成 100%
                     // - 其余缺省情况保留模型记录，由上游做最终鉴权
-                    let (final_percentage, final_reset) = match (model_pct, group_pct) {
+                    let (mut final_percentage, mut final_reset) = match (model_pct, group_pct) {
                         (Some(m_p), Some(g_p)) => {
                             if m_p <= 0 {
                                 (0, model_reset.or(group_reset).unwrap_or_default())
@@ -973,6 +995,17 @@ async fn fetch_quota_from_endpoints(
                         }
                         (None, None) => (100, String::new()),
                     };
+
+                    if summary_denied {
+                        if let Some(status) =
+                            active_persisted_model_limit(&persisted_live_limits, &name, now)
+                        {
+                            final_percentage = 0;
+                            if let Some(reset) = chrono::DateTime::from_timestamp(status.until, 0) {
+                                final_reset = reset.to_rfc3339();
+                            }
+                        }
+                    }
 
                     let model_quota = crate::models::quota::ModelQuota {
                         name,
@@ -2195,6 +2228,18 @@ fn model_quota_percentage(
 mod tests {
     use super::*;
 
+    struct RestoreDataDir(Option<std::ffi::OsString>);
+
+    impl Drop for RestoreDataDir {
+        fn drop(&mut self) {
+            if let Some(value) = self.0.take() {
+                std::env::set_var("ABV_DATA_DIR", value);
+            } else {
+                std::env::remove_var("ABV_DATA_DIR");
+            }
+        }
+    }
+
     fn parse_model_info(json: &str) -> crate::models::OfficialModelInfo {
         serde_json::from_str(json).expect("test fixture must parse as OfficialModelInfo")
     }
@@ -2239,12 +2284,94 @@ mod tests {
         }
     }
 
+    #[test]
+    fn summary_denial_preserves_only_active_persisted_model_limits() {
+        let now = chrono::Utc::now().timestamp();
+        let limits = std::collections::HashMap::from([
+            (
+                "gemini-3-pro-high".to_string(),
+                crate::models::account::LiveLimitStatus {
+                    model: "gemini-3-pro-high".to_string(),
+                    status: 429,
+                    reason: "QuotaExhausted".to_string(),
+                    until: now + 7200,
+                    detected_at: now,
+                    message: Some(
+                        r#"QUOTA_EXHAUSTED; retry after 7200000ms; {"quotaResetDelay":"2h"}"#
+                            .to_string(),
+                    ),
+                },
+            ),
+            (
+                "gemini-3-flash".to_string(),
+                crate::models::account::LiveLimitStatus {
+                    model: "gemini-3-flash".to_string(),
+                    status: 429,
+                    reason: "QuotaExhausted".to_string(),
+                    until: now - 1,
+                    detected_at: now - 7201,
+                    message: Some(
+                        r#"QUOTA_EXHAUSTED; retry after 7200000ms; {"quotaResetDelay":"2h"}"#
+                            .to_string(),
+                    ),
+                },
+            ),
+        ]);
+
+        assert!(active_persisted_model_limit(&limits, "gemini-3-pro", now).is_some());
+        assert!(active_persisted_model_limit(&limits, "gemini-3-flash", now).is_none());
+        assert!(active_persisted_model_limit(&limits, "gemini-3.1-pro-high", now).is_none());
+    }
+
     #[tokio::test]
     async fn test_quota_refresh_does_not_publish_full_quota_when_summary_is_denied() {
         use axum::{
-            extract::Path, http::StatusCode, response::IntoResponse, routing::post, Router,
+            extract::{Json, Path},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::post,
+            Router,
         };
         use std::time::Duration;
+
+        let _guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let data_dir = tempfile::tempdir().unwrap();
+        let _restore_data_dir = RestoreDataDir(std::env::var_os("ABV_DATA_DIR"));
+        std::env::set_var("ABV_DATA_DIR", data_dir.path());
+
+        let account_id = "quota-summary-denied-live-limit";
+        let now = chrono::Utc::now().timestamp();
+        let mut account = crate::models::account::Account::new(
+            account_id.to_string(),
+            "quota-test@example.invalid".to_string(),
+            crate::models::token::TokenData::new(
+                "fixture-access-token".to_string(),
+                "fixture-refresh-token".to_string(),
+                3600,
+                Some("quota-test@example.invalid".to_string()),
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        account.live_limited_models.insert(
+            "gemini-3.8-flash".to_string(),
+            crate::models::account::LiveLimitStatus {
+                model: "gemini-3.8-flash".to_string(),
+                status: 429,
+                reason: "QuotaExhausted".to_string(),
+                until: now + 7200,
+                detected_at: now,
+                message: Some(
+                    r#"QUOTA_EXHAUSTED; retry after 7200000ms; {"quotaResetDelay":"2h"}"#
+                        .to_string(),
+                ),
+            },
+        );
+        crate::modules::account::save_account(&account).unwrap();
 
         let app = Router::new()
             .route(
@@ -2271,15 +2398,20 @@ mod tests {
             )
             .route(
                 "/models/:quota",
-                post(|Path(case): Path<String>| async move {
-                    let model = match case.as_str() {
-                        "unknown" => json!({}),
-                        "exhausted" => json!({"quotaInfo": {"resetTime": "2026-12-11T00:00:00Z"}}),
-                        "full" => json!({"quotaInfo": {"remainingFraction": 1.0}}),
-                        _ => unreachable!(),
-                    };
-                    axum::Json(json!({"models": {"gemini-3.8-flash": model}})).into_response()
-                }),
+                post(
+                    |Path(case): Path<String>, Json(payload): Json<serde_json::Value>| async move {
+                        assert_eq!(payload["project"], DEFAULT_PROJECT_ID);
+                        let model = match case.as_str() {
+                            "unknown" => json!({}),
+                            "exhausted" => {
+                                json!({"quotaInfo": {"resetTime": "2026-12-11T00:00:00Z"}})
+                            }
+                            "full" => json!({"quotaInfo": {"remainingFraction": 1.0}}),
+                            _ => unreachable!(),
+                        };
+                        axum::Json(json!({"models": {"gemini-3.8-flash": model}})).into_response()
+                    },
+                ),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2331,6 +2463,28 @@ mod tests {
                 "a denied summary and absent model quota must fail the refresh, got {result:?}",
             );
         }
+
+        let full_models = format!("http://{address}/models/full");
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_quota_from_endpoints(
+                &client,
+                &health,
+                &[&full_models],
+                &[&summary],
+                "fixture-token",
+                "quota-test@example.invalid",
+                Some(account_id),
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("persisted live-limit refresh timed out")
+        .unwrap();
+        assert_eq!(recovered.0.models[0].percentage, 0);
+        assert!(!recovered.0.models[0].reset_time.is_empty());
 
         let html_models = format!("http://{address}/models-html");
         let valid_models = format!("http://{address}/models/full");
