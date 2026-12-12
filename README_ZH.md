@@ -1,17 +1,17 @@
 # Antigravity Tools 🚀
-> 专业级 AI 账号管理与协议代理系统 (v5.0.4)
+> Antigravity 账号管理桌面应用与本地 AI API 网关。
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
   <h3>Antigravity Tools</h3>
-  <p>多平台自动化运维与多账号矩阵调度控制台</p>
+  <p>集中管理账号、路由请求，并通过本地网关连接 AI 客户端。</p>
 
   <p>
     <a href="https://github.com/lbjlaq/Antigravity-Manager/releases">
       <img src="https://img.shields.io/github/v/release/lbjlaq/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/lbjlaq/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.4-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/github/v/tag/lbjlaq/Antigravity-Manager?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
@@ -27,11 +27,11 @@
   </a>
 
   <p>
-    <a href="#-深度功能解析-detailed-features">核心功能</a> • 
-    <a href="#-界面导览-gui-overview">界面导览</a> • 
-    <a href="#-技术架构-architecture">技术架构</a> • 
-    <a href="#-安装指南-installation">安装指南</a> • 
-    <a href="#-快速接入示例">快速接入</a>
+    <a href="#功能简介">功能简介</a> •
+    <a href="#界面截图">界面截图</a> •
+    <a href="#技术架构">技术架构</a> •
+    <a href="#安装指南">安装指南</a> •
+    <a href="#快速接入示例">快速接入</a>
   </p>
 
   <p>
@@ -42,21 +42,11 @@
 
 ---
 
-**Antigravity Tools** 是一个专为开发者和 AI 爱好者设计的全功能桌面应用。它将多账号管理、协议转换和智能请求调度完美结合，为您提供一个稳定、极速且成本低廉的 **本地 AI 中转站**。
+Antigravity Tools 是一款桌面应用，用于管理 Antigravity 账号；它也提供本地 AI 网关，让 AI 客户端通过同一账号池发起请求。账号状态、配额路由、协议兼容和请求监控都可以在一个界面中管理。你可以在桌面使用，也可以把网关部署到服务器。
 
-通过本应用，您可以将常见的 Web 端 Session (Google/Anthropic) 转化为标准化的 API 接口，消除不同厂商间的协议鸿沟。
+网关接收兼容的 OpenAI、Anthropic、Gemini 和智能体客户端请求，将支持的请求转换为 Antigravity/Gemini 上游格式，并通过共享的路由与安全处理流程发送。
 
-## 📦 版本选型与一键下载
-
-本仓库提供两个定位互补的版本与三条独立发布通道（两个版本共用 `~/.antigravity_tools/` 账号数据，支持同机并存免冲突）：
-
-| 版本 / 通道 | 核心定位 | 适合人群 | 直达下载 / Homebrew 一键安装 |
-| :--- | :--- | :--- | :--- |
-| **🚀 Antigravity Tools（正式版）** | 全功能本地 AI 协议反代网关（`main` 分支） | 需要 OpenAI / Anthropic Claude / Gemini 本地 API 转发、Docker / 无头服务端部署 | **[下载正式版 (Latest)](https://github.com/lbjlaq/Antigravity-Manager/releases/latest)** · `brew install --cask antigravity-tools` |
-| **🧪 Antigravity Tools（Beta 预览版）** | 抢先体验最新模型与协议适配（`beta` 分支） | 愿意尝鲜并反馈问题的进阶用户 | **[下载预览版 (Preview)](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/preview)** |
-| **⚡ Antigravity Manager（纯净零反代版）** | 轻量原生四宿主热切、双池配额监控、本地遥测与 `am` CLI（[`antigravity-manager` 分支](https://github.com/lbjlaq/Antigravity-Manager/tree/antigravity-manager)） | 只需无感切号、监控配额与本地 Token 统计，不需要本地反代服务 | **[下载纯净版 (Manager)](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/antigravity-manager)** · `brew install --cask antigravity-manager` |
-
-> 首次使用 Homebrew 请先执行一次 `brew tap lbjlaq/antigravity-manager https://github.com/lbjlaq/Antigravity-Manager`，随后即可按需安装上方任意版本。
+**快速开始：**[下载最新正式版](https://github.com/lbjlaq/Antigravity-Manager/releases/latest) · [体验 Beta 预览版](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/preview) · [查看安装方式](#安装指南)
 
 ## 💖 赞助商 (Sponsors)
 
@@ -92,42 +82,28 @@
 
 *   **[Antigravity-Tools-LS](https://github.com/lbjlaq/Antigravity-Tools-LS)**: 专为 AI 协议设计的语言服务器 (LSP)，为您提供更智能的代码补全、诊断和协议调试体验。
 
-## 🌟 深度功能解析 (Detailed Features)
+## 功能简介
 
-### 1. 🎛️ 智能账号仪表盘 (Smart Dashboard)
-*   **全局实时监控**: 一眼洞察所有账号的健康状况，包括 Gemini Pro、Gemini Flash、Claude 以及 Gemini 绘图的 **平均剩余配额**。
-*   **最佳账号推荐 (Smart Recommendation)**: 系统会根据当前所有账号的配额冗余度，实时算法筛选并推荐“最佳账号”，支持 **一键切换**。
-*   **活跃账号快照**: 直观显示当前活跃账号的具体配额百分比及最后同步时间。
+| 模块 | 能做什么 |
+| :--- | :--- |
+| **账号管理** | 通过 OAuth 添加账号或导入账号数据，查看配额与状态，整理账号池，并切换客户端使用的账号。 |
+| **API 网关** | 为兼容的客户端提供 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Gemini API 路由。 |
+| **请求路由** | 映射客户端模型名称、筛选可用账号，并配置账号优先级与代理池行为。 |
+| **运行监控** | 查看请求日志与用量统计、检查网关状态，并配置访问控制。 |
+| **部署方式** | 使用桌面应用，或在 Docker、无界面 Linux/Windows 环境及 Android Termux 中运行网关。 |
 
-### 2. 🔐 强大的账号管家 (Account Management)
-*   **OAuth 2.0 授权（自动/手动）**: 添加账号时会提前生成可复制的授权链接，支持在任意浏览器完成授权；回调成功后应用会自动完成并保存（必要时可点击“我已授权，继续”手动收尾）。
-*   **多维度导入**: 支持单条 Token 录入、JSON 批量导入（如来自其他工具的备份），以及从 V1 旧版本数据库自动热迁移。
-*   **网关级视图**: 支持“列表”与“网格”双视图切换。提供 403 封禁检测，自动标注并跳过权限异常的账号。
+网关在协议入口处进行适配，并由共享请求流水线负责路由、提示词处理和上游请求。支持情况会因端点与功能而异，请参考 [API 参考](docs/API_REFERENCE.md) 和下方接入示例。
 
-### 3. 🔌 协议转换与中继 (API Proxy)
-*   **全协议适配 (Multi-Sink)**:
-    *   **OpenAI 格式**: 提供 `/v1/chat/completions` 端点，兼容 99% 的现有 AI 应用。
-    *   **Anthropic 格式**: 提供原生 `/v1/messages` 接口，支持 **Claude Code CLI** 的全功能（如思维链、系统提示词）。
-    *   **Gemini 格式**: 支持 Google 官方 SDK 直接调用。
-*   **智能状态自愈**: 当请求遇到 `429 (Too Many Requests)` 或 `401 (Expire)` 时，后端会毫秒级触发 **自动重试与静默轮换**，确保业务不中断。
+## 界面截图
 
-### 4. 🔀 模型路由中心 (Model Router)
-*   **系列化映射**: 您可以将复杂的原始模型 ID 归类到“规格家族”（如将所有 GPT-4 请求统一路由到 `gemini-3-pro-high`）。
-*   **专家级重定向**: 支持自定义正则表达式级模型映射，精准控制每一个请求的落地模型。
-*   **智能分级路由 (Tiered Routing)**: [新] 系统根据账号类型（Ultra/Pro/Free）和配额重置频率自动优先级排序，优先消耗高速重置账号，确保高频调用下的服务稳定性。
-*   **后台任务静默降级**: [新] 自动识别 Claude CLI 等工具生成的后台请求（如标题生成），智能重定向至 Flash 模型，保护高级模型配额不被浪费。
+### 仪表盘
 
-### 5. 🎨 多模态与 Imagen 3 支持
-*   **高级画质控制**: 支持通过 OpenAI `size` (如 `1024x1024`, `16:9`) 参数自动映射到 Imagen 3 的相应规格。
-*   **超强 Body 支持**: 后端支持高达 **100MB** (可配置) 的 Payload，处理 4K 高清图识别绰绰有余。
+![Antigravity Tools 仪表盘：账号状态与配额概览](docs/images/readme/dashboard-zh.jpg)
 
-## 📸 界面导览 (GUI Overview)
+### 账号管理
 
-| | |
-| :---: | :---: |
-| ![仪表盘 - 全局配额监控与一键切换](docs/images/dashboard-light.png) <br> 仪表盘 | ![账号列表 - 高密度配额展示与 403 智能标注](docs/images/accounts-light.png) <br> 账号列表 |
-| ![关于页面 - 关于 Antigravity Tools](docs/images/about-dark.png) <br> 关于页面 | ![API 反代 - 服务控制](docs/images/v3/proxy-settings.png) <br> API 反代 |
-| ![系统设置 - 通用配置](docs/images/settings-dark.png) <br> 系统设置 | |
+![Antigravity Tools 账号管理页：当前为空账号池](docs/images/readme/accounts-zh.jpg)
+
 
 ### 💡 使用案例 (Usage Examples)
 
@@ -136,21 +112,20 @@
 | ![Claude Code 联网搜索 - 结构化来源与引文显示](docs/images/usage/claude-code-search.png) <br> Claude Code 联网搜索 | ![Cherry Studio 深度集成 - 原生回显搜索引文与来源链接](docs/images/usage/cherry-studio-citations.png) <br> Cherry Studio 深度集成 |
 | ![Imagen 3 高级绘图 - 完美还原 Prompt 意境与细节](docs/images/usage/image-gen-nebula.png) <br> Imagen 3 高级绘图 | ![Kilo Code 接入 - 多账号极速轮换与模型穿透](docs/images/usage/kilo-code-integration.png) <br> Kilo Code 接入 |
 
-## 🏗️ 技术架构 (Architecture)
+## 技术架构
 
 ```mermaid
 graph TD
-    Client([外部应用: Claude Code/NextChat]) -->|OpenAI/Anthropic| Gateway[Antigravity Axum Server]
-    Gateway --> Middleware[中间件: 鉴权/限流/日志]
-    Middleware --> Router[Model Router: ID 映射]
-    Router --> Dispatcher[账号分发器: 轮询/权重]
-    Dispatcher --> Mapper[协议转换器: Request Mapper]
-    Mapper --> Upstream[上游请求: Google/Anthropic API]
-    Upstream --> ResponseMapper[响应转换器: Response Mapper]
-    ResponseMapper --> Client
+    Client([AI 客户端]) --> Adapters[OpenAI Responses / Chat、Anthropic、Gemini 适配器]
+    Adapters --> Pipeline[共享请求流水线]
+    Pipeline --> Routing[模型与账号路由]
+    Routing --> Upstream[Antigravity / Gemini 上游]
+    Upstream --> Pipeline
+    Pipeline --> Adapters
+    Adapters --> Client
 ```
 
-## 📥 安装指南 (Installation)
+## 安装指南
 
 ### 选项 A: 终端安装 (推荐)
 
@@ -394,7 +369,7 @@ env WEBKIT_DISABLE_DMABUF_RENDERER=1 ANTIGRAVITY_FORCE_WAYLAND=1 antigravity-too
 
 </details>
 
-## 🔌 快速接入示例
+## 快速接入示例
 
 ### 🔐 OAuth 授权流程（添加账号）
 1. 打开“Accounts / 账号” → “添加账号” → “OAuth”。
