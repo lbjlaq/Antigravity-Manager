@@ -367,6 +367,7 @@ export interface ClassicAutoSwitchConfig {
     enabled: boolean;
     threshold_percentage: number;
     monitored_models: string[];
+    targets?: string[];
 }
 
 export interface AppConfig {

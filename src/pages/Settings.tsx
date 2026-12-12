@@ -77,7 +77,8 @@ function Settings() {
         classic_auto_switch: {
             enabled: false,
             threshold_percentage: 0,
-            monitored_models: ['gemini', 'claude']
+            monitored_models: ['gemini', 'claude'],
+            targets: ['classic']
         },
         proxy: {
             enabled: false,
