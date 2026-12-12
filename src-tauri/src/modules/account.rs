@@ -1370,7 +1370,7 @@ mod tests {
     }
 
     #[test]
-    fn task_quota_refresh_keeps_unexpired_live_limit() {
+    fn task_quota_refresh_keeps_unexpired_live_model_limits() {
         let _guard = SHARED_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1407,14 +1407,17 @@ mod tests {
             },
         );
         account.live_limited_models.insert(
-            "gemini-2.5-pro".to_string(),
+            "gemini-3-pro-high".to_string(),
             crate::models::account::LiveLimitStatus {
-                model: "gemini-2.5-pro".to_string(),
+                model: "gemini-3-pro-high".to_string(),
                 status: 429,
                 reason: "QuotaExhausted".to_string(),
                 until: now + 7200,
                 detected_at: now,
-                message: Some("QUOTA_EXHAUSTED; reset after 2h".to_string()),
+                message: Some(
+                    r#"QUOTA_EXHAUSTED; retry after 7200000ms; {"quotaResetDelay":"2h"}"#
+                        .to_string(),
+                ),
             },
         );
         save_account(&account).unwrap();
@@ -1423,7 +1426,7 @@ mod tests {
             "models": [
                 {"name": "gemini-3-pro-image", "percentage": 99, "reset_time": ""},
                 {"name": "gemini-3.1-flash-image", "percentage": 99, "reset_time": ""},
-                {"name": "gemini-2.5-pro", "percentage": 99, "reset_time": ""}
+                {"name": "gemini-3-pro-high", "percentage": 99, "reset_time": ""}
             ],
             "last_updated": now
         }))
@@ -1437,7 +1440,9 @@ mod tests {
         assert!(!updated
             .live_limited_models
             .contains_key("gemini-3.1-flash-image"));
-        assert!(!updated.live_limited_models.contains_key("gemini-2.5-pro"));
+        assert!(updated
+            .live_limited_models
+            .contains_key("gemini-3-pro-high"));
         std::env::remove_var("ABV_DATA_DIR");
     }
 
@@ -5833,14 +5838,12 @@ pub fn update_account_quota_internal(
         }
     }
 
-    // Quota snapshots may recover before an explicit long image lock expires. Other live
-    // records retain the baseline percentage-based cleanup behavior.
+    // Quota snapshots may recover before an explicit long model lock expires. Keep
+    // authoritative upstream quota locks until their reset time for every model family.
     if let Some(ref q) = account.quota {
         let now = chrono::Utc::now().timestamp();
         account.live_limited_models.retain(|model_key, status| {
-            if crate::proxy::rate_limit::is_active_persisted_long_image_limit(
-                model_key, status, now,
-            ) {
+            if crate::proxy::rate_limit::is_active_persisted_long_limit(model_key, status, now) {
                 return true;
             }
             let recovered = q.models.iter().any(|model| {
