@@ -4365,12 +4365,53 @@ pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
     save_account_index(&index)
 }
 
-/// Switch current account (Core Logic)
-pub async fn switch_account(
+#[cfg(test)]
+type PostPrepareTestHook = std::sync::Arc<Mutex<dyn FnMut(&str, Option<&str>) + Send>>;
+
+#[cfg(test)]
+static POST_PREPARE_TEST_HOOK: Lazy<Mutex<Option<PostPrepareTestHook>>> =
+    Lazy::new(|| Mutex::new(None));
+
+#[cfg(test)]
+pub(crate) struct PostPrepareTestHookGuard;
+
+#[cfg(test)]
+impl Drop for PostPrepareTestHookGuard {
+    fn drop(&mut self) {
+        *POST_PREPARE_TEST_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_post_prepare_test_hook<F>(hook: F) -> PostPrepareTestHookGuard
+where
+    F: FnMut(&str, Option<&str>) + Send + 'static,
+{
+    let mut guard = POST_PREPARE_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(std::sync::Arc::new(Mutex::new(hook)));
+    PostPrepareTestHookGuard
+}
+
+#[cfg(test)]
+fn run_post_prepare_test_hook(account_id: &str, target_ide: Option<&str>) {
+    let hook = POST_PREPARE_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        let mut f = hook.lock().unwrap_or_else(|e| e.into_inner());
+        f(account_id, target_ide);
+    }
+}
+
+async fn prepare_account_for_switch(
     account_id: &str,
     target_ide: Option<&str>,
-    integration: &(impl modules::integration::SystemIntegration + ?Sized),
-) -> Result<(), String> {
+) -> Result<Account, String> {
     use crate::modules::oauth;
 
     let index = {
@@ -4425,8 +4466,53 @@ pub async fn switch_account(
         )?;
     }
 
+    Ok(account)
+}
+
+/// Switch current account (Core Logic; manual callers pass `verified_wsl_scope = None`)
+pub async fn switch_account(
+    account_id: &str,
+    target_ide: Option<&str>,
+    integration: &(impl modules::integration::SystemIntegration + ?Sized),
+) -> Result<(), String> {
+    switch_account_with_pre_write_check(account_id, target_ide, integration, || Ok(None)).await
+}
+
+/// Switch current account with an explicit pre-flight verified WSL sync scope.
+pub async fn switch_account_with_wsl_scope(
+    account_id: &str,
+    target_ide: Option<&str>,
+    integration: &(impl modules::integration::SystemIntegration + ?Sized),
+    verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+) -> Result<(), String> {
+    switch_account_with_pre_write_check(account_id, target_ide, integration, move || {
+        Ok(verified_wsl_scope)
+    })
+    .await
+}
+
+/// Switch current account, running `pre_write_check` after async account preparation completes
+/// and strictly before any client credential, active index pointer, or WSL write occurs.
+pub async fn switch_account_with_pre_write_check<F>(
+    account_id: &str,
+    target_ide: Option<&str>,
+    integration: &(impl modules::integration::SystemIntegration + ?Sized),
+    pre_write_check: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<Option<crate::modules::wsl_sync::VerifiedWslSyncScope>, String>,
+{
+    let mut account = prepare_account_for_switch(account_id, target_ide).await?;
+
+    #[cfg(test)]
+    run_post_prepare_test_hook(account_id, target_ide);
+
+    let verified_wsl_scope = pre_write_check()?;
+
     // 3. Execute platform-specific system integration (Close proc, Inject DB, Start proc, etc.)
-    integration.on_account_switch(&account, target_ide).await?;
+    integration
+        .on_account_switch_with_wsl_scope(&account, target_ide, verified_wsl_scope.clone())
+        .await?;
 
     // 4. Update tool internal state
     set_current_account_id_with_target(account_id, target_ide)?;
@@ -4438,10 +4524,10 @@ pub async fn switch_account(
     let wsl_synced_by_integration = integration.handles_wsl_sync(target_ide);
     #[cfg(target_os = "windows")]
     if !wsl_synced_by_integration {
-        crate::modules::wsl_sync::sync_account_to_wsl(&account);
+        crate::modules::wsl_sync::sync_account_to_wsl_with_scope(&account, verified_wsl_scope);
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = wsl_synced_by_integration;
+    let _ = (wsl_synced_by_integration, verified_wsl_scope);
 
     crate::modules::logger::log_info(&format!(
         "Account switch core logic completed: {}",

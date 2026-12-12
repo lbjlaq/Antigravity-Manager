@@ -428,12 +428,13 @@ pub async fn refresh_all_quotas_internal(
         crate::modules::tray::update_tray_menus(handle);
     }
 
-    // 经典款配额耗尽自动热切换检查与执行
-    let _ = crate::modules::auto_switch::check_and_auto_switch_classic(
-        proxy_state,
-        app_handle.as_ref(),
-    )
-    .await;
+    // 多端配额耗尽自动热切换检查与执行
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
+    {
+        modules::logger::log_error(&format!("[AutoSwitch] Post-refresh check failed: {}", e));
+    }
 
     Ok(stats)
 }
@@ -445,12 +446,28 @@ pub async fn refresh_active_quotas_internal(
     active_window_secs: i64,
 ) -> Result<RefreshStats, String> {
     let now = chrono::Utc::now().timestamp();
-    let current_id = modules::account::get_current_account_id().ok().flatten();
+    let mut active_client_ids = std::collections::HashSet::new();
+    if let Some(id) = modules::account::get_current_account_id().ok().flatten() {
+        active_client_ids.insert(id);
+    }
+    if let Ok(status) = modules::account::detect_active_clients_status() {
+        for id in [
+            status.classic_account_id,
+            status.ide_account_id,
+            status.acp_account_id,
+            status.agy_account_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            active_client_ids.insert(id);
+        }
+    }
     let accounts = modules::account::list_accounts()?;
 
     let mut active_accounts = Vec::new();
     for acc in accounts {
-        let is_current = current_id.as_deref() == Some(acc.id.as_str());
+        let is_current = active_client_ids.contains(&acc.id);
         let is_recently_used = !acc.disabled
             && !acc.proxy_disabled
             && !acc.banned
@@ -504,11 +521,12 @@ pub async fn refresh_active_quotas_internal(
         crate::modules::tray::update_tray_menus(handle);
     }
 
-    let _ = crate::modules::auto_switch::check_and_auto_switch_classic(
-        proxy_state,
-        app_handle.as_ref(),
-    )
-    .await;
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
+    {
+        modules::logger::log_error(&format!("[AutoSwitch] Active-refresh check failed: {}", e));
+    }
 
     Ok(RefreshStats {
         total,
