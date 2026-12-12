@@ -54,6 +54,14 @@ impl ProtocolStreamHandler for ClaudeStreamHandler {
         self.state.current_block_type() == BlockType::Thinking
     }
 
+    fn saw_max_tokens_finish(&self) -> bool {
+        self.state.saw_max_tokens_finish
+    }
+
+    fn safety_rejection(&self) -> Option<&crate::proxy::pipeline::GeminiSafetyRejection> {
+        self.state.safety_rejection.as_ref()
+    }
+
     fn emit_finalize(&mut self) -> Vec<Bytes> {
         let mut out = Vec::new();
 
@@ -63,10 +71,14 @@ impl ProtocolStreamHandler for ClaudeStreamHandler {
         }
 
         // [协议收敛] 未产生内容中断防护：若未产生任何正文/工具调用（无论是否产生了思考），
+        // 且不属于上游明确的 MAX_TOKENS 预算耗尽或内容安全/策略拒绝，
         // 绝不可伪造文本、伪造响应ID或伪造 message_stop！
         // 伪造收尾会导致 Claude Code 等客户端状态机误判为"生成正常终结"，从而抑制原生重试循环并使会话中毒。
         // 此处严格静默，交由 stream_lifecycle 统一识别未完成状态并如实透传 Err，促使客户端触发原生重试。
-        if !self.state.has_content {
+        if !self.state.has_content
+            && !self.state.saw_max_tokens_finish
+            && self.state.safety_rejection.is_none()
+        {
             tracing::warn!(
                 "[{}] Stream finalized without content (has_thinking: {}). Suppressing fake completion to allow client retry.",
                 self.trace_id,
@@ -75,7 +87,7 @@ impl ProtocolStreamHandler for ClaudeStreamHandler {
             return out;
         }
 
-        // 正常收尾终结事件（仅在已产生有效正文/工具调用且非终止态时，关闭未封闭块并发送 message_stop）
+        // 正常收尾终结事件（已产生有效内容、合法 MAX_TOKENS 或明确安全拒绝时发送终结帧）
         out.extend(emit_force_stop(&mut self.state));
         out
     }
@@ -264,6 +276,17 @@ fn process_sse_line(
         }
     }
 
+    // 独立捕获上游内容安全 / 策略拒绝（支持无 candidates 的 promptFeedback.blockReason 及候选 finishReason）
+    if let Some(rejection) =
+        crate::proxy::pipeline::GeminiSafetyRejection::extract_from_gemini_payload(raw_json)
+    {
+        if let Some(existing) = state.safety_rejection.as_mut() {
+            existing.merge_from(rejection);
+        } else {
+            state.safety_rejection = Some(rejection);
+        }
+    }
+
     // 捕获 groundingMetadata (Web Search)
     if let Some(candidate) = raw_json.get("candidates").and_then(|c| c.get(0)) {
         if let Some(grounding) = candidate.get("groundingMetadata") {
@@ -341,7 +364,17 @@ fn process_sse_line(
         });
 
     if let Some(finish_reason) = finish_reason {
-        if !state.has_content && (finish_reason == "STOP" || state.has_thinking) {
+        let is_max_tokens = finish_reason.eq_ignore_ascii_case("MAX_TOKENS");
+        let is_safety_rejection = state.safety_rejection.is_some()
+            || crate::proxy::pipeline::is_safety_rejection_finish_reason(finish_reason);
+        if is_max_tokens {
+            state.saw_max_tokens_finish = true;
+        }
+        if !state.has_content
+            && !is_max_tokens
+            && !is_safety_rejection
+            && (finish_reason == "STOP" || state.has_thinking)
+        {
             tracing::warn!(
                 "[{}] Upstream emitted finishReason '{}' without content. Suppressing message_stop to allow native client retry.",
                 trace_id,
@@ -388,7 +421,12 @@ fn process_sse_line(
 pub fn emit_force_stop(state: &mut StreamingState) -> Vec<Bytes> {
     if !state.message_stop_sent {
         let usage = state.last_usage.clone();
-        let mut chunks = state.emit_finish(None, usage.as_ref());
+        let finish_reason = if state.saw_max_tokens_finish {
+            Some("MAX_TOKENS")
+        } else {
+            None
+        };
+        let mut chunks = state.emit_finish(finish_reason, usage.as_ref());
         if chunks.is_empty() {
             chunks.push(Bytes::from(
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",

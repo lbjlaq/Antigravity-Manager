@@ -95,6 +95,10 @@ pub struct StreamingState {
     pub thinking_acc: crate::proxy::thinking_store::TurnAccumulator,
     /// 缓存流式过程中接收到的最近一次使用量元数据，防止单独下发 finishReason 或无元数据收尾时 Token 统计归零
     pub last_usage: Option<UsageMetadata>,
+    /// 标记上游是否已通过 finishReason=MAX_TOKENS 合法截断
+    pub saw_max_tokens_finish: bool,
+    /// 独立记录上游内容安全 / 策略拒绝终态及原始诊断元数据
+    pub safety_rejection: Option<crate::proxy::pipeline::GeminiSafetyRejection>,
 }
 
 impl StreamingState {
@@ -127,6 +131,8 @@ impl StreamingState {
             text_delta_emitted_this_turn: false,
             thinking_acc: crate::proxy::thinking_store::TurnAccumulator::new(),
             last_usage: None,
+            saw_max_tokens_finish: false,
+            safety_rejection: None,
         }
     }
 
@@ -391,14 +397,50 @@ impl StreamingState {
             }
         }
 
-        // 确定 stop_reason：若触发工具调用，必须严格优先保持 tool_use；若触发最大长度或截断异常收尾，标记 max_tokens
-        let stop_reason = if self.used_tool {
+        // 确定 stop_reason：
+        // - 明确内容安全/策略拒绝优先映射为 Anthropic 标准 refusal，绝不可被 tool_use 或 end_turn 覆盖；
+        // - 正常工具调用映射为 tool_use；
+        // - 最大长度或异常截断标记 max_tokens；
+        let is_safety_rejection = self.safety_rejection.is_some()
+            || finish_reason.is_some_and(crate::proxy::pipeline::is_safety_rejection_finish_reason);
+        let stop_reason = if is_safety_rejection {
+            "refusal"
+        } else if self.used_tool {
             "tool_use"
-        } else if finish_reason == Some("MAX_TOKENS") {
+        } else if finish_reason.is_some_and(|fr| fr.eq_ignore_ascii_case("MAX_TOKENS"))
+            || self.saw_max_tokens_finish
+        {
             "max_tokens"
         } else {
             "end_turn"
         };
+
+        if stop_reason == "refusal" && !self.has_content {
+            let summary = self
+                .safety_rejection
+                .as_ref()
+                .map(|r| r.summary_message())
+                .unwrap_or_else(|| {
+                    format!(
+                        "Content generation was blocked by safety policy (finishReason: {}).",
+                        finish_reason.unwrap_or("SAFETY")
+                    )
+                });
+            chunks.push(self.emit(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": self.block_index,
+                    "content_block": { "type": "text", "text": "" }
+                }),
+            ));
+            chunks.push(self.emit_delta("text_delta", json!({ "text": summary })));
+            chunks.push(self.emit(
+                "content_block_stop",
+                json!({ "type": "content_block_stop", "index": self.block_index }),
+            ));
+            self.block_index += 1;
+        }
 
         let effective_usage = usage_metadata.or(self.last_usage.as_ref());
         let usage = effective_usage
@@ -425,11 +467,26 @@ impl StreamingState {
                 ..Default::default()
             });
 
+        let mut delta_obj = json!({
+            "stop_reason": stop_reason,
+            "stop_sequence": null
+        });
+        if stop_reason == "refusal" {
+            if let Some(ref rejection) = self.safety_rejection {
+                delta_obj["stop_details"] = rejection.diagnostic_details();
+            } else if let Some(fr) = finish_reason {
+                delta_obj["stop_details"] = json!({
+                    "source": "candidate_finish_reason",
+                    "finishReason": fr
+                });
+            }
+        }
+
         chunks.push(self.emit(
             "message_delta",
             json!({
                 "type": "message_delta",
-                "delta": { "stop_reason": stop_reason, "stop_sequence": null },
+                "delta": delta_obj,
                 "usage": usage
             }),
         ));

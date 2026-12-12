@@ -41,6 +41,17 @@ pub trait ProtocolStreamHandler: Send + 'static {
         false
     }
 
+    /// 可选：上游是否已下发明确的内容安全 / 策略拒绝终态
+    /// （如 `promptFeedback.blockReason` 或 `finishReason=SAFETY/PROHIBITED_CONTENT/BLOCKLIST/RECITATION`）。
+    ///
+    /// 安全拒绝属于独立且语义明确的终结状态，不能被 EOF 守卫误判为普通流中断
+    /// （`upstream stream ended prematurely before emitting content` /
+    ///  `upstream stream ended after thinking without content`），
+    /// 必须放行并由协议适配器按各自协议规范向下游传达真实拒绝原因与诊断元数据。
+    fn safety_rejection(&self) -> Option<&crate::proxy::pipeline::GeminiSafetyRejection> {
+        None
+    }
+
     /// 检查协议是否已进入不可逆的终结状态（例如 Claude 发送了 message_stop，或流已结束）
     /// 一旦返回 true，生命周期驱动器必须立即退出轮询循环并断开下游连接，
     /// 严禁继续等待上游 TCP EOF 或发送心跳，防止客户端界面持续转圈计时或报错。
@@ -324,6 +335,15 @@ where
                                     // 丢弃所有已生成的成千上万 token 并反复无限重思考重置当前 turn。
                                     // 此时应优雅跳出循环，记录异常原因并交由尾部逻辑冲刷缓冲区后调用 emit_abnormal_finalize()，
                                     // 纯净收尾，绝不篡改模型正文，产出优雅终结帧保全已生成内容。
+                                    if handler.safety_rejection().is_some() {
+                                        tracing::info!(
+                                            "[{}] {} upstream stream closed after safety rejection already received; finalizing safety rejection cleanly",
+                                            config.adapter_name,
+                                            config.function_name
+                                        );
+                                        break;
+                                    }
+
                                     if handler.has_content() {
                                         tracing::warn!(
                                             "[{}] {} upstream stream chunk error after content emitted, gracefully finalizing: {}",
@@ -389,6 +409,7 @@ where
                                 && !handler.has_content()
                                 && !handler.finalize_without_content()
                                 && !handler.saw_max_tokens_finish()
+                                && handler.safety_rejection().is_none()
                             {
                                 let reason = if handler.has_thinking() {
                                     "upstream stream ended after thinking without content"
@@ -558,6 +579,7 @@ where
             && !handler.has_content()
             && !handler.finalize_without_content()
             && !handler.saw_max_tokens_finish()
+            && handler.safety_rejection().is_none()
         {
             let reason = if handler.has_thinking() {
                 "upstream stream ended after thinking without content"

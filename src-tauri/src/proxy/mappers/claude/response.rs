@@ -443,15 +443,26 @@ impl NonStreamingProcessor {
 
     /// 构建最终响应
     fn build_response(&self, gemini_response: &GeminiResponse) -> ClaudeResponse {
-        let finish_reason = gemini_response
-            .candidates
-            .as_ref()
-            .and_then(|c| c.get(0))
-            .and_then(|candidate| candidate.finish_reason.as_deref());
+        let first_candidate = gemini_response.candidates.as_ref().and_then(|c| c.first());
+        let finish_reason =
+            first_candidate.and_then(|candidate| candidate.finish_reason.as_deref());
+        let finish_message =
+            first_candidate.and_then(|candidate| candidate.finish_message.as_deref());
+        let candidate_safety_ratings =
+            first_candidate.and_then(|candidate| candidate.safety_ratings.as_ref());
 
-        let stop_reason = if self.has_tool_call {
+        let safety_rejection = crate::proxy::pipeline::GeminiSafetyRejection::from_parts(
+            gemini_response.prompt_feedback.as_ref(),
+            finish_reason,
+            finish_message,
+            candidate_safety_ratings,
+        );
+
+        let stop_reason = if safety_rejection.is_some() {
+            "refusal"
+        } else if self.has_tool_call {
             "tool_use"
-        } else if finish_reason == Some("MAX_TOKENS") {
+        } else if finish_reason.is_some_and(|fr| fr.eq_ignore_ascii_case("MAX_TOKENS")) {
             "max_tokens"
         } else {
             "end_turn"
@@ -468,33 +479,19 @@ impl NonStreamingProcessor {
             });
 
         let mut content = self.content_blocks.clone();
-        if content.is_empty() {
-            // [Fixes #3756] 对齐 OpenAI 映射策略：若 candidates 为空或未产出内容，但存在 promptFeedback 或 finishReason: SAFETY，补全拒绝说明
-            if let Some(feedback) = &gemini_response.prompt_feedback {
-                let reason = feedback
-                    .get("blockReason")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("SAFETY");
+        let has_visible_content = content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Text { .. } | ContentBlock::ToolUse { .. }
+            )
+        });
+        if !has_visible_content {
+            // 若 candidates 为空或未产出可见正文/工具调用（含仅有 thinking 块后被拦截的场景），
+            // 但存在明确安全/策略拒绝，补全包含原始原因的拒绝说明
+            if let Some(ref rejection) = safety_rejection {
                 content.push(ContentBlock::Text {
-                    text: format!(
-                        "Request was blocked due to safety policy (blockReason: {}).",
-                        reason
-                    ),
+                    text: rejection.summary_message(),
                 });
-            } else if let Some(fr) = finish_reason {
-                let fr_upper = fr.to_ascii_uppercase();
-                if fr_upper == "SAFETY"
-                    || fr_upper == "BLOCKLIST"
-                    || fr_upper == "PROHIBITED_CONTENT"
-                    || fr_upper == "SPII"
-                {
-                    content.push(ContentBlock::Text {
-                        text: format!(
-                            "Content generation was blocked due to safety policy (finishReason: {}).",
-                            fr
-                        ),
-                    });
-                }
             }
         }
 
@@ -508,6 +505,7 @@ impl NonStreamingProcessor {
             content,
             stop_reason: stop_reason.to_string(),
             stop_sequence: None,
+            stop_details: safety_rejection.as_ref().map(|r| r.diagnostic_details()),
             usage,
         }
     }
@@ -547,6 +545,8 @@ mod tests {
                     }],
                 }),
                 finish_reason: Some("STOP".to_string()),
+                finish_message: None,
+                safety_ratings: None,
                 index: Some(0),
                 grounding_metadata: None,
             }]),
@@ -611,6 +611,8 @@ mod tests {
                     ],
                 }),
                 finish_reason: Some("STOP".to_string()),
+                finish_message: None,
+                safety_ratings: None,
                 index: Some(0),
                 grounding_metadata: None,
             }]),

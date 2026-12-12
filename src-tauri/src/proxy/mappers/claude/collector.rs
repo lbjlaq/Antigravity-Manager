@@ -121,6 +121,7 @@ where
         content: Vec::new(),
         stop_reason: "end_turn".to_string(),
         stop_sequence: None,
+        stop_details: None,
         usage: Usage {
             input_tokens: 0,
             output_tokens: 0,
@@ -263,9 +264,22 @@ where
                     if let Some(stop_reason) = delta.get("stop_reason").and_then(|v| v.as_str()) {
                         response.stop_reason = stop_reason.to_string();
                     }
+                    if let Some(stop_details) = delta.get("stop_details").filter(|v| !v.is_null()) {
+                        response.stop_details = Some(stop_details.clone());
+                    }
                 }
                 if let Some(usage) = event.data.get("usage") {
-                    if let Ok(u) = serde_json::from_value::<Usage>(usage.clone()) {
+                    if let Ok(mut u) = serde_json::from_value::<Usage>(usage.clone()) {
+                        if u.input_tokens == 0 && response.usage.input_tokens > 0 {
+                            u.input_tokens = response.usage.input_tokens;
+                        }
+                        if u.cache_read_input_tokens.is_none() {
+                            u.cache_read_input_tokens = response.usage.cache_read_input_tokens;
+                        }
+                        if u.cache_creation_input_tokens.is_none() {
+                            u.cache_creation_input_tokens =
+                                response.usage.cache_creation_input_tokens;
+                        }
                         response.usage = u;
                     }
                 }
@@ -292,11 +306,30 @@ where
         }
     }
 
-    // [FIX #3359] Guarantee at least one content block if upstream returned empty
+    // [FIX #3359] Guarantee at least one content block if upstream returned empty;
+    // for explicit refusal preserve clear safety message instead of masking with "."
     if response.content.is_empty() {
-        response.content.push(ContentBlock::Text {
-            text: ".".to_string(),
-        });
+        if response.stop_reason == "refusal" {
+            let reason = response
+                .stop_details
+                .as_ref()
+                .and_then(|d| {
+                    d.get("blockReason")
+                        .or_else(|| d.get("finishReason"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("SAFETY");
+            response.content.push(ContentBlock::Text {
+                text: format!(
+                    "Content generation was blocked by safety policy (reason: {}).",
+                    reason
+                ),
+            });
+        } else {
+            response.content.push(ContentBlock::Text {
+                text: ".".to_string(),
+            });
+        }
     }
 
     Ok(response)
