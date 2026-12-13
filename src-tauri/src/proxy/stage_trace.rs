@@ -496,14 +496,22 @@ fn protocol_label(path: &str) -> &'static str {
     }
 }
 
-fn truncate(mut detail: String) -> String {
-    if detail.chars().count() <= MAX_DETAIL_CHARS {
+/// 头尾保留截断：保留前段上下文（stage/host/elapsed 等）与尾部核心错误原因，
+/// 避免超过 `MAX_DETAIL_CHARS` 时把位于末尾的底层网络错误根因截断丢失。
+fn truncate(detail: String) -> String {
+    let chars: Vec<char> = detail.chars().collect();
+    if chars.len() <= MAX_DETAIL_CHARS {
         return detail;
     }
-    let kept: String = detail.chars().take(MAX_DETAIL_CHARS).collect();
-    detail = kept;
-    detail.push('…');
-    detail
+    let head_len = MAX_DETAIL_CHARS.saturating_mul(3) / 5;
+    let tail_len = MAX_DETAIL_CHARS.saturating_sub(head_len + 1);
+    let mut out = String::with_capacity(detail.len().min(MAX_DETAIL_CHARS * 4));
+    out.extend(chars[..head_len].iter());
+    out.push('…');
+    if tail_len > 0 {
+        out.extend(chars[chars.len() - tail_len..].iter());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -605,5 +613,27 @@ mod tests {
         let long = "x".repeat(MAX_DETAIL_CHARS + 50);
         let cut = truncate(long);
         assert!(cut.chars().count() <= MAX_DETAIL_CHARS + 1);
+    }
+
+    #[test]
+    fn truncate_preserves_tail_error_cause() {
+        let detail = "stage=await_first_byte host=Daily elapsed=19.3s Upstream send failed at https://daily-cloudcode-pa.googleapis.com/v1internal (method=streamGenerateContent, kind=text_chat, body_len=190512, stage=await_first_byte, bytes_sent=190512, progress_pct=100.0%, effective_bps=1234567, budget_source=adaptive_size, upload_budget=5s, first_byte_budget=180s, large_body=false, endpoint_attempts=2, total_elapsed=19.3s): client error (Connect): connection reset".to_string();
+        assert!(detail.chars().count() > MAX_DETAIL_CHARS);
+
+        let cut = truncate(detail);
+        assert!(
+            cut.chars().count() <= MAX_DETAIL_CHARS,
+            "truncated detail must stay bounded: len={}",
+            cut.chars().count()
+        );
+        assert!(cut.contains('…'));
+        assert!(
+            cut.contains("stage=await_first_byte host=Daily"),
+            "head context must be preserved: {cut}"
+        );
+        assert!(
+            cut.contains("client error (Connect): connection reset"),
+            "tail root cause must not be dropped: {cut}"
+        );
     }
 }

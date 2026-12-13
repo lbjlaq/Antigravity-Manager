@@ -9017,8 +9017,11 @@ impl TokenManager {
         block_until: i64,
         reason: &str,
     ) -> Result<(), String> {
-        if crate::models::account::is_html_error_page(reason) {
-            tracing::debug!(account_id, "Ignoring HTML response for account validation");
+        if crate::models::account::is_non_account_403_error(reason) {
+            tracing::debug!(
+                account_id,
+                "Ignoring non-account HTML/endpoint 403 response for account validation"
+            );
             return Ok(());
         }
 
@@ -9427,6 +9430,111 @@ mod tests {
                 .map(|b| b.account_id.as_str()),
             Some("acc-loc"),
             "location 403 must preserve existing sticky session"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn set_forbidden_uberproxy_preserves_pool_and_sticky_session() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-token-manager-test-uberproxy-403-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let future_reset = chrono::DateTime::from_timestamp(now + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let acc_json = serde_json::json!({
+            "id": "acc-uber",
+            "email": "user@example.com",
+            "token": {
+                "access_token": "atk-test",
+                "refresh_token": "rtk-test",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "quota": {
+                "last_updated": now,
+                "models": [
+                    { "name": "gemini-3.8-flash-high", "percentage": 80, "reset_time": future_reset }
+                ]
+            },
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            accounts_dir.join("acc-uber.json"),
+            serde_json::to_string_pretty(&acc_json).unwrap(),
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        manager.load_accounts().await.unwrap();
+        assert_eq!(manager.tokens.len(), 1);
+        manager.session_accounts.insert(
+            "sess-uber".to_string(),
+            SessionAccountBinding::new("acc-uber".to_string()),
+        );
+
+        let uberproxy_html = r#"<!DOCTYPE html>
+<html>
+<head><title>&Uuml;berProxy: Error 403</title></head>
+<body>
+<p>Error Code 69: Access to this sandbox service has been restricted to Google-internal users under Sandbox Service Lockdown (go/service-lockdown).</p>
+<a id="columbo403-link" href="https://columbo403.corp.google.com/up403?acl_name=uberproxy&amp;client=203.0.113.1">Debug</a>
+</body>
+</html>"#;
+
+        manager
+            .set_forbidden_with_models(
+                "acc-uber",
+                uberproxy_html,
+                Some("gemini-3.8-flash-high"),
+                Some("gemini-3.8-flash-high"),
+            )
+            .await
+            .unwrap();
+
+        let token = manager
+            .tokens
+            .get("acc-uber")
+            .expect("ÜberProxy HTML 403 must keep account in pool");
+        assert!(
+            token.forbidden_models.is_empty(),
+            "ÜberProxy HTML 403 must not freeze any model: {:?}",
+            token.forbidden_models
+        );
+        drop(token);
+
+        assert_eq!(
+            manager
+                .session_accounts
+                .get("sess-uber")
+                .as_deref()
+                .map(|b| b.account_id.as_str()),
+            Some("acc-uber"),
+            "ÜberProxy HTML 403 must preserve existing sticky session"
+        );
+
+        let custom_mapping = tokio::sync::RwLock::new(std::collections::HashMap::new());
+        let allowed_scope: std::collections::HashSet<String> =
+            ["acc-uber".to_string()].into_iter().collect();
+        let gate = crate::proxy::common::model_gate::gate_inbound_model_scoped(
+            Some("gemini-3.8-flash-high"),
+            &custom_mapping,
+            &manager,
+            Some(&allowed_scope),
+        )
+        .await;
+        assert!(
+            matches!(gate, crate::proxy::common::model_gate::ModelGate::Allow(_)),
+            "subsequent model_gate check must allow request instead of returning 503, got: {:?}",
+            gate
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);

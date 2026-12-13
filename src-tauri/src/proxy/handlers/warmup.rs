@@ -539,14 +539,14 @@ pub async fn handle_warmup(
                 // [FIX] 预热阶段检测到 403 时，排查是否属于真正的账号封禁
                 if status_code == 403 {
                     let error_lower = error_text.to_lowercase();
-                    let is_user_location_error =
-                        crate::models::account::is_location_unsupported_error(&error_text);
+                    let is_non_account_403 =
+                        crate::models::account::is_non_account_403_error(&error_text);
                     let is_waf_rate_limit = error_text.contains("Cloud Armor")
                         || error_text.contains("Resource has been exhausted")
                         || error_lower.contains("rate limit")
                         || error_text.contains("RESOURCE_EXHAUSTED");
 
-                    if !is_user_location_error && !is_waf_rate_limit {
+                    if !is_non_account_403 && !is_waf_rate_limit {
                         let resolved_account_id = if !account_id.is_empty() {
                             account_id.clone()
                         } else {

@@ -2760,6 +2760,55 @@ mod tests {
     }
 
     #[test]
+    fn mark_account_forbidden_skips_uberproxy_sandbox_lockdown() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let acc_id = "test-uberproxy-403-skip-acc";
+        let path_buf = dir.path().clone();
+        create_account_file(&path_buf, acc_id, "user@example.com");
+
+        let uberproxy_html = r#"<!DOCTYPE html>
+<html>
+<head><title>&Uuml;berProxy: Error 403</title></head>
+<body>
+<p>Error Code 69: Access to this sandbox service has been restricted to Google-internal users under Sandbox Service Lockdown. See go/service-lockdown.</p>
+<a id="columbo403-link" href="https://columbo403.corp.google.com/up403?acl_name=uberproxy&amp;client=203.0.113.1">Debug</a>
+</body>
+</html>"#;
+
+        let outcome = mark_account_forbidden_with_models(
+            acc_id,
+            uberproxy_html,
+            Some("gemini-4-neon-high"),
+            Some("gemini-4-neon-high"),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, ForbiddenApplyResult::Skipped);
+
+        let reloaded = load_account(acc_id).unwrap();
+        assert!(
+            reloaded.forbidden_models.is_empty(),
+            "ÜberProxy HTML 403 不得污染 forbidden_models: {:?}",
+            reloaded.forbidden_models
+        );
+        assert!(
+            !reloaded.proxy_disabled,
+            "ÜberProxy HTML 403 不得设置 proxy_disabled"
+        );
+        assert!(
+            !reloaded.quota.as_ref().is_some_and(|q| q.is_forbidden),
+            "ÜberProxy HTML 403 不得设置 quota.is_forbidden"
+        );
+
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[test]
     fn test_clear_account_forbidden_and_validation_clears_proxy_validation_lock_even_with_other_quota_hard_lock(
     ) {
         let _guard = SHARED_TEST_ENV_LOCK
@@ -6092,7 +6141,7 @@ pub fn clear_account_forbidden_lock(account_id: &str) -> Result<(), String> {
                 matches!(
                     classify_lock_reason(reason),
                     AccountLockKind::HardForbidden | AccountLockKind::Validation
-                ) || crate::models::account::is_location_unsupported_error(reason)
+                ) || crate::models::account::is_non_account_403_error(reason)
             });
     let had_clearable_proxy_lock = account.proxy_disabled
         && !account.manual_proxy_disabled
@@ -6249,19 +6298,19 @@ pub fn mark_account_forbidden_with_models(
     target_model: Option<&str>,
     alt_model: Option<&str>,
 ) -> Result<ForbiddenApplyResult, String> {
-    if crate::models::account::is_html_error_page(reason) {
+    // 非账号级 403 守卫：HTML 网关错误页、出口 IP 地区不支持、或端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）
+    // 严禁写盘、写入 forbidden_models、或标记账号禁用/冻结
+    if crate::models::account::is_non_account_403_error(reason) {
+        let kind = if crate::models::account::is_location_unsupported_error(reason) {
+            "location-unsupported"
+        } else if crate::models::account::is_non_account_endpoint_forbidden(reason) {
+            "non-account endpoint/gateway"
+        } else {
+            "html-error-page"
+        };
         crate::modules::logger::log_warn(&format!(
-            "🌐 [Gateway] Account {} received an HTML error page; skipping account and model lock",
-            account_id
-        ));
-        return Ok(ForbiddenApplyResult::Skipped);
-    }
-
-    // 假 403 守卫：如果报错原因属于出口 IP 地区不支持，严禁标记账号禁用或模型冻结
-    if crate::models::account::is_location_unsupported_error(reason) {
-        crate::modules::logger::log_warn(&format!(
-            "🌐 [Location] Account {} encountered location-unsupported 403; skipping account lock: {}",
-            account_id, reason
+            "[NonAccount403] Account {} encountered {} 403; skipping account/model lock",
+            account_id, kind
         ));
         return Ok(ForbiddenApplyResult::Skipped);
     }
