@@ -1615,6 +1615,24 @@ fn apply_account_credentials(
     Ok(())
 }
 
+fn is_classic_unified_app_session(
+    effective_target: Option<&str>,
+    is_ide: bool,
+    version: Option<&str>,
+    marker_exists: bool,
+    scope_exists: bool,
+) -> bool {
+    !is_ide
+        && !matches!(
+            effective_target,
+            Some("ide" | "agy" | "acp" | "plugin" | "ide-plugin")
+        )
+        && version
+            .map(|version| version::compare_version(version, "2.40.0") != std::cmp::Ordering::Less)
+            .unwrap_or(marker_exists || scope_exists)
+        && (marker_exists || scope_exists)
+}
+
 fn execute_desktop_account_switch(
     app_handle: &tauri::AppHandle,
     account: &crate::models::Account,
@@ -1712,6 +1730,32 @@ fn execute_desktop_account_switch(
     let active_exe_path = process::get_antigravity_executable_path(effective_target);
     let active_args = process::get_args_from_running_process(effective_target);
 
+    #[cfg(target_os = "macos")]
+    let unified_classic_session = {
+        let app_support = dirs::data_dir().map(|path| path.join("Antigravity"));
+        let scope_exists = app_support
+            .as_ref()
+            .is_some_and(|path| path.join("credential-user-scope").exists());
+        let marker_exists = dirs::home_dir()
+            .is_some_and(|home| home.join(".gemini/antigravity-unified-session").exists());
+        let app_version = version::get_antigravity_version_with_path(
+            effective_target,
+            active_exe_path.as_deref(),
+        )
+        .ok()
+        .map(|version| version.short_version);
+        is_classic_unified_app_session(
+            effective_target,
+            is_ide,
+            app_version.as_deref(),
+            marker_exists,
+            scope_exists,
+        )
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let unified_classic_session = false;
+
     // 2. 决定切换模式（热切号 / 完整重启）并处理进程与凭据
     //
     //    · 热切号（原生经典版与 Antigravity IDE 统一支持，issue #3503 / issue #3637）：
@@ -1728,7 +1772,7 @@ fn execute_desktop_account_switch(
     let mut killed_subprocesses = Vec::new();
 
     // 只要目标客户端正在运行，统一优先尝试无感热切号
-    if running {
+    if running && !unified_classic_session {
         apply_account_credentials(
             account,
             effective_target,
@@ -1787,7 +1831,7 @@ fn execute_desktop_account_switch(
         }
     }
 
-    if !hot_switch && running {
+    if (unified_classic_session || !hot_switch) && running {
         process::close_antigravity(20, effective_target)?;
         // 完整重启路径必须在彻底终止主进程之后重新断言写入凭据，
         // 消除外部客户端退出钩子在关机瞬间回写陈旧 Session Token 的竞态
@@ -3351,6 +3395,59 @@ impl SystemIntegration for SystemManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_classic_session_requires_full_restart_only_for_classic_targets() {
+        assert!(is_classic_unified_app_session(
+            Some("classic"),
+            false,
+            Some("2.40.0"),
+            true,
+            true
+        ));
+        assert!(is_classic_unified_app_session(
+            None,
+            false,
+            Some("2.41.0"),
+            false,
+            true
+        ));
+        assert!(!is_classic_unified_app_session(
+            Some("classic"),
+            false,
+            Some("2.37.0"),
+            true,
+            true
+        ));
+        assert!(!is_classic_unified_app_session(
+            Some("classic"),
+            false,
+            None,
+            false,
+            false
+        ));
+        assert!(is_classic_unified_app_session(
+            Some("classic"),
+            false,
+            None,
+            false,
+            true
+        ));
+        assert!(!is_classic_unified_app_session(
+            Some("ide"),
+            true,
+            Some("2.40.0"),
+            true,
+            true
+        ));
+        assert!(!is_classic_unified_app_session(
+            Some("agy"),
+            false,
+            Some("2.40.0"),
+            true,
+            true
+        ));
+    }
 
     #[test]
     fn agy_credentials_require_an_exact_nonempty_readback() {
