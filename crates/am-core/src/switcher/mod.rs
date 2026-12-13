@@ -25,6 +25,14 @@ pub fn is_antigravity_ide_str(s: &str) -> bool {
 
 pub struct SwitchEngine;
 
+fn supports_classic_app_hot_switch(version: Option<&str>) -> bool {
+    version
+        .map(|version| {
+            crate::version::compare_version(version, "2.40.0") == std::cmp::Ordering::Less
+        })
+        .unwrap_or(false)
+}
+
 impl SwitchEngine {
     /// 执行针对特定单一目标或全部目标的切换 (各宿主完全解耦、独立调度)
     pub fn switch(
@@ -108,24 +116,30 @@ impl SwitchEngine {
         } else {
             match version_res.as_ref() {
                 Ok(ver) => {
-                    if crate::version::compare_version(&ver.short_version, "2.34.0")
-                        != std::cmp::Ordering::Less
+                    let supports_hot_switch =
+                        supports_classic_app_hot_switch(Some(&ver.short_version));
+                    if supports_hot_switch
+                        && crate::version::compare_version(&ver.short_version, "2.34.0")
+                            != std::cmp::Ordering::Less
                     {
                         tracing::info!(
                             "[Classic] Detected version {} >= 2.34.0; attempting non-intrusive hot switch with cache clean.",
                             ver.short_version
                         );
-                        true
-                    } else {
-                        true
+                    } else if !supports_hot_switch {
+                        tracing::info!(
+                            "[Classic] Detected version {}; using a full restart to reload account state.",
+                            ver.short_version
+                        );
                     }
+                    supports_hot_switch
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "[Classic] Version detection notice ({}): keeping hot switch enabled.",
+                        "[Classic] Version detection failed ({}); using a full restart to reload account state.",
                         e
                     );
-                    true
+                    false
                 }
             }
         };
@@ -398,10 +412,18 @@ mod tests {
         serde_json::from_value(json).expect("valid test account")
     }
 
+    #[test]
+    fn classic_app_hot_switch_is_disabled_for_240_and_unknown_versions() {
+        assert!(supports_classic_app_hot_switch(Some("2.37.0")));
+        assert!(!supports_classic_app_hot_switch(Some("2.40.0")));
+        assert!(!supports_classic_app_hot_switch(Some("2.41.1")));
+        assert!(!supports_classic_app_hot_switch(None));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn unified_app_keyring_sync_preserves_metadata_and_rejects_failed_writes() {
-        use super::keyring::sync_unified_with;
+        use super::keyring::{sync_unified_with, uses_unified_app_keyring};
         use std::cell::RefCell;
         let account = make_test_account("new@example.com", None, false);
         let original = serde_json::json!({
@@ -461,6 +483,9 @@ mod tests {
             |_| panic!("must not write")
         )
         .is_err());
+        assert!(!uses_unified_app_keyring("2.37.0"));
+        assert!(uses_unified_app_keyring("2.40.0"));
+        assert!(uses_unified_app_keyring("2.41.1"));
         assert!(sync_unified_with(
             &account,
             true,

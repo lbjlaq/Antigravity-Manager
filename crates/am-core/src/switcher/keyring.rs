@@ -4,6 +4,11 @@ use std::fs;
 use std::time::Duration;
 
 #[cfg(target_os = "macos")]
+pub(super) fn uses_unified_app_keyring(version: &str) -> bool {
+    crate::version::compare_version(version, "2.40.0") != std::cmp::Ordering::Less
+}
+
+#[cfg(target_os = "macos")]
 fn unified_app_payload(raw: &str, account: &crate::types::Account) -> Result<String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let raw = raw.trim();
@@ -135,12 +140,26 @@ impl SwitchEngine {
         let app_data =
             dirs::data_dir().context("Cannot resolve the macOS Application Support directory")?;
         let scope_path = app_data.join("Antigravity/credential-user-scope");
-        let credential_user_scope_exists = match fs::metadata(&scope_path) {
+        let scope_exists = match fs::metadata(&scope_path) {
             Ok(_) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => {
                 return Err(err).context("Cannot inspect Antigravity credential-user-scope")
             }
+        };
+        let credential_user_scope_exists = if scope_exists {
+            match crate::version::get_antigravity_version(crate::types::TargetHost::App) {
+                Ok(version) => uses_unified_app_keyring(&version.short_version),
+                Err(error) => {
+                    tracing::warn!(
+                        "Cannot determine Antigravity version while credential-user-scope exists; refusing an unverified legacy fallback: {}",
+                        error
+                    );
+                    true
+                }
+            }
+        } else {
+            false
         };
         Self::sync_unified_app_keyring_in(account, marker, credential_user_scope_exists, None)
     }
