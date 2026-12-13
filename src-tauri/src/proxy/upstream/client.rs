@@ -1923,15 +1923,18 @@ impl UpstreamClient {
     }
 
     /// 读取并无损重建 `rquest::Response`（用于检查 Sandbox 403 响应体是否为 ÜberProxy / Sandbox Lockdown，
-    /// 若不是端点级错误则原样透传给上层 handler）。
-    async fn inspect_and_reconstruct_response(resp: Response) -> (String, Response) {
+    /// 若不是端点级错误则原样透传给上层 handler；若读取响应体中途发生传输失败则原样向上传播错误，
+    /// 绝不降级为空 body 导致被误判为普通账号级 403）。
+    async fn inspect_and_reconstruct_response(
+        resp: Response,
+    ) -> Result<(String, Response), rquest::Error> {
         use rquest::ResponseBuilderExt;
 
         let status = resp.status();
         let version = resp.version();
         let headers = resp.headers().clone();
         let url = resp.url().clone();
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = resp.bytes().await?;
         let body_text = String::from_utf8_lossy(&bytes).into_owned();
 
         let mut builder = axum::http::Response::builder()
@@ -1947,7 +1950,7 @@ impl UpstreamClient {
         let rebuilt = builder
             .body(bytes.to_vec())
             .unwrap_or_else(|_| axum::http::Response::new(bytes.to_vec()));
-        (body_text, Response::from(rebuilt))
+        Ok((body_text, Response::from(rebuilt)))
     }
 
     /// 当主端点发生传输错误后回退到 Sandbox 遭遇锁定跳过/403 时，确保还原的主端点错误带有正确终态标记，
@@ -2548,7 +2551,72 @@ impl UpstreamClient {
                             && is_sandbox_endpoint(base_url)
                         {
                             let (raw_body, rebuilt_resp) =
-                                Self::inspect_and_reconstruct_response(resp).await;
+                                match Self::inspect_and_reconstruct_response(resp).await {
+                                    Ok(parsed) => parsed,
+                                    Err(read_err) => {
+                                        self.endpoint_health.mark_failure(base_url);
+                                        last_attempt_failed_at = Some(std::time::Instant::now());
+                                        let read_err_detail = format!(
+                                            "Upstream Sandbox 403 body read failed at {} (method={}): {}",
+                                            base_url, method, read_err
+                                        );
+                                        tracing::warn!(
+                                            endpoint = %base_url,
+                                            method = %method,
+                                            idx = idx,
+                                            error = %read_err,
+                                            "Failed to read Sandbox 403 response body; propagating as transport error instead of account-level 403"
+                                        );
+                                        crate::proxy::stage_trace::StageTrace::alert_current(
+                                            "sandbox_403_body_read_err",
+                                            format!(
+                                                "host={} status=403 elapsed={:.1}s err={}",
+                                                parse_endpoint_name(base_url),
+                                                duration_s,
+                                                read_err
+                                            ),
+                                        );
+                                        fallback_attempts.push(FallbackAttemptLog {
+                                            endpoint_name: parse_endpoint_name(base_url)
+                                                .to_string(),
+                                            endpoint_url: url.clone(),
+                                            status: Some(status.as_u16()),
+                                            duration_s,
+                                            switch_delay_s,
+                                            error: read_err_detail.clone(),
+                                            is_effective: false,
+                                        });
+                                        if has_next_endpoint {
+                                            if last_err.is_none() {
+                                                last_err = Some(format!(
+                                                    "{}{}",
+                                                    TRANSPORT_RESET_TERMINAL_MARKER,
+                                                    read_err_detail
+                                                ));
+                                            }
+                                            continue;
+                                        }
+                                        if idx > 0 {
+                                            if let Some(primary_err) = last_err.take() {
+                                                let primary_marked =
+                                                    Self::ensure_primary_transport_error_marker(
+                                                        primary_err,
+                                                        last_failed_send_stage,
+                                                    );
+                                                last_err = Some(format!(
+                                                    "{}; fallback {} 403 body read failed: {}",
+                                                    primary_marked, base_url, read_err
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                        last_err = Some(format!(
+                                            "{}{}",
+                                            TRANSPORT_RESET_TERMINAL_MARKER, read_err_detail
+                                        ));
+                                        break;
+                                    }
+                                };
                             let is_endpoint_lockdown =
                                 crate::models::account::is_non_account_endpoint_forbidden(
                                     &raw_body,
@@ -4238,5 +4306,194 @@ mod tests {
         assert_eq!(body, json_body);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn sandbox_403_body_read_disconnect_propagates_transport_error_instead_of_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let sandbox_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sandbox_addr = sandbox_listener.local_addr().unwrap();
+
+        // Mock Sandbox：返回 403 响应头但声明的 Content-Length 远大于实际写入字节后直接断连
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = sandbox_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let partial = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 512\r\nConnection: close\r\n\r\n<!DOCTYPE html><title>partial";
+                let _ = stream.write_all(partial.as_bytes()).await;
+                let _ = stream.flush().await;
+                drop(stream);
+            }
+        });
+
+        let http_client = Client::builder()
+            .no_proxy()
+            .resolve("daily-cloudcode-pa.sandbox.googleapis.com", sandbox_addr)
+            .build()
+            .unwrap();
+
+        let upstream = UpstreamClient {
+            default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
+                http_client,
+            ]))),
+            proxy_pool: None,
+            client_cache: DashMap::new(),
+            shard_count: 1,
+            user_agent_override: RwLock::new(None),
+            endpoint_health: EndpointHealthTracker::new(Duration::from_secs(30)),
+        };
+
+        let sandbox_url = format!(
+            "http://daily-cloudcode-pa.sandbox.googleapis.com:{}/v1internal",
+            sandbox_addr.port()
+        );
+        let endpoints = [sandbox_url.as_str()];
+
+        let payload = serde_json::json!({
+            "request": {
+                "contents": [
+                    { "role": "user", "parts": [{ "text": "hello" }] }
+                ]
+            }
+        });
+
+        let err = match upstream
+            .call_v1_internal_with_headers_on_endpoints(
+                &endpoints,
+                "generateContent",
+                "test-token",
+                payload,
+                None,
+                std::collections::HashMap::new(),
+                None,
+            )
+            .await
+        {
+            Ok(res) => panic!(
+                "truncated Sandbox 403 body read must propagate transport error instead of Ok(status={})",
+                res.response.status()
+            ),
+            Err(err) => err,
+        };
+
+        assert!(
+            err.contains(TRANSPORT_RESET_TERMINAL_MARKER),
+            "Sandbox 403 body read failure must carry transport_reset terminal marker: {err}"
+        );
+        assert!(
+            err.contains("403 body read failed"),
+            "error should explain Sandbox 403 body read failure: {err}"
+        );
+        assert!(
+            !upstream.endpoint_health.is_healthy(&sandbox_url),
+            "Sandbox must be marked unhealthy after 403 body read disconnect"
+        );
+        assert!(
+            !upstream.endpoint_health.is_in_lockdown(&sandbox_url),
+            "mid-body disconnect must not be classified as confirmed lockdown"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sandbox_403_body_read_disconnect_after_primary_failure_preserves_transport_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let daily_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daily_addr = daily_listener.local_addr().unwrap();
+        let sandbox_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sandbox_addr = sandbox_listener.local_addr().unwrap();
+
+        let daily_server = tokio::spawn(async move {
+            if let Ok((stream, _)) = daily_listener.accept().await {
+                drop(stream);
+            }
+        });
+        let sandbox_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = sandbox_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let partial = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 512\r\nConnection: close\r\n\r\n<!DOCTYPE html><title>partial";
+                let _ = stream.write_all(partial.as_bytes()).await;
+                let _ = stream.flush().await;
+                drop(stream);
+            }
+        });
+
+        let http_client = Client::builder()
+            .no_proxy()
+            .resolve("daily-cloudcode-pa.googleapis.com", daily_addr)
+            .resolve("daily-cloudcode-pa.sandbox.googleapis.com", sandbox_addr)
+            .build()
+            .unwrap();
+
+        let upstream = UpstreamClient {
+            default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
+                http_client,
+            ]))),
+            proxy_pool: None,
+            client_cache: DashMap::new(),
+            shard_count: 1,
+            user_agent_override: RwLock::new(None),
+            endpoint_health: EndpointHealthTracker::new(Duration::from_secs(30)),
+        };
+
+        let daily_url = format!(
+            "http://daily-cloudcode-pa.googleapis.com:{}/v1internal",
+            daily_addr.port()
+        );
+        let sandbox_url = format!(
+            "http://daily-cloudcode-pa.sandbox.googleapis.com:{}/v1internal",
+            sandbox_addr.port()
+        );
+        let endpoints = [daily_url.as_str(), sandbox_url.as_str()];
+
+        let payload = serde_json::json!({
+            "request": {
+                "contents": [
+                    { "role": "user", "parts": [{ "text": "hello" }] }
+                ]
+            }
+        });
+
+        let err = match upstream
+            .call_v1_internal_with_headers_on_endpoints(
+                &endpoints,
+                "generateContent",
+                "test-token",
+                payload,
+                None,
+                std::collections::HashMap::new(),
+                None,
+            )
+            .await
+        {
+            Ok(res) => panic!(
+                "fallback Sandbox 403 body read disconnect must not return Ok(status={})",
+                res.response.status()
+            ),
+            Err(err) => err,
+        };
+
+        assert!(
+            err.contains(TRANSPORT_RESET_TERMINAL_MARKER),
+            "combined error must retain transport_reset terminal marker: {err}"
+        );
+        assert!(
+            err.contains("daily-cloudcode-pa.googleapis.com"),
+            "combined error must preserve primary Daily transport failure: {err}"
+        );
+        assert!(
+            err.contains("403 body read failed"),
+            "combined error must preserve Sandbox 403 body read failure detail: {err}"
+        );
+        assert!(!upstream.endpoint_health.is_healthy(&sandbox_url));
+
+        daily_server.abort();
+        sandbox_server.abort();
     }
 }
