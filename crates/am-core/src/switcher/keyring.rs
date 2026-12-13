@@ -9,6 +9,18 @@ pub(super) fn uses_unified_app_keyring(version: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn requires_unified_app_keyring(
+    version: Option<&str>,
+    marker_exists: bool,
+    scope_exists: bool,
+) -> bool {
+    if !marker_exists && !scope_exists {
+        return false;
+    }
+    version.map(uses_unified_app_keyring).unwrap_or(true)
+}
+
+#[cfg(target_os = "macos")]
 fn unified_app_payload(raw: &str, account: &crate::types::Account) -> Result<String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let raw = raw.trim();
@@ -147,21 +159,23 @@ impl SwitchEngine {
                 return Err(err).context("Cannot inspect Antigravity credential-user-scope")
             }
         };
-        let credential_user_scope_exists = if scope_exists {
+        let version = if marker || scope_exists {
             match crate::version::get_antigravity_version(crate::types::TargetHost::App) {
-                Ok(version) => uses_unified_app_keyring(&version.short_version),
+                Ok(version) => Some(version.short_version),
                 Err(error) => {
                     tracing::warn!(
-                        "Cannot determine Antigravity version while credential-user-scope exists; refusing an unverified legacy fallback: {}",
+                        "Cannot determine Antigravity version while a unified session marker exists; refusing an unverified legacy fallback: {}",
                         error
                     );
-                    true
+                    None
                 }
             }
         } else {
-            false
+            None
         };
-        Self::sync_unified_app_keyring_in(account, marker, credential_user_scope_exists, None)
+        let requires_unified =
+            requires_unified_app_keyring(version.as_deref(), marker, scope_exists);
+        Self::sync_unified_app_keyring_in(account, requires_unified, requires_unified, None)
     }
 
     #[cfg(target_os = "macos")]

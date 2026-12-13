@@ -423,7 +423,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn unified_app_keyring_sync_preserves_metadata_and_rejects_failed_writes() {
-        use super::keyring::{sync_unified_with, uses_unified_app_keyring};
+        use super::keyring::{
+            requires_unified_app_keyring, sync_unified_with, uses_unified_app_keyring,
+        };
         use std::cell::RefCell;
         let account = make_test_account("new@example.com", None, false);
         let original = serde_json::json!({
@@ -486,6 +488,12 @@ mod tests {
         assert!(!uses_unified_app_keyring("2.37.0"));
         assert!(uses_unified_app_keyring("2.40.0"));
         assert!(uses_unified_app_keyring("2.41.1"));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), true, false));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), false, true));
+        assert!(requires_unified_app_keyring(Some("2.40.0"), true, false));
+        assert!(requires_unified_app_keyring(Some("2.40.0"), false, true));
+        assert!(requires_unified_app_keyring(None, true, false));
+        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, false));
         assert!(sync_unified_with(
             &account,
             true,
