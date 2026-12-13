@@ -46,10 +46,24 @@ impl SwitchEngine {
                 Self::switch_cli_agy(account)?;
             }
             TargetHost::All => {
-                let _ = Self::switch_classic_app(account, force_restart);
-                let _ = Self::switch_ide(account, force_restart);
-                let _ = Self::switch_acp_plugin(account);
-                let _ = Self::switch_cli_agy(account);
+                let results = [
+                    ("App", Self::switch_classic_app(account, force_restart)),
+                    ("IDE", Self::switch_ide(account, force_restart)),
+                    ("Plugin", Self::switch_acp_plugin(account)),
+                    ("CLI", Self::switch_cli_agy(account)),
+                ];
+                let failures: Vec<String> = results
+                    .into_iter()
+                    .filter_map(|(host, result)| {
+                        result.err().map(|error| format!("{host}: {error}"))
+                    })
+                    .collect();
+                if !failures.is_empty() {
+                    anyhow::bail!(
+                        "One or more account switches failed: {}",
+                        failures.join("; ")
+                    );
+                }
             }
         }
         Ok(())
