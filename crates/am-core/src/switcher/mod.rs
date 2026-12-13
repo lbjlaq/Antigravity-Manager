@@ -399,6 +399,7 @@ mod tests {
         sync_unified_with(
             &account,
             true,
+            false,
             || Ok(state.borrow().clone()),
             |value| {
                 *state.borrow_mut() = Some(value.to_owned());
@@ -412,16 +413,36 @@ mod tests {
         assert_eq!(value["token"]["extra"], "keep");
         assert_eq!(value["token"]["refresh_token"], "1//test-refresh");
         assert_eq!(value["id_token_email"], "new@example.com");
-        assert!(
-            sync_unified_with(&account, true, || Ok(state.borrow().clone()), |_| Ok(())).is_ok()
-        );
-        assert!(sync_unified_with(&account, true, || Ok(None), |_| Ok(())).is_err());
-        assert!(
-            sync_unified_with(&account, false, || Ok(None), |_| panic!("must not write")).is_ok()
-        );
         assert!(sync_unified_with(
             &account,
             true,
+            false,
+            || Ok(state.borrow().clone()),
+            |_| Ok(())
+        )
+        .is_ok());
+        assert!(sync_unified_with(&account, true, false, || Ok(None), |_| Ok(())).is_err());
+        assert!(sync_unified_with(
+            &account,
+            false,
+            false,
+            || Ok(None),
+            |_| panic!("must not write")
+        )
+        .is_ok());
+        let scope_error = sync_unified_with(
+            &account,
+            false,
+            true,
+            || Ok(None),
+            |_| panic!("legacy credential write must not run when credential-user-scope exists"),
+        )
+        .unwrap_err();
+        assert!(scope_error.to_string().contains("credential-user-scope"));
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
             || Ok(Some("invalid".into())),
             |_| panic!("must not write")
         )
@@ -429,6 +450,7 @@ mod tests {
         assert!(sync_unified_with(
             &account,
             true,
+            false,
             || Ok(state.borrow().clone()),
             |_| Err(anyhow::anyhow!("denied"))
         )
@@ -436,6 +458,7 @@ mod tests {
         assert!(sync_unified_with(
             &account,
             true,
+            false,
             || Ok(Some("{\"token\":{}}".into())),
             |_| Ok(())
         )
@@ -470,6 +493,25 @@ mod tests {
             .status()
             .unwrap()
             .success());
+        let account = make_test_account("new@example.com", None, false);
+        let unsupported =
+            SwitchEngine::sync_unified_app_keyring_in(&account, false, true, Some(&guard.0))
+                .unwrap_err();
+        assert!(unsupported.to_string().contains("credential-user-scope"));
+        let absent = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ])
+            .arg(&guard.0)
+            .output()
+            .unwrap();
+        assert_eq!(absent.status.code(), Some(44));
+
         let fixture = general_purpose::STANDARD.encode(r#"{"token":{"access_token":"old","refresh_token":"old"},"unified":true,"writer_id":"client"}"#);
         assert!(Command::new("security")
             .args([
@@ -486,8 +528,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let account = make_test_account("new@example.com", None, false);
-        SwitchEngine::sync_unified_app_keyring_in(&account, true, Some(&guard.0)).unwrap();
+        SwitchEngine::sync_unified_app_keyring_in(&account, true, false, Some(&guard.0)).unwrap();
         let output = Command::new("security")
             .args([
                 "find-generic-password",

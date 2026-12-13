@@ -101,6 +101,7 @@ fn security_output(
 pub(super) fn sync_unified_with<F, W>(
     account: &crate::types::Account,
     marker_exists: bool,
+    credential_user_scope_exists: bool,
     read: F,
     write: W,
 ) -> Result<()>
@@ -110,8 +111,8 @@ where
 {
     // Preserve client-owned metadata; never replace an unknown unified format or create one by guesswork.
     let Some(old) = read()? else {
-        if marker_exists {
-            anyhow::bail!("Unified session exists but its Keychain credential is unavailable");
+        if marker_exists || credential_user_scope_exists {
+            anyhow::bail!("Antigravity credential-user-scope is present but its unified Keychain credential is unavailable; account switching was stopped to avoid reporting a false success");
         }
         return Ok(());
     };
@@ -131,13 +132,24 @@ impl SwitchEngine {
         let marker = dirs::home_dir()
             .map(|home| home.join(".gemini/antigravity-unified-session").exists())
             .unwrap_or(false);
-        Self::sync_unified_app_keyring_in(account, marker, None)
+        let app_data =
+            dirs::data_dir().context("Cannot resolve the macOS Application Support directory")?;
+        let scope_path = app_data.join("Antigravity/credential-user-scope");
+        let credential_user_scope_exists = match fs::metadata(&scope_path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(err).context("Cannot inspect Antigravity credential-user-scope")
+            }
+        };
+        Self::sync_unified_app_keyring_in(account, marker, credential_user_scope_exists, None)
     }
 
     #[cfg(target_os = "macos")]
     pub(super) fn sync_unified_app_keyring_in(
         account: &crate::types::Account,
         marker: bool,
+        credential_user_scope: bool,
         keychain: Option<&std::path::Path>,
     ) -> Result<()> {
         let read = || -> Result<Option<String>> {
@@ -196,7 +208,7 @@ impl SwitchEngine {
             }
             Ok(())
         };
-        sync_unified_with(account, marker, read, write)
+        sync_unified_with(account, marker, credential_user_scope, read, write)
     }
     /// 写入系统凭据存储区 (macOS Keychain / Linux Secret Service)
     pub fn write_to_system_keyring(account: &crate::types::Account) -> Result<()> {
