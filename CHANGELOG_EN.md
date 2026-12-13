@@ -3,6 +3,21 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.8 (2026-12-13)**:
+        -   **[Gateway Error Handling] Distinguish Gemini Safety Rejections and Preserve Proxy Error Causes (PR #4266, #4268, Thanks to @miunasu)**:
+            -   **Safety Rejections vs. Stream Errors**: Explicit Gemini safety rejections are no longer misclassified as stream EOF or probe errors; the correct result is preserved across Gemini, Claude, OpenAI Chat, and Responses paths. (PR #4266, Thanks to @miunasu)
+            -   **Proxy Error Pages**: Sandbox UberProxy HTML 403 responses no longer falsely mark accounts or models as forbidden, and the original `stage_trace` error cause is retained. (PR #4268, Thanks to @miunasu)
+        -   **[Multi-Client Auto-Switching] Safer Scheduling and WSL Credential Writes (PR #4212, #4275, Thanks to @cmyfqwq)**:
+            -   **Multi-Target Scheduling and Quota Selection**: Optional Classic, IDE, ACP, and agy targets are supported, with dual-window quota selection, serialized automatic switching, cooldowns, and checks for running clients. (PR #4212, #4275, Thanks to @cmyfqwq)
+            -   **WSL Write Safety**: Switching is conservatively blocked for active agy, failed WSL probes, target drift, and state changes during preparation; credential writes stay within the verified scope. Specific IDE/ACP client combinations still need community target-environment verification. (PR #4212, #4275, Thanks to @cmyfqwq)
+        -   **[Quota State and Maintenance] Preserve Free Quotas, Show Weekly Reset Countdown, and Back Off Failed Warmups (Fixes #4270, #4271; PR #4267, #4274, #4278)**:
+            -   **Free Account Quota State**: Preserve FREE account quota refresh and text-exhaustion state so quota information is not lost. (Fixes #4271, PR #4274)
+            -   **Reset Countdown and Warmup Backoff**: Show a countdown when weekly quota resets within 24 hours, and back off failed weekly warmups to reduce repeated failing requests. (Fixes #4270, PR #4267, #4278)
+        -   **[Settings] Simplify Startup and Quiet Startup Controls (PR #4277, Thanks to @UnnamedPeople-Chin)**:
+            -   **Startup Toggle**: Replace the launch-at-startup dropdown with a direct toggle and nest Quiet Startup under the related setting. (PR #4277, Thanks to @UnnamedPeople-Chin)
+        -   **[Documentation] Refresh Bilingual READMEs and Screenshots (PR #4273)**:
+            -   **Project Overview and UI Images**: Rewrite the English and Chinese project introductions and refresh the current interface screenshots. (PR #4273)
+
     *   **v5.0.6-beta.7 (2026-12-12)**:
         -   **[Account Validation & Quota Handling] Prevent false account locks and preserve explicit validation state (Fixes #4257, #4261; PR #4259, #4262)**:
             -   **Distinguish Error Types**: HTML error pages and indeterminate quota probe results are no longer treated as model bans or account validation outcomes, reducing false account locks and quota overreporting.
