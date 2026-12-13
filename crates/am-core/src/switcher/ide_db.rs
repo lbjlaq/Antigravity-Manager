@@ -685,6 +685,11 @@ impl SwitchEngine {
         account: &crate::types::Account,
         require_sqlite: bool,
     ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if app_folder == "Antigravity" {
+            Self::sync_unified_app_keyring(account)?;
+        }
+
         if let Some(ref profile) = account.device_profile {
             let _ = Self::write_device_profile_storage(app_folder, profile);
         }

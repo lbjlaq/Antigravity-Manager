@@ -384,6 +384,129 @@ mod tests {
         serde_json::from_value(json).expect("valid test account")
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unified_app_keyring_sync_preserves_metadata_and_rejects_failed_writes() {
+        use super::keyring::sync_unified_with;
+        use std::cell::RefCell;
+        let account = make_test_account("new@example.com", None, false);
+        let original = serde_json::json!({
+            "token": {"access_token":"old", "refresh_token":"old", "extra":"keep"},
+            "id_token_email":"old@example.com", "unified":true, "writer_id":"client"
+        })
+        .to_string();
+        let state = RefCell::new(Some(original));
+        sync_unified_with(
+            &account,
+            true,
+            || Ok(state.borrow().clone()),
+            |value| {
+                *state.borrow_mut() = Some(value.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let raw = state.borrow().clone().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["writer_id"], "client");
+        assert_eq!(value["token"]["extra"], "keep");
+        assert_eq!(value["token"]["refresh_token"], "1//test-refresh");
+        assert_eq!(value["id_token_email"], "new@example.com");
+        assert!(
+            sync_unified_with(&account, true, || Ok(state.borrow().clone()), |_| Ok(())).is_ok()
+        );
+        assert!(sync_unified_with(&account, true, || Ok(None), |_| Ok(())).is_err());
+        assert!(
+            sync_unified_with(&account, false, || Ok(None), |_| panic!("must not write")).is_ok()
+        );
+        assert!(sync_unified_with(
+            &account,
+            true,
+            || Ok(Some("invalid".into())),
+            |_| panic!("must not write")
+        )
+        .is_err());
+        assert!(sync_unified_with(
+            &account,
+            true,
+            || Ok(state.borrow().clone()),
+            |_| Err(anyhow::anyhow!("denied"))
+        )
+        .is_err());
+        assert!(sync_unified_with(
+            &account,
+            true,
+            || Ok(Some("{\"token\":{}}".into())),
+            |_| Ok(())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unified_app_keyring_sync_uses_isolated_macos_keychain() {
+        use std::process::Command;
+        struct TestKeychain(PathBuf);
+        impl Drop for TestKeychain {
+            fn drop(&mut self) {
+                let _ = Command::new("security")
+                    .arg("delete-keychain")
+                    .arg(&self.0)
+                    .output();
+            }
+        }
+        let path =
+            std::env::temp_dir().join(format!("am-4269-{}.keychain-db", uuid::Uuid::new_v4()));
+        let guard = TestKeychain(path);
+        assert!(Command::new("security")
+            .args(["create-keychain", "-p", "test-only-password"])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("security")
+            .args(["unlock-keychain", "-p", "test-only-password"])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+        let fixture = general_purpose::STANDARD.encode(r#"{"token":{"access_token":"old","refresh_token":"old"},"unified":true,"writer_id":"client"}"#);
+        assert!(Command::new("security")
+            .args([
+                "add-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+                &format!("go-keyring-base64:{}", fixture),
+                "-A"
+            ])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+        let account = make_test_account("new@example.com", None, false);
+        SwitchEngine::sync_unified_app_keyring_in(&account, true, Some(&guard.0)).unwrap();
+        let output = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ])
+            .arg(&guard.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let raw = String::from_utf8(output.stdout).unwrap();
+        let parsed = SwitchEngine::parse_credential_payload(&raw).unwrap();
+        assert_eq!(parsed.0.as_deref(), Some("1//test-refresh"));
+        assert_eq!(parsed.1.as_deref(), Some("new@example.com"));
+    }
+
     #[test]
     fn inject_sqlite_state_syncs_auth_state_onboarding_and_clears_enterprise_pref() {
         let db_path =
