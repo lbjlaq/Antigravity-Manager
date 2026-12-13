@@ -329,6 +329,8 @@ pub struct ClaudeResponse {
     pub stop_reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_sequence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_details: Option<serde_json::Value>,
     pub usage: Usage,
 }
 
@@ -414,6 +416,7 @@ pub struct GeminiResponse {
     pub candidates: Option<Vec<Candidate>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "promptFeedback")]
+    #[serde(alias = "prompt_feedback")]
     pub prompt_feedback: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "usageMetadata")]
@@ -432,7 +435,16 @@ pub struct Candidate {
     pub content: Option<GeminiContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "finishReason")]
+    #[serde(alias = "finish_reason")]
     pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "finishMessage")]
+    #[serde(alias = "finish_message")]
+    pub finish_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "safetyRatings")]
+    #[serde(alias = "safety_ratings")]
+    pub safety_ratings: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

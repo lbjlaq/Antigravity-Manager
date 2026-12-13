@@ -979,11 +979,16 @@ fn convert_chat_response_to_responses_with_custom_tools(
             if let Some(refusal) = refusal {
                 content.push(json!({ "type": "refusal", "refusal": refusal }));
             }
+            let item_status = if choice.finish_reason.as_deref() == Some("content_filter") {
+                "incomplete"
+            } else {
+                "completed"
+            };
             output.push(json!({
                 "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
                 "type": "message",
                 "role": "assistant",
-                "status": "completed",
+                "status": item_status,
                 "content": content
             }));
         }
@@ -1024,12 +1029,27 @@ fn convert_chat_response_to_responses_with_custom_tools(
         }
     }
 
+    let primary_choice = chat_response.choices.first();
+    let (status, incomplete_details) = match primary_choice.and_then(|c| c.finish_reason.as_deref())
+    {
+        Some("content_filter") => {
+            let mut details = json!({ "reason": "content_filter" });
+            if let Some(sr) = primary_choice.and_then(|c| c.safety_rejection.as_ref()) {
+                details["details"] = sr.clone();
+            }
+            ("incomplete", details)
+        }
+        Some("length") => ("incomplete", json!({ "reason": "max_output_tokens" })),
+        _ => ("completed", Value::Null),
+    };
+
     json!({
         "id": format!("resp_{}", uuid::Uuid::new_v4().simple()),
         "object": "response",
         "type": "response",
         "created_at": chrono::Utc::now().timestamp(),
-        "status": "completed",
+        "status": status,
+        "incomplete_details": incomplete_details,
         "error": null,
         "output": output,
         "model": chat_response.model,
@@ -1871,6 +1891,55 @@ data: {"type":"response.failed","response":{"status":"failed","error":{"code":"u
                 .unwrap(),
             wrapped_json
         );
+    }
+
+    #[test]
+    fn test_convert_chat_response_to_responses_preserves_content_filter_and_refusal() {
+        use super::convert_chat_response_to_responses;
+
+        let chat_response = serde_json::from_value(json!({
+            "id": "chatcmpl_safety",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-3.5-pro",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "refusal": "Request was blocked by safety policy (blockReason: SAFETY): Sensitive request"
+                },
+                "finish_reason": "content_filter",
+                "safety_rejection": {
+                    "source": "prompt_feedback",
+                    "blockReason": "SAFETY",
+                    "blockReasonMessage": "Sensitive request",
+                    "safetyRatings": [{ "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH" }]
+                }
+            }],
+            "usage": { "prompt_tokens": 18, "completion_tokens": 0, "total_tokens": 18 }
+        }))
+        .expect("chat response");
+
+        let resp = convert_chat_response_to_responses(&chat_response, false);
+        assert_eq!(resp["status"], "incomplete");
+        assert_eq!(resp["incomplete_details"]["reason"], "content_filter");
+        assert_eq!(
+            resp["incomplete_details"]["details"]["blockReason"],
+            "SAFETY"
+        );
+        assert_eq!(
+            resp["incomplete_details"]["details"]["blockReasonMessage"],
+            "Sensitive request"
+        );
+        assert!(resp["error"].is_null());
+        assert_eq!(resp["output"][0]["status"], "incomplete");
+        assert_eq!(resp["output"][0]["content"][0]["type"], "refusal");
+        assert!(resp["output"][0]["content"][0]["refusal"]
+            .as_str()
+            .unwrap()
+            .contains("blockReason: SAFETY"));
+        assert_eq!(resp["usage"]["input_tokens"], 18);
     }
 
     #[test]
