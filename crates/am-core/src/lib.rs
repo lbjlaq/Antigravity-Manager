@@ -11,6 +11,7 @@ pub mod stats;
 pub mod storage;
 pub mod strategy;
 pub mod switcher;
+pub mod task_log_guard;
 pub mod types;
 pub mod update;
 pub mod version;

@@ -1036,6 +1036,64 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[tauri::command]
+async fn scan_task_logs(
+    threshold_mb: Option<u64>,
+) -> Result<am_core::task_log_guard::TaskLogScanReport, String> {
+    let mb = threshold_mb.unwrap_or(am_core::task_log_guard::DEFAULT_THRESHOLD_MB);
+    tauri::async_runtime::spawn_blocking(move || am_core::task_log_guard::scan_task_logs(mb, 2000))
+        .await
+        .map_err(|e| format!("Task log scan join error: {e}"))
+}
+
+#[tauri::command]
+async fn clean_stale_task_logs(
+    threshold_mb: Option<u64>,
+) -> Result<am_core::task_log_guard::CleanTaskLogsResult, String> {
+    let mb = threshold_mb.unwrap_or(am_core::task_log_guard::DEFAULT_THRESHOLD_MB);
+    tauri::async_runtime::spawn_blocking(move || am_core::task_log_guard::clean_stale_task_logs(mb))
+        .await
+        .map_err(|e| format!("Task log clean join error: {e}"))
+}
+
+#[tauri::command]
+async fn set_task_log_guard_rule(enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if enabled {
+            am_core::task_log_guard::install_guard_rule().map(|_| true)
+        } else {
+            am_core::task_log_guard::uninstall_guard_rule().map(|_| false)
+        }
+    })
+    .await
+    .map_err(|e| format!("Task log rule join error: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_task_log_dir(dir_path: String) -> Result<(), String> {
+    let path = std::path::PathBuf::from(&dir_path);
+    if !path.exists() {
+        return Err(format!("Directory does not exist: {dir_path}"));
+    }
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(&path).status();
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("explorer").arg(&path).status();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(&path).status();
+
+    status
+        .map_err(|e| format!("Failed to open directory: {e}"))
+        .and_then(|s| {
+            if s.success() {
+                Ok(())
+            } else {
+                Err(format!("Open directory exited with {s}"))
+            }
+        })
+}
+
 pub fn run() {
     // 跨平台单实例守卫（macOS / Windows / Linux 通用；进程异常退出时内核自动释放端口）。
     // 端口同时承担激活通道：第二实例不再静默退出，而是请首实例把主窗口带到前台（Refs #4155）。
@@ -1106,6 +1164,10 @@ pub fn run() {
         })
         .on_window_event(handle_window_event)
         .invoke_handler(tauri::generate_handler![
+            scan_task_logs,
+            clean_stale_task_logs,
+            set_task_log_guard_rule,
+            open_task_log_dir,
             get_stats_report,
             get_local_recorded_usage,
             get_active_hosts,

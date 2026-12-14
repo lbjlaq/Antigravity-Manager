@@ -467,19 +467,35 @@ impl StorageManager {
         let index_path = self.index_path();
         let mut index = self.read_index()?;
 
+        let unified_session_active = dirs::home_dir()
+            .map(|h| h.join(".gemini/antigravity-unified-session").exists())
+            .unwrap_or(false);
+
         index.current_account_id = Some(id.to_string());
         match target {
             "app" | "classic" => {
                 index.current_target_ide = Some("classic".to_string());
                 index.current_classic_account_id = Some(id.to_string());
+                if unified_session_active {
+                    index.current_ide_account_id = Some(id.to_string());
+                    index.current_agy_account_id = Some(id.to_string());
+                }
             }
             "ide" => {
                 index.current_target_ide = Some("ide".to_string());
                 index.current_ide_account_id = Some(id.to_string());
+                if unified_session_active {
+                    index.current_classic_account_id = Some(id.to_string());
+                    index.current_agy_account_id = Some(id.to_string());
+                }
             }
             "agy" | "cli" => {
                 index.current_target_ide = Some("agy".to_string());
                 index.current_agy_account_id = Some(id.to_string());
+                if unified_session_active {
+                    index.current_classic_account_id = Some(id.to_string());
+                    index.current_ide_account_id = Some(id.to_string());
+                }
             }
             "acp" | "plugin" => {
                 index.current_target_ide = Some("acp".to_string());
@@ -489,6 +505,7 @@ impl StorageManager {
                 index.current_target_ide = Some("all".to_string());
                 index.current_classic_account_id = Some(id.to_string());
                 index.current_ide_account_id = Some(id.to_string());
+                index.current_agy_account_id = Some(id.to_string());
             }
         }
 

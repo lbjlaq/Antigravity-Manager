@@ -262,6 +262,9 @@ impl SwitchEngine {
     pub fn switch_cli_agy(account: &crate::types::Account) -> Result<()> {
         tracing::info!("[CLI] Switching Antigravity CLI to {}", account.email);
 
+        #[cfg(target_os = "macos")]
+        Self::sync_unified_app_keyring(account)?;
+
         // 1. 同步写入 CLI 专属文件凭据（antigravity-cli/antigravity-oauth-token、oauth_creds.json、google_accounts.json、active_account.json）
         Self::write_to_file_credentials(account, true)?;
 
@@ -468,15 +471,25 @@ mod tests {
             |_| panic!("must not write")
         )
         .is_ok());
-        let scope_error = sync_unified_with(
+        assert!(sync_unified_with(
             &account,
             false,
             true,
             || Ok(None),
-            |_| panic!("legacy credential write must not run when credential-user-scope exists"),
+            |_| panic!("must not write unified entry when absent")
+        )
+        .is_ok());
+        let marker_error = sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(None),
+            |_| panic!("must not write unified entry when absent"),
         )
         .unwrap_err();
-        assert!(scope_error.to_string().contains("credential-user-scope"));
+        assert!(marker_error
+            .to_string()
+            .contains("antigravity-unified-session"));
         assert!(sync_unified_with(
             &account,
             true,
@@ -491,7 +504,7 @@ mod tests {
         assert!(!requires_unified_app_keyring(Some("2.37.0"), true, false));
         assert!(!requires_unified_app_keyring(Some("2.37.0"), false, true));
         assert!(requires_unified_app_keyring(Some("2.40.0"), true, false));
-        assert!(requires_unified_app_keyring(Some("2.40.0"), false, true));
+        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, true));
         assert!(requires_unified_app_keyring(None, true, false));
         assert!(!requires_unified_app_keyring(Some("2.40.0"), false, false));
         assert!(sync_unified_with(
@@ -542,9 +555,11 @@ mod tests {
             .success());
         let account = make_test_account("new@example.com", None, false);
         let unsupported =
-            SwitchEngine::sync_unified_app_keyring_in(&account, false, true, Some(&guard.0))
+            SwitchEngine::sync_unified_app_keyring_in(&account, true, false, Some(&guard.0))
                 .unwrap_err();
-        assert!(unsupported.to_string().contains("credential-user-scope"));
+        assert!(unsupported
+            .to_string()
+            .contains("antigravity-unified-session"));
         let absent = Command::new("security")
             .args([
                 "find-generic-password",

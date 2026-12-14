@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { TaskLogGuardCard } from '../components/TaskLogGuardCard';
 import {
   ShieldCheck,
   RefreshCw,
@@ -10,6 +11,7 @@ import {
   RotateCcw,
   Plus,
   Puzzle,
+  HardDrive,
   Layers,
   Globe,
   Sparkles,
@@ -23,7 +25,7 @@ interface ToolboxProps {
   lang: string;
 }
 
-type ToolboxSection = 'all' | 'proxy' | 'plugins' | 'operations';
+type ToolboxSection = 'all' | 'proxy' | 'plugins' | 'log-guard' | 'operations';
 
 const OPERATION_EXAMPLES: ReadonlyArray<{
   key: string;
@@ -342,6 +344,7 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
     { id: 'all', label: tUi(lang, 'toolbox_tab_all'), icon: Layers },
     { id: 'proxy', label: tUi(lang, 'toolbox_tab_proxy'), icon: ShieldCheck },
     { id: 'plugins', label: tUi(lang, 'toolbox_tab_plugins'), icon: Puzzle },
+    { id: 'log-guard', label: tUi(lang, 'toolbox_tab_log_guard'), icon: HardDrive },
     { id: 'operations', label: tUi(lang, 'toolbox_operations'), icon: Terminal },
   ];
 
@@ -1032,6 +1035,9 @@ export const Toolbox: React.FC<ToolboxProps> = ({ lang }) => {
               </div>
             </div>
           </section>
+        )}
+        {(activeSection === 'all' || activeSection === 'log-guard') && (
+          <TaskLogGuardCard lang={lang} showToast={showToast} />
         )}
         {activeSection === 'operations' && (
           <section className="col-span-full min-w-0 rounded-2xl bg-white dark:bg-[#16181e] border border-slate-200/90 dark:border-white/[0.08] p-5 shadow-xs">

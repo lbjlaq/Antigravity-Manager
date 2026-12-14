@@ -306,6 +306,25 @@ enum Commands {
         #[command(subcommand)]
         action: ToolboxAction,
     },
+
+    /// 🛡️ Scan oversized Antigravity task-*.log files (SSD write amplification guard)
+    LogGuard {
+        /// Oversized threshold in MiB (default: 5)
+        #[arg(long, default_value_t = 5)]
+        threshold_mb: u64,
+        /// Clean stale (non-active) oversized task-*.log files
+        #[arg(long)]
+        clean_stale: bool,
+        /// Install gentle byte/column cap rule into ~/.gemini/GEMINI.md
+        #[arg(long)]
+        install_rule: bool,
+        /// Uninstall gentle rule block from ~/.gemini/GEMINI.md
+        #[arg(long)]
+        uninstall_rule: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -465,6 +484,62 @@ async fn run(cli: Cli) -> Result<()> {
             handle_toolbox(action)?;
             return Ok(());
         }
+        Some(Commands::LogGuard {
+            threshold_mb,
+            clean_stale,
+            install_rule,
+            uninstall_rule,
+            json,
+        }) => {
+            if install_rule {
+                let path = am_core::task_log_guard::install_guard_rule()?;
+                println!("✅ Installed task log guard rule into {}", path.display());
+                return Ok(());
+            }
+            if uninstall_rule {
+                let path = am_core::task_log_guard::uninstall_guard_rule()?;
+                println!("✅ Removed task log guard rule from {}", path.display());
+                return Ok(());
+            }
+            if clean_stale {
+                let res = am_core::task_log_guard::clean_stale_task_logs(threshold_mb);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "🧹 Removed {} stale oversized log(s), freed {:.2} MiB (skipped {} active).",
+                        res.removed_count,
+                        res.freed_bytes as f64 / (1024.0 * 1024.0),
+                        res.skipped_active_count
+                    );
+                }
+                return Ok(());
+            }
+            let report = am_core::task_log_guard::scan_task_logs(threshold_mb, 2000);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "🛡️ Task Log Guard (threshold: {} MiB) | Scanned: {} | Oversized: {} | Active rewriting: {} | Rule: {}",
+                    report.threshold_mb,
+                    report.total_logs_scanned,
+                    report.oversized_count,
+                    report.active_oversized_count,
+                    if report.rule_installed { "installed" } else { "not installed" }
+                );
+                for entry in &report.entries {
+                    let status = if entry.is_active { "ACTIVE" } else { "STALE" };
+                    println!(
+                        "  [{}] [{}] {:.2} MiB  {}",
+                        status,
+                        entry.source,
+                        entry.size_bytes as f64 / (1024.0 * 1024.0),
+                        entry.path
+                    );
+                }
+            }
+            return Ok(());
+        }
         Some(Commands::Stats {
             source: StatsSource::Local,
             view,
@@ -501,6 +576,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Commands::Toolbox { action }) => {
             handle_toolbox(action)?;
         }
+        Some(Commands::LogGuard { .. }) => {}
         Some(Commands::Fingerprint) => {
             handle_fingerprint().await?;
         }

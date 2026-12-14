@@ -5,6 +5,24 @@
 
 ---
 
+## am-v0.0.16 (2026-12-14)
+
+### English
+
+- **Antigravity 2.40.0+ Unified Keychain Credential Sync (App / IDE / CLI)** ([Issue #4269](https://github.com/lbjlaq/Antigravity-Manager/issues/4269), [Issue #4276](https://github.com/lbjlaq/Antigravity-Manager/issues/4276), [Issue #4281](https://github.com/lbjlaq/Antigravity-Manager/issues/4281), [PR #4280](https://github.com/lbjlaq/Antigravity-Manager/pull/4280), thanks to `@cubelikeplayDaniel`):
+  - Sync macOS `gemini / antigravity-unified` Keychain credentials in place (preserving client-owned metadata such as `auth_method`, `unified`, and `writer_id`) with read-back verification across **App**, **IDE**, and **CLI (`agy`)** switches, while keeping full backward compatibility with legacy `< 2.40.0` installs and unmigrated `2.40.0` environments.
+  - Perform a full App restart on `2.40.0+` instead of `language_server`-only hot reload, clean `~/Library/Application Support/Antigravity/credential-user-scope` stale session cache, and report per-target failures in `target=all`.
+  - Prioritize reading `gemini / antigravity-unified` when detecting active credentials and keep App / IDE / CLI active account badges synchronized when unified session mode (`~/.gemini/antigravity-unified-session`) is active.
+- **Toolbox Task Log Guard (Cross-Platform SSD Write Protection)**: Add a self-contained, removable `task_log_guard` module (`am log-guard` CLI + Toolbox card) with 2-second metadata-only dual sampling across App / IDE / CLI `task-*.log` files, safe stale-log cleanup, and one-click install/uninstall of gentle output-cap rules in `~/.gemini/GEMINI.md`.
+
+### 中文
+
+- **适配 Antigravity 2.40.0+ 统一凭据体系（App / IDE / CLI 全端同步）**（[Issue #4269](https://github.com/lbjlaq/Antigravity-Manager/issues/4269)、[Issue #4276](https://github.com/lbjlaq/Antigravity-Manager/issues/4276)、[Issue #4281](https://github.com/lbjlaq/Antigravity-Manager/issues/4281)、[PR #4280](https://github.com/lbjlaq/Antigravity-Manager/pull/4280)，感谢 `@cubelikeplayDaniel`）：
+  - 切换 **App**、**IDE**、**CLI（`agy`）** 时，若 macOS Keychain 存在 `gemini / antigravity-unified` 统一凭据，原地保留客户端元数据（`auth_method`、`unified`、`writer_id`）更新令牌并读回校验；同时完全兼容低于 `2.40.0` 的旧版本及尚未迁移至 unified 模式的 `2.40.0` 环境。
+  - `2.40.0+` 经典客户端切号改为完整重启 App，补充清理 `~/Library/Application Support/Antigravity/credential-user-scope` 陈旧会话缓存，并在 `target=all` 切换时汇总返回各目标失败项。
+  - 检测当前活跃凭据时优先读取 `gemini / antigravity-unified`，并在 unified 会话模式（`~/.gemini/antigravity-unified-session`）下自动同步 App / IDE / CLI 三端的当前激活标签，避免多端标签显示错位。
+- **工具箱新增「任务日志守护」（跨平台 SSD 写入保护）**：新增高内聚、可独立移除的 `task_log_guard` 模块（支持 GUI 工具箱卡片与 `am log-guard` CLI），通过 2 秒纯元数据双采样检测 App / IDE / CLI 的 `task-*.log` 异常全量重写，支持一键清理静止大日志，以及一键安装/无痕卸载 `~/.gemini/GEMINI.md` 温和防护规则。
+
 ## am-v0.0.15 (2026-12-12)
 
 ### English

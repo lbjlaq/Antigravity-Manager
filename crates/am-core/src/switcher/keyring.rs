@@ -12,9 +12,12 @@ pub(super) fn uses_unified_app_keyring(version: &str) -> bool {
 pub(super) fn requires_unified_app_keyring(
     version: Option<&str>,
     marker_exists: bool,
-    scope_exists: bool,
+    _scope_exists: bool,
 ) -> bool {
-    if !marker_exists && !scope_exists {
+    // Only ~/.gemini/antigravity-unified-session indicates an active unified session.
+    // credential-user-scope is a language_server session cache present since 2.34+ and on
+    // unmigrated 2.40.0 installs that still use legacy gemini/antigravity credentials.
+    if !marker_exists {
         return false;
     }
     version.map(uses_unified_app_keyring).unwrap_or(true)
@@ -118,7 +121,7 @@ fn security_output(
 pub(super) fn sync_unified_with<F, W>(
     account: &crate::types::Account,
     marker_exists: bool,
-    credential_user_scope_exists: bool,
+    _credential_user_scope_exists: bool,
     read: F,
     write: W,
 ) -> Result<()>
@@ -128,8 +131,8 @@ where
 {
     // Preserve client-owned metadata; never replace an unknown unified format or create one by guesswork.
     let Some(old) = read()? else {
-        if marker_exists || credential_user_scope_exists {
-            anyhow::bail!("Antigravity credential-user-scope is present but its unified Keychain credential is unavailable; account switching was stopped to avoid reporting a false success");
+        if marker_exists {
+            anyhow::bail!("Antigravity antigravity-unified-session marker is present but its unified Keychain credential is unavailable; please sign in once in Antigravity App to rebuild unified credentials");
         }
         return Ok(());
     };
@@ -149,22 +152,12 @@ impl SwitchEngine {
         let marker = dirs::home_dir()
             .map(|home| home.join(".gemini/antigravity-unified-session").exists())
             .unwrap_or(false);
-        let app_data =
-            dirs::data_dir().context("Cannot resolve the macOS Application Support directory")?;
-        let scope_path = app_data.join("Antigravity/credential-user-scope");
-        let scope_exists = match fs::metadata(&scope_path) {
-            Ok(_) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => {
-                return Err(err).context("Cannot inspect Antigravity credential-user-scope")
-            }
-        };
-        let version = if marker || scope_exists {
+        let version = if marker {
             match crate::version::get_antigravity_version(crate::types::TargetHost::App) {
                 Ok(version) => Some(version.short_version),
                 Err(error) => {
                     tracing::warn!(
-                        "Cannot determine Antigravity version while a unified session marker exists; refusing an unverified legacy fallback: {}",
+                        "Cannot determine Antigravity version while antigravity-unified-session marker exists; refusing an unverified legacy fallback: {}",
                         error
                     );
                     None
@@ -173,9 +166,8 @@ impl SwitchEngine {
         } else {
             None
         };
-        let requires_unified =
-            requires_unified_app_keyring(version.as_deref(), marker, scope_exists);
-        Self::sync_unified_app_keyring_in(account, requires_unified, requires_unified, None)
+        let requires_unified = requires_unified_app_keyring(version.as_deref(), marker, false);
+        Self::sync_unified_app_keyring_in(account, requires_unified, false, None)
     }
 
     #[cfg(target_os = "macos")]
@@ -597,7 +589,7 @@ impl SwitchEngine {
         }
     }
 
-    /// 清理 2.34.0+ 客户端在会话切换时的陈旧缓存（解决 Issue #4026 根因）
+    /// 清理 2.34.0+ 客户端在会话切换时的陈旧缓存（解决 Issue #4026 / #4281）
     pub fn clean_stale_session_caches() {
         if let Some(home) = dirs::home_dir() {
             let gemini_dir = home.join(".gemini");
@@ -606,6 +598,9 @@ impl SwitchEngine {
             let agy_dir = gemini_dir.join("antigravity");
             let _ = fs::remove_file(agy_dir.join("needs-auth-cache.json"));
             let _ = fs::remove_file(agy_dir.join("credential-user-scope"));
+        }
+        if let Some(data_dir) = dirs::data_dir() {
+            let _ = fs::remove_file(data_dir.join("Antigravity/credential-user-scope"));
         }
     }
 
@@ -796,7 +791,8 @@ impl SwitchEngine {
 
     /// 跨平台仅读取系统级钥匙串/凭据管理器中的 `(refresh_token, email)`（不回退文件，对齐主分支 2.0+ 经典款与 CLI 探测）
     pub fn read_system_keyring_credential() -> Option<(Option<String>, Option<String>)> {
-        Self::read_keyring_entry("gemini", "antigravity")
+        Self::read_keyring_entry("gemini", "antigravity-unified")
+            .or_else(|| Self::read_keyring_entry("gemini", "antigravity"))
     }
 
     /// 读取桌面端文件凭据回退 `~/.gemini/jetski-standalone-oauth-token`（当系统 Keyring 不可用或被拒访问时使用）
