@@ -3,6 +3,15 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.6-beta.9 (2026-12-14)**:
+        -   **[账号切换与 2.40+ 统一会话适配] 同步 macOS 统一 Keychain 凭据并优化 2.40+ 经典版重启策略 (Fixes #4283, Ref #4269, PR #4280, PR #4285, Thanks to @cubelikeplayDaniel)**:
+            -   **macOS 2.40+ 统一凭据同步**: 在 macOS 上切换 App、IDE 与 agy CLI 时，同步更新 Keychain 中 `gemini/antigravity-unified` 统一凭据（保留原有客户端元数据并回读校验），防止启用统一会话后切号失效。(Ref #4269, PR #4280)
+            -   **2.40+ 统一会话重启策略**: 在 macOS 与 Windows 上检测到 Antigravity 2.40+ 统一会话标记时，经典版 App 跳过热切换并执行完整重启以重新加载账号状态；IDE、CLI、Plugin 及非统一会话场景继续保持原有热切换体验。(Fixes #4283, PR #4285, Thanks to @cubelikeplayDaniel)
+        -   **[代理调度] ApiKey 粘性作用域采用确定性一致性哈希锚点 (Ref #4279)**:
+            -   **跨重启稳定选号**: `AffinityScope::ApiKey` 首次分配账号时改用 FNV-1a 64-bit Rendezvous Hashing 确定性锚点选号，服务重启后只要原锚点账号健康即继续命中同一账号，硬故障排除后确定性平滑降级至下一个健康账号，无需新增配置项。(Ref #4279)
+        -   **[自动更新] 修复 Beta 通道版本比较与跨通道回退问题 (PR #4284, Thanks to @miunasu)**:
+            -   **通道感知比较**: 修复 Beta 通道更新检查的版本比较逻辑，防止跨通道错误回退。(PR #4284, Thanks to @miunasu)
+
     *   **v5.0.6-beta.8 (2026-12-13)**:
         -   **[网关错误处理] 区分 Gemini 安全拒绝并保留代理错误原因 (PR #4266, #4268, Thanks to @miunasu)**:
             -   **安全拒绝与流异常区分**: Gemini 明确返回的安全拒绝不再被误判为流结束或探测错误；跨 Gemini、Claude、OpenAI Chat 与 Responses 路径统一保留正确结果。(PR #4266, Thanks to @miunasu)

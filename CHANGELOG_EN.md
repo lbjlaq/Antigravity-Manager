@@ -3,6 +3,15 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.9 (2026-12-14)**:
+        -   **[Account Switching & 2.40+ Unified Session] Sync macOS Unified Keychain Credentials and Restart Unified Classic Sessions (Fixes #4283, Ref #4269, PR #4280, PR #4285, Thanks to @cubelikeplayDaniel)**:
+            -   **macOS 2.40+ Unified Keychain Sync**: Synchronize the `gemini/antigravity-unified` Keychain entry (preserving client-owned metadata with readback verification) when switching App, IDE, or agy CLI on macOS, preventing stale sessions on unified 2.40+ installs. (Ref #4269, PR #4280)
+            -   **2.40+ Unified Classic Restart Policy**: Skip hot-switch and perform a full host restart for Antigravity 2.40+ Classic App when unified session markers are present on macOS or Windows, while keeping hot-switch intact for IDE, CLI, Plugin, and pre-2.40/non-unified installs. (Fixes #4283, PR #4285, Thanks to @cubelikeplayDaniel)
+        -   **[Proxy Scheduling] Deterministic Rendezvous Hashing Anchor for ApiKey Affinity (Ref #4279)**:
+            -   **Restart-Stable Anchoring**: Use FNV-1a 64-bit Rendezvous Hashing (HRW) for initial account selection under `AffinityScope::ApiKey` so healthy anchors remain stable across restarts and fall back deterministically on hard failures without adding new configuration knobs. (Ref #4279)
+        -   **[Updater] Channel-Aware Beta Version Comparison (PR #4284, Thanks to @miunasu)**:
+            -   **Prevent Cross-Channel Fallback**: Make beta channel version comparison channel-aware and prevent unintended cross-channel fallback. (PR #4284, Thanks to @miunasu)
+
     *   **v5.0.6-beta.8 (2026-12-13)**:
         -   **[Gateway Error Handling] Distinguish Gemini Safety Rejections and Preserve Proxy Error Causes (PR #4266, #4268, Thanks to @miunasu)**:
             -   **Safety Rejections vs. Stream Errors**: Explicit Gemini safety rejections are no longer misclassified as stream EOF or probe errors; the correct result is preserved across Gemini, Claude, OpenAI Chat, and Responses paths. (PR #4266, Thanks to @miunasu)
