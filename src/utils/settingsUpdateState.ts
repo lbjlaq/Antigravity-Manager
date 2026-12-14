@@ -81,3 +81,32 @@ export function stripNonAppConfigUpdateFields(config: AppConfig): AppConfig {
 export function shouldShowQuietAutostart(isTauriEnv: boolean, autoLaunchEnabled: boolean): boolean {
     return isTauriEnv && autoLaunchEnabled;
 }
+
+/**
+ * Only Stable updates may fall back to the default Tauri plugin `check()` call.
+ * The default plugin updater uses the static Stable endpoint and standard SemVer comparator,
+ * so falling back to it on the Beta channel would silently cross channels or reject
+ * same-core beta builds (e.g. `5.0.6` -> `5.0.6-beta.8`).
+ */
+export function shouldFallbackToDefaultPluginUpdater(channel?: 'stable' | 'beta'): boolean {
+    return channel !== 'beta';
+}
+
+/**
+ * Guard fallback native update metadata against cross-channel contamination.
+ * Stable channel updates must never accept a pre-release version string.
+ */
+export function isNativeUpdateVersionAllowedForChannel(
+    version: string,
+    channel?: 'stable' | 'beta'
+): boolean {
+    const normalized = version.trim();
+    if (!normalized) {
+        return false;
+    }
+    if (channel !== 'beta') {
+        const withoutBuild = normalized.split('+')[0];
+        return !withoutBuild.includes('-');
+    }
+    return true;
+}

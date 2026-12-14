@@ -9,6 +9,8 @@ import {
     resolveInitialUpdateSettings,
     stripNonAppConfigUpdateFields,
     shouldShowQuietAutostart,
+    shouldFallbackToDefaultPluginUpdater,
+    isNativeUpdateVersionAllowedForChannel,
 } from '../settingsUpdateState';
 
 let passed = 0;
@@ -154,6 +156,21 @@ await test('shouldShowQuietAutostart reveals quiet startup only in Tauri when au
     assertEqual(shouldShowQuietAutostart(true, false), false, 'tauri + autoLaunch OFF');
     assertEqual(shouldShowQuietAutostart(false, true), false, 'web + autoLaunch ON');
     assertEqual(shouldShowQuietAutostart(false, false), false, 'web + autoLaunch OFF');
+});
+
+await test('shouldFallbackToDefaultPluginUpdater blocks fallback on beta channel', () => {
+    assertEqual(shouldFallbackToDefaultPluginUpdater('beta'), false, 'beta channel');
+    assertEqual(shouldFallbackToDefaultPluginUpdater('stable'), true, 'stable channel');
+    assertEqual(shouldFallbackToDefaultPluginUpdater(undefined), true, 'default/stable channel');
+});
+
+await test('isNativeUpdateVersionAllowedForChannel rejects prereleases on stable channel', () => {
+    assertEqual(isNativeUpdateVersionAllowedForChannel('5.0.6-beta.8', 'stable'), false, 'beta on stable');
+    assertEqual(isNativeUpdateVersionAllowedForChannel('5.0.7-beta.1', undefined), false, 'beta on default stable');
+    assertEqual(isNativeUpdateVersionAllowedForChannel('5.0.7', 'stable'), true, 'stable on stable');
+    assertEqual(isNativeUpdateVersionAllowedForChannel('5.0.6-beta.8', 'beta'), true, 'beta on beta');
+    assertEqual(isNativeUpdateVersionAllowedForChannel('5.0.7', 'beta'), true, 'stable on beta');
+    assertEqual(isNativeUpdateVersionAllowedForChannel('   ', 'beta'), false, 'empty version');
 });
 
 console.log(`\nSettings update state tests: ${passed} passed, ${failed} failed`);

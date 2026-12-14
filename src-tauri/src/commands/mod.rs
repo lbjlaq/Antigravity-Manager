@@ -1552,50 +1552,38 @@ pub async fn check_for_updates(
     }
 }
 
-/// 基于动态通道和端点进行原生更新检查，支持预发布版 (Beta) 与正式版自动更新分离
-#[tauri::command]
-pub async fn check_native_update<R: tauri::Runtime>(
-    webview: tauri::Webview<R>,
-    endpoint: Option<String>,
-    proxy: Option<String>,
-) -> Result<Option<NativeUpdateMetadata>, String> {
+async fn run_native_updater_check<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    target_endpoint: &str,
+    proxy_url: Option<&str>,
+    channel: crate::modules::update_checker::UpdateChannel,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
     use tauri_plugin_updater::UpdaterExt;
     use url::Url;
 
-    let target_endpoint = if let Some(ep) = endpoint.filter(|s| !s.trim().is_empty()) {
-        ep
-    } else {
-        let settings = crate::modules::update_checker::load_update_settings().unwrap_or_default();
-        match settings.update_channel {
-            crate::modules::update_checker::UpdateChannel::Beta => {
-                crate::modules::update_checker::PREVIEW_UPDATER_JSON_URL.to_string()
-            }
-            crate::modules::update_checker::UpdateChannel::Stable => {
-                crate::modules::update_checker::STABLE_UPDATER_JSON_URL.to_string()
-            }
-        }
-    };
-
-    crate::modules::logger::log_info(&format!("原生更新器准备检查目标地址: {}", target_endpoint));
+    crate::modules::logger::log_info(&format!(
+        "原生更新器准备检查目标地址 ({:?} channel): {}",
+        channel, target_endpoint
+    ));
 
     let mut builder = webview.updater_builder();
 
-    let url = Url::parse(&target_endpoint)
+    let url = Url::parse(target_endpoint)
         .map_err(|e| format!("无效的更新地址 '{}': {}", target_endpoint, e))?;
     builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
 
-    let proxy_url = proxy.or_else(crate::modules::update_checker::get_upstream_proxy_url);
     if let Some(proxy_str) = proxy_url {
-        if let Ok(proxy_parsed) = Url::parse(&proxy_str) {
+        if let Ok(proxy_parsed) = Url::parse(proxy_str) {
             crate::modules::logger::log_info(&format!("原生更新器应用代理配置: {}", proxy_str));
             builder = builder.proxy(proxy_parsed);
         }
     }
 
-    builder = builder.version_comparator(|current, release| {
-        crate::modules::update_checker::compare_versions(
+    builder = builder.version_comparator(move |current, release| {
+        crate::modules::update_checker::compare_versions_for_channel(
             &release.version.to_string(),
             &current.to_string(),
+            channel,
         )
     });
 
@@ -1605,16 +1593,76 @@ pub async fn check_native_update<R: tauri::Runtime>(
         msg
     })?;
 
-    let update = updater.check().await.map_err(|e| {
+    updater.check().await.map_err(|e| {
         let msg = format!("原生更新器检查失败: {}", e);
         crate::modules::logger::log_error(&msg);
         msg
-    })?;
+    })
+}
+
+/// 基于动态通道和端点进行原生更新检查，支持预发布版 (Beta) 与正式版自动更新分离
+#[tauri::command]
+pub async fn check_native_update<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    endpoint: Option<String>,
+    proxy: Option<String>,
+    channel: Option<crate::modules::update_checker::UpdateChannel>,
+) -> Result<Option<NativeUpdateMetadata>, String> {
+    let settings = crate::modules::update_checker::load_update_settings().unwrap_or_default();
+    let (effective_channel, target_endpoint) =
+        crate::modules::update_checker::resolve_native_update_target(
+            channel,
+            endpoint.as_deref(),
+            settings.update_channel,
+        );
+
+    let proxy_url = proxy
+        .filter(|s| !s.trim().is_empty())
+        .or_else(crate::modules::update_checker::get_upstream_proxy_url);
+
+    let update = match run_native_updater_check(
+        &webview,
+        &target_endpoint,
+        proxy_url.as_deref(),
+        effective_channel,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(primary_err) => {
+            if effective_channel == crate::modules::update_checker::UpdateChannel::Beta {
+                if let Ok(fallback_endpoint) =
+                    crate::modules::update_checker::resolve_fallback_prerelease_updater_json_url()
+                        .await
+                {
+                    if fallback_endpoint != target_endpoint {
+                        crate::modules::logger::log_warn(&format!(
+                            "Beta 原生更新端点失败 ({})，尝试同通道版本化预发布端点: {}",
+                            primary_err, fallback_endpoint
+                        ));
+                        run_native_updater_check(
+                            &webview,
+                            &fallback_endpoint,
+                            proxy_url.as_deref(),
+                            effective_channel,
+                        )
+                        .await?
+                    } else {
+                        return Err(primary_err);
+                    }
+                } else {
+                    return Err(primary_err);
+                }
+            } else {
+                return Err(primary_err);
+            }
+        }
+    };
 
     if let Some(update) = update {
         crate::modules::logger::log_info(&format!(
-            "原生更新器发现可用更新: {} (当前版本: {})",
-            update.version, update.current_version
+            "原生更新器发现可用更新 ({:?} channel): {} (当前版本: {})",
+            effective_channel, update.version, update.current_version
         ));
         let current_version = update.current_version.clone();
         let version = update.version.clone();
@@ -1635,7 +1683,10 @@ pub async fn check_native_update<R: tauri::Runtime>(
         };
         Ok(Some(metadata))
     } else {
-        crate::modules::logger::log_info("原生更新器未检测到更新");
+        crate::modules::logger::log_info(&format!(
+            "原生更新器未检测到更新 ({:?} channel)",
+            effective_channel
+        ));
         Ok(None)
     }
 }
