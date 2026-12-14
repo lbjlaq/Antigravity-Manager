@@ -36,10 +36,10 @@ where
 
     impl CollectorState {
         fn ingest_line(&mut self, line: &str, response: &mut OpenAIResponse) {
-            if !line.starts_with("data: ") {
+            let Some(data) = line.strip_prefix("data:") else {
                 return;
-            }
-            let data_str = line.trim_start_matches("data: ").trim();
+            };
+            let data_str = data.trim();
             if data_str.is_empty() || data_str == "[DONE]" {
                 return;
             }
@@ -209,6 +209,17 @@ where
         return Err(err_msg);
     }
 
+    // A heartbeat, role or usage frame alone must not become a successful empty reply (#3257).
+    if state.content_parts.iter().all(String::is_empty)
+        && state.refusal_parts.iter().all(String::is_empty)
+        && state.reasoning_parts.iter().all(String::is_empty)
+        && state.tool_calls_map.is_empty()
+        && state.safety_rejection.is_none()
+        && matches!(state.finish_reason.as_deref(), None | Some("" | "stop"))
+    {
+        return Err("OpenAI stream ended without a chat result".to_string());
+    }
+
     // Construct final message
     let full_content = state.content_parts.join("");
     let full_refusal = if state.refusal_parts.is_empty() {
@@ -286,4 +297,62 @@ where
     });
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_streams_without_a_chat_result() {
+        for body in [
+            "",
+            ": ping\n\ndata: [DONE]\n\n",
+            "data: broken\n\ndata: [DONE]\n\n",
+            r#"data: {"choices":[],"usage":{}}"#,
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ] {
+            let stream =
+                futures::stream::iter([Ok::<_, String>(Bytes::from_static(body.as_bytes()))]);
+            assert!(collect_stream_to_json(stream).await.is_err(), "{body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_non_text_results_and_upstream_errors() {
+        for body in [
+            r#"data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}"#,
+            r#"data: {"choices":[{"delta":{"refusal":"declined"}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"lookup","arguments":"{}"}}]}}]}"#,
+            r#"data: {"choices":[{"finish_reason":"length"}]}"#,
+            r#"data: {"choices":[{"finish_reason":"content_filter"}]}"#,
+        ] {
+            let stream =
+                futures::stream::iter([Ok::<_, String>(Bytes::from_static(body.as_bytes()))]);
+            assert!(collect_stream_to_json(stream).await.is_ok(), "{body:?}");
+        }
+        let stream = futures::stream::iter([Ok::<_, String>(Bytes::from_static(
+            br#"data: {"error":{"message":"upstream failed"}}"#,
+        ))]);
+        assert_eq!(
+            collect_stream_to_json(stream).await.err().as_deref(),
+            Some("upstream failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_compact_data_frames_split_across_chunks() {
+        let stream = futures::stream::iter([
+            Ok::<_, String>(Bytes::from_static(b"da")),
+            Ok(Bytes::from_static(
+                br#"ta:{"choices":[{"delta":{"content":"hello"}}]}"#,
+            )),
+        ]);
+        let response = collect_stream_to_json(stream).await.unwrap();
+        assert!(matches!(
+            &response.choices[0].message.content,
+            Some(OpenAIContent::String(text)) if text == "hello"
+        ));
+    }
 }
