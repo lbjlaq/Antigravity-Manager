@@ -5,6 +5,10 @@ import { useTranslation } from 'react-i18next';
 import { Update, check as tauriCheck } from '@tauri-apps/plugin-updater';
 import { relaunch as tauriRelaunch } from '@tauri-apps/plugin-process';
 import { isTauri } from '../utils/env';
+import {
+  isNativeUpdateVersionAllowedForChannel,
+  shouldFallbackToDefaultPluginUpdater,
+} from '../utils/settingsUpdateState';
 import { showToast } from './common/ToastContainer';
 
 interface UpdateInfo {
@@ -132,15 +136,34 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
         const metadata = await invoke<any>('check_native_update', {
           endpoint: info.updater_json_url,
           proxy: info.proxy_url,
+          channel: info.channel,
         });
         if (metadata) {
           update = new Update(metadata);
         }
       } catch (err) {
+        if (!shouldFallbackToDefaultPluginUpdater(info.channel)) {
+          console.warn(
+            'Native Beta update check failed; skipping default Stable plugin fallback:',
+            err
+          );
+          throw err;
+        }
         console.warn('Native update check via command failed, trying fallback plugin check:', err);
-        update = await tauriCheck(
+        const fallbackUpdate = await tauriCheck(
           info.proxy_url ? { proxy: info.proxy_url } : undefined
         );
+        if (
+          fallbackUpdate &&
+          isNativeUpdateVersionAllowedForChannel(fallbackUpdate.version, info.channel)
+        ) {
+          update = fallbackUpdate;
+        } else if (fallbackUpdate) {
+          console.warn(
+            `Discarded fallback plugin update ${fallbackUpdate.version} due to channel mismatch (${info.channel ?? 'stable'})`
+          );
+          await fallbackUpdate.close().catch(() => {});
+        }
       }
 
       if (!update) {
