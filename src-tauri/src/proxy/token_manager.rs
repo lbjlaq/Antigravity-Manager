@@ -3733,6 +3733,64 @@ impl TokenManager {
         )
     }
 
+    /// FNV-1a 64-bit Rendezvous (HRW) hash for deterministic ApiKey-scoped account anchoring.
+    /// Guarantees restart-stable selection and minimal remapping when unrelated accounts change.
+    fn rendezvous_hash_64(affinity_key: &str, account_id: &str) -> u64 {
+        const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME: u64 = 0x100000001b3;
+        let mut hash = FNV_OFFSET_BASIS;
+        for b in affinity_key.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        for b in account_id.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash
+    }
+
+    /// Deterministically select a stable anchor account for `AffinityScope::ApiKey`
+    /// using Rendezvous Hashing (HRW) over eligible healthy candidates.
+    fn select_deterministic_anchor_for_model<'a>(
+        &self,
+        candidates: &'a [ProxyToken],
+        attempted: &HashSet<String>,
+        normalized_target: &str,
+        quota_protection_enabled: bool,
+        affinity_key: &str,
+    ) -> Option<&'a ProxyToken> {
+        let mut available: Vec<&ProxyToken> = candidates
+            .iter()
+            .filter(|t| !attempted.contains(&t.account_id))
+            .filter(|t| {
+                !quota_protection_enabled || !t.protected_models.contains(normalized_target)
+            })
+            .filter(|t| !self.qos_guardian.is_jailed_or_probing(&t.account_id))
+            .collect();
+
+        if available.is_empty() {
+            return None;
+        }
+
+        let healthy: Vec<&ProxyToken> = available
+            .iter()
+            .copied()
+            .filter(|t| self.qos_guardian.is_healthy(&t.account_id))
+            .collect();
+        if !healthy.is_empty() {
+            available = healthy;
+        }
+
+        available.into_iter().max_by(|a, b| {
+            let ha = Self::rendezvous_hash_64(affinity_key, &a.account_id);
+            let hb = Self::rendezvous_hash_64(affinity_key, &b.account_id);
+            ha.cmp(&hb).then_with(|| b.account_id.cmp(&a.account_id))
+        })
+    }
+
     fn select_with_p2c_for_model<'a>(
         &self,
         candidates: &'a [ProxyToken],
@@ -5403,13 +5461,37 @@ impl TokenManager {
                         }
                     }
 
-                    if let Some(selected) = self.select_with_p2c_for_model(
-                        &non_limited,
-                        &attempted,
-                        target_model,
-                        &normalized_target,
-                        quota_protection_enabled,
-                    ) {
+                    let selected_opt = if scheduling.resolve_affinity_scope()
+                        == crate::proxy::sticky_config::AffinityScope::ApiKey
+                    {
+                        if let Some(sid) = session_id {
+                            self.select_deterministic_anchor_for_model(
+                                &non_limited,
+                                &attempted,
+                                &normalized_target,
+                                quota_protection_enabled,
+                                sid,
+                            )
+                        } else {
+                            self.select_with_p2c_for_model(
+                                &non_limited,
+                                &attempted,
+                                target_model,
+                                &normalized_target,
+                                quota_protection_enabled,
+                            )
+                        }
+                    } else {
+                        self.select_with_p2c_for_model(
+                            &non_limited,
+                            &attempted,
+                            target_model,
+                            &normalized_target,
+                            quota_protection_enabled,
+                        )
+                    };
+
+                    if let Some(selected) = selected_opt {
                         target_token = Some(selected.clone());
                         need_update_last_used =
                             Some((selected.account_id.clone(), std::time::Instant::now()));
@@ -16528,6 +16610,127 @@ mod tests {
             err_msg.contains("Exclusive model binding"),
             "error message must clearly indicate exclusive binding: {}",
             err_msg
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_api_key_affinity_deterministic_anchor_across_restarts_and_failover() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("ats-hrw-anchor-{}", uuid::Uuid::new_v4()));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        for id in ["acc-a", "acc-b", "acc-c", "acc-d"] {
+            let acc_json = serde_json::json!({
+                "id": id,
+                "email": format!("{id}@example.com"),
+                "token": {
+                    "access_token": format!("atk-{id}"),
+                    "refresh_token": format!("rtk-{id}"),
+                    "expires_in": 3600,
+                    "expiry_timestamp": now + 3600,
+                    "project_id": "test-project"
+                },
+                "disabled": false,
+                "quota": {
+                    "models": [
+                        { "name": "gemini-2.5-flash", "percentage": 100, "reset_time": "2026-12-31T00:00:00Z" }
+                    ]
+                },
+                "created_at": now,
+                "last_used": now
+            });
+            std::fs::write(
+                accounts_dir.join(format!("{id}.json")),
+                serde_json::to_string_pretty(&acc_json).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let affinity_key = "apikey:user-token-alpha";
+        let excluded = HashSet::new();
+
+        // Simulate two independent restarts loading the same account pool.
+        let m1 = TokenManager::new(tmp_root.clone());
+        m1.load_accounts().await.unwrap();
+        m1.update_sticky_config(crate::proxy::sticky_config::StickySessionConfig {
+            mode: crate::proxy::sticky_config::SchedulingMode::CacheFirst,
+            affinity_scope: crate::proxy::sticky_config::AffinityScope::ApiKey,
+            ..Default::default()
+        })
+        .await;
+
+        let m2 = TokenManager::new(tmp_root.clone());
+        m2.load_accounts().await.unwrap();
+        m2.update_sticky_config(crate::proxy::sticky_config::StickySessionConfig {
+            mode: crate::proxy::sticky_config::SchedulingMode::CacheFirst,
+            affinity_scope: crate::proxy::sticky_config::AffinityScope::ApiKey,
+            ..Default::default()
+        })
+        .await;
+
+        let (_, _, _, first_pick, _) = m1
+            .get_token_filtered(
+                "gemini",
+                false,
+                Some(affinity_key),
+                "gemini-2.5-flash",
+                &excluded,
+            )
+            .await
+            .expect("first manager should pick an anchor");
+
+        let (_, _, _, second_pick, _) = m2
+            .get_token_filtered(
+                "gemini",
+                false,
+                Some(affinity_key),
+                "gemini-2.5-flash",
+                &excluded,
+            )
+            .await
+            .expect("restarted manager should pick an anchor");
+
+        assert_eq!(
+            first_pick, second_pick,
+            "ApiKey affinity must deterministically select the same anchor across restarts"
+        );
+
+        // When the primary anchor is excluded (hard failure), both managers must deterministically
+        // fall back to the exact same secondary anchor.
+        let mut excluded_primary = HashSet::new();
+        excluded_primary.insert(first_pick.clone());
+        m1.clear_session_binding(affinity_key);
+        m2.clear_session_binding(affinity_key);
+
+        let (_, _, _, failover_1, _) = m1
+            .get_token_filtered(
+                "gemini",
+                false,
+                Some(affinity_key),
+                "gemini-2.5-flash",
+                &excluded_primary,
+            )
+            .await
+            .expect("m1 failover should succeed");
+        let (_, _, _, failover_2, _) = m2
+            .get_token_filtered(
+                "gemini",
+                false,
+                Some(affinity_key),
+                "gemini-2.5-flash",
+                &excluded_primary,
+            )
+            .await
+            .expect("m2 failover should succeed");
+
+        assert_ne!(failover_1, first_pick);
+        assert_eq!(
+            failover_1, failover_2,
+            "Failover anchor must also be deterministic across restarts"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
