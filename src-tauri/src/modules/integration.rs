@@ -1615,6 +1615,51 @@ fn apply_account_credentials(
     Ok(())
 }
 
+fn unified_classic_session_markers_exist() -> (bool, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let scope_exists = dirs::data_dir()
+            .is_some_and(|path| path.join("Antigravity/credential-user-scope").exists());
+        let marker_exists = dirs::home_dir()
+            .is_some_and(|home| home.join(".gemini/antigravity-unified-session").exists());
+        return (marker_exists, scope_exists);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let scope_exists = dirs::data_dir()
+            .is_some_and(|path| path.join("Antigravity/credential-user-scope").exists());
+        return (false, scope_exists);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        (false, false)
+    }
+}
+
+fn requires_unified_classic_full_restart(
+    effective_target: Option<&str>,
+    is_ide: bool,
+    version: Option<&str>,
+    marker_exists: bool,
+    scope_exists: bool,
+) -> bool {
+    if is_ide
+        || matches!(
+            effective_target,
+            Some("ide" | "agy" | "acp" | "plugin" | "ide-plugin")
+        )
+        || (!marker_exists && !scope_exists)
+    {
+        return false;
+    }
+
+    version
+        .map(|v| version::compare_version(v, "2.40.0") != std::cmp::Ordering::Less)
+        .unwrap_or(true)
+}
+
 fn execute_desktop_account_switch(
     app_handle: &tauri::AppHandle,
     account: &crate::models::Account,
@@ -1712,6 +1757,22 @@ fn execute_desktop_account_switch(
     let active_exe_path = process::get_antigravity_executable_path(effective_target);
     let active_args = process::get_args_from_running_process(effective_target);
 
+    // Antigravity 2.40+ keeps the classic App session behind a unified credential scope.
+    // Restart the host process on macOS and Windows so the new process re-reads the account
+    // state. The marker is only a process-mode signal; this does not attempt to decode or
+    // overwrite client-owned safeStorage data.
+    let (unified_marker_exists, credential_scope_exists) = unified_classic_session_markers_exist();
+    let unified_classic_session = requires_unified_classic_full_restart(
+        effective_target,
+        is_ide,
+        version::get_antigravity_version_with_path(effective_target, active_exe_path.as_deref())
+            .ok()
+            .map(|v| v.short_version)
+            .as_deref(),
+        unified_marker_exists,
+        credential_scope_exists,
+    );
+
     // 2. 决定切换模式（热切号 / 完整重启）并处理进程与凭据
     //
     //    · 热切号（原生经典版与 Antigravity IDE 统一支持，issue #3503 / issue #3637）：
@@ -1728,7 +1789,7 @@ fn execute_desktop_account_switch(
     let mut killed_subprocesses = Vec::new();
 
     // 只要目标客户端正在运行，统一优先尝试无感热切号
-    if running {
+    if running && !unified_classic_session {
         apply_account_credentials(
             account,
             effective_target,
@@ -1787,7 +1848,7 @@ fn execute_desktop_account_switch(
         }
     }
 
-    if !hot_switch && running {
+    if (unified_classic_session || !hot_switch) && running {
         process::close_antigravity(20, effective_target)?;
         // 完整重启路径必须在彻底终止主进程之后重新断言写入凭据，
         // 消除外部客户端退出钩子在关机瞬间回写陈旧 Session Token 的竞态
@@ -3351,6 +3412,52 @@ impl SystemIntegration for SystemManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_classic_session_requires_full_restart_for_supported_hosts() {
+        assert!(requires_unified_classic_full_restart(
+            Some("classic"),
+            false,
+            Some("2.40.0"),
+            false,
+            true,
+        ));
+        assert!(requires_unified_classic_full_restart(
+            Some("classic"),
+            false,
+            Some("2.41.0"),
+            true,
+            false,
+        ));
+        assert!(!requires_unified_classic_full_restart(
+            Some("classic"),
+            false,
+            Some("2.39.0"),
+            false,
+            true,
+        ));
+        assert!(!requires_unified_classic_full_restart(
+            Some("ide"),
+            true,
+            Some("2.40.0"),
+            true,
+            true,
+        ));
+        assert!(!requires_unified_classic_full_restart(
+            Some("agy"),
+            false,
+            Some("2.40.0"),
+            true,
+            true,
+        ));
+        assert!(requires_unified_classic_full_restart(
+            Some("classic"),
+            false,
+            None,
+            true,
+            false,
+        ));
+    }
 
     #[test]
     fn agy_credentials_require_an_exact_nonempty_readback() {
