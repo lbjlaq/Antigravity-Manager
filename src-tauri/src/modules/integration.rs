@@ -1434,6 +1434,10 @@ fn apply_account_credentials(
             account.token.is_gcp_tos,
         );
 
+        // 1.2.2 同步 macOS Antigravity 2.40.0+ 统一 Keychain 凭据 (Ref #4269, PR #4280)
+        #[cfg(target_os = "macos")]
+        sync_unified_app_keyring(account, active_exe_path)?;
+
         // 1.3 同步写入系统 Keyring (针对 IDE 2.6.0+ agy 后台语言服务鉴权真理源)
         if let Err(keyring_err) = write_to_system_keyring(account) {
             crate::modules::logger::log_warn(&format!(
@@ -1514,6 +1518,10 @@ fn apply_account_credentials(
         &account.email,
         account.token.is_gcp_tos,
     );
+
+    // 2.1.2 同步 macOS Antigravity 2.40.0+ 统一 Keychain 凭据 (Ref #4269, PR #4280)
+    #[cfg(target_os = "macos")]
+    sync_unified_app_keyring(account, active_exe_path)?;
 
     // 2.2 双写同步：若经典版存储路径下存在 SQLite state.vscdb，执行数据库 Token 注入
     // 确保原生桌面端与扩展会话状态在所有 Antigravity 变体中保持严格一致 (Fixes #3829)
@@ -1674,6 +1682,8 @@ fn execute_desktop_account_switch(
     ));
 
     if target_ide == Some("agy") {
+        #[cfg(target_os = "macos")]
+        sync_unified_app_keyring(account, None)?;
         write_to_system_keyring(account)?;
         let _ = write_to_file_credentials(account, FileCredentialTarget::AgyCli);
         // A successful write (or a file fallback) is not proof that the CLI
@@ -1993,6 +2003,258 @@ impl SystemIntegration for DesktopIntegration {
 }
 
 /// 辅助方法：向宿主操作系统的 Keychain/Credentials Manager 写入 Token
+#[cfg(target_os = "macos")]
+fn uses_unified_app_keyring(version: &str) -> bool {
+    version::compare_version(version, "2.40.0") != std::cmp::Ordering::Less
+}
+
+#[cfg(target_os = "macos")]
+fn requires_unified_app_keyring(
+    version: Option<&str>,
+    marker_exists: bool,
+    _scope_exists: bool,
+) -> bool {
+    // Only ~/.gemini/antigravity-unified-session indicates an active unified session.
+    // credential-user-scope is a language_server session cache present since 2.34+ and on
+    // unmigrated 2.40.0 installs that still use legacy gemini/antigravity credentials.
+    if !marker_exists {
+        return false;
+    }
+    version.map(uses_unified_app_keyring).unwrap_or(true)
+}
+
+#[cfg(target_os = "macos")]
+fn unified_app_payload(raw: &str, account: &crate::models::Account) -> Result<String, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let raw = raw.trim();
+    let encoded = raw.starts_with("go-keyring-base64:");
+    let decoded = if let Some(value) = raw.strip_prefix("go-keyring-base64:") {
+        let bytes = STANDARD
+            .decode(value.trim())
+            .map_err(|e| format!("Failed to decode unified credential base64: {}", e))?;
+        String::from_utf8(bytes)
+            .map_err(|e| format!("Unified credential is not valid UTF-8: {}", e))?
+    } else {
+        raw.to_owned()
+    };
+    let mut value: serde_json::Value = serde_json::from_str(&decoded)
+        .map_err(|e| format!("Unified credential is not valid JSON: {}", e))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "Unified credential is not an object".to_string())?;
+    let token = object
+        .get_mut("token")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| "Unified credential has no token object".to_string())?;
+    let raw_expiry = account.token.expiry_timestamp;
+    let expiry = if raw_expiry > 10_000_000_000 {
+        raw_expiry / 1000
+    } else {
+        raw_expiry
+    };
+    let expiry = chrono::DateTime::from_timestamp(expiry, 0)
+        .ok_or_else(|| "Invalid token expiry".to_string())?
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    token.insert(
+        "access_token".into(),
+        account.token.access_token.clone().into(),
+    );
+    token.insert(
+        "refresh_token".into(),
+        account.token.refresh_token.clone().into(),
+    );
+    token.insert("token_type".into(), "Bearer".into());
+    token.insert("expiry".into(), expiry.into());
+    token.insert("expires_in".into(), 3599.into());
+    object.insert("id_token_email".into(), account.email.clone().into());
+    object.insert(
+        "id_token".into(),
+        serde_json::to_value(&account.token.id_token)
+            .map_err(|e| format!("Failed to serialize id_token: {}", e))?,
+    );
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("Failed to serialize unified credential: {}", e))?;
+    Ok(if encoded {
+        format!("go-keyring-base64:{}", STANDARD.encode(json))
+    } else {
+        json
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn security_output_with_timeout(
+    mut command: std::process::Command,
+    input: Option<&[u8]>,
+) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Failed to start security: {}", e))?;
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| "Missing security stdin".to_string())?
+            .write_all(input)
+            .map_err(|e| format!("Failed to write security stdin: {}", e))?;
+    }
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(result) => result.map_err(|e| format!("Failed waiting for security: {}", e)),
+        Err(_) => {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+            Err("macOS Keychain operation timed out".to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sync_unified_with<F, W>(
+    account: &crate::models::Account,
+    marker_exists: bool,
+    _credential_user_scope_exists: bool,
+    read: F,
+    write: W,
+) -> Result<(), String>
+where
+    F: Fn() -> Result<Option<String>, String>,
+    W: Fn(&str) -> Result<(), String>,
+{
+    // Preserve client-owned metadata; never replace an unknown unified format or create one by guesswork.
+    let Some(old) = read()? else {
+        if marker_exists {
+            return Err(
+                "Antigravity antigravity-unified-session marker is present but its unified Keychain credential is unavailable; please sign in once in Antigravity App to rebuild unified credentials"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    };
+    let updated = unified_app_payload(&old, account)
+        .map_err(|e| format!("Unsupported unified credential format: {}", e))?;
+    write(&updated)?;
+    let actual = read()?
+        .ok_or_else(|| "Unified Keychain credential disappeared after writing".to_string())?;
+    if actual.trim() != updated {
+        return Err("Unified Keychain credential verification failed".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn sync_unified_app_keyring(
+    account: &crate::models::Account,
+    active_exe_path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let marker = dirs::home_dir()
+        .map(|home| home.join(".gemini/antigravity-unified-session").exists())
+        .unwrap_or(false);
+    let detected_version = if marker {
+        match version::get_antigravity_version_with_path(Some("classic"), active_exe_path) {
+            Ok(ver) => Some(ver.short_version),
+            Err(error) => {
+                crate::modules::logger::log_warn(&format!(
+                    "Cannot determine Antigravity version while antigravity-unified-session marker exists; refusing an unverified legacy fallback: {}",
+                    error
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let requires_unified = requires_unified_app_keyring(detected_version.as_deref(), marker, false);
+    let res = sync_unified_app_keyring_in(account, requires_unified, false, None);
+    invalidate_system_keychain_cache("gemini", "antigravity-unified");
+    res
+}
+
+#[cfg(target_os = "macos")]
+fn sync_unified_app_keyring_in(
+    account: &crate::models::Account,
+    marker: bool,
+    credential_user_scope: bool,
+    keychain: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let read = || -> Result<Option<String>, String> {
+        let mut cmd = std::process::Command::new("security");
+        cmd.args([
+            "find-generic-password",
+            "-s",
+            "gemini",
+            "-a",
+            "antigravity-unified",
+            "-w",
+        ]);
+        if let Some(path) = keychain {
+            cmd.arg(path);
+        }
+        let output = security_output_with_timeout(cmd, None)?;
+        if output.status.success() {
+            return String::from_utf8(output.stdout)
+                .map(Some)
+                .map_err(|e| format!("Unified Keychain credential is not UTF-8: {}", e));
+        }
+        if output.status.code() == Some(44) {
+            return Ok(None);
+        }
+        Err(format!(
+            "Cannot read unified Keychain credential (status {:?})",
+            output.status.code()
+        ))
+    };
+    let write = |value: &str| -> Result<(), String> {
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\r', "")
+            .replace('\n', "");
+        let path = keychain
+            .map(|p| {
+                format!(
+                    " \"{}\"",
+                    p.to_string_lossy()
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                )
+            })
+            .unwrap_or_default();
+        let input = format!(
+            "add-generic-password -U -s \"gemini\" -a \"antigravity-unified\" -w \"{}\"{}\n",
+            escaped, path
+        );
+        let mut cmd = std::process::Command::new("security");
+        cmd.arg("-i");
+        let output = security_output_with_timeout(cmd, Some(input.as_bytes()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Cannot update unified Keychain credential (status {:?})",
+                output.status.code()
+            ));
+        }
+        Ok(())
+    };
+    sync_unified_with(account, marker, credential_user_scope, read, write)
+}
+
 pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), String> {
     // 1. 构建 Token 的 JSON Payload，并将过期时间戳格式化为符合 RFC3339 的带微秒格式
     let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
@@ -3229,6 +3491,8 @@ impl SystemIntegration for CliIntegration {
         target_ide: Option<&str>,
     ) -> Result<(), String> {
         if target_ide == Some("agy") {
+            #[cfg(target_os = "macos")]
+            sync_unified_app_keyring(account, None)?;
             write_to_system_keyring(account)?;
             let _ = write_to_file_credentials(account, FileCredentialTarget::AgyCli);
             let stored = read_from_system_keyring_only()?;
@@ -3261,6 +3525,8 @@ impl SystemIntegration for CliIntegration {
             ide_exe_str.as_deref(),
         );
 
+        #[cfg(target_os = "macos")]
+        sync_unified_app_keyring(account, None)?;
         let _ = write_to_system_keyring(account);
         if let Ok(db_path) = db::get_db_path(effective_target) {
             if db_path.exists() {
@@ -4633,5 +4899,223 @@ mod tests {
             auth_read,
             KeychainLookupOutcome::Found("apple-tool-secret".to_string())
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_unified_app_keyring_sync_preserves_metadata_and_rejects_failed_writes() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use std::cell::RefCell;
+
+        let token = crate::models::TokenData::new(
+            "ya29.test-access".to_string(),
+            "1//test-refresh".to_string(),
+            3600,
+            Some("new@example.com".to_string()),
+            None,
+            None,
+            false,
+            None,
+        );
+        let account =
+            crate::models::Account::new("acc-1".to_string(), "new@example.com".to_string(), token);
+
+        let original = serde_json::json!({
+            "token": {"access_token": "old", "refresh_token": "old", "extra": "keep"},
+            "id_token_email": "old@example.com",
+            "unified": true,
+            "writer_id": "client"
+        });
+        let initial = format!(
+            "go-keyring-base64:{}",
+            STANDARD.encode(original.to_string())
+        );
+        let state = RefCell::new(Some(initial));
+
+        sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(state.borrow().clone()),
+            |val| {
+                *state.borrow_mut() = Some(val.to_string());
+                Ok(())
+            },
+        )
+        .expect("unified sync should succeed");
+
+        let written = state.borrow().clone().unwrap();
+        let decoded = String::from_utf8(
+            STANDARD
+                .decode(written.strip_prefix("go-keyring-base64:").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed["token"]["access_token"], "ya29.test-access");
+        assert_eq!(parsed["token"]["refresh_token"], "1//test-refresh");
+        assert_eq!(parsed["token"]["extra"], "keep");
+        assert_eq!(parsed["id_token_email"], "new@example.com");
+        assert_eq!(parsed["unified"], true);
+        assert_eq!(parsed["writer_id"], "client");
+
+        let marker_error = sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(None),
+            |_| panic!("must not write unified entry when absent"),
+        )
+        .unwrap_err();
+        assert!(marker_error.contains("antigravity-unified-session"));
+
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(Some("invalid".into())),
+            |_| panic!("must not write"),
+        )
+        .is_err());
+
+        assert!(!uses_unified_app_keyring("2.37.0"));
+        assert!(uses_unified_app_keyring("2.40.0"));
+        assert!(uses_unified_app_keyring("2.41.1"));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), true, false));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), false, true));
+        assert!(requires_unified_app_keyring(Some("2.40.0"), true, false));
+        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, true));
+        assert!(requires_unified_app_keyring(None, true, false));
+        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, false));
+
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(state.borrow().clone()),
+            |_| Err("denied".to_string()),
+        )
+        .is_err());
+
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(Some("{\"token\":{}}".into())),
+            |_| Ok(()),
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_unified_app_keyring_sync_uses_isolated_macos_keychain() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use std::process::Command;
+
+        struct TestKeychain(std::path::PathBuf);
+        impl Drop for TestKeychain {
+            fn drop(&mut self) {
+                let _ = Command::new("security")
+                    .arg("delete-keychain")
+                    .arg(&self.0)
+                    .output();
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("ats-4269-{}.keychain-db", uuid::Uuid::new_v4()));
+        let guard = TestKeychain(path);
+        assert!(Command::new("security")
+            .args(["create-keychain", "-p", "test-only-password"])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("security")
+            .args(["unlock-keychain", "-p", "test-only-password"])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+
+        let token = crate::models::TokenData::new(
+            "ya29.test-access".to_string(),
+            "1//test-refresh".to_string(),
+            3600,
+            Some("new@example.com".to_string()),
+            None,
+            None,
+            false,
+            None,
+        );
+        let account =
+            crate::models::Account::new("acc-2".to_string(), "new@example.com".to_string(), token);
+
+        let unsupported =
+            sync_unified_app_keyring_in(&account, true, false, Some(&guard.0)).unwrap_err();
+        assert!(unsupported.contains("antigravity-unified-session"));
+
+        let absent = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ])
+            .arg(&guard.0)
+            .output()
+            .unwrap();
+        assert_eq!(absent.status.code(), Some(44));
+
+        let fixture = STANDARD.encode(
+            r#"{"token":{"access_token":"old","refresh_token":"old"},"unified":true,"writer_id":"client"}"#,
+        );
+        assert!(Command::new("security")
+            .args([
+                "add-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+                &format!("go-keyring-base64:{}", fixture),
+                "-A",
+            ])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+
+        sync_unified_app_keyring_in(&account, true, false, Some(&guard.0))
+            .expect("isolated keychain unified sync should succeed");
+
+        let output = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ])
+            .arg(&guard.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let raw = String::from_utf8(output.stdout).unwrap();
+        let decoded = String::from_utf8(
+            STANDARD
+                .decode(raw.trim().strip_prefix("go-keyring-base64:").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed["token"]["refresh_token"], "1//test-refresh");
+        assert_eq!(parsed["id_token_email"], "new@example.com");
+        assert_eq!(parsed["unified"], true);
+        assert_eq!(parsed["writer_id"], "client");
     }
 }
