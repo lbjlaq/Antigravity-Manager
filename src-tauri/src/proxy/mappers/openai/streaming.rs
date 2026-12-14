@@ -3565,8 +3565,14 @@ mod tests {
         let user2 = json!({ "role": "user", "parts": [{ "text": "Approve request 2" }] });
         let anchor1 = crate::proxy::thinking_store::compute_causal_anchor(Some(&user1));
         let anchor2 = crate::proxy::thinking_store::compute_causal_anchor(Some(&user2));
-        let sig1 = format!("EsID{}", "1".repeat(56));
-        let sig2 = format!("EtgD{}", "2".repeat(56));
+        let signature = |seed: u8| {
+            use base64::Engine;
+            let mut raw = vec![0x12, seed];
+            raw.extend_from_slice(&[b'A'; 60]);
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        };
+        let sig1 = signature(1);
+        let sig2 = signature(2);
 
         for (resp_id, anchor, sig) in [
             ("resp-1", anchor1, sig1.clone()),
@@ -3581,6 +3587,9 @@ mod tests {
                         "finishReason": "STOP",
                         "content": {
                             "parts": [{
+                                "thought": true,
+                                "text": "Checking the approval result"
+                            }, {
                                 "text": r#"{"outcome":"allow"}"#,
                                 "thoughtSignature": sig
                             }]
@@ -3612,8 +3621,8 @@ mod tests {
         let restored = crate::proxy::thinking_store::ThinkingStore::global()
             .restore_gemini_contents(&session_id, &mut contents);
         assert_eq!(restored, 2);
-        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], sig1);
-        assert_eq!(contents[3]["parts"][0]["thoughtSignature"], sig2);
+        assert_eq!(contents[1]["parts"][1]["thoughtSignature"], sig1);
+        assert_eq!(contents[3]["parts"][1]["thoughtSignature"], sig2);
 
         let _ = crate::modules::proxy_db::delete_thinking_records_for_session(&session_id);
         crate::proxy::thinking_store::ThinkingStore::global().end_session(&session_id);
