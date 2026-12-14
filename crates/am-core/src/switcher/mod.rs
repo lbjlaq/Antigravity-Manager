@@ -25,6 +25,14 @@ pub fn is_antigravity_ide_str(s: &str) -> bool {
 
 pub struct SwitchEngine;
 
+fn supports_classic_app_hot_switch(version: Option<&str>) -> bool {
+    version
+        .map(|version| {
+            crate::version::compare_version(version, "2.40.0") == std::cmp::Ordering::Less
+        })
+        .unwrap_or(false)
+}
+
 impl SwitchEngine {
     /// 执行针对特定单一目标或全部目标的切换 (各宿主完全解耦、独立调度)
     pub fn switch(
@@ -46,10 +54,24 @@ impl SwitchEngine {
                 Self::switch_cli_agy(account)?;
             }
             TargetHost::All => {
-                let _ = Self::switch_classic_app(account, force_restart);
-                let _ = Self::switch_ide(account, force_restart);
-                let _ = Self::switch_acp_plugin(account);
-                let _ = Self::switch_cli_agy(account);
+                let results = [
+                    ("App", Self::switch_classic_app(account, force_restart)),
+                    ("IDE", Self::switch_ide(account, force_restart)),
+                    ("Plugin", Self::switch_acp_plugin(account)),
+                    ("CLI", Self::switch_cli_agy(account)),
+                ];
+                let failures: Vec<String> = results
+                    .into_iter()
+                    .filter_map(|(host, result)| {
+                        result.err().map(|error| format!("{host}: {error}"))
+                    })
+                    .collect();
+                if !failures.is_empty() {
+                    anyhow::bail!(
+                        "One or more account switches failed: {}",
+                        failures.join("; ")
+                    );
+                }
             }
         }
         Ok(())
@@ -94,24 +116,30 @@ impl SwitchEngine {
         } else {
             match version_res.as_ref() {
                 Ok(ver) => {
-                    if crate::version::compare_version(&ver.short_version, "2.34.0")
-                        != std::cmp::Ordering::Less
+                    let supports_hot_switch =
+                        supports_classic_app_hot_switch(Some(&ver.short_version));
+                    if supports_hot_switch
+                        && crate::version::compare_version(&ver.short_version, "2.34.0")
+                            != std::cmp::Ordering::Less
                     {
                         tracing::info!(
                             "[Classic] Detected version {} >= 2.34.0; attempting non-intrusive hot switch with cache clean.",
                             ver.short_version
                         );
-                        true
-                    } else {
-                        true
+                    } else if !supports_hot_switch {
+                        tracing::info!(
+                            "[Classic] Detected version {}; using a full restart to reload account state.",
+                            ver.short_version
+                        );
                     }
+                    supports_hot_switch
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "[Classic] Version detection notice ({}): keeping hot switch enabled.",
+                        "[Classic] Version detection failed ({}); using a full restart to reload account state.",
                         e
                     );
-                    true
+                    false
                 }
             }
         };
@@ -382,6 +410,189 @@ mod tests {
             }
         });
         serde_json::from_value(json).expect("valid test account")
+    }
+
+    #[test]
+    fn classic_app_hot_switch_is_disabled_for_240_and_unknown_versions() {
+        assert!(supports_classic_app_hot_switch(Some("2.37.0")));
+        assert!(!supports_classic_app_hot_switch(Some("2.40.0")));
+        assert!(!supports_classic_app_hot_switch(Some("2.41.1")));
+        assert!(!supports_classic_app_hot_switch(None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unified_app_keyring_sync_preserves_metadata_and_rejects_failed_writes() {
+        use super::keyring::{
+            requires_unified_app_keyring, sync_unified_with, uses_unified_app_keyring,
+        };
+        use std::cell::RefCell;
+        let account = make_test_account("new@example.com", None, false);
+        let original = serde_json::json!({
+            "token": {"access_token":"old", "refresh_token":"old", "extra":"keep"},
+            "id_token_email":"old@example.com", "unified":true, "writer_id":"client"
+        })
+        .to_string();
+        let state = RefCell::new(Some(original));
+        sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(state.borrow().clone()),
+            |value| {
+                *state.borrow_mut() = Some(value.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let raw = state.borrow().clone().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["writer_id"], "client");
+        assert_eq!(value["token"]["extra"], "keep");
+        assert_eq!(value["token"]["refresh_token"], "1//test-refresh");
+        assert_eq!(value["id_token_email"], "new@example.com");
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(state.borrow().clone()),
+            |_| Ok(())
+        )
+        .is_ok());
+        assert!(sync_unified_with(&account, true, false, || Ok(None), |_| Ok(())).is_err());
+        assert!(sync_unified_with(
+            &account,
+            false,
+            false,
+            || Ok(None),
+            |_| panic!("must not write")
+        )
+        .is_ok());
+        let scope_error = sync_unified_with(
+            &account,
+            false,
+            true,
+            || Ok(None),
+            |_| panic!("legacy credential write must not run when credential-user-scope exists"),
+        )
+        .unwrap_err();
+        assert!(scope_error.to_string().contains("credential-user-scope"));
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(Some("invalid".into())),
+            |_| panic!("must not write")
+        )
+        .is_err());
+        assert!(!uses_unified_app_keyring("2.37.0"));
+        assert!(uses_unified_app_keyring("2.40.0"));
+        assert!(uses_unified_app_keyring("2.41.1"));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), true, false));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), false, true));
+        assert!(requires_unified_app_keyring(Some("2.40.0"), true, false));
+        assert!(requires_unified_app_keyring(Some("2.40.0"), false, true));
+        assert!(requires_unified_app_keyring(None, true, false));
+        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, false));
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(state.borrow().clone()),
+            |_| Err(anyhow::anyhow!("denied"))
+        )
+        .is_err());
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(Some("{\"token\":{}}".into())),
+            |_| Ok(())
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unified_app_keyring_sync_uses_isolated_macos_keychain() {
+        use std::process::Command;
+        struct TestKeychain(PathBuf);
+        impl Drop for TestKeychain {
+            fn drop(&mut self) {
+                let _ = Command::new("security")
+                    .arg("delete-keychain")
+                    .arg(&self.0)
+                    .output();
+            }
+        }
+        let path =
+            std::env::temp_dir().join(format!("am-4269-{}.keychain-db", uuid::Uuid::new_v4()));
+        let guard = TestKeychain(path);
+        assert!(Command::new("security")
+            .args(["create-keychain", "-p", "test-only-password"])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("security")
+            .args(["unlock-keychain", "-p", "test-only-password"])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+        let account = make_test_account("new@example.com", None, false);
+        let unsupported =
+            SwitchEngine::sync_unified_app_keyring_in(&account, false, true, Some(&guard.0))
+                .unwrap_err();
+        assert!(unsupported.to_string().contains("credential-user-scope"));
+        let absent = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ])
+            .arg(&guard.0)
+            .output()
+            .unwrap();
+        assert_eq!(absent.status.code(), Some(44));
+
+        let fixture = general_purpose::STANDARD.encode(r#"{"token":{"access_token":"old","refresh_token":"old"},"unified":true,"writer_id":"client"}"#);
+        assert!(Command::new("security")
+            .args([
+                "add-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+                &format!("go-keyring-base64:{}", fixture),
+                "-A"
+            ])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+        SwitchEngine::sync_unified_app_keyring_in(&account, true, false, Some(&guard.0)).unwrap();
+        let output = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ])
+            .arg(&guard.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let raw = String::from_utf8(output.stdout).unwrap();
+        let parsed = SwitchEngine::parse_credential_payload(&raw).unwrap();
+        assert_eq!(parsed.0.as_deref(), Some("1//test-refresh"));
+        assert_eq!(parsed.1.as_deref(), Some("new@example.com"));
     }
 
     #[test]

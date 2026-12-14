@@ -1428,7 +1428,7 @@ async fn handle_switch_command(
         .green()
     );
 
-    if !restart {
+    if !restart && !matches!(target, TargetHost::App | TargetHost::All) {
         println!(
             "{}",
             "💡 Language Server hot-reloaded seamlessly. No application restart needed!".dimmed()

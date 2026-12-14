@@ -3,7 +3,246 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+pub(super) fn uses_unified_app_keyring(version: &str) -> bool {
+    crate::version::compare_version(version, "2.40.0") != std::cmp::Ordering::Less
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn requires_unified_app_keyring(
+    version: Option<&str>,
+    marker_exists: bool,
+    scope_exists: bool,
+) -> bool {
+    if !marker_exists && !scope_exists {
+        return false;
+    }
+    version.map(uses_unified_app_keyring).unwrap_or(true)
+}
+
+#[cfg(target_os = "macos")]
+fn unified_app_payload(raw: &str, account: &crate::types::Account) -> Result<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let raw = raw.trim();
+    let encoded = raw.starts_with("go-keyring-base64:");
+    let decoded = if let Some(value) = raw.strip_prefix("go-keyring-base64:") {
+        String::from_utf8(STANDARD.decode(value.trim())?)?
+    } else {
+        raw.to_owned()
+    };
+    let mut value: serde_json::Value = serde_json::from_str(&decoded)?;
+    let object = value
+        .as_object_mut()
+        .context("Unified credential is not an object")?;
+    let token = object
+        .get_mut("token")
+        .and_then(|v| v.as_object_mut())
+        .context("Unified credential has no token object")?;
+    let raw_expiry = account
+        .token
+        .expiry_timestamp
+        .unwrap_or_else(|| chrono::Utc::now().timestamp() + 3600);
+    let expiry = if raw_expiry > 10_000_000_000 {
+        raw_expiry / 1000
+    } else {
+        raw_expiry
+    };
+    let expiry = chrono::DateTime::from_timestamp(expiry, 0)
+        .context("Invalid token expiry")?
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    token.insert(
+        "access_token".into(),
+        account.token.access_token.clone().into(),
+    );
+    token.insert(
+        "refresh_token".into(),
+        account.token.refresh_token.clone().into(),
+    );
+    token.insert("token_type".into(), "Bearer".into());
+    token.insert("expiry".into(), expiry.into());
+    token.insert("expires_in".into(), 3599.into());
+    object.insert("id_token_email".into(), account.email.clone().into());
+    object.insert(
+        "id_token".into(),
+        serde_json::to_value(&account.token.id_token)?,
+    );
+    let json = serde_json::to_string(&value)?;
+    Ok(if encoded {
+        format!("go-keyring-base64:{}", STANDARD.encode(json))
+    } else {
+        json
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn security_output(
+    mut command: std::process::Command,
+    input: Option<&[u8]>,
+) -> Result<std::process::Output> {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("Failed to start security")?;
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .context("Missing security stdin")?
+            .write_all(input)?;
+    }
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(result) => Ok(result?),
+        Err(_) => {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+            anyhow::bail!("macOS Keychain operation timed out")
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn sync_unified_with<F, W>(
+    account: &crate::types::Account,
+    marker_exists: bool,
+    credential_user_scope_exists: bool,
+    read: F,
+    write: W,
+) -> Result<()>
+where
+    F: Fn() -> Result<Option<String>>,
+    W: Fn(&str) -> Result<()>,
+{
+    // Preserve client-owned metadata; never replace an unknown unified format or create one by guesswork.
+    let Some(old) = read()? else {
+        if marker_exists || credential_user_scope_exists {
+            anyhow::bail!("Antigravity credential-user-scope is present but its unified Keychain credential is unavailable; account switching was stopped to avoid reporting a false success");
+        }
+        return Ok(());
+    };
+    let updated =
+        unified_app_payload(&old, account).context("Unsupported unified credential format")?;
+    write(&updated)?;
+    let actual = read()?.context("Unified Keychain credential disappeared after writing")?;
+    if actual.trim() != updated {
+        anyhow::bail!("Unified Keychain credential verification failed");
+    }
+    Ok(())
+}
+
 impl SwitchEngine {
+    #[cfg(target_os = "macos")]
+    pub(super) fn sync_unified_app_keyring(account: &crate::types::Account) -> Result<()> {
+        let marker = dirs::home_dir()
+            .map(|home| home.join(".gemini/antigravity-unified-session").exists())
+            .unwrap_or(false);
+        let app_data =
+            dirs::data_dir().context("Cannot resolve the macOS Application Support directory")?;
+        let scope_path = app_data.join("Antigravity/credential-user-scope");
+        let scope_exists = match fs::metadata(&scope_path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(err).context("Cannot inspect Antigravity credential-user-scope")
+            }
+        };
+        let version = if marker || scope_exists {
+            match crate::version::get_antigravity_version(crate::types::TargetHost::App) {
+                Ok(version) => Some(version.short_version),
+                Err(error) => {
+                    tracing::warn!(
+                        "Cannot determine Antigravity version while a unified session marker exists; refusing an unverified legacy fallback: {}",
+                        error
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let requires_unified =
+            requires_unified_app_keyring(version.as_deref(), marker, scope_exists);
+        Self::sync_unified_app_keyring_in(account, requires_unified, requires_unified, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn sync_unified_app_keyring_in(
+        account: &crate::types::Account,
+        marker: bool,
+        credential_user_scope: bool,
+        keychain: Option<&std::path::Path>,
+    ) -> Result<()> {
+        let read = || -> Result<Option<String>> {
+            let mut cmd = std::process::Command::new("security");
+            cmd.args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ]);
+            if let Some(path) = keychain {
+                cmd.arg(path);
+            }
+            let output = security_output(cmd, None)?;
+            if output.status.success() {
+                return Ok(Some(String::from_utf8(output.stdout)?));
+            }
+            if output.status.code() == Some(44) {
+                return Ok(None);
+            }
+            anyhow::bail!(
+                "Cannot read unified Keychain credential (status {:?})",
+                output.status.code()
+            )
+        };
+        let write = |value: &str| -> Result<()> {
+            let escaped = value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\r', "")
+                .replace('\n', "");
+            let path = keychain
+                .map(|p| {
+                    format!(
+                        " \"{}\"",
+                        p.to_string_lossy()
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                    )
+                })
+                .unwrap_or_default();
+            let input = format!(
+                "add-generic-password -U -s \"gemini\" -a \"antigravity-unified\" -w \"{}\"{}\n",
+                escaped, path
+            );
+            let mut cmd = std::process::Command::new("security");
+            cmd.arg("-i");
+            let output = security_output(cmd, Some(input.as_bytes()))?;
+            if !output.status.success() {
+                anyhow::bail!(
+                    "Cannot update unified Keychain credential (status {:?})",
+                    output.status.code()
+                );
+            }
+            Ok(())
+        };
+        sync_unified_with(account, marker, credential_user_scope, read, write)
+    }
     /// 写入系统凭据存储区 (macOS Keychain / Linux Secret Service)
     pub fn write_to_system_keyring(account: &crate::types::Account) -> Result<()> {
         let raw_expiry = account
