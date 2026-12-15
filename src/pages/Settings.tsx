@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, startTransition } from 'react';
 import { Save, Github, User, MessageCircle, ExternalLink, RefreshCw, Heart, Coffee, LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings as SettingsIcon, Lock, CheckCircle2, Globe, Send, KeyRound, Copy, Check, ShieldAlert, Terminal, BellOff } from 'lucide-react';
 import { request as invoke } from '../utils/request';
+import { formatBytes } from '../utils/format';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useConfigStore } from '../stores/useConfigStore';
 import { AppConfig, HubFingerprint } from '../types/config';
@@ -47,6 +48,52 @@ function normalizeDataDirDisplay(path: string): string {
         return trimmed.slice('//?/'.length);
     }
     return trimmed;
+}
+
+type DebugFileUsage = { file_count: number; total_bytes: number };
+
+function DebugUsageRow({ directoryChanged }: { directoryChanged: boolean }) {
+    const { t } = useTranslation();
+    const [usage, setUsage] = useState<DebugFileUsage | 'error' | null>(null);
+    const [revision, setRevision] = useState(0);
+
+    useEffect(() => {
+        if (directoryChanged) return;
+        let active = true;
+        invoke<DebugFileUsage>('get_debug_file_usage').then(
+            result => { if (active) setUsage(result); },
+            () => { if (active) setUsage('error'); },
+        );
+        return () => { active = false; };
+    }, [directoryChanged, revision]);
+
+    return (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-sm text-gray-600 dark:text-gray-400">
+            <span role="status" className="tabular-nums">
+                {directoryChanged ? t('settings.advanced.debug_usage_save')
+                    : usage === 'error' ? t('settings.advanced.debug_usage_unavailable')
+                    : usage === null ? t('common.loading')
+                    : t('settings.advanced.debug_usage', {
+                        files: usage.file_count.toLocaleString(),
+                        size: formatBytes(usage.total_bytes),
+                    })}
+            </span>
+            {!directoryChanged && (
+                <button
+                    type="button"
+                    className="btn btn-ghost btn-sm gap-1.5"
+                    disabled={usage === null}
+                    onClick={() => {
+                        setUsage(null);
+                        setRevision(value => value + 1);
+                    }}
+                >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    {t('common.refresh')}
+                </button>
+            )}
+        </div>
+    );
 }
 
 function Settings() {
@@ -2040,6 +2087,12 @@ function Settings() {
                                                 <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
                                             </label>
                                         </div>
+                                        {config && (
+                                            <DebugUsageRow
+                                                key={config.proxy?.debug_logging?.output_dir ?? ''}
+                                                directoryChanged={(formData.proxy?.debug_logging?.output_dir ?? '') !== (config.proxy?.debug_logging?.output_dir ?? '')}
+                                            />
+                                        )}
                                         {(formData.proxy?.debug_logging?.enabled ?? false) && (
                                             <>
                                                 <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700/30 rounded-lg p-3">
