@@ -182,7 +182,8 @@ pub async fn write_exchange_payload(
 }
 
 pub fn is_enabled(cfg: &DebugLoggingConfig) -> bool {
-    cfg.enabled || crate::modules::log_bridge::is_log_bridge_enabled()
+    // The live console subscribes to tracing events, not full request/response files (#4303).
+    cfg.enabled
 }
 
 /// 解析 SSE 流式数据，提取 thinking 和正文内容
@@ -305,6 +306,45 @@ where
 mod tests {
     use super::*;
     use futures::{stream, StreamExt};
+
+    #[tokio::test]
+    async fn console_does_not_enable_debug_files() {
+        use crate::modules::log_bridge;
+
+        struct RestoreConsole(bool);
+        impl Drop for RestoreConsole {
+            fn drop(&mut self) {
+                if !self.0 {
+                    log_bridge::disable_debug_console();
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("logs");
+        let mut cfg = DebugLoggingConfig {
+            enabled: false,
+            output_dir: Some(output.to_string_lossy().into_owned()),
+        };
+        let _restore = RestoreConsole(log_bridge::is_debug_console_enabled());
+        log_bridge::enable_debug_console();
+        let payload = serde_json::json!({"test": true});
+        write_debug_payload(&cfg, Some("console"), "request", &payload).await;
+        write_exchange_payload(&cfg, Some("console"), "exchange", &payload).await;
+        assert!(!output.exists(), "console alone created debug files");
+        assert!(log_bridge::is_debug_console_enabled());
+
+        cfg.enabled = true;
+        write_debug_payload(&cfg, Some("opt_in"), "request", &payload).await;
+        write_exchange_payload(&cfg, Some("opt_in"), "exchange", &payload).await;
+        assert_eq!(std::fs::read_dir(&output).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_dir(output.join("debug_exchanges"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn debug_stream_capture_is_bounded_and_forwarding_is_unchanged() {
