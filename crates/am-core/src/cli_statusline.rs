@@ -301,10 +301,6 @@ pub fn render_statusline_payload(payload: &Value) -> String {
         .and_then(|v| v.as_f64())
         .map(|v| v.clamp(0.0, 100.0));
 
-    let ctx_size = payload
-        .pointer("/context_window/context_window_size")
-        .and_then(|v| v.as_u64());
-
     let total_in = payload
         .pointer("/context_window/total_input_tokens")
         .and_then(|v| v.as_u64())
@@ -398,20 +394,15 @@ pub fn render_statusline_payload(payload: &Value) -> String {
     let mut line2_parts: Vec<String> = Vec::new();
     if let Some(pct) = ctx_pct {
         let bar = render_bar(pct, 8, true);
-        let tok_hint = ctx_size
-            .map(|sz| {
-                format!(
-                    " ({})",
-                    format_compact_tokens(((sz as f64) * pct / 100.0) as u64)
-                )
-            })
-            .unwrap_or_default();
+        // agy 1.5.30+ reports percentage against the active auto-compaction
+        // ceiling, while context_window_size remains the raw model capacity.
+        // Do not infer a token count by multiplying these unrelated values.
         let warn = if pct >= 85.0 {
             " \x1b[38;5;203m→/compact\x1b[0m"
         } else {
             ""
         };
-        line2_parts.push(format!("CTX {} {:.0}%{}{}", bar, pct, tok_hint, warn));
+        line2_parts.push(format!("CTX {} {:.0}%{}", bar, pct, warn));
     }
     if let Some(hit) = cache_hit_pct {
         line2_parts.push(format!("CACHE \x1b[38;5;114m{:.0}%\x1b[0m", hit));
@@ -436,16 +427,6 @@ pub fn render_statusline_payload(payload: &Value) -> String {
             line1,
             line2_parts.join(" \x1b[38;5;240m│\x1b[0m ")
         )
-    }
-}
-
-fn format_compact_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.0}K", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
     }
 }
 
@@ -620,5 +601,29 @@ mod session_email_tests {
             r#"{"email":"bad\u001b[31m@example.invalid","model":{"display_name":"gemini-2.5-pro"}}"#,
         );
         assert!(!control_char_email.contains("example.invalid"));
+    }
+}
+
+#[cfg(test)]
+mod context_percentage_tests {
+    use super::render_statusline;
+
+    #[test]
+    fn context_percentage_does_not_infer_tokens_from_raw_model_capacity() {
+        let status = render_statusline(
+            r#"{"context_window":{"used_percentage":68.6,"context_window_size":1048576}}"#,
+        );
+        assert!(status.contains("69%"));
+        assert!(!status.contains("(719K)"));
+        assert!(!status.contains("(720K)"));
+        assert!(!status.contains("K)"));
+        assert!(!status.contains("/compact"));
+    }
+
+    #[test]
+    fn context_percentage_preserves_compaction_warning_and_legacy_fallback() {
+        let status = render_statusline(r#"{"context":{"used_percentage":85.0}}"#);
+        assert!(status.contains("85%"));
+        assert!(status.contains("/compact"));
     }
 }
