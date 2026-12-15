@@ -131,7 +131,7 @@ pub async fn write_debug_payload(
     let filename = build_filename(prefix, trace_id);
     let path = output_dir.join(filename);
 
-    match serde_json::to_vec_pretty(payload) {
+    match serde_json::to_vec(payload) {
         Ok(bytes) => {
             if let Err(e) = fs::write(&path, bytes).await {
                 tracing::warn!("[Debug-Log] Failed to write file: {}", e);
@@ -169,7 +169,7 @@ pub async fn write_exchange_payload(
     let filename = build_filename(prefix, trace_id);
     let path = output_dir.join(filename);
 
-    match serde_json::to_vec_pretty(payload) {
+    match serde_json::to_vec(payload) {
         Ok(bytes) => {
             if let Err(e) = fs::write(&path, bytes).await {
                 tracing::warn!("[Debug-Exchange] Failed to write file: {}", e);
@@ -306,6 +306,30 @@ where
 mod tests {
     use super::*;
     use futures::{stream, StreamExt};
+
+    #[tokio::test]
+    async fn nested_debug_files_preserve_content_without_indentation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DebugLoggingConfig {
+            enabled: true,
+            output_dir: Some(tmp.path().to_string_lossy().into_owned()),
+        };
+        let payload = serde_json::json!({
+            "messages": [{"content": [{"text": "a  b\n中文"}]}]
+        });
+        write_debug_payload(&cfg, Some("sample"), "request", &payload).await;
+        write_exchange_payload(&cfg, Some("sample"), "response", &payload).await;
+        for dir in [tmp.path().to_owned(), tmp.path().join("debug_exchanges")] {
+            let file = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.is_file())
+                .unwrap();
+            let bytes = std::fs::read(file).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), payload);
+            assert!(!bytes.contains(&b'\n'), "unexpected formatting newline");
+        }
+    }
 
     #[tokio::test]
     async fn console_does_not_enable_debug_files() {
