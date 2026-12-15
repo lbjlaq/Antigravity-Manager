@@ -123,6 +123,11 @@ jobs:
           cd src-tauri
           cargo test --lib proxy::thinking_store:: -- --test-threads=1
 
+      - name: Check CLI discovery outside PATH (issue 3159)
+        timeout-minutes: 3
+        working-directory: src-tauri
+        run: cargo test --lib proxy::cli_sync::tests::detects_codex_in_npm_prefix_outside_path -- --test-threads=1
+
       - name: Run proxy TLS regressions
         timeout-minutes: 15
         run: |
