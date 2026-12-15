@@ -856,6 +856,38 @@ mod tests {
     }
 
     #[test]
+    fn test_load_account_index_with_mixed_prefix_preserves_selection() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        let index = serde_json::json!({
+            "version": "2.0",
+            "accounts": [{
+                "id": "selected", "email": "user@example.com",
+                "disabled": false, "proxy_disabled": false, "protected_models": [],
+                "created_at": 1, "last_used": 1
+            }],
+            "current_account_id": "selected"
+        });
+        let content = format!("\0\u{feff}\r\n\0{index}");
+        write_corrupted_index(dir.path(), content.as_bytes());
+
+        // Missing entity files must not cause a valid index to be rebuilt on read.
+        let loaded = load_account_index_in_dir(dir.path()).unwrap();
+        assert_eq!(loaded.current_account_id.as_deref(), Some("selected"));
+        assert_eq!(loaded.accounts.len(), 1);
+        assert_eq!(
+            list_unreadable_accounts_in_dir(dir.path()).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            fs::read(dir.path().join(ACCOUNTS_INDEX)).unwrap(),
+            content.as_bytes()
+        );
+    }
+
+    #[test]
     fn test_load_account_index_with_garbage_content() {
         let _guard = SHARED_TEST_ENV_LOCK
             .lock()
@@ -3852,24 +3884,12 @@ pub fn indexed_account_count() -> usize {
         .unwrap_or(0)
 }
 
-/// Sanitize index file content by stripping BOM and leading NUL bytes
+/// Strip only leading padding: NULs and BOMs can occur in either order (#3055).
+/// A missed prefix triggers index rebuilding and can discard the active selection.
 fn sanitize_index_content(raw: &[u8]) -> String {
-    // Skip UTF-8 BOM if present
-    let without_bom = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &raw[3..]
-    } else {
-        raw
-    };
-
-    // Skip leading NUL bytes
-    let without_nul = without_bom
-        .iter()
-        .skip_while(|&&b| b == 0x00)
-        .copied()
-        .collect::<Vec<u8>>();
-
-    // Convert to string (lossy - invalid UTF-8 sequences become replacement chars)
-    String::from_utf8_lossy(&without_nul).into_owned()
+    String::from_utf8_lossy(raw)
+        .trim_start_matches(['\0', '\u{feff}', ' ', '\t', '\r', '\n'])
+        .to_owned()
 }
 
 /// Best-effort save of recovered index without deadlocking
