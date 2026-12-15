@@ -3699,21 +3699,7 @@ async fn admin_get_token_stats_hourly(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let hours = p.hours.unwrap_or(24);
     let start_ts = p.start_ts;
-    let res =
-        tokio::task::spawn_blocking(move || token_stats::get_hourly_stats(hours, start_ts)).await;
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    run_blocking_json(move || token_stats::get_hourly_stats(hours, start_ts)).await
 }
 
 async fn admin_get_token_stats_daily(
@@ -3721,22 +3707,7 @@ async fn admin_get_token_stats_daily(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let days = p.days.unwrap_or(7);
     let start_ts = p.start_ts;
-    let res =
-        tokio::task::spawn_blocking(move || token_stats::get_daily_stats(days, start_ts)).await;
-
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    run_blocking_json(move || token_stats::get_daily_stats(days, start_ts)).await
 }
 
 async fn admin_get_token_stats_weekly(
@@ -3744,22 +3715,7 @@ async fn admin_get_token_stats_weekly(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let weeks = p.weeks.unwrap_or(4);
     let start_ts = p.start_ts;
-    let res =
-        tokio::task::spawn_blocking(move || token_stats::get_weekly_stats(weeks, start_ts)).await;
-
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    run_blocking_json(move || token_stats::get_weekly_stats(weeks, start_ts)).await
 }
 
 async fn admin_get_token_stats_by_account(
@@ -3767,22 +3723,7 @@ async fn admin_get_token_stats_by_account(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let hours = p.hours.unwrap_or(168);
     let start_ts = p.start_ts;
-    let res =
-        tokio::task::spawn_blocking(move || token_stats::get_account_stats(hours, start_ts)).await;
-
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    run_blocking_json(move || token_stats::get_account_stats(hours, start_ts)).await
 }
 
 async fn admin_get_token_stats_summary(
@@ -3790,22 +3731,7 @@ async fn admin_get_token_stats_summary(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     let hours = p.hours.unwrap_or(168);
     let start_ts = p.start_ts;
-    let res =
-        tokio::task::spawn_blocking(move || token_stats::get_summary_stats(hours, start_ts)).await;
-
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    run_blocking_json(move || token_stats::get_summary_stats(hours, start_ts)).await
 }
 
 async fn admin_get_token_stats_by_model(
@@ -3814,24 +3740,8 @@ async fn admin_get_token_stats_by_model(
     let hours = p.hours.unwrap_or(168);
     let view_mode = p.view_mode;
     let start_ts = p.start_ts;
-    let res = tokio::task::spawn_blocking(move || {
-        token_stats::get_model_stats(hours, view_mode.as_deref(), start_ts)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    run_blocking_json(move || token_stats::get_model_stats(hours, view_mode.as_deref(), start_ts))
+        .await
 }
 
 async fn admin_get_token_stats_model_trend_hourly(
@@ -3840,24 +3750,10 @@ async fn admin_get_token_stats_model_trend_hourly(
     let hours = p.hours.unwrap_or(24);
     let view_mode = p.view_mode;
     let start_ts = p.start_ts;
-    let res = tokio::task::spawn_blocking(move || {
+    run_blocking_json(move || {
         token_stats::get_model_trend_hourly(hours, view_mode.as_deref(), start_ts)
     })
-    .await;
-
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    .await
 }
 
 async fn admin_get_token_stats_model_trend_daily(
@@ -3866,24 +3762,10 @@ async fn admin_get_token_stats_model_trend_daily(
     let days = p.days.unwrap_or(7);
     let view_mode = p.view_mode;
     let start_ts = p.start_ts;
-    let res = tokio::task::spawn_blocking(move || {
+    run_blocking_json(move || {
         token_stats::get_model_trend_daily(days, view_mode.as_deref(), start_ts)
     })
-    .await;
-
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    .await
 }
 
 async fn admin_get_token_stats_account_trend_hourly(
