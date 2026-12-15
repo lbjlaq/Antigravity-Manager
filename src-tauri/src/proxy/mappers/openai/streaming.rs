@@ -3071,6 +3071,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_chat_stream_preserves_late_cache_usage() {
+        // #3284: upstream can report a cache hit in a metadata-only frame after STOP.
+        let frames = [
+            json!({"candidates": [{
+                "content": {"parts": [{"text": "Done"}]},
+                "finishReason": "STOP"
+            }]}),
+            json!({"usageMetadata": {
+                "promptTokenCount": 120,
+                "cachedContentTokenCount": 80,
+                "candidatesTokenCount": 3,
+                "totalTokenCount": 123
+            }}),
+        ];
+        let upstream = stream::iter(
+            frames
+                .into_iter()
+                .map(|frame| Ok::<_, reqwest::Error>(Bytes::from(format!("data: {frame}\n\n")))),
+        );
+        let mut output = create_openai_sse_stream(
+            Box::pin(upstream),
+            "gemini-3-flash".to_string(),
+            "late-cache-usage".to_string(),
+            0,
+            None,
+            true,
+        );
+
+        let mut events = String::new();
+        while let Some(chunk) = output.next().await {
+            events.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        }
+        let mut data = events
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "));
+        assert_eq!(data.next_back(), Some("[DONE]"));
+        let last: Value = serde_json::from_str(data.next_back().expect("usage frame")).unwrap();
+        assert_eq!(last["choices"], json!([]));
+        let usage = &last["usage"];
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 80);
+        assert_eq!(usage["prompt_tokens"], 120);
+        assert_eq!(usage["total_tokens"], 123);
+    }
+
+    #[tokio::test]
     async fn test_hermes_stream_without_include_usage_never_emits_empty_choices() {
         // Simulates real Gemini streaming where finishReason arrives in chunk 1,
         // and usageMetadata arrives in chunk 2 without candidates.
