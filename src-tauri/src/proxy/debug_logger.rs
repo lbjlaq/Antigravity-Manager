@@ -105,6 +105,94 @@ fn resolve_exchange_output_dir(cfg: &DebugLoggingConfig) -> Option<PathBuf> {
     resolve_output_dir(cfg).map(|dir| dir.join("debug_exchanges"))
 }
 
+#[derive(Debug, Default, serde::Serialize)]
+pub struct DebugFileUsage {
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
+// Match build_filename and the known writers in each directory. This is an
+// estimate for display, not proof of ownership for deleting files (#4303).
+fn is_debug_file(name: &str, exchange: bool) -> bool {
+    let Some((stamp, rest)) = name.split_at_checked(19) else {
+        return false;
+    };
+    let Some(stem) = rest.strip_prefix('_').and_then(|s| s.strip_suffix(".json")) else {
+        return false;
+    };
+    let kinds: &[&str] = if exchange {
+        &[
+            "original_request",
+            "v1internal_request",
+            "normalized_interaction_ledger",
+            "exchange_summary",
+            "upstream_response",
+            "converted_codex_response",
+            "codex_websocket_raw_request",
+            "codex_websocket_local_response",
+            "codex_websocket_converted_response",
+        ]
+    } else {
+        &[
+            "original_request",
+            "v1internal_request",
+            "endpoint_fallback",
+            "upstream_response_error",
+        ]
+    };
+    kinds.iter().any(|kind| {
+        stem.strip_suffix(*kind)
+            .and_then(|s| s.strip_suffix('_'))
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && id.len() <= 96
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+    }) && chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d_%H%M%S%.3f").is_ok()
+}
+
+pub(crate) fn debug_file_usage(cfg: &DebugLoggingConfig) -> Result<DebugFileUsage, String> {
+    let root = resolve_output_dir(cfg).ok_or("Debug directory unavailable")?;
+    let mut usage = DebugFileUsage::default();
+    for (dir, exchange) in [(&root, false), (&root.join("debug_exchanges"), true)] {
+        let metadata = match std::fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !metadata.is_dir() {
+            if exchange {
+                break;
+            }
+            return Err("Expected a regular debug directory".into());
+        }
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| is_debug_file(s, exchange))
+            {
+                continue;
+            }
+            // DirEntry::metadata does not follow symbolic links. A concurrent
+            // cleanup may have removed the file since enumeration.
+            match entry.metadata() {
+                Ok(meta) if meta.is_file() => {
+                    usage.file_count += 1;
+                    usage.total_bytes = usage.total_bytes.saturating_add(meta.len());
+                }
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    Ok(usage)
+}
+
 pub async fn write_debug_payload(
     cfg: &DebugLoggingConfig,
     trace_id: Option<&str>,
@@ -306,6 +394,56 @@ where
 mod tests {
     use super::*;
     use futures::{stream, StreamExt};
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_skips_linked_files_and_exchange_directories() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let name = build_filename("original_request", None);
+        let target = outside.path().join(&name);
+        std::fs::write(&target, "other").unwrap();
+        symlink(&target, tmp.path().join(&name)).unwrap();
+        symlink(outside.path(), tmp.path().join("debug_exchanges")).unwrap();
+        let cfg = DebugLoggingConfig {
+            enabled: false,
+            output_dir: Some(tmp.path().to_string_lossy().into_owned()),
+        };
+        assert_eq!(debug_file_usage(&cfg).unwrap().file_count, 0);
+    }
+
+    #[tokio::test]
+    async fn usage_counts_only_debug_files_even_when_logging_is_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("capture");
+        let mut cfg = DebugLoggingConfig {
+            enabled: true,
+            output_dir: Some(root.to_string_lossy().into_owned()),
+        };
+        let payload = serde_json::json!({"text":"sample"});
+        let empty = debug_file_usage(&cfg).unwrap();
+        assert_eq!((empty.file_count, empty.total_bytes), (0, 0));
+        assert!(!root.exists());
+        write_debug_payload(&cfg, Some("a_b"), "original_request", &payload).await;
+        write_exchange_payload(&cfg, None, "upstream_response", &payload).await;
+        cfg.enabled = false;
+        std::fs::write(root.join("mine.json"), "unrelated").unwrap();
+        std::fs::write(root.join("20260101_120000.123_id_other.json"), "other").unwrap();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(
+            root.join("nested")
+                .join(build_filename("original_request", None)),
+            "other",
+        )
+        .unwrap();
+        let usage = debug_file_usage(&cfg).unwrap();
+        assert_eq!(usage.file_count, 2);
+        assert_eq!(
+            usage.total_bytes,
+            2 * serde_json::to_vec(&payload).unwrap().len() as u64
+        );
+    }
 
     #[tokio::test]
     async fn nested_debug_files_preserve_content_without_indentation() {

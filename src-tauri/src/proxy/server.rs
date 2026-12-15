@@ -1152,6 +1152,7 @@ impl AxumServer {
             .route("/debug/enable", post(admin_enable_debug_console))
             .route("/debug/disable", post(admin_disable_debug_console))
             .route("/debug/enabled", get(admin_is_debug_console_enabled))
+            .route("/debug/files/usage", get(admin_get_debug_file_usage))
             .route("/debug/logs", get(admin_get_debug_console_logs))
             .route("/debug/logs/clear", post(admin_clear_debug_console_logs))
             .route("/stats/token/clear", post(admin_clear_token_stats))
@@ -5577,6 +5578,16 @@ async fn admin_is_debug_console_enabled() -> impl IntoResponse {
     Json(crate::modules::log_bridge::is_log_bridge_enabled())
 }
 
+async fn admin_get_debug_file_usage(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    require_unproxied_loopback(peer, &headers)?;
+    let cfg = state.debug_logging.read().await.clone();
+    run_blocking_json(move || crate::proxy::debug_logger::debug_file_usage(&cfg)).await
+}
+
 async fn admin_get_debug_console_logs() -> impl IntoResponse {
     let logs = crate::modules::log_bridge::get_buffered_logs();
     Json(logs)
@@ -6601,6 +6612,42 @@ pub(crate) mod admin_parity_tests {
         DroidSyncRequest, DroidSyncStatusRequest, LogsFilterQuery, SetPreferredAccountRequest,
         StatsPeriodQuery,
     };
+
+    #[tokio::test]
+    async fn debug_usage_matches_desktop_and_reflects_live_directory_changes() {
+        use axum::response::IntoResponse;
+        let guard = crate::modules::config::TestDataDirGuard::new("debug_usage");
+        let state = build_test_app_state(guard.dir.clone());
+        let root = guard.dir.join("debug_logs");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("20261201_121314.111_demo_original_request.json"),
+            b"{}",
+        )
+        .unwrap();
+        let desktop = crate::commands::get_debug_file_usage().await.unwrap();
+        assert_eq!((desktop.file_count, desktop.total_bytes), (1, 2));
+        for expected in [1, 0] {
+            let peer = axum::extract::ConnectInfo("127.0.0.1:10001".parse().unwrap());
+            let response = super::admin_get_debug_file_usage(
+                axum::extract::State(state.clone()),
+                Some(axum::extract::Extension(peer)),
+                axum::http::HeaderMap::new(),
+            )
+            .await
+            .unwrap()
+            .into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({"file_count":expected,"total_bytes":2*expected})
+            );
+            state.debug_logging.write().await.output_dir =
+                Some(guard.dir.join("missing").to_string_lossy().into_owned());
+        }
+    }
 
     async fn local_stats_fixture_subprocess(test: &str, home_mode: &str) {
         let temp = tempfile::tempdir().unwrap();

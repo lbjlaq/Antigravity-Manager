@@ -1276,6 +1276,16 @@ pub async fn get_internal_error_log_path() -> Result<String, String> {
     Ok(modules::account::format_data_dir_path(&path))
 }
 
+#[tauri::command]
+pub async fn get_debug_file_usage() -> Result<crate::proxy::debug_logger::DebugFileUsage, String> {
+    tokio::task::spawn_blocking(|| {
+        let cfg = modules::load_app_config()?.proxy.debug_logging;
+        crate::proxy::debug_logger::debug_file_usage(&cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 内部失败日志当前占用字节数（error.log*）
 #[tauri::command]
 pub async fn get_internal_error_log_disk_size() -> Result<u64, String> {
