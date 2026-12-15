@@ -139,6 +139,7 @@
         "for_gemini": "Gemini İçin",
         "for_claude": "Claude İçin",
         "toast": {
+            "classic_unconfirmed": "Geçiş istendi. Classic ayarlarında etkin hesabı kontrol edin.",
             "switch_success": "Geçiş başarılı!",
             "switch_error": "Hesap geçişi başarısız",
             "refresh_success": "Kota yenileme başarılı",

@@ -140,6 +140,7 @@
         "for_gemini": "Para Gemini",
         "for_claude": "Para Claude",
         "toast": {
+            "classic_unconfirmed": "Cambio solicitado. Comprueba la cuenta activa en la configuración de Classic.",
             "switch_success": "¡Cambio exitoso!",
             "switch_error": "Error al cambiar cuenta",
             "refresh_success": "Actualización de cuota exitosa",

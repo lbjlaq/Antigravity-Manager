@@ -140,6 +140,7 @@
         "for_gemini": "For Gemini",
         "for_claude": "For Claude",
         "toast": {
+            "classic_unconfirmed": "Switch requested. Check the active account in Classic Settings.",
             "switch_success": "Switch successful!",
             "switch_error": "Switch account failed",
             "refresh_success": "Quota refresh successful",

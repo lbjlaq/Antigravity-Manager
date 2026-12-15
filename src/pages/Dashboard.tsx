@@ -15,6 +15,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import AddAccountDialog from '../components/accounts/AddAccountDialog';
+import { needsClassicConfirmation } from '../utils/accountSwitchFeedback';
 import { showToast } from '../components/common/ToastContainer';
 import BestAccounts from '../components/dashboard/BestAccounts';
 import { extractGroupQuotaPercentage, findImageQuotaModel, findQuotaModel } from '../config/modelConfig';
@@ -325,7 +326,11 @@ function Dashboard() {
         console.log('[Dashboard] handleSwitch called for', accountId, 'targetIde:', targetIde);
         try {
             await switchAccount(accountId, targetIde);
-            showToast(t('dashboard.toast.switch_success'), 'success');
+            if (needsClassicConfirmation(targetIde)) {
+                showToast(t('dashboard.toast.classic_unconfirmed'), 'info', 6000);
+            } else {
+                showToast(t('dashboard.toast.switch_success'), 'success');
+            }
         } catch (error) {
             console.error('切换账号失败:', error);
             showToast(`${t('dashboard.toast.switch_error')}: ${error}`, 'error');

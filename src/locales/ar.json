@@ -138,6 +138,7 @@
         "for_gemini": "لـ Gemini",
         "for_claude": "لـ Claude",
         "toast": {
+            "classic_unconfirmed": "تم طلب التبديل. تحقّق من الحساب النشط في إعدادات Classic.",
             "switch_success": "تم التبديل بنجاح!",
             "switch_error": "فشل تبديل الحساب",
             "refresh_success": "تم تحديث الحصة بنجاح",
