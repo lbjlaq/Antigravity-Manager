@@ -1095,14 +1095,13 @@ async fn open_task_log_dir(dir_path: String) -> Result<(), String> {
 }
 
 pub fn run() {
-    // 跨平台单实例守卫（macOS / Windows / Linux 通用；进程异常退出时内核自动释放端口）。
-    // 端口同时承担激活通道：第二实例不再静默退出，而是请首实例把主窗口带到前台（Refs #4155）。
-    let mut activation_listener = match single_instance::acquire() {
-        single_instance::Acquired::Primary(listener) => Some(listener),
+    // 跨平台单实例守卫（macOS / Windows / Linux 通用；进程异常退出时内核自动释放文件锁）。
+    // 第二实例不再静默退出，而是经激活通道请首实例把主窗口带到前台（Refs #4155）。
+    let mut primary_instance = match single_instance::acquire() {
+        single_instance::Acquired::Primary(primary) => Some(primary),
         single_instance::Acquired::Activated => return,
         single_instance::Acquired::PrimaryWithoutLock(reason) => {
-            // 端口被其他程序的普通 TCP 连接占用（对端没有本应用监听）时照常启动，
-            // 只放弃这一轮的单实例保护，不能因为别人的连接导致 App 打不开。
+            // 锁文件不可用时照常启动，只放弃这一轮的单实例保护，不能因此打不开。
             eprintln!("[SingleInstance] {reason}");
             None
         }
@@ -1240,8 +1239,8 @@ pub fn run() {
             if tray::take_lightweight_on_ready() {
                 tray::dispatch(app_handle, tray::enter_lightweight_mode);
             }
-            if let Some(listener) = activation_listener.take() {
-                single_instance::spawn_activation_listener(listener, app_handle.clone());
+            if let Some(primary) = primary_instance.take() {
+                single_instance::spawn_activation_listener(primary, app_handle.clone());
             }
         }
         // 当轻量模式销毁全部前端 WebView 窗口时阻止主进程自动退出，保持后台托盘常驻
