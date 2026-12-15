@@ -863,11 +863,13 @@ async fn fetch_quota_from_endpoints(
 
                     // 1. 提取模型级额度（若上游依然携带 quotaInfo）
                     let model_pct: Option<i32> = model_quota_percentage(info.quota_info.as_ref());
-                    let model_reset: Option<String> = info
+                    let raw_reset = info
                         .quota_info
                         .as_ref()
-                        .and_then(|qi| qi.reset_time.clone())
-                        .filter(|s| !s.is_empty());
+                        .and_then(|qi| qi.reset_time.as_deref());
+                    let model_reset = raw_reset
+                        .filter(|s| usable_model_reset(s))
+                        .map(str::to_owned);
 
                     // 2. 提取分组配额（来自 retrieveUserQuotaSummary 的 5h 与 weekly 双窗口）
                     let mut group_pct: Option<i32> = None;
@@ -992,6 +994,14 @@ async fn fetch_quota_from_endpoints(
                         }
                         (Some(m_p), None) => (m_p, model_reset.unwrap_or_default()),
                         (None, Some(g_p)) => (g_p, group_reset.unwrap_or_default()),
+                        // #3091: don't replace the last snapshot with 0% or the 100% fallback
+                        // when an epoch placeholder is the only model signal.
+                        (None, None) if raw_reset.is_some_and(|s| !s.is_empty()) => {
+                            return Err(AppError::Network(
+                                format!("No usable quota for {name}: placeholder reset time"),
+                                None,
+                            ));
+                        }
                         (None, None) if summary_denied => {
                             return Err(AppError::Network(
                                 format!(
@@ -2218,13 +2228,20 @@ fn parse_quota_summary_bucket(
     })
 }
 
+fn usable_model_reset(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && !chrono::DateTime::parse_from_rfc3339(value)
+            .is_ok_and(|time| time.timestamp() == 0 && time.timestamp_subsec_nanos() == 0)
+}
+
 fn model_quota_percentage(
     quota_info: Option<&crate::models::official_model::OfficialQuotaInfo>,
 ) -> Option<i32> {
     let qi = quota_info?;
     match qi.remaining_fraction {
         Some(fraction) => Some((fraction * 100.0).round() as i32),
-        None if qi.reset_time.as_deref().is_some_and(|s| !s.is_empty()) => Some(0),
+        None if qi.reset_time.as_deref().is_some_and(usable_model_reset) => Some(0),
         None => None,
     }
 }
@@ -2408,6 +2425,8 @@ mod tests {
                         assert_eq!(payload["project"], DEFAULT_PROJECT_ID);
                         let model = match case.as_str() {
                             "unknown" => json!({}),
+                            "epoch" => json!({"quotaInfo":{"resetTime":"1970-01-01T00:00:00Z"}}),
+                            "epoch-zero" => json!({"quotaInfo":{"resetTime":"1970-01-01T08:00:00+08:00", "remainingFraction":0}}),
                             "exhausted" => {
                                 json!({"quotaInfo": {"resetTime": "2026-12-11T00:00:00Z"}})
                             }
@@ -2431,6 +2450,8 @@ mod tests {
             ("exhausted", Some(0), vec![summary.as_str()]),
             ("full", Some(100), vec![summary.as_str()]),
             ("unknown", None, vec![summary.as_str()]),
+            ("epoch", None, vec![empty_summary.as_str()]),
+            ("epoch-zero", Some(0), vec![empty_summary.as_str()]),
             (
                 "unknown",
                 None,
@@ -2460,12 +2481,15 @@ mod tests {
                 let (quota, _) = result.unwrap();
                 assert_eq!(quota.models.len(), 1);
                 assert_eq!(quota.models[0].percentage, percentage);
+                if case == "epoch-zero" {
+                    assert!(quota.models[0].reset_time.is_empty());
+                }
                 assert!(!quota.is_forbidden);
                 continue;
             }
             assert!(
                 matches!(result, Err(crate::error::AppError::Network(_, None))),
-                "a denied summary and absent model quota must fail the refresh, got {result:?}",
+                "no usable quota for {case} must fail the refresh, got {result:?}",
             );
         }
 
