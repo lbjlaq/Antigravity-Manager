@@ -311,17 +311,17 @@ function Settings() {
 
     useEffect(() => {
         if (!config) return;
+        // React may replay the updater. Capture the previous snapshot once so
+        // the initial placeholder values can never become user edits (#4303).
+        const previous = configBaseRef.current;
+        configBaseRef.current = config;
         setFormData(current => {
+            if (!previous) return config;
             const next = rebaseConfigDraft(
-                { base: configBaseRef.current, draft: configBaseRef.current ? current : config, conflict: null },
+                { base: previous, draft: current, conflict: null },
                 config
             );
-            if (next.conflict) {
-                configBaseRef.current = config;
-                return config;
-            }
-            configBaseRef.current = next.base;
-            return next.draft;
+            return next.conflict ? config : next.draft;
         });
         if (!autoLaunchLoadedRef.current && typeof config.auto_launch === 'boolean') {
             setAutoLaunchEnabled(config.auto_launch);
@@ -2089,7 +2089,7 @@ function Settings() {
                                         </div>
                                         {config && (
                                             <DebugUsageRow
-                                                key={config.proxy?.debug_logging?.output_dir ?? ''}
+                                                key={config.config_revision}
                                                 directoryChanged={(formData.proxy?.debug_logging?.output_dir ?? '') !== (config.proxy?.debug_logging?.output_dir ?? '')}
                                             />
                                         )}
