@@ -292,6 +292,23 @@ export function isThirdPartyQuotaGroup(
     });
 }
 
+/** Use the same limiting bucket for account cards, dashboard totals and recommendations (#2333). */
+export function limitingQuotaBucket<T extends { window?: string; bucket_id?: string; remaining_fraction?: number }>(
+    buckets: readonly T[],
+    targetWindow: '5h' | 'weekly',
+): T | undefined {
+    const pattern = targetWindow === 'weekly' ? /week|7d/i : /5h|hour/i;
+    let lowest: T | undefined;
+    for (const bucket of buckets) {
+        if (!pattern.test(`${bucket.window ?? ''} ${bucket.bucket_id ?? ''}`)) continue;
+        const fraction = bucket.remaining_fraction;
+        if (typeof fraction === 'number' && Number.isFinite(fraction) && fraction < (lowest?.remaining_fraction ?? Infinity)) {
+            lowest = bucket;
+        }
+    }
+    return lowest;
+}
+
 /** 从 quota_groups 提取通用 Gemini 或 3P(Claude/GPT) 的 5h / weekly 百分比 (0-100)，自动隔离所有 Gemini 4+ 专属组 */
 export function extractGroupQuotaPercentage(
     quota: {
@@ -316,22 +333,10 @@ export function extractGroupQuotaPercentage(
         )
     );
 
-    for (const group of groups) {
-        if (isDedicatedG4Group(group, knownCodenames)) continue;
-        const isThirdParty = isThirdPartyQuotaGroup(group);
-        const isTarget = category === 'claude' ? isThirdParty : !isThirdParty;
-        if (!isTarget) continue;
-
-        const bucket = group.buckets?.find(b => {
-            const win = (b.window || '').toLowerCase();
-            const id = (b.bucket_id || '').toLowerCase();
-            return targetWindow === 'weekly'
-                ? (win.includes('week') || id.includes('week') || win.includes('7d'))
-                : (win.includes('5h') || id.includes('5h') || win.includes('hour') || id.includes('hour'));
-        });
-        if (bucket && typeof bucket.remaining_fraction === 'number') {
-            return Math.round(bucket.remaining_fraction * 100);
-        }
-    }
-    return null;
+    const buckets = groups
+        .filter(group => !isDedicatedG4Group(group, knownCodenames)
+            && isThirdPartyQuotaGroup(group) === (category === 'claude'))
+        .flatMap(group => group.buckets ?? []);
+    const bucket = limitingQuotaBucket(buckets, targetWindow);
+    return bucket?.remaining_fraction == null ? null : Math.round(bucket.remaining_fraction * 100);
 }

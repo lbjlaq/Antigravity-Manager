@@ -5,6 +5,7 @@ import {
     extractDedicatedG4GroupCodename,
     isDedicatedG4Group,
     isThirdPartyQuotaGroup,
+    limitingQuotaBucket,
 } from './modelCategory';
 
 function matchBucketsForModel(modelId: string, groups: QuotaGroup[] = []) {
@@ -387,13 +388,8 @@ export function getGroupQuotaSummaries(
     const buildGroup = (key: 'gemini' | 'claude' | 'argon'): GroupQuotaSummary => {
         const buckets = findGroupBuckets(key);
 
-        const fiveHourBucket = buckets.filter(bucket => /5h|hour/i.test(`${bucket?.window || ''} ${bucket?.bucket_id || ''}`))
-            .reduce<(typeof buckets)[number] | undefined>((chosen, bucket) =>
-                !chosen || bucket.remaining_fraction < chosen.remaining_fraction ? bucket : chosen, undefined);
-
-        const weeklyBucket = buckets.filter(bucket => /week|7d/i.test(`${bucket?.window || ''} ${bucket?.bucket_id || ''}`))
-            .reduce<(typeof buckets)[number] | undefined>((chosen, bucket) =>
-                !chosen || bucket.remaining_fraction < chosen.remaining_fraction ? bucket : chosen, undefined);
+        const fiveHourBucket = limitingQuotaBucket(buckets, '5h');
+        const weeklyBucket = limitingQuotaBucket(buckets, 'weekly');
 
         // 如果服务端没有返回 quota_groups，尝试用 models 作为兜底
         let fallback5h: GroupQuotaItem | undefined = undefined;
