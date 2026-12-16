@@ -5,6 +5,18 @@
 
 ---
 
+## am-v0.0.17 (2026-12-16)
+
+### English
+
+- **Fix Settings Persistence Race Condition (Quota Polling Interval & General Settings)** ([Issue #4297](https://github.com/lbjlaq/Antigravity-Manager/issues/4297)): Decouple `getAppConfig()` from slower system telemetry/autostart/version queries on the Settings page, queue and merge early user edits made before initial config load completes instead of silently dropping them, and serialize `saveAppConfig` writes to prevent concurrent overwrites.
+- **Avoid Misleading CLI Statusline Context Token Estimates After `agy 1.5.30+`** ([PR #4305](https://github.com/lbjlaq/Antigravity-Manager/pull/4305), thanks to `@ThermalEng`): Stop multiplying `context_window_size` by `used_percentage` (which `agy 1.5.30+` reports against the active auto-compaction ceiling rather than raw model capacity) and display the percentage directly while preserving `/compact` warnings and legacy field fallbacks.
+
+### 中文
+
+- **修复设置页配置持久化竞态（后台静默配额轮询间隔等设置失效）**（[Issue #4297](https://github.com/lbjlaq/Antigravity-Manager/issues/4297)）：将 `getAppConfig()` 从较慢的系统信息/开机自启/版本查询中拆离优先加载；移除初始化期间静默丢弃保存的守卫，改为暂存并合并用户提前修改的选项后再持久化，同时串行化 `saveAppConfig` 写入以防连续点击并发覆盖。
+- **修复 `agy 1.5.30+` 状态栏上下文 Token 估算失真**（[PR #4305](https://github.com/lbjlaq/Antigravity-Manager/pull/4305)，感谢 `@ThermalEng`）：移除用 `context_window_size × used_percentage` 反推上下文 token 数的逻辑（`agy 1.5.30+` 的百分比基于自动压缩阈值而非模型原始窗口），直接展示百分比并保留 `/compact` 告警与旧字段兼容。
+
 ## am-v0.0.16 (2026-12-14)
 
 ### English

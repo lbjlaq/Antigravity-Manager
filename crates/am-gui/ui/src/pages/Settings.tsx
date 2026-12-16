@@ -164,140 +164,319 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
     cli_live: false,
   });
 
-  const isInitialLoad = useRef(true);
+  const configLoadedRef = useRef(false);
+  const autoLaunchDirtyRef = useRef(false);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  type PersistedSettingsState = {
+    pollInterval: '5m' | '15m' | '30m' | 'manual';
+    autoSwitchEnabled: boolean;
+    autoSwitchThreshold: number;
+    autoSwitchTargets: ('app' | 'ide' | 'plugin' | 'agy')[];
+    autoSwitchNotify: boolean;
+    syncCliOnSwitch: boolean;
+    strategy: 'max-quota' | 'expiring-soon' | 'tier-first' | 'least-used' | 'custom-order';
+    pool: 'balanced' | 'claude' | 'gemini';
+    trayEnabled: boolean;
+    trayClick: 'popover' | 'main' | 'menu';
+    closeToTray: boolean;
+    autoLaunch: boolean;
+    quietAutostart: boolean;
+    lightweightMode: boolean;
+    autoCheckUpdates: boolean;
+    customPaths: {
+      app: string;
+      ide: string;
+      plugin: string;
+      cli: string;
+    };
+  };
+
+  type ConfigOverrides = Partial<PersistedSettingsState>;
+
+  const pendingOverridesRef = useRef<ConfigOverrides | null>(null);
+  const latestStateRef = useRef<PersistedSettingsState>({
+    pollInterval: '15m',
+    autoSwitchEnabled: false,
+    autoSwitchThreshold: 5,
+    autoSwitchTargets: ['app', 'ide'],
+    autoSwitchNotify: true,
+    syncCliOnSwitch: false,
+    strategy: 'max-quota',
+    pool: 'balanced',
+    trayEnabled: true,
+    trayClick: 'popover',
+    closeToTray: true,
+    autoLaunch: false,
+    quietAutostart: true,
+    lightweightMode: false,
+    autoCheckUpdates: true,
+    customPaths: { app: '', ide: '', plugin: '', cli: '' },
+  });
 
   const triggerSaved = useCallback(() => {
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2000);
   }, []);
 
-  // 加载真实配置与系统状态
+  const enqueueSave = useCallback((snapshot: PersistedSettingsState) => {
+    const run = async () => {
+      const effAutoSwitchThreshold = Math.min(50, Math.max(1, Math.round(snapshot.autoSwitchThreshold)));
+      const effAutoSwitchTargets: ('app' | 'ide' | 'plugin' | 'agy')[] =
+        snapshot.autoSwitchTargets.length > 0 ? snapshot.autoSwitchTargets : ['app', 'ide'];
+      const intervalMinutes =
+        snapshot.pollInterval === '5m'
+          ? 5
+          : snapshot.pollInterval === '15m'
+            ? 15
+            : 30;
+
+      const existing = await api.getAppConfig().catch(() => null);
+
+      const updated: AppConfig = {
+        quota_polling: {
+          enabled: snapshot.pollInterval !== 'manual',
+          interval_minutes: intervalMinutes,
+          active_only: existing?.quota_polling?.active_only ?? true,
+        },
+        auto_switch: {
+          enabled: snapshot.autoSwitchEnabled,
+          targets: effAutoSwitchTargets,
+          trigger_exhaustion_threshold: effAutoSwitchThreshold,
+          trigger_on_rate_limit: existing?.auto_switch?.trigger_on_rate_limit ?? true,
+          strategy: snapshot.strategy,
+          pool: snapshot.pool,
+          desktop_notification: snapshot.autoSwitchNotify,
+          sync_cli_on_switch: snapshot.syncCliOnSwitch,
+        },
+        custom_paths: {
+          app: snapshot.customPaths.app.trim() || undefined,
+          ide: snapshot.customPaths.ide.trim() || undefined,
+          plugin: snapshot.customPaths.plugin.trim() || undefined,
+          cli: snapshot.customPaths.cli.trim() || undefined,
+        },
+        tray: {
+          enabled: snapshot.trayEnabled,
+          left_click_action: snapshot.trayClick,
+          close_to_tray: snapshot.closeToTray,
+          auto_launch: snapshot.autoLaunch,
+          quiet_autostart: snapshot.quietAutostart,
+          lightweight_mode: snapshot.lightweightMode,
+        },
+        ui_state: existing?.ui_state,
+        update: {
+          auto_check: snapshot.autoCheckUpdates,
+          check_interval_hours: existing?.update?.check_interval_hours ?? 24,
+          last_check_time: existing?.update?.last_check_time ?? 0,
+          skipped_version: existing?.update?.skipped_version ?? null,
+        },
+      };
+
+      try {
+        await api.saveAppConfig(updated);
+        setSaveError('');
+        triggerSaved();
+      } catch (e) {
+        console.warn('Failed to save config:', e);
+        setSaveError(String(e));
+      }
+    };
+
+    saveQueueRef.current = saveQueueRef.current.then(run, run);
+    return saveQueueRef.current;
+  }, [triggerSaved]);
+
+  // 加载真实配置与系统状态（配置独立优先加载，不阻塞保存）
   const loadConfigAndSystem = useCallback(async () => {
-    try {
-      const [cfg, sys] = await Promise.all([
-        api.getAppConfig(),
-        api.getSystemInfo(),
-      ]);
+    const loadConfig = (async () => {
+      try {
+        const cfg = await api.getAppConfig();
+        const loaded: PersistedSettingsState = { ...latestStateRef.current };
 
-      if (cfg) {
-        if (!cfg.quota_polling.enabled) {
-          setPollInterval('manual');
-        } else {
-          const mins = cfg.quota_polling.interval_minutes;
-          if (mins <= 5) setPollInterval('5m');
-          else if (mins <= 15) setPollInterval('15m');
-          else setPollInterval('30m');
-        }
-
-        if (cfg.auto_switch) {
-          setAutoSwitchEnabled(Boolean(cfg.auto_switch.enabled));
-
-          const rawThreshold = cfg.auto_switch.trigger_exhaustion_threshold;
-          if (typeof rawThreshold === 'number' && Number.isFinite(rawThreshold)) {
-            const pct = rawThreshold > 0 && rawThreshold < 1 ? rawThreshold * 100 : rawThreshold;
-            const normalized = Math.round(Math.min(50, Math.max(1, pct)));
-            setAutoSwitchThreshold(normalized);
-            setAutoSwitchThresholdInput(String(normalized));
+        if (cfg) {
+          if (!cfg.quota_polling.enabled) {
+            loaded.pollInterval = 'manual';
           } else {
-            setAutoSwitchThreshold(5);
-            setAutoSwitchThresholdInput('5');
+            const mins = cfg.quota_polling.interval_minutes;
+            if (mins <= 5) loaded.pollInterval = '5m';
+            else if (mins <= 15) loaded.pollInterval = '15m';
+            else loaded.pollInterval = '30m';
           }
 
-          if (Array.isArray(cfg.auto_switch.targets) && cfg.auto_switch.targets.length > 0) {
-            const normalizedTargets = Array.from(
-              new Set(
-                cfg.auto_switch.targets
-                  .map((t) => {
-                    const low = String(t).toLowerCase();
-                    if (low === 'cli') return 'agy';
-                    return low;
-                  })
-                  .filter((t): t is 'app' | 'ide' | 'plugin' | 'agy' =>
-                    t === 'app' || t === 'ide' || t === 'plugin' || t === 'agy'
-                  )
-              )
-            );
-            if (normalizedTargets.length > 0) {
-              setAutoSwitchTargets(normalizedTargets);
+          if (cfg.auto_switch) {
+            loaded.autoSwitchEnabled = Boolean(cfg.auto_switch.enabled);
+
+            const rawThreshold = cfg.auto_switch.trigger_exhaustion_threshold;
+            if (typeof rawThreshold === 'number' && Number.isFinite(rawThreshold)) {
+              const pct = rawThreshold > 0 && rawThreshold < 1 ? rawThreshold * 100 : rawThreshold;
+              loaded.autoSwitchThreshold = Math.round(Math.min(50, Math.max(1, pct)));
+            } else {
+              loaded.autoSwitchThreshold = 5;
+            }
+
+            if (Array.isArray(cfg.auto_switch.targets) && cfg.auto_switch.targets.length > 0) {
+              const normalizedTargets = Array.from(
+                new Set(
+                  cfg.auto_switch.targets
+                    .map((t) => {
+                      const low = String(t).toLowerCase();
+                      if (low === 'cli') return 'agy';
+                      return low;
+                    })
+                    .filter((t): t is 'app' | 'ide' | 'plugin' | 'agy' =>
+                      t === 'app' || t === 'ide' || t === 'plugin' || t === 'agy'
+                    )
+                )
+              );
+              if (normalizedTargets.length > 0) {
+                loaded.autoSwitchTargets = normalizedTargets;
+              }
+            }
+
+            loaded.autoSwitchNotify = cfg.auto_switch.desktop_notification ?? true;
+            loaded.syncCliOnSwitch = Boolean(cfg.auto_switch.sync_cli_on_switch);
+
+            const s = (cfg.auto_switch.strategy || 'max-quota').toLowerCase();
+            if (s === 'expiring-soon' || s === 'expiring_soon') loaded.strategy = 'expiring-soon';
+            else if (s === 'tier-first' || s === 'tier_first') loaded.strategy = 'tier-first';
+            else if (s === 'least-used' || s === 'least_used' || s === 'balanced') loaded.strategy = 'least-used';
+            else if (s === 'custom-order' || s === 'custom_order' || s === 'custom') loaded.strategy = 'custom-order';
+            else loaded.strategy = 'max-quota';
+
+            const p = (cfg.auto_switch.pool || 'balanced').toLowerCase();
+            if (p === 'claude' || p === 'gemini') loaded.pool = p;
+            else loaded.pool = 'balanced';
+          }
+
+          if (cfg.custom_paths) {
+            loaded.customPaths = {
+              app: cfg.custom_paths.app || '',
+              ide: cfg.custom_paths.ide || '',
+              plugin: cfg.custom_paths.plugin || '',
+              cli: cfg.custom_paths.cli || '',
+            };
+          }
+
+          if (cfg.tray) {
+            loaded.trayEnabled = cfg.tray.enabled ?? true;
+            const act = (cfg.tray.left_click_action || 'popover').toLowerCase();
+            if (act === 'main' || act === 'menu') {
+              loaded.trayClick = act;
+            } else {
+              loaded.trayClick = 'popover';
+            }
+            loaded.closeToTray = cfg.tray.close_to_tray ?? true;
+            loaded.quietAutostart = cfg.tray.quiet_autostart ?? true;
+            loaded.lightweightMode = cfg.tray.lightweight_mode ?? false;
+            if (typeof cfg.tray.auto_launch === 'boolean') {
+              loaded.autoLaunch = cfg.tray.auto_launch;
             }
           }
 
-          setAutoSwitchNotify(cfg.auto_switch.desktop_notification ?? true);
-          setSyncCliOnSwitch(Boolean(cfg.auto_switch.sync_cli_on_switch));
-
-          const s = (cfg.auto_switch.strategy || 'max-quota').toLowerCase();
-          if (s === 'expiring-soon' || s === 'expiring_soon') setDefaultStrategy('expiring-soon');
-          else if (s === 'tier-first' || s === 'tier_first') setDefaultStrategy('tier-first');
-          else if (s === 'least-used' || s === 'least_used' || s === 'balanced') setDefaultStrategy('least-used');
-          else if (s === 'custom-order' || s === 'custom_order' || s === 'custom') setDefaultStrategy('custom-order');
-          else setDefaultStrategy('max-quota');
-
-          const p = (cfg.auto_switch.pool || 'balanced').toLowerCase();
-          if (p === 'claude' || p === 'gemini') setDefaultPool(p);
-          else setDefaultPool('balanced');
-        }
-
-        if (cfg.custom_paths) {
-          setCustomPaths({
-            app: cfg.custom_paths.app || '',
-            ide: cfg.custom_paths.ide || '',
-            plugin: cfg.custom_paths.plugin || '',
-            cli: cfg.custom_paths.cli || '',
-          });
-        }
-
-        if (cfg.tray) {
-          setTrayMode(cfg.tray.enabled ?? true);
-          const act = (cfg.tray.left_click_action || 'popover').toLowerCase();
-          if (act === 'main' || act === 'menu') {
-            setTrayClickAction(act);
-          } else {
-            setTrayClickAction('popover');
+          if (cfg.update && typeof cfg.update.auto_check === 'boolean') {
+            loaded.autoCheckUpdates = cfg.update.auto_check;
           }
-          setCloseToTray(cfg.tray.close_to_tray ?? true);
-          setQuietAutostart(cfg.tray.quiet_autostart ?? true);
-          setLightweightMode(cfg.tray.lightweight_mode ?? false);
-          if (typeof cfg.tray.auto_launch === 'boolean') {
-            setLaunchAtLogin(cfg.tray.auto_launch);
+
+          if (typeof cfg.ui_state?.ui_zoom === 'number' && Number.isFinite(cfg.ui_state.ui_zoom)) {
+            setUiZoom(snapToClosestZoom(cfg.ui_state.ui_zoom));
           }
         }
 
-        if (cfg.update && typeof cfg.update.auto_check === 'boolean') {
-          setAutoCheckUpdates(cfg.update.auto_check);
-        }
+        const pending = pendingOverridesRef.current;
+        pendingOverridesRef.current = null;
+        const merged: PersistedSettingsState = pending
+          ? {
+              ...loaded,
+              ...pending,
+              autoSwitchTargets:
+                pending.autoSwitchTargets && pending.autoSwitchTargets.length > 0
+                  ? pending.autoSwitchTargets
+                  : loaded.autoSwitchTargets,
+            }
+          : loaded;
 
-        if (typeof cfg.ui_state?.ui_zoom === 'number' && Number.isFinite(cfg.ui_state.ui_zoom)) {
-          setUiZoom(snapToClosestZoom(cfg.ui_state.ui_zoom));
+        latestStateRef.current = merged;
+
+        setPollInterval(merged.pollInterval);
+        setAutoSwitchEnabled(merged.autoSwitchEnabled);
+        setAutoSwitchThreshold(merged.autoSwitchThreshold);
+        setAutoSwitchThresholdInput(String(merged.autoSwitchThreshold));
+        setAutoSwitchTargets(merged.autoSwitchTargets);
+        setAutoSwitchNotify(merged.autoSwitchNotify);
+        setSyncCliOnSwitch(merged.syncCliOnSwitch);
+        setDefaultStrategy(merged.strategy);
+        setDefaultPool(merged.pool);
+        setCustomPaths(merged.customPaths);
+        setTrayMode(merged.trayEnabled);
+        setTrayClickAction(merged.trayClick);
+        setCloseToTray(merged.closeToTray);
+        setQuietAutostart(merged.quietAutostart);
+        setLightweightMode(merged.lightweightMode);
+        setLaunchAtLogin(merged.autoLaunch);
+        setAutoCheckUpdates(merged.autoCheckUpdates);
+
+        configLoadedRef.current = true;
+        if (pending) {
+          void enqueueSave(merged);
+        }
+      } catch (e) {
+        console.warn('Settings config load fallback:', e);
+        configLoadedRef.current = true;
+        const pending = pendingOverridesRef.current;
+        pendingOverridesRef.current = null;
+        if (pending) {
+          const merged: PersistedSettingsState = {
+            ...latestStateRef.current,
+            ...pending,
+            autoSwitchTargets:
+              pending.autoSwitchTargets && pending.autoSwitchTargets.length > 0
+                ? pending.autoSwitchTargets
+                : latestStateRef.current.autoSwitchTargets,
+          };
+          latestStateRef.current = merged;
+          void enqueueSave(merged);
         }
       }
+    })();
 
+    const loadAutoLaunch = (async () => {
       try {
         const autoEnabled = await api.isAutoLaunchEnabled();
-        setLaunchAtLogin(autoEnabled);
+        if (!autoLaunchDirtyRef.current) {
+          setLaunchAtLogin(autoEnabled);
+          latestStateRef.current = { ...latestStateRef.current, autoLaunch: autoEnabled };
+        }
       } catch {}
+    })();
 
-      if (sys) {
-        setSystemInfo(sys);
-        if (sys.platform && !cliPlatformManual.current) {
-          setCliPlatform(detectCliPlatform(sys.platform));
+    const loadSystemInfo = (async () => {
+      try {
+        const sys = await api.getSystemInfo();
+        if (sys) {
+          setSystemInfo(sys);
+          if (sys.platform && !cliPlatformManual.current) {
+            setCliPlatform(detectCliPlatform(sys.platform));
+          }
+          if (sys.app_version) {
+            setAppVersion(sys.app_version);
+          }
         }
-        if (sys.app_version) {
-          setAppVersion(sys.app_version);
-        }
+      } catch (e) {
+        console.warn('Settings system info load fallback:', e);
       }
+    })();
 
+    const loadAppVersion = (async () => {
       try {
         const ver = await api.getAppVersion();
         if (ver) setAppVersion(ver);
       } catch {
         // ignore fallback
       }
-    } catch (e) {
-      console.warn('Settings load fallback:', e);
-    } finally {
-      isInitialLoad.current = false;
-    }
-  }, []);
+    })();
+
+    await Promise.all([loadConfig, loadAutoLaunch, loadSystemInfo, loadAppVersion]);
+  }, [enqueueSave]);
 
   useEffect(() => {
     loadConfigAndSystem();
@@ -352,107 +531,32 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
   }, [supportModalOpen]);
 
   // 当用户调节设置时，自动持久化写回 config.json
-  const persistConfig = useCallback(async (overrides?: {
-    pollInterval?: '5m' | '15m' | '30m' | 'manual';
-    autoSwitchEnabled?: boolean;
-    autoSwitchThreshold?: number;
-    autoSwitchTargets?: ('app' | 'ide' | 'plugin' | 'agy')[];
-    autoSwitchNotify?: boolean;
-    syncCliOnSwitch?: boolean;
-    strategy?: 'max-quota' | 'expiring-soon' | 'tier-first' | 'least-used' | 'custom-order';
-    pool?: 'balanced' | 'claude' | 'gemini';
-    trayEnabled?: boolean;
-    trayClick?: 'popover' | 'main' | 'menu';
-    closeToTray?: boolean;
-    autoLaunch?: boolean;
-    quietAutostart?: boolean;
-    lightweightMode?: boolean;
-    autoCheckUpdates?: boolean;
-    customPaths?: {
-      app: string;
-      ide: string;
-      plugin: string;
-      cli: string;
-    };
-  }) => {
-    if (isInitialLoad.current) return;
-
-    const effPoll = overrides?.pollInterval ?? pollInterval;
-    const effAutoSwitchEnabled = overrides?.autoSwitchEnabled ?? autoSwitchEnabled;
-    const effAutoSwitchThreshold = Math.min(
-      50,
-      Math.max(1, Math.round(overrides?.autoSwitchThreshold ?? autoSwitchThreshold))
-    );
-    const effAutoSwitchTargets =
-      overrides?.autoSwitchTargets && overrides.autoSwitchTargets.length > 0
-        ? overrides.autoSwitchTargets
-        : autoSwitchTargets;
-    const effAutoSwitchNotify = overrides?.autoSwitchNotify ?? autoSwitchNotify;
-    const effSyncCliOnSwitch = overrides?.syncCliOnSwitch ?? syncCliOnSwitch;
-    const effStrategy = overrides?.strategy ?? defaultStrategy;
-    const effPool = overrides?.pool ?? defaultPool;
-    const effTrayEnabled = overrides?.trayEnabled ?? trayMode;
-    const effTrayClick = overrides?.trayClick ?? trayClickAction;
-    const effCloseToTray = overrides?.closeToTray ?? closeToTray;
-    const effAutoLaunch = overrides?.autoLaunch ?? launchAtLogin;
-    const effQuietAutostart = overrides?.quietAutostart ?? quietAutostart;
-    const effLightweight = overrides?.lightweightMode ?? lightweightMode;
-    const effAutoCheck = overrides?.autoCheckUpdates ?? autoCheckUpdates;
-    const effPaths = overrides?.customPaths ?? customPaths;
-
-    const intervalMinutes =
-      effPoll === '5m' ? 5 : effPoll === '15m' ? 15 : effPoll === '30m' ? 30 : 30;
-
-    const existing = await api.getAppConfig().catch(() => null);
-
-    const updated: AppConfig = {
-      quota_polling: {
-        enabled: effPoll !== 'manual',
-        interval_minutes: intervalMinutes,
-        active_only: existing?.quota_polling?.active_only ?? true,
-      },
-      auto_switch: {
-        enabled: effAutoSwitchEnabled,
-        targets: effAutoSwitchTargets,
-        trigger_exhaustion_threshold: effAutoSwitchThreshold,
-        trigger_on_rate_limit: existing?.auto_switch?.trigger_on_rate_limit ?? true,
-        strategy: effStrategy,
-        pool: effPool,
-        desktop_notification: effAutoSwitchNotify,
-        sync_cli_on_switch: effSyncCliOnSwitch,
-      },
-      custom_paths: {
-        app: effPaths.app.trim() || undefined,
-        ide: effPaths.ide.trim() || undefined,
-        plugin: effPaths.plugin.trim() || undefined,
-        cli: effPaths.cli.trim() || undefined,
-      },
-      tray: {
-        enabled: effTrayEnabled,
-        left_click_action: effTrayClick,
-        close_to_tray: effCloseToTray,
-        auto_launch: effAutoLaunch,
-        quiet_autostart: effQuietAutostart,
-        lightweight_mode: effLightweight,
-      },
-      ui_state: existing?.ui_state,
-      update: {
-        auto_check: effAutoCheck,
-        check_interval_hours: existing?.update?.check_interval_hours ?? 24,
-        last_check_time: existing?.update?.last_check_time ?? 0,
-        skipped_version: existing?.update?.skipped_version ?? null,
-      },
-    };
-
-    try {
-      await api.saveAppConfig(updated);
-      setSaveError('');
-      triggerSaved();
-    } catch (e) {
-      console.warn('Failed to save config:', e);
-      setSaveError(String(e));
+  const persistConfig = useCallback(async (overrides?: ConfigOverrides) => {
+    if (overrides && 'autoLaunch' in overrides) {
+      autoLaunchDirtyRef.current = true;
     }
-  }, [pollInterval, autoSwitchEnabled, autoSwitchThreshold, autoSwitchTargets, autoSwitchNotify, syncCliOnSwitch, defaultStrategy, defaultPool, trayMode, trayClickAction, closeToTray, launchAtLogin, quietAutostart, lightweightMode, autoCheckUpdates, customPaths, triggerSaved]);
+
+    if (!configLoadedRef.current) {
+      pendingOverridesRef.current = {
+        ...(pendingOverridesRef.current || {}),
+        ...(overrides || {}),
+      };
+      return;
+    }
+
+    const prev = latestStateRef.current;
+    const next: PersistedSettingsState = {
+      ...prev,
+      ...(overrides || {}),
+      autoSwitchTargets:
+        overrides?.autoSwitchTargets && overrides.autoSwitchTargets.length > 0
+          ? overrides.autoSwitchTargets
+          : prev.autoSwitchTargets,
+    };
+    latestStateRef.current = next;
+
+    await enqueueSave(next);
+  }, [enqueueSave]);
 
   const handleCopy = (cmd: string) => {
     navigator.clipboard?.writeText(cmd);
@@ -1184,7 +1288,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                             const val = e.target.value;
                             setCustomPaths((prev) => ({ ...prev, [item.key]: val }));
                           }}
-                          onBlur={() => persistConfig()}
+                          onBlur={() => persistConfig({ customPaths })}
                           className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1a1b20] border border-gray-200 dark:border-zinc-800 text-[10.5px] font-mono text-gray-800 dark:text-zinc-200 focus:outline-none focus:border-blue-500 transition-colors"
                           placeholder={systemInfo[`${item.key}_path`] || tUi(lang, 'settings_custom_path_placeholder')}
                         />
