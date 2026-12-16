@@ -92,7 +92,9 @@ fn build_filename(prefix: &str, trace_id: Option<&str>) -> String {
 }
 
 fn resolve_output_dir(cfg: &DebugLoggingConfig) -> Option<PathBuf> {
-    if let Some(dir) = cfg.output_dir.as_ref() {
+    // An empty path joins filenames relative to the process working directory,
+    // but usage cannot enumerate it. Match the cleared Settings field (#4303).
+    if let Some(dir) = cfg.output_dir.as_ref().filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
     if let Ok(data_dir) = crate::modules::account::get_data_dir() {
@@ -445,6 +447,29 @@ mod tests {
             output_dir: Some(tmp.path().to_string_lossy().into_owned()),
         };
         assert_eq!(debug_file_usage(&cfg).unwrap().file_count, 0);
+    }
+
+    #[test]
+    fn empty_debug_directory_uses_the_default_for_writes_and_usage() {
+        let guard = crate::modules::config::TestDataDirGuard::new("empty_debug_dir");
+        let cfg: DebugLoggingConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true, "output_dir": ""
+        }))
+        .unwrap();
+        let root = guard.dir.join("debug_logs");
+        let exchanges = root.join("debug_exchanges");
+        assert_eq!(resolve_output_dir(&cfg).as_ref(), Some(&root));
+        assert_eq!(resolve_exchange_output_dir(&cfg).as_ref(), Some(&exchanges));
+
+        std::fs::create_dir_all(&exchanges).unwrap();
+        std::fs::write(root.join(build_filename("original_request", None)), b"{}").unwrap();
+        std::fs::write(
+            exchanges.join(build_filename("upstream_response", None)),
+            b"[]",
+        )
+        .unwrap();
+        let usage = debug_file_usage(&cfg).unwrap();
+        assert_eq!((usage.file_count, usage.total_bytes), (2, 4));
     }
 
     #[tokio::test]
