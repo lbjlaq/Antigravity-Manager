@@ -3,6 +3,13 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.10 (2026-12-16)**:
+        -   **Debug logs and settings (Ref #4303, PR #4304, #4307, #4308, #4309, #4310, Thanks to @cubelikeplayDaniel)**: Full payloads are written only when debug logging is enabled. Opening the live console alone no longer creates these files. New files use compact JSON. Settings → Advanced shows the file count and total size for the saved folder even when logging is off. Saving a new folder refreshes usage and preserves untouched settings. Existing files are not deleted automatically.
+        -   **Account selection and quotas (Ref #3055, #2333, #3091, #4048, PR #4300, #4298, #4296, Thanks to @cubelikeplayDaniel)**: Preserve account selection when index prefixes differ. The dashboard shows the limiting quota for each window, and refresh ignores reset signals that contain only the Unix epoch.
+        -   **Chat responses and statistics (Ref #3257, #4147, PR #4290, #4158, #4306, Thanks to @cubelikeplayDaniel)**: Accept SSE events without a space after `data:` and reject empty Chat streams instead of returning a successful empty response. Eight statistics endpoints now share the same blocking JSON handler.
+        -   **CLI integrations (Ref #3159, #3234, PR #4295, #4292, Thanks to @cubelikeplayDaniel)**: The desktop app can find npm CLI launchers outside its PATH. OpenCode sync initializes null model and option maps.
+        -   **Regression tests and issue tracking (Ref #3944, #3284, #3274, #3550, PR #4288, #4289, #4291, #4299, #4294, Thanks to @cubelikeplayDaniel)**: Run ThinkingStore regressions on all three desktop platforms and cover Codex anchor recovery and cache hits reported after Chat stream stop. Inactive issues still receive reminders, but are no longer closed solely by age.
+
     *   **v5.0.6-beta.9 (2026-12-14)**:
         -   **[Account Switching & 2.40+ Unified Session] Sync macOS Unified Keychain Credentials and Restart Unified Classic Sessions (Fixes #4283, Ref #4269, PR #4280, PR #4285, Thanks to @cubelikeplayDaniel)**:
             -   **macOS 2.40+ Unified Keychain Sync**: Synchronize the `gemini/antigravity-unified` Keychain entry (preserving client-owned metadata with readback verification) when switching App, IDE, or agy CLI on macOS, preventing stale sessions on unified 2.40+ installs. (Ref #4269, PR #4280)

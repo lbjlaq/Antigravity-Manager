@@ -3,6 +3,13 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.6-beta.10 (2026-12-16)**:
+        -   **调试日志与设置 (Ref #4303, PR #4304, #4307, #4308, #4309, #4310, Thanks to @cubelikeplayDaniel)**: 只有明确开启调试日志后才会写入完整报文。单独打开实时控制台不再产生这些文件。新文件使用紧凑 JSON。即使已关闭记录，也能在「设置 → 高级」查看并刷新已保存目录中的调试文件数量和总大小。保存新目录后会刷新统计，并保留未编辑的设置。此版本不会自动删除历史文件。
+        -   **账号选择与额度 (Ref #3055, #2333, #3091, #4048, PR #4300, #4298, #4296, Thanks to @cubelikeplayDaniel)**: 修正索引前缀混用时的账号选择。仪表盘按各时间窗口中最受限的额度显示余量；刷新时忽略仅有 Unix 时间零点的无效重置信号。
+        -   **Chat 响应与统计 (Ref #3257, #4147, PR #4290, #4158, #4306, Thanks to @cubelikeplayDaniel)**: 兼容 `data:` 后没有空格的 SSE 事件，避免将空的 Chat 流当作成功响应。八个统计查询接口共用后台 JSON 处理逻辑。
+        -   **命令行工具 (Ref #3159, #3234, PR #4295, #4292, Thanks to @cubelikeplayDaniel)**: 桌面端可在自身 PATH 之外查找 npm 安装的命令行入口。同步 OpenCode 时会初始化值为 null 的模型和选项映射。
+        -   **回归测试与问题跟踪 (Ref #3944, #3284, #3274, #3550, PR #4288, #4289, #4291, #4299, #4294, Thanks to @cubelikeplayDaniel)**: 在三个桌面平台运行 ThinkingStore 回归测试，补充 Codex 锚点恢复及 Chat 流结束后缓存命中统计的测试。保留长期未活跃问题的提醒，取消按时间自动关闭。
+
     *   **v5.0.6-beta.9 (2026-12-14)**:
         -   **[账号切换与 2.40+ 统一会话适配] 同步 macOS 统一 Keychain 凭据并优化 2.40+ 经典版重启策略 (Fixes #4283, Ref #4269, PR #4280, PR #4285, Thanks to @cubelikeplayDaniel)**:
             -   **macOS 2.40+ 统一凭据同步**: 在 macOS 上切换 App、IDE 与 agy CLI 时，同步更新 Keychain 中 `gemini/antigravity-unified` 统一凭据（保留原有客户端元数据并回读校验），防止启用统一会话后切号失效。(Ref #4269, PR #4280)
