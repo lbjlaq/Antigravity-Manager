@@ -1143,9 +1143,10 @@ export default function ApiProxy() {
                 // The dedicated command already persists auto_start and advances the revision.
                 await useConfigStore.getState().mutateConfig(() => invoke('stop_proxy_service'));
             } else {
-                const newConfig = { ...appConfig, proxy: { ...appConfig.proxy, auto_start: true } };
-                await useConfigStore.getState().saveConfig(newConfig, true);
-                await useConfigStore.getState().mutateConfig(() => invoke('start_proxy_service', { config: newConfig.proxy }));
+                // Both backends persist auto_start on start. A failed bind must not opt the user in (#3105).
+                await useConfigStore.getState().mutateConfig(current =>
+                    invoke('start_proxy_service', { config: current.proxy })
+                );
             }
             setAppConfig(useConfigStore.getState().config);
             await loadStatus();
