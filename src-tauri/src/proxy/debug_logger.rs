@@ -1,12 +1,24 @@
 use futures::StreamExt;
 use serde_json::Value;
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::Mutex;
 use tokio::fs;
 
 use crate::proxy::config::DebugLoggingConfig;
 
 const DEBUG_STREAM_HEAD_BYTES: usize = 256 * 1024;
 const DEBUG_STREAM_TAIL_BYTES: usize = 256 * 1024;
+const RETENTION_WRITE_INTERVAL: u64 = 50;
+const RETENTION_TIME_INTERVAL_SECS: i64 = 300;
+const DEBUG_MANIFEST_DIRNAME: &str = "debug_manifests";
+
+static RETENTION_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static RETENTION_LAST_RUN_EPOCH: AtomicI64 = AtomicI64::new(0);
+static RETENTION_RUNNING: AtomicBool = AtomicBool::new(false);
+static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct BoundedStreamCapture {
     head: Vec<u8>,
@@ -94,6 +106,8 @@ fn build_filename(prefix: &str, trace_id: Option<&str>) -> String {
 fn resolve_output_dir(cfg: &DebugLoggingConfig) -> Option<PathBuf> {
     // An empty path joins filenames relative to the process working directory,
     // but usage cannot enumerate it. Match the cleared Settings field (#4303).
+    // Preserve non-empty paths verbatim (do not trim whitespace) so distinct
+    // sibling directories like "saved" and "saved " never alias.
     if let Some(dir) = cfg.output_dir.as_ref().filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
@@ -111,17 +125,171 @@ fn resolve_exchange_output_dir(cfg: &DebugLoggingConfig) -> Option<PathBuf> {
 pub struct DebugFileUsage {
     pub file_count: u64,
     pub total_bytes: u64,
+    pub managed_file_count: u64,
+    pub managed_bytes: u64,
+    pub resolved_dir: String,
 }
 
-// Match build_filename and the known writers in each directory. This is an
-// estimate for display, not proof of ownership for deleting files (#4303).
-fn is_debug_file(name: &str, exchange: bool) -> bool {
-    let Some((stamp, rest)) = name.split_at_checked(19) else {
+#[derive(Debug, Default, serde::Serialize)]
+pub struct DebugCleanupResult {
+    pub deleted_files: u64,
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ManagedDebugRecord {
+    rel_path: String,
+    size: u64,
+    sha256: String,
+}
+
+struct DebugFileEntry {
+    path: PathBuf,
+    rel_path: String,
+    size: u64,
+    timestamp: chrono::NaiveDateTime,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn relative_manifest_key(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(s) => parts.push(s.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn manifest_file_path(root: &Path) -> Option<PathBuf> {
+    let data_dir = crate::modules::account::get_data_dir().ok()?;
+    let key = sha256_hex(root.to_string_lossy().as_bytes());
+    Some(
+        data_dir
+            .join(DEBUG_MANIFEST_DIRNAME)
+            .join(format!("{key}.jsonl")),
+    )
+}
+
+fn append_managed_record(root: &Path, record: &ManagedDebugRecord) {
+    let Some(manifest_path) = manifest_file_path(root) else {
+        return;
+    };
+    let Ok(_guard) = MANIFEST_LOCK.lock() else {
+        return;
+    };
+    if let Some(parent) = manifest_path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&manifest_path) {
+        if !meta.file_type().is_file() {
+            return;
+        }
+    }
+    use std::io::Write;
+    if let Ok(line) = serde_json::to_string(record) {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&manifest_path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+fn load_managed_records(root: &Path) -> HashMap<String, ManagedDebugRecord> {
+    let Some(manifest_path) = manifest_file_path(root) else {
+        return HashMap::new();
+    };
+    let Ok(_guard) = MANIFEST_LOCK.lock() else {
+        return HashMap::new();
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&manifest_path) else {
+        return HashMap::new();
+    };
+    if !meta.file_type().is_file() {
+        return HashMap::new();
+    }
+    let Ok(content) = std::fs::read_to_string(&manifest_path) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        if let Ok(rec) = serde_json::from_str::<ManagedDebugRecord>(line) {
+            map.insert(rec.rel_path.clone(), rec);
+        }
+    }
+    map
+}
+
+fn prune_manifest_entries(root: &Path, removed_keys: &HashSet<String>) {
+    if removed_keys.is_empty() {
+        return;
+    }
+    let Some(manifest_path) = manifest_file_path(root) else {
+        return;
+    };
+    let Ok(_guard) = MANIFEST_LOCK.lock() else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&manifest_path) else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
+    let Ok(content) = std::fs::read_to_string(&manifest_path) else {
+        return;
+    };
+    let mut kept = Vec::new();
+    for line in content.lines() {
+        if let Ok(rec) = serde_json::from_str::<ManagedDebugRecord>(line) {
+            if !removed_keys.contains(&rec.rel_path) {
+                kept.push(line);
+            }
+        }
+    }
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(&manifest_path);
+    } else {
+        let mut out = kept.join("\n");
+        out.push('\n');
+        let _ = std::fs::write(&manifest_path, out);
+    }
+}
+
+fn verify_managed_file(path: &Path, record: &ManagedDebugRecord) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    let Some(stem) = rest.strip_prefix('_').and_then(|s| s.strip_suffix(".json")) else {
+    if !meta.file_type().is_file() || meta.len() != record.size {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
+    bytes.len() as u64 == record.size && sha256_hex(&bytes) == record.sha256
+}
+
+fn parse_debug_file_timestamp(name: &str, exchange: bool) -> Option<chrono::NaiveDateTime> {
+    let (stamp, rest) = name.split_at_checked(19)?;
+    let stem = rest
+        .strip_prefix('_')
+        .and_then(|s| s.strip_suffix(".json"))?;
     // A collision adds a compact UUID before .json. Keep the original trace
     // and kind checks for both legacy files and collision files.
     let stem = match stem.rsplit_once('.') {
@@ -130,7 +298,7 @@ fn is_debug_file(name: &str, exchange: bool) -> bool {
         {
             base
         }
-        Some(_) => return false,
+        Some(_) => return None,
         None => stem,
     };
     let kinds: &[&str] = if exchange {
@@ -153,7 +321,7 @@ fn is_debug_file(name: &str, exchange: bool) -> bool {
             "upstream_response_error",
         ]
     };
-    kinds.iter().any(|kind| {
+    let matched_kind = kinds.iter().any(|kind| {
         stem.strip_suffix(*kind)
             .and_then(|s| s.strip_suffix('_'))
             .is_some_and(|id| {
@@ -163,12 +331,22 @@ fn is_debug_file(name: &str, exchange: bool) -> bool {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             })
-    }) && chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d_%H%M%S%.3f").is_ok()
+    });
+    if !matched_kind {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d_%H%M%S%.3f").ok()
 }
 
-pub(crate) fn debug_file_usage(cfg: &DebugLoggingConfig) -> Result<DebugFileUsage, String> {
+// Match build_filename and the known writers in each directory.
+#[cfg(test)]
+fn is_debug_file(name: &str, exchange: bool) -> bool {
+    parse_debug_file_timestamp(name, exchange).is_some()
+}
+
+fn collect_debug_files(cfg: &DebugLoggingConfig) -> Result<(PathBuf, Vec<DebugFileEntry>), String> {
     let root = resolve_output_dir(cfg).ok_or("Debug directory unavailable")?;
-    let mut usage = DebugFileUsage::default();
+    let mut entries = Vec::new();
     for (dir, exchange) in [(&root, false), (&root.join("debug_exchanges"), true)] {
         let metadata = match std::fs::symlink_metadata(dir) {
             Ok(meta) => meta,
@@ -183,19 +361,27 @@ pub(crate) fn debug_file_usage(cfg: &DebugLoggingConfig) -> Result<DebugFileUsag
         }
         for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !entry
+            let Some(timestamp) = entry
                 .file_name()
                 .to_str()
-                .is_some_and(|s| is_debug_file(s, exchange))
-            {
+                .and_then(|s| parse_debug_file_timestamp(s, exchange))
+            else {
                 continue;
-            }
+            };
+            let path = entry.path();
+            let Some(rel_path) = relative_manifest_key(&root, &path) else {
+                continue;
+            };
             // DirEntry::metadata does not follow symbolic links. A concurrent
             // cleanup may have removed the file since enumeration.
             match entry.metadata() {
                 Ok(meta) if meta.is_file() => {
-                    usage.file_count += 1;
-                    usage.total_bytes = usage.total_bytes.saturating_add(meta.len());
+                    entries.push(DebugFileEntry {
+                        path,
+                        rel_path,
+                        size: meta.len(),
+                        timestamp,
+                    });
                 }
                 Ok(_) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -203,12 +389,205 @@ pub(crate) fn debug_file_usage(cfg: &DebugLoggingConfig) -> Result<DebugFileUsag
             }
         }
     }
+    Ok((root, entries))
+}
+
+fn collect_managed_debug_files(
+    cfg: &DebugLoggingConfig,
+) -> Result<(PathBuf, Vec<(DebugFileEntry, ManagedDebugRecord)>), String> {
+    let (root, candidates) = collect_debug_files(cfg)?;
+    let records = load_managed_records(&root);
+    if records.is_empty() {
+        return Ok((root, Vec::new()));
+    }
+    let mut managed = Vec::new();
+    for entry in candidates {
+        if let Some(record) = records.get(&entry.rel_path) {
+            if verify_managed_file(&entry.path, record) {
+                managed.push((entry, record.clone()));
+            }
+        }
+    }
+    Ok((root, managed))
+}
+
+pub(crate) fn debug_file_usage(cfg: &DebugLoggingConfig) -> Result<DebugFileUsage, String> {
+    let (root, candidates) = collect_debug_files(cfg)?;
+    let records = load_managed_records(&root);
+    let mut usage = DebugFileUsage {
+        resolved_dir: root.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    for entry in candidates {
+        usage.file_count += 1;
+        usage.total_bytes = usage.total_bytes.saturating_add(entry.size);
+        if let Some(record) = records.get(&entry.rel_path) {
+            if verify_managed_file(&entry.path, record) {
+                usage.managed_file_count += 1;
+                usage.managed_bytes = usage.managed_bytes.saturating_add(entry.size);
+            }
+        }
+    }
     Ok(usage)
+}
+
+pub(crate) fn clear_debug_files(
+    cfg: &DebugLoggingConfig,
+    expected_dir: &str,
+) -> Result<DebugCleanupResult, String> {
+    let root = resolve_output_dir(cfg).ok_or("Debug directory unavailable")?;
+    let current_dir = root.to_string_lossy();
+    if expected_dir.is_empty() || current_dir != expected_dir {
+        return Err(
+            "Debug directory changed since confirmation; please refresh and confirm again".into(),
+        );
+    }
+
+    let (root, managed) = collect_managed_debug_files(cfg)?;
+    let mut result = DebugCleanupResult::default();
+    let mut removed_keys = HashSet::new();
+    for (entry, record) in managed {
+        if !verify_managed_file(&entry.path, &record) {
+            continue;
+        }
+        match std::fs::remove_file(&entry.path) {
+            Ok(()) => {
+                result.deleted_files += 1;
+                result.freed_bytes = result.freed_bytes.saturating_add(entry.size);
+                removed_keys.insert(entry.rel_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                removed_keys.insert(entry.rel_path);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[Debug-Log] Failed to remove debug file {:?}: {}",
+                    entry.path,
+                    e
+                );
+            }
+        }
+    }
+    prune_manifest_entries(&root, &removed_keys);
+    Ok(result)
+}
+
+pub(crate) fn enforce_retention(cfg: &DebugLoggingConfig) -> Result<DebugCleanupResult, String> {
+    let max_storage_mb = cfg.effective_max_storage_mb();
+    let retention_days = cfg.effective_retention_days();
+    if max_storage_mb == 0 && retention_days == 0 {
+        return Ok(DebugCleanupResult::default());
+    }
+
+    // Only manage verified writer-owned files; unmanaged or tampered files are
+    // neither deleted nor counted against the managed retention quota.
+    let (root, mut managed) = collect_managed_debug_files(cfg)?;
+    if managed.is_empty() {
+        return Ok(DebugCleanupResult::default());
+    }
+
+    // Oldest first so we always evict earliest captures first.
+    managed.sort_by_key(|(e, _)| e.timestamp);
+
+    let cutoff = if retention_days > 0 {
+        Some(chrono::Utc::now().naive_utc() - chrono::Duration::days(retention_days as i64))
+    } else {
+        None
+    };
+    let max_bytes = max_storage_mb.saturating_mul(1024 * 1024);
+
+    let mut remaining_bytes: u64 = managed
+        .iter()
+        .fold(0u64, |acc, (e, _)| acc.saturating_add(e.size));
+    let mut result = DebugCleanupResult::default();
+    let mut removed_keys = HashSet::new();
+
+    for (entry, record) in managed {
+        let expired = cutoff.is_some_and(|c| entry.timestamp < c);
+        let over_quota = max_bytes > 0 && remaining_bytes > max_bytes;
+        if !expired && !over_quota {
+            break;
+        }
+        if !verify_managed_file(&entry.path, &record) {
+            continue;
+        }
+        match std::fs::remove_file(&entry.path) {
+            Ok(()) => {
+                result.deleted_files += 1;
+                result.freed_bytes = result.freed_bytes.saturating_add(entry.size);
+                remaining_bytes = remaining_bytes.saturating_sub(entry.size);
+                removed_keys.insert(entry.rel_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                remaining_bytes = remaining_bytes.saturating_sub(entry.size);
+                removed_keys.insert(entry.rel_path);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[Debug-Log] Retention failed to remove {:?}: {}",
+                    entry.path,
+                    e
+                );
+            }
+        }
+    }
+
+    prune_manifest_entries(&root, &removed_keys);
+
+    if result.deleted_files > 0 {
+        tracing::info!(
+            "[Debug-Log] Retention pruned {} files ({} bytes freed)",
+            result.deleted_files,
+            result.freed_bytes
+        );
+    }
+
+    Ok(result)
+}
+
+fn maybe_trigger_retention(cfg: &DebugLoggingConfig) {
+    if cfg.effective_max_storage_mb() == 0 && cfg.effective_retention_days() == 0 {
+        return;
+    }
+    let count = RETENTION_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = chrono::Utc::now().timestamp();
+    let last = RETENTION_LAST_RUN_EPOCH.load(Ordering::Relaxed);
+    let due_by_count = count % RETENTION_WRITE_INTERVAL == 0;
+    let due_by_time = now.saturating_sub(last) >= RETENTION_TIME_INTERVAL_SECS;
+    if !due_by_count && !due_by_time {
+        return;
+    }
+    if RETENTION_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    RETENTION_LAST_RUN_EPOCH.store(now, Ordering::Relaxed);
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            RETENTION_RUNNING.store(false, Ordering::Release);
+        }
+    }
+
+    let cfg_clone = cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = ResetGuard;
+        if let Err(e) = enforce_retention(&cfg_clone) {
+            tracing::warn!("[Debug-Log] Background retention failed: {}", e);
+        }
+    });
 }
 
 // A timestamp and a trace ID are not unique under concurrent retries (#4303).
 // Never truncate an earlier capture, even when two processes share a directory.
-async fn write_new_payload(path: PathBuf, bytes: Vec<u8>) -> std::io::Result<()> {
+async fn write_new_payload(
+    root: Option<PathBuf>,
+    path: PathBuf,
+    bytes: Vec<u8>,
+) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
         let create = |path: &std::path::Path| {
@@ -217,14 +596,32 @@ async fn write_new_payload(path: PathBuf, bytes: Vec<u8>) -> std::io::Result<()>
                 .create_new(true)
                 .open(path)
         };
-        let mut file = match create(&path) {
+        let (final_path, mut file) = match create(&path) {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 let suffix = uuid::Uuid::new_v4().simple();
-                create(&path.with_extension(format!("{suffix}.json")))?
+                let alt = path.with_extension(format!("{suffix}.json"));
+                let f = create(&alt)?;
+                (alt, f)
             }
-            result => result?,
+            result => (path, result?),
         };
-        file.write_all(&bytes)
+        file.write_all(&bytes)?;
+        file.flush()?;
+        drop(file);
+
+        if let Some(root_dir) = root {
+            if let Some(rel_path) = relative_manifest_key(&root_dir, &final_path) {
+                append_managed_record(
+                    &root_dir,
+                    &ManagedDebugRecord {
+                        rel_path,
+                        size: bytes.len() as u64,
+                        sha256: sha256_hex(&bytes),
+                    },
+                );
+            }
+        }
+        Ok(())
     })
     .await?
 }
@@ -257,8 +654,10 @@ pub async fn write_debug_payload(
 
     match serde_json::to_vec(payload) {
         Ok(bytes) => {
-            if let Err(e) = write_new_payload(path, bytes).await {
+            if let Err(e) = write_new_payload(Some(output_dir), path, bytes).await {
                 tracing::warn!("[Debug-Log] Failed to write file: {}", e);
+            } else {
+                maybe_trigger_retention(cfg);
             }
         }
         Err(e) => {
@@ -277,6 +676,7 @@ pub async fn write_exchange_payload(
         return;
     }
 
+    let root_dir = resolve_output_dir(cfg);
     let output_dir = match resolve_exchange_output_dir(cfg) {
         Some(dir) => dir,
         None => {
@@ -295,8 +695,10 @@ pub async fn write_exchange_payload(
 
     match serde_json::to_vec(payload) {
         Ok(bytes) => {
-            if let Err(e) = write_new_payload(path, bytes).await {
+            if let Err(e) = write_new_payload(root_dir, path, bytes).await {
                 tracing::warn!("[Debug-Exchange] Failed to write file: {}", e);
+            } else {
+                maybe_trigger_retention(cfg);
             }
         }
         Err(e) => {
@@ -445,6 +847,7 @@ mod tests {
         let cfg = DebugLoggingConfig {
             enabled: false,
             output_dir: Some(tmp.path().to_string_lossy().into_owned()),
+            ..Default::default()
         };
         assert_eq!(debug_file_usage(&cfg).unwrap().file_count, 0);
     }
@@ -478,7 +881,7 @@ mod tests {
         let name = build_filename("original_request", Some("same"));
         let path = tmp.path().join(&name);
         std::fs::write(&path, b"old").unwrap();
-        write_new_payload(path.clone(), b"new".to_vec())
+        write_new_payload(None, path.clone(), b"new".to_vec())
             .await
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
@@ -505,6 +908,7 @@ mod tests {
         let cfg = DebugLoggingConfig {
             enabled: true,
             output_dir: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
         };
         let trace = "x".repeat(96);
         let records: Vec<_> = (0..48).map(|i| serde_json::json!({"i": i})).collect();
@@ -547,6 +951,7 @@ mod tests {
         let mut cfg = DebugLoggingConfig {
             enabled: true,
             output_dir: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
         };
         let payload = serde_json::json!({"text":"sample"});
         let empty = debug_file_usage(&cfg).unwrap();
@@ -578,6 +983,7 @@ mod tests {
         let cfg = DebugLoggingConfig {
             enabled: true,
             output_dir: Some(tmp.path().to_string_lossy().into_owned()),
+            ..Default::default()
         };
         let payload = serde_json::json!({
             "messages": [{"content": [{"text": "a  b\n中文"}]}]
@@ -614,6 +1020,7 @@ mod tests {
         let mut cfg = DebugLoggingConfig {
             enabled: false,
             output_dir: Some(output.to_string_lossy().into_owned()),
+            ..Default::default()
         };
         let _restore = RestoreConsole(log_bridge::is_debug_console_enabled());
         log_bridge::enable_debug_console();
@@ -645,6 +1052,7 @@ mod tests {
         let cfg = DebugLoggingConfig {
             enabled: true,
             output_dir: Some(output_dir.to_string_lossy().into_owned()),
+            ..Default::default()
         };
         let wrapped = wrap_stream_with_debug(
             Box::pin(stream::iter(vec![Ok::<_, String>(data.clone())])),
@@ -694,5 +1102,160 @@ mod tests {
 
         let empty = build_filename("req", Some("///"));
         assert!(empty.ends_with("_unknown_req.json"));
+    }
+
+    #[tokio::test]
+    async fn clear_debug_files_removes_only_verified_managed_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("capture");
+        let cfg = DebugLoggingConfig {
+            enabled: true,
+            output_dir: Some(root.to_string_lossy().into_owned()),
+            max_storage_mb: 0,
+            retention_days: 0,
+        };
+        let payload = serde_json::json!({"ok": true});
+        write_debug_payload(&cfg, Some("t1"), "original_request", &payload).await;
+        write_exchange_payload(&cfg, Some("t1"), "upstream_response", &payload).await;
+
+        // Unregistered external JSON with colliding debug filename must NEVER be deleted
+        let external_json = root.join("20200101_121314.111_notes_original_request.json");
+        std::fs::write(&external_json, r#"{"note":"unrelated"}"#).unwrap();
+
+        // Tampering with a previously managed file must disqualify it from deletion
+        let managed_root_file = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_file() && p != &external_json)
+            .unwrap();
+        std::fs::write(&managed_root_file, r#"{"replaced":"by_user"}"#).unwrap();
+
+        let usage = debug_file_usage(&cfg).unwrap();
+        // Estimated sees all 3 matching filenames; managed sees only the 1 intact exchange file
+        assert_eq!(usage.file_count, 3);
+        assert_eq!(usage.managed_file_count, 1);
+
+        let res = clear_debug_files(&cfg, &usage.resolved_dir).unwrap();
+        assert_eq!(res.deleted_files, 1);
+        assert!(res.freed_bytes > 0);
+        assert!(
+            external_json.exists(),
+            "unregistered JSON must be preserved"
+        );
+        assert!(
+            managed_root_file.exists(),
+            "replaced/tampered file must be preserved"
+        );
+
+        let after = debug_file_usage(&cfg).unwrap();
+        assert_eq!(after.file_count, 2);
+        assert_eq!(after.managed_file_count, 0);
+    }
+
+    #[test]
+    fn enforce_retention_only_evicts_managed_files_and_ignores_unmanaged_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let now = chrono::Utc::now().naive_utc();
+        let old_ts = (now - chrono::Duration::days(10)).format("%Y%m%d_%H%M%S%.3f");
+        let mid_ts = (now - chrono::Duration::days(2)).format("%Y%m%d_%H%M%S%.3f");
+        let new_ts = (now - chrono::Duration::hours(1)).format("%Y%m%d_%H%M%S%.3f");
+
+        let old_file = root.join(format!("{old_ts}_old_original_request.json"));
+        let mid_file = root.join(format!("{mid_ts}_mid_original_request.json"));
+        let new_file = root.join(format!("{new_ts}_new_original_request.json"));
+        let unmanaged_huge = root.join("20200101_121314.111_notes_original_request.json");
+
+        // Each managed file is ~600 KB so 2 files (~1.2 MB) exceed 1 MB quota while 1 file fits
+        let big_json = format!(r#"{{"pad":"{}"}}"#, "a".repeat(600 * 1024));
+        for path in [&old_file, &mid_file, &new_file] {
+            std::fs::write(path, &big_json).unwrap();
+            let rel_path = relative_manifest_key(root, path).unwrap();
+            append_managed_record(
+                root,
+                &ManagedDebugRecord {
+                    rel_path,
+                    size: big_json.len() as u64,
+                    sha256: sha256_hex(big_json.as_bytes()),
+                },
+            );
+        }
+        // Unmanaged 2 MB file from 2020 must neither be deleted nor consume managed quota
+        let huge_unmanaged = format!(r#"{{"note":"{}"}}"#, "b".repeat(2 * 1024 * 1024));
+        std::fs::write(&unmanaged_huge, &huge_unmanaged).unwrap();
+
+        let cfg = DebugLoggingConfig {
+            enabled: false,
+            output_dir: Some(root.to_string_lossy().into_owned()),
+            max_storage_mb: 1,
+            retention_days: 7,
+        };
+
+        let res = enforce_retention(&cfg).unwrap();
+        assert_eq!(res.deleted_files, 2);
+        assert!(!old_file.exists());
+        assert!(!mid_file.exists());
+        assert!(new_file.exists());
+        assert!(
+            unmanaged_huge.exists(),
+            "unmanaged file must never be deleted by retention"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trailing_space_sibling_directories_do_not_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let saved = tmp.path().join("saved");
+        let saved_space = tmp.path().join("saved ");
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::create_dir_all(&saved_space).unwrap();
+
+        let saved_cfg = DebugLoggingConfig {
+            enabled: true,
+            output_dir: Some(saved.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let space_cfg = DebugLoggingConfig {
+            enabled: true,
+            output_dir: Some(saved_space.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let payload = serde_json::json!({"ok": true});
+        write_debug_payload(&saved_cfg, Some("a"), "original_request", &payload).await;
+        assert_eq!(debug_file_usage(&saved_cfg).unwrap().managed_file_count, 1);
+        assert_eq!(debug_file_usage(&space_cfg).unwrap().managed_file_count, 0);
+
+        let space_usage = debug_file_usage(&space_cfg).unwrap();
+        let res = clear_debug_files(&space_cfg, &space_usage.resolved_dir).unwrap();
+        assert_eq!(res.deleted_files, 0);
+        assert_eq!(
+            debug_file_usage(&saved_cfg).unwrap().managed_file_count,
+            1,
+            "clearing 'saved ' must not touch sibling 'saved'"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_debug_files_rejects_mismatched_expected_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old_dir = tmp.path().join("old");
+        let new_dir = tmp.path().join("new");
+        let new_cfg = DebugLoggingConfig {
+            enabled: true,
+            output_dir: Some(new_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let payload = serde_json::json!({"ok": true});
+        write_debug_payload(&new_cfg, Some("t1"), "original_request", &payload).await;
+
+        let err = clear_debug_files(&new_cfg, &old_dir.to_string_lossy()).unwrap_err();
+        assert!(err.contains("changed"));
+        assert_eq!(
+            debug_file_usage(&new_cfg).unwrap().managed_file_count,
+            1,
+            "new_dir file must remain untouched on stale confirmation"
+        );
     }
 }

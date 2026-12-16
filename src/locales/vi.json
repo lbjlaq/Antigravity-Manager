@@ -780,7 +780,7 @@
             "cache_cleared_success": "Đã dọn dẹp cache, giải phóng {{size}} MB",
             "cache_not_found": "Không tìm thấy thư mục cache Antigravity",
             "debug_logs_title": "Nhật ký gỡ lỗi",
-            "debug_logs_enable_desc": "Khi bật, sẽ ghi lại toàn bộ chuỗi yêu cầu và phản hồi. Khuyến nghị chỉ bật khi khắc phục sự cố.",
+            "debug_logs_enable_desc": "Chỉ lưu toàn bộ JSON yêu cầu và phản hồi gốc của API proxy ra ổ đĩa khi có yêu cầu đến. Chỉ nên bật khi cần gỡ lỗi giao thức.",
             "debug_logs_desc": "Ghi lại toàn bộ chuỗi: đầu vào gốc, yêu cầu v1internal đã chuyển đổi và phản hồi upstream. Chỉ dùng để khắc phục sự cố, có thể chứa dữ liệu nhạy cảm.",
             "debug_log_dir": "Thư mục xuất nhật ký gỡ lỗi",
             "debug_log_dir_hint": "Để trống sẽ sử dụng thư mục mặc định: {{path}}/debug_logs",
@@ -817,7 +817,17 @@
             "antigravity_cli_path_placeholder": "Not set (Will use auto-detection)",
             "antigravity_cli_path_desc": "Set the executable path for the command line client (agy) to bypass account restrictions.",
             "antigravity_cli_path_select": "Select Antigravity CLI (agy) Executable",
-            "antigravity_cli_path_detected": "Detected CLI path updated"
+            "antigravity_cli_path_detected": "Detected CLI path updated",
+            "debug_usage": "Tệp gỡ lỗi: {{files}} · {{size}}",
+            "debug_usage_save": "Lưu để kiểm tra dung lượng trong thư mục mới.",
+            "debug_usage_unavailable": "Không thể đọc dung lượng. Vui lòng thử lại trên máy chủ.",
+            "debug_clear_btn": "Dọn dẹp",
+            "debug_clear_confirm": "Xóa {{managed}} tệp gỡ lỗi đã xác minh ({{managedSize}}) trong:\n{{dir}}\n\n(Ước tính tổng: {{files}} · {{size}}. Các tệp chưa đăng ký, bên ngoài hoặc đã chỉnh sửa sẽ được giữ lại.)",
+            "debug_clear_success": "Đã dọn {{files}} tệp gỡ lỗi (giải phóng {{size}}).",
+            "debug_max_storage_mb": "Dung lượng tối đa (MB)",
+            "debug_max_storage_mb_hint": "Tự động xóa các tệp cũ nhất khi tổng dung lượng vượt giới hạn này (0 = không giới hạn).",
+            "debug_retention_days": "Thời gian lưu giữ (Ngày)",
+            "debug_retention_days_hint": "Tự động xóa các tệp gỡ lỗi cũ hơn số ngày này (0 = không giới hạn)."
         },
         "menu": {
             "title": "Cài đặt hiển thị menu",
@@ -914,7 +924,7 @@
         },
         "debug": {
             "title": "Debug Console",
-            "desc": "View real-time application logs for debugging",
+            "desc": "Xem nhật ký hoạt động của toàn ứng dụng theo thời gian thực trong bộ nhớ (không ghi ra ổ đĩa).",
             "enabled": "Enabled",
             "disabled": "Disabled",
             "disabled_hint": "Debug Console is Off",

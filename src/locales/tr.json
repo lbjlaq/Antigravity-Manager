@@ -764,7 +764,7 @@
             "cache_cleared_success": "Önbellek temizlendi, {{size}} MB boşaltıldı",
             "cache_not_found": "Antigravity önbellek dizinleri bulunamadı",
             "debug_logs_title": "Hata ayıklama günlüğü",
-            "debug_logs_enable_desc": "Etkinleştirildiğinde, tam istek ve yanıt zinciri kaydedilir. Yalnızca sorun giderme sırasında etkinleştirmeniz önerilir.",
+            "debug_logs_enable_desc": "Yalnızca API proxy istekleri geldiğinde tam ham istek ve yanıt JSON verilerini diske kaydeder. Yalnızca protokol sorunlarını giderirken açmanız önerilir.",
             "debug_logs_desc": "Tam zinciri kaydeder: orijinal girdi, dönüştürülmüş v1internal isteği ve yukarı akış yanıtı. Yalnızca sorun giderme içindir, hassas veriler içerebilir.",
             "debug_log_dir": "Hata ayıklama günlüğü çıktı dizini",
             "debug_log_dir_hint": "Boş bırakılırsa varsayılan dizin kullanılır: {{path}}/debug_logs",
@@ -801,7 +801,17 @@
             "antigravity_cli_path_placeholder": "Not set (Will use auto-detection)",
             "antigravity_cli_path_desc": "Set the executable path for the command line client (agy) to bypass account restrictions.",
             "antigravity_cli_path_select": "Select Antigravity CLI (agy) Executable",
-            "antigravity_cli_path_detected": "Detected CLI path updated"
+            "antigravity_cli_path_detected": "Detected CLI path updated",
+            "debug_usage": "Hata ayıklama dosyaları: {{files}} · {{size}}",
+            "debug_usage_save": "Yeni klasördeki kullanımı görmek için kaydedin.",
+            "debug_usage_unavailable": "Kullanım bilgisi alınamadı. Ana bilgisayarda tekrar deneyin.",
+            "debug_clear_btn": "Temizle",
+            "debug_clear_confirm": "Şu klasördeki {{managed}} doğrulanmış hata ayıklama dosyası ({{managedSize}}) silinsin mi?\n{{dir}}\n\n(Tahmini toplam: {{files}} · {{size}}. Kayıtsız, harici veya değiştirilmiş dosyalar korunacaktır.)",
+            "debug_clear_success": "{{files}} hata ayıklama dosyası temizlendi ({{size}} boşaltıldı).",
+            "debug_max_storage_mb": "Maks. Depolama (MB)",
+            "debug_max_storage_mb_hint": "Toplam boyut bu sınırı aştığında en eski dosyaları otomatik siler (0 = sınırsız).",
+            "debug_retention_days": "Saklama Süresi (Gün)",
+            "debug_retention_days_hint": "Bu günden eski hata ayıklama dosyalarını otomatik siler (0 = sınırsız)."
         },
         "menu": {
             "title": "Menü Görünüm Ayarları",
@@ -914,7 +924,7 @@
         },
         "debug": {
             "title": "Debug Console",
-            "desc": "View real-time application logs for debugging",
+            "desc": "Tüm uygulamanın çalışma günlüklerini bellekte canlı olarak görüntüler (diske yazmaz).",
             "enabled": "Enabled",
             "disabled": "Disabled",
             "disabled_hint": "Debug Console is Off",

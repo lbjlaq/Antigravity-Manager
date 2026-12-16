@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, startTransition } from 'react';
-import { Save, Github, User, MessageCircle, ExternalLink, RefreshCw, Heart, Coffee, LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings as SettingsIcon, Lock, CheckCircle2, Globe, Send, KeyRound, Copy, Check, ShieldAlert, Terminal, BellOff } from 'lucide-react';
+import { Save, Github, User, MessageCircle, ExternalLink, RefreshCw, Trash2, Heart, Coffee, LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings as SettingsIcon, Lock, CheckCircle2, Globe, Send, KeyRound, Copy, Check, ShieldAlert, Terminal, BellOff } from 'lucide-react';
 import { request as invoke } from '../utils/request';
 import { formatBytes } from '../utils/format';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -50,12 +50,21 @@ function normalizeDataDirDisplay(path: string): string {
     return trimmed;
 }
 
-type DebugFileUsage = { file_count: number; total_bytes: number };
+type DebugFileUsage = {
+    file_count: number;
+    total_bytes: number;
+    managed_file_count: number;
+    managed_bytes: number;
+    resolved_dir: string;
+};
+type DebugCleanupResult = { deleted_files: number; freed_bytes: number };
 
-function DebugUsageRow({ directoryChanged }: { directoryChanged: boolean }) {
+function DebugUsageRow({ directoryChanged, targetDir }: { directoryChanged: boolean; targetDir: string }) {
     const { t } = useTranslation();
     const [usage, setUsage] = useState<DebugFileUsage | 'error' | null>(null);
     const [revision, setRevision] = useState(0);
+    const [clearing, setClearing] = useState(false);
+    const [confirmOpen, setConfirmOpen] = useState(false);
 
     useEffect(() => {
         if (directoryChanged) return;
@@ -67,32 +76,95 @@ function DebugUsageRow({ directoryChanged }: { directoryChanged: boolean }) {
         return () => { active = false; };
     }, [directoryChanged, revision]);
 
+    const handleConfirmClear = async () => {
+        if (!usage || usage === 'error' || usage.managed_file_count === 0 || clearing) return;
+        const confirmedDir = usage.resolved_dir || targetDir;
+        setConfirmOpen(false);
+        setClearing(true);
+        try {
+            const res = await invoke<DebugCleanupResult>('clear_debug_files', {
+                expectedDir: confirmedDir,
+            });
+            showToast(
+                t('settings.advanced.debug_clear_success', {
+                    files: res.deleted_files.toLocaleString(),
+                    size: formatBytes(res.freed_bytes),
+                }),
+                'success'
+            );
+            setUsage(null);
+            setRevision(value => value + 1);
+        } catch (error) {
+            showToast(`${t('common.error')}: ${error}`, 'error');
+            setUsage(null);
+            setRevision(value => value + 1);
+        } finally {
+            setClearing(false);
+        }
+    };
+
+    const canClear = !directoryChanged && usage !== null && usage !== 'error' && usage.managed_file_count > 0 && !clearing;
+
     return (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-sm text-gray-600 dark:text-gray-400">
-            <span role="status" className="tabular-nums">
-                {directoryChanged ? t('settings.advanced.debug_usage_save')
-                    : usage === 'error' ? t('settings.advanced.debug_usage_unavailable')
-                    : usage === null ? t('common.loading')
-                    : t('settings.advanced.debug_usage', {
-                        files: usage.file_count.toLocaleString(),
-                        size: formatBytes(usage.total_bytes),
-                    })}
-            </span>
-            {!directoryChanged && (
-                <button
-                    type="button"
-                    className="btn btn-ghost btn-sm gap-1.5"
-                    disabled={usage === null}
-                    onClick={() => {
-                        setUsage(null);
-                        setRevision(value => value + 1);
-                    }}
-                >
-                    <RefreshCw size={14} aria-hidden="true" />
-                    {t('common.refresh')}
-                </button>
-            )}
-        </div>
+        <>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-sm text-gray-600 dark:text-gray-400">
+                <span role="status" className="tabular-nums">
+                    {directoryChanged ? t('settings.advanced.debug_usage_save')
+                        : usage === 'error' ? t('settings.advanced.debug_usage_unavailable')
+                        : usage === null ? t('common.loading')
+                        : t('settings.advanced.debug_usage', {
+                            files: usage.file_count.toLocaleString(),
+                            size: formatBytes(usage.total_bytes),
+                        })}
+                </span>
+                {!directoryChanged && (
+                    <div className="flex items-center gap-1">
+                        <button
+                            type="button"
+                            className="btn btn-ghost btn-sm gap-1.5"
+                            disabled={usage === null || clearing}
+                            onClick={() => {
+                                setUsage(null);
+                                setRevision(value => value + 1);
+                            }}
+                        >
+                            <RefreshCw size={14} aria-hidden="true" />
+                            {t('common.refresh')}
+                        </button>
+                        <button
+                            type="button"
+                            className="btn btn-ghost btn-sm gap-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/20"
+                            disabled={!canClear}
+                            onClick={() => setConfirmOpen(true)}
+                        >
+                            <Trash2 size={14} aria-hidden="true" />
+                            {t('settings.advanced.debug_clear_btn')}
+                        </button>
+                    </div>
+                )}
+            </div>
+            <ModalDialog
+                isOpen={confirmOpen}
+                title={t('settings.advanced.debug_clear_btn')}
+                message={
+                    usage && usage !== 'error'
+                        ? t('settings.advanced.debug_clear_confirm', {
+                            managed: usage.managed_file_count.toLocaleString(),
+                            managedSize: formatBytes(usage.managed_bytes),
+                            files: usage.file_count.toLocaleString(),
+                            size: formatBytes(usage.total_bytes),
+                            dir: usage.resolved_dir || targetDir,
+                        })
+                        : ''
+                }
+                type="confirm"
+                isDestructive
+                confirmText={t('settings.advanced.debug_clear_btn')}
+                cancelText={t('common.cancel')}
+                onConfirm={handleConfirmClear}
+                onCancel={() => setConfirmOpen(false)}
+            />
+        </>
     );
 }
 
@@ -142,8 +214,10 @@ function Settings() {
             },
             debug_logging: {
                 enabled: false,
-                output_dir: undefined
-            } as { enabled: boolean; output_dir?: string },
+                output_dir: undefined,
+                max_storage_mb: 512,
+                retention_days: 7,
+            },
             proxy_pool: {
                 enabled: false,
                 proxies: [],
@@ -549,6 +623,7 @@ function Settings() {
                     proxy: {
                         ...formData.proxy,
                         debug_logging: {
+                            ...formData.proxy?.debug_logging,
                             enabled: formData.proxy?.debug_logging?.enabled ?? false,
                             output_dir: selected,
                         },
@@ -2055,90 +2130,6 @@ function Settings() {
                                     </div>
                                 </div>
 
-
-
-                                <div className="border-t border-gray-200 dark:border-base-200 pt-4">
-                                    <div className="space-y-3">
-                                        <div className="flex items-center justify-between p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
-                                            <div>
-                                                <div className="font-medium text-gray-900 dark:text-base-content">
-                                                    {t('settings.advanced.debug_logs_title')}
-                                                </div>
-                                                <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
-                                                    {t('settings.advanced.debug_logs_enable_desc')}
-                                                </p>
-                                            </div>
-                                            <label className="relative inline-flex items-center cursor-pointer">
-                                                <input
-                                                    type="checkbox"
-                                                    className="sr-only peer"
-                                                    checked={formData.proxy?.debug_logging?.enabled ?? false}
-                                                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFormData({
-                                                        ...formData,
-                                                        proxy: {
-                                                            ...formData.proxy,
-                                                            debug_logging: {
-                                                                enabled: e.target.checked,
-                                                                output_dir: formData.proxy?.debug_logging?.output_dir,
-                                                            },
-                                                        },
-                                                    })}
-                                                />
-                                                <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                                            </label>
-                                        </div>
-                                        {config && (
-                                            <DebugUsageRow
-                                                key={config.config_revision}
-                                                directoryChanged={(formData.proxy?.debug_logging?.output_dir ?? '') !== (config.proxy?.debug_logging?.output_dir ?? '')}
-                                            />
-                                        )}
-                                        {(formData.proxy?.debug_logging?.enabled ?? false) && (
-                                            <>
-                                                <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700/30 rounded-lg p-3">
-                                                    <p className="text-sm text-amber-700 dark:text-amber-400">
-                                                        {t('settings.advanced.debug_logs_desc')}
-                                                    </p>
-                                                </div>
-                                                <div>
-                                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-1">
-                                                        {t('settings.advanced.debug_log_dir')}
-                                                    </label>
-                                                    <div className="flex gap-2">
-                                                        <input
-                                                            type="text"
-                                                            className="flex-1 px-4 py-3 border border-gray-200 dark:border-base-300 rounded-lg bg-gray-50 dark:bg-base-200 text-gray-900 dark:text-base-content font-medium"
-                                                            value={formData.proxy?.debug_logging?.output_dir || ''}
-                                                            placeholder={`${dataDirPath.replace(/\/$/, '')}/debug_logs`}
-                                                            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFormData({
-                                                                ...formData,
-                                                                proxy: {
-                                                                    ...formData.proxy,
-                                                                    debug_logging: {
-                                                                        enabled: formData.proxy?.debug_logging?.enabled ?? false,
-                                                                        output_dir: e.target.value || undefined,
-                                                                    },
-                                                                },
-                                                            })}
-                                                        />
-                                                        {isTauri() && (
-                                                            <button
-                                                                className="px-4 py-2 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors"
-                                                                onClick={handleSelectDebugLogDir}
-                                                            >
-                                                                {t('settings.advanced.select_btn')}
-                                                            </button>
-                                                        )}
-                                                    </div>
-                                                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-                                                        {t('settings.advanced.debug_log_dir_hint', { path: dataDirPath.replace(/\/$/, '') })}
-                                                    </p>
-                                                </div>
-                                            </>
-                                        )}
-                                    </div>
-                                </div>
-
                             </div>
                         </>
                     )}
@@ -2146,48 +2137,183 @@ function Settings() {
 
                     {/* 调试设置 */}
                     {activeTab === 'debug' && (
-                        <div className="space-y-4 animate-in fade-in duration-500">
-                            {/* 标题和开关 */}
-                            <div className="flex items-center justify-between">
-                                <div>
-                                    <h2 className="text-lg font-semibold text-gray-900 dark:text-base-content">
-                                        {t('settings.debug.title')}
-                                    </h2>
-                                    <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-                                        {t('settings.debug.desc')}
-                                    </p>
-                                </div>
-                                <label className="relative inline-flex items-center cursor-pointer">
-                                    <input
-                                        type="checkbox"
-                                        className="sr-only peer"
-                                        checked={isEnabled}
-                                        onChange={(e) => e.target.checked ? enable() : disable()}
-                                    />
-                                    <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                                    <span className="ml-3 text-sm font-medium text-gray-700 dark:text-gray-300">
-                                        {isEnabled ? t('settings.debug.enabled') : t('settings.debug.disabled')}
-                                    </span>
-                                </label>
-                            </div>
-
-                            {/* 控制台或提示 */}
-                            {isEnabled ? (
-                                <div className="h-[calc(100vh-320px)] min-h-[400px]">
-                                    <DebugConsole embedded />
-                                </div>
-                            ) : (
-                                <div className="h-[calc(100vh-320px)] min-h-[400px] flex items-center justify-center bg-gray-50 dark:bg-base-200 rounded-xl border border-gray-200 dark:border-base-300">
-                                    <div className="text-center">
-                                        <p className="text-gray-500 dark:text-gray-400 text-lg font-medium">
-                                            {t('settings.debug.disabled_hint')}
-                                        </p>
-                                        <p className="text-gray-400 dark:text-gray-500 text-sm mt-2">
-                                            {t('settings.debug.disabled_desc')}
+                        <div className="space-y-6 animate-in fade-in duration-500">
+                            {/* 调试控制台（纯内存实时日志） */}
+                            <div className="space-y-3">
+                                <div className="flex items-center justify-between p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                                    <div>
+                                        <div className="font-medium text-gray-900 dark:text-base-content">
+                                            {t('settings.debug.title')}
+                                        </div>
+                                        <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
+                                            {t('settings.debug.desc')}
                                         </p>
                                     </div>
+                                    <label className="relative inline-flex items-center cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            className="sr-only peer"
+                                            checked={isEnabled}
+                                            onChange={(e) => e.target.checked ? enable() : disable()}
+                                        />
+                                        <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
+                                        <span className="ml-3 text-sm font-medium text-gray-700 dark:text-gray-300">
+                                            {isEnabled ? t('settings.debug.enabled') : t('settings.debug.disabled')}
+                                        </span>
+                                    </label>
                                 </div>
-                            )}
+
+                                {isEnabled && (
+                                    <div className="h-[calc(100vh-420px)] min-h-[360px]">
+                                        <DebugConsole embedded />
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* 调试日志（完整请求/响应报文落盘） */}
+                            <div className="border-t border-gray-200 dark:border-base-200 pt-5">
+                                <div className="space-y-3">
+                                    <div className="flex items-center justify-between p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                                        <div>
+                                            <div className="font-medium text-gray-900 dark:text-base-content">
+                                                {t('settings.advanced.debug_logs_title')}
+                                            </div>
+                                            <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
+                                                {t('settings.advanced.debug_logs_enable_desc')}
+                                            </p>
+                                        </div>
+                                        <label className="relative inline-flex items-center cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                className="sr-only peer"
+                                                checked={formData.proxy?.debug_logging?.enabled ?? false}
+                                                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFormData({
+                                                    ...formData,
+                                                    proxy: {
+                                                        ...formData.proxy,
+                                                        debug_logging: {
+                                                            ...formData.proxy?.debug_logging,
+                                                            enabled: e.target.checked,
+                                                        },
+                                                    },
+                                                })}
+                                            />
+                                            <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
+                                        </label>
+                                    </div>
+                                    {config && (
+                                        <DebugUsageRow
+                                            key={config.config_revision}
+                                            directoryChanged={(formData.proxy?.debug_logging?.output_dir ?? '') !== (config.proxy?.debug_logging?.output_dir ?? '')}
+                                            targetDir={config.proxy?.debug_logging?.output_dir || `${dataDirPath.replace(/\/$/, '')}/debug_logs`}
+                                        />
+                                    )}
+                                    {(formData.proxy?.debug_logging?.enabled ?? false) && (
+                                        <>
+                                            <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700/30 rounded-lg p-3">
+                                                <p className="text-sm text-amber-700 dark:text-amber-400">
+                                                    {t('settings.advanced.debug_logs_desc')}
+                                                </p>
+                                            </div>
+                                            <div>
+                                                <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-1">
+                                                    {t('settings.advanced.debug_log_dir')}
+                                                </label>
+                                                <div className="flex gap-2">
+                                                    <input
+                                                        type="text"
+                                                        className="flex-1 px-4 py-3 border border-gray-200 dark:border-base-300 rounded-lg bg-gray-50 dark:bg-base-200 text-gray-900 dark:text-base-content font-medium"
+                                                        value={formData.proxy?.debug_logging?.output_dir || ''}
+                                                        placeholder={`${dataDirPath.replace(/\/$/, '')}/debug_logs`}
+                                                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFormData({
+                                                            ...formData,
+                                                            proxy: {
+                                                                ...formData.proxy,
+                                                                debug_logging: {
+                                                                    ...formData.proxy?.debug_logging,
+                                                                    enabled: formData.proxy?.debug_logging?.enabled ?? false,
+                                                                    output_dir: e.target.value || undefined,
+                                                                },
+                                                            },
+                                                        })}
+                                                    />
+                                                    {isTauri() && (
+                                                        <button
+                                                            className="px-4 py-2 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors"
+                                                            onClick={handleSelectDebugLogDir}
+                                                        >
+                                                            {t('settings.advanced.select_btn')}
+                                                        </button>
+                                                    )}
+                                                </div>
+                                                <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
+                                                    {t('settings.advanced.debug_log_dir_hint', { path: dataDirPath.replace(/\/$/, '') })}
+                                                </p>
+                                            </div>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                                                <div>
+                                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-1">
+                                                        {t('settings.advanced.debug_max_storage_mb')}
+                                                    </label>
+                                                    <input
+                                                        type="number"
+                                                        min={0}
+                                                        max={102400}
+                                                        className="w-full px-4 py-2.5 border border-gray-200 dark:border-base-300 rounded-lg bg-gray-50 dark:bg-base-200 text-gray-900 dark:text-base-content font-medium"
+                                                        value={formData.proxy?.debug_logging?.max_storage_mb ?? 512}
+                                                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                                                            const parsed = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                                            setFormData({
+                                                                ...formData,
+                                                                proxy: {
+                                                                    ...formData.proxy,
+                                                                    debug_logging: {
+                                                                        ...formData.proxy?.debug_logging,
+                                                                        enabled: formData.proxy?.debug_logging?.enabled ?? false,
+                                                                        max_storage_mb: parsed,
+                                                                    },
+                                                                },
+                                                            });
+                                                        }}
+                                                    />
+                                                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-1.5">
+                                                        {t('settings.advanced.debug_max_storage_mb_hint')}
+                                                    </p>
+                                                </div>
+                                                <div>
+                                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-1">
+                                                        {t('settings.advanced.debug_retention_days')}
+                                                    </label>
+                                                    <input
+                                                        type="number"
+                                                        min={0}
+                                                        max={3650}
+                                                        className="w-full px-4 py-2.5 border border-gray-200 dark:border-base-300 rounded-lg bg-gray-50 dark:bg-base-200 text-gray-900 dark:text-base-content font-medium"
+                                                        value={formData.proxy?.debug_logging?.retention_days ?? 7}
+                                                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                                                            const parsed = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                                            setFormData({
+                                                                ...formData,
+                                                                proxy: {
+                                                                    ...formData.proxy,
+                                                                    debug_logging: {
+                                                                        ...formData.proxy?.debug_logging,
+                                                                        enabled: formData.proxy?.debug_logging?.enabled ?? false,
+                                                                        retention_days: parsed,
+                                                                    },
+                                                                },
+                                                            });
+                                                        }}
+                                                    />
+                                                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-1.5">
+                                                        {t('settings.advanced.debug_retention_days_hint')}
+                                                    </p>
+                                                </div>
+                                            </div>
+                                        </>
+                                    )}
+                                </div>
+                            </div>
                         </div>
                     )}
 

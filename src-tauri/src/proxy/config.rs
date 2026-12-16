@@ -1221,12 +1221,26 @@ fn default_false() -> bool {
     false
 }
 
+fn default_debug_log_max_storage_mb() -> u64 {
+    512
+}
+
+fn default_debug_log_retention_days() -> u64 {
+    7
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugLoggingConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub output_dir: Option<String>,
+    /// Maximum total size in MB for debug log files (0 = unlimited)
+    #[serde(default = "default_debug_log_max_storage_mb")]
+    pub max_storage_mb: u64,
+    /// Maximum retention period in days for debug log files (0 = unlimited)
+    #[serde(default = "default_debug_log_retention_days")]
+    pub retention_days: u64,
 }
 
 impl Default for DebugLoggingConfig {
@@ -1234,7 +1248,27 @@ impl Default for DebugLoggingConfig {
         Self {
             enabled: false,
             output_dir: None,
+            max_storage_mb: default_debug_log_max_storage_mb(),
+            retention_days: default_debug_log_retention_days(),
         }
+    }
+}
+
+impl DebugLoggingConfig {
+    pub fn effective_max_storage_mb(&self) -> u64 {
+        std::env::var("ANTIGRAVITY_DEBUG_LOG_MAX_STORAGE_MB")
+            .ok()
+            .or_else(|| std::env::var("DEBUG_LOG_MAX_STORAGE_MB").ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(self.max_storage_mb)
+    }
+
+    pub fn effective_retention_days(&self) -> u64 {
+        std::env::var("ANTIGRAVITY_DEBUG_LOG_RETENTION_DAYS")
+            .ok()
+            .or_else(|| std::env::var("DEBUG_LOG_RETENTION_DAYS").ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(self.retention_days)
     }
 }
 

@@ -1153,6 +1153,7 @@ impl AxumServer {
             .route("/debug/disable", post(admin_disable_debug_console))
             .route("/debug/enabled", get(admin_is_debug_console_enabled))
             .route("/debug/files/usage", get(admin_get_debug_file_usage))
+            .route("/debug/files", delete(admin_clear_debug_files))
             .route("/debug/logs", get(admin_get_debug_console_logs))
             .route("/debug/logs/clear", post(admin_clear_debug_console_logs))
             .route("/stats/token/clear", post(admin_clear_token_stats))
@@ -5588,6 +5589,25 @@ async fn admin_get_debug_file_usage(
     run_blocking_json(move || crate::proxy::debug_logger::debug_file_usage(&cfg)).await
 }
 
+#[derive(Deserialize)]
+struct ClearDebugFilesRequest {
+    #[serde(alias = "expectedDir")]
+    expected_dir: String,
+}
+
+async fn admin_clear_debug_files(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+    body: Option<Json<ClearDebugFilesRequest>>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    require_unproxied_loopback(peer, &headers)?;
+    let expected_dir = body.map(|Json(req)| req.expected_dir).unwrap_or_default();
+    let cfg = state.debug_logging.read().await.clone();
+    run_blocking_json(move || crate::proxy::debug_logger::clear_debug_files(&cfg, &expected_dir))
+        .await
+}
+
 async fn admin_get_debug_console_logs() -> impl IntoResponse {
     let logs = crate::modules::log_bridge::get_buffered_logs();
     Json(logs)
@@ -6640,9 +6660,21 @@ pub(crate) mod admin_parity_tests {
             let bytes = axum::body::to_bytes(response.into_body(), 1024)
                 .await
                 .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let expected_dir = if expected == 1 {
+                guard.dir.join("debug_logs")
+            } else {
+                guard.dir.join("missing")
+            };
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                serde_json::json!({"file_count":expected,"total_bytes":2*expected})
+                body,
+                serde_json::json!({
+                    "file_count": expected,
+                    "total_bytes": 2 * expected,
+                    "managed_file_count": 0,
+                    "managed_bytes": 0,
+                    "resolved_dir": expected_dir.to_string_lossy().into_owned(),
+                })
             );
             state.debug_logging.write().await.output_dir =
                 Some(guard.dir.join("missing").to_string_lossy().into_owned());

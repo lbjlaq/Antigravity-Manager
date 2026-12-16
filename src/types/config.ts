@@ -313,6 +313,8 @@ export const RECOMMENDED_PROMPT_REWRITE_PRESETS: PromptRewriteRule[] = [
 export interface DebugLoggingConfig {
     enabled: boolean;
     output_dir?: string;
+    max_storage_mb?: number;
+    retention_days?: number;
 }
 
 export type SchedulingMode = 'CacheFirst' | 'Balance' | 'PerformanceFirst';
