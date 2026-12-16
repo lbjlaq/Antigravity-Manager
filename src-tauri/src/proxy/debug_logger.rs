@@ -186,27 +186,49 @@ fn append_managed_record(root: &Path, record: &ManagedDebugRecord) {
     let Some(manifest_path) = manifest_file_path(root) else {
         return;
     };
-    let Ok(_guard) = MANIFEST_LOCK.lock() else {
-        return;
-    };
     if let Some(parent) = manifest_path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             return;
         }
     }
+    // A torn JSONL tail must not absorb the next valid capture (#4303).
+    // Probe before locking: another writer may finish the line in between,
+    // in which case a redundant separator is ignored by the line reader.
+    let mut needs_separator = false;
     if let Ok(meta) = std::fs::symlink_metadata(&manifest_path) {
         if !meta.file_type().is_file() {
             return;
         }
+        if meta.len() > 0 {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut last = [0];
+            if let Ok(mut file) = std::fs::File::open(&manifest_path) {
+                if file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() {
+                    needs_separator = last[0] != b'\n';
+                }
+            }
+        }
     }
     use std::io::Write;
-    if let Ok(line) = serde_json::to_string(record) {
+    if let Ok(mut line) = serde_json::to_string(record) {
+        if needs_separator {
+            line.insert(0, '\n');
+        }
+        line.push('\n');
+        let Ok(_guard) = MANIFEST_LOCK.lock() else {
+            return;
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&manifest_path) {
+            if !meta.file_type().is_file() {
+                return;
+            }
+        }
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&manifest_path)
         {
-            let _ = writeln!(file, "{line}");
+            let _ = file.write_all(line.as_bytes());
         }
     }
 }
@@ -1102,6 +1124,37 @@ mod tests {
 
         let empty = build_filename("req", Some("///"));
         assert!(empty.ends_with("_unknown_req.json"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_manifest_does_not_hide_the_next_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = DebugLoggingConfig {
+            enabled: true,
+            output_dir: Some(root.to_string_lossy().into_owned()),
+            max_storage_mb: 0,
+            retention_days: 0,
+        };
+        let payload = serde_json::json!({"ok": true});
+        write_debug_payload(&cfg, Some("first"), "original_request", &payload).await;
+
+        // Simulate an interrupted append between two complete captures (#4303).
+        let manifest = manifest_file_path(root).unwrap();
+        let mut bytes = std::fs::read(&manifest).unwrap();
+        bytes.extend_from_slice(br#"{"rel_path":"unfinished"#);
+        std::fs::write(&manifest, bytes).unwrap();
+        let unrelated = root.join("20200101_121314.111_notes_original_request.json");
+        std::fs::write(&unrelated, b"{}").unwrap();
+        write_exchange_payload(&cfg, Some("next"), "upstream_response", &payload).await;
+
+        let usage = debug_file_usage(&cfg).unwrap();
+        assert_eq!(usage.file_count, 3);
+        assert_eq!(usage.managed_file_count, 2, "lost the next capture");
+        let cleared = clear_debug_files(&cfg, &usage.resolved_dir).unwrap();
+        assert_eq!(cleared.deleted_files, 2);
+        assert_eq!(cleared.freed_bytes, usage.managed_bytes);
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"{}");
     }
 
     #[tokio::test]
