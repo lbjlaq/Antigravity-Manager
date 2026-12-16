@@ -5,6 +5,16 @@
 
 ---
 
+## am-v0.0.19 (2026-12-16)
+
+### English
+
+- **Replace Fixed-Port Single-Instance Lock with Data-Directory File Lock (Fixes Windows Reserved Port `os error 10013`)** ([Issue #4236](https://github.com/lbjlaq/Antigravity-Manager/issues/4236), [PR #4293](https://github.com/lbjlaq/Antigravity-Manager/pull/4293), thanks to `@GuangminJu`): Decouple single-instance locking (`~/.antigravity_tools/gui.instance.lock` exclusive file lock via `std::fs::File::try_lock`) from the activation channel (`127.0.0.1:0` OS-assigned ephemeral port recorded in `gui.instance.endpoint` under a 2s-bounded handoff lock), eliminating Windows Hyper-V/WSL/Docker excluded-port startup failures (`os error 10013`) and macOS ephemeral port collisions.
+
+### 中文
+
+- **单实例锁改用数据目录文件锁，修复 Windows 保留端口 `os error 10013` 导致无法打开**（[Issue #4236](https://github.com/lbjlaq/Antigravity-Manager/issues/4236)、[PR #4293](https://github.com/lbjlaq/Antigravity-Manager/pull/4293)，感谢 `@GuangminJu`）：将单实例锁（`~/.antigravity_tools/gui.instance.lock` 独占文件锁，纯标准库 `std::fs::File::try_lock`）与激活通道（`127.0.0.1:0` 系统动态分配端口 + `gui.instance.endpoint` 2 秒限时交接锁）解耦，彻底解决 Windows 启用 Hyper-V / WSL / Docker 排除端口段导致的 `os error 10013` 启动失败，以及 macOS 临时端口冲突问题。
+
 ## am-v0.0.18 (2026-12-16)
 
 ### English
