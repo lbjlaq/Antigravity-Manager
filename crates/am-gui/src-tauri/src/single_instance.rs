@@ -1,30 +1,43 @@
 //! 单实例守卫 + 首实例激活通道。
 //!
-//! 旧实现只用 `TcpListener::bind("127.0.0.1:49271")` 抢占端口，`Err` 即打印一行
-//! stderr 后 `return`。当首个实例已把主窗口隐藏进托盘（并在闲置 180s 后被轻量模式
-//! 回收 WebView 进程）而托盘图标又不可见时，用户再次双击快捷方式只会拉起一个立刻
-//! 退出、毫无反馈的进程，表现为「程序打不开」，且只能结束进程或重启系统才能恢复。
-//! GUI 子系统进程没有控制台，那行 stderr 对用户等同于不存在。
+//! 早期实现用固定端口 `127.0.0.1:49271` 同时当锁和激活通道。这个端口落在系统
+//! 动态端口范围（49152-65535）内：Windows 的 winnat / Hyper-V 每次开机会把其中
+//! 若干段划为保留端口，落进去时 `bind` 返回 WSAEACCES(10013)、`connect` 超时，
+//! 旧逻辑把它判成「既有实例不响应」并退出，表现为打不开（端口段每次开机随机，
+//! 所以时好时坏）。macOS 的临时端口范围也覆盖它，别的程序的连接同样能占住它。
 //!
-//! 现在同一端口同时承担锁与激活通道：
-//! - 首实例在接受连接后把主窗口带到前台（必要时重建被轻量模式销毁的窗口）；
-//! - 第二实例拿到回执后才退出，因此「双击图标」与「窗口出现」重新对齐；
-//! - 端口被占用但对端毫无响应时输出可见错误，而不是静默消失。
-//! - 端口被其他程序的普通 TCP 连接占用（本地端点恰好是这个端口，没有本应用
-//!   实例监听）时照常启动，只放弃这一轮的单实例保护，不能因此打不开。
+//! 现在锁和通道分开，不再依赖任何固定端口：
+//! - 锁是数据目录下 [`INSTANCE_LOCK_FILE`] 上的独占文件锁，由首实例持有到进程
+//!   退出；进程崩溃时内核自动释放，不会留下僵死的锁。
+//! - 激活通道是首实例绑定的 `127.0.0.1:0`，端口由系统分配，因而不会落进保留段；
+//!   实际地址写进 [`ENDPOINT_FILE`]。
+//! - 「抢锁」与「读/写端点」都在 [`ENDPOINT_FILE`] 的独占锁内完成，所以只要实例锁
+//!   被持有，端点文件就一定指向持有者，第二实例读到的不会是上一次运行留下的旧地址。
+//! - 交接门只在启动瞬间被持有，等它有总时限 [`GATE_TIMEOUT`]：持有者若停在门内
+//!   （被挂起、调试暂停），第二实例按「既有实例不响应」报错，不会无限卡在启动前。
+//! - 第二实例拿到首实例回执后才退出；有实例却唤不醒时弹出可见错误，而不是静默消失。
 //!
 //! Refs #4155.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-/// 单实例锁端口。沿用历史端口号，避免升级瞬间出现短暂双实例。
-pub const LOCK_ADDR: &str = "127.0.0.1:49271";
+/// 首实例存活期间持有其独占锁的文件。
+const INSTANCE_LOCK_FILE: &str = "gui.instance.lock";
+/// 首实例激活通道地址；其独占锁是抢锁与读写端点的交接门。
+const ENDPOINT_FILE: &str = "gui.instance.endpoint";
 
 const ACTIVATE_REQUEST: &[u8] = b"AM-ACTIVATE-V1\n";
 const ACTIVATE_ACK: &[u8] = b"AM-OK-V1\n";
 const ACTIVATE_FAIL: &[u8] = b"AM-FAIL-V1\n";
+
+/// 等待交接门的总时限。正常持有只有几微秒，超时说明持有者停在了门内。
+const GATE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 交接门被占用时两次尝试之间的间隔。
+const GATE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// 第二实例连接既有实例的最长等待。
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
@@ -35,100 +48,151 @@ const IO_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// 抢锁结果。
 pub enum Acquired {
-    /// 本进程是首个实例；listener 需交给 [`spawn_activation_listener`] 常驻接受激活请求。
-    Primary(TcpListener),
+    /// 本进程是首个实例；需交给 [`spawn_activation_listener`] 常驻接受激活请求。
+    Primary(Primary),
     /// 已有实例在线，且主窗口已被成功带到前台。
     Activated,
-    /// 端口被本应用以外的连接占用（对端没有本应用的监听者）。照常启动，只放弃这一轮的
-    /// 单实例保护：另一进程的一条 ESTABLISHED 连接把本地端点钉在这个端口上时，
-    /// bind 失败、connect 又被拒绝，旧逻辑据此判定「已有实例」并直接退出。
+    /// 数据目录或锁文件不可用。照常启动，只放弃这一轮的单实例保护：能打开比保护更优先。
     PrimaryWithoutLock(String),
-    /// 端口被占用，但对端不响应本应用的激活请求（僵死实例或被其他程序占用）。
+    /// 已有实例持有锁，但没能唤醒它的主窗口（僵死或卡住）。
     Unresponsive(String),
+}
+
+/// 首实例：持有实例锁，并在系统分配的回环端口上接受激活请求。
+pub struct Primary {
+    /// 只为持有而存在：锁随文件句柄关闭释放，进程退出或崩溃时由内核关闭。
+    _instance_lock: File,
+    listener: TcpListener,
+}
+
+impl Primary {
+    /// 按值消费：实例锁与监听者一同活到激活线程结束，也就是进程结束。
+    fn serve(self, app: &tauri::AppHandle) {
+        for incoming in self.listener.incoming() {
+            let Ok(stream) = incoming else { continue };
+            serve_activation(stream, app);
+        }
+    }
 }
 
 /// 抢锁；未抢到时会尝试唤醒既有实例。
 pub fn acquire() -> Acquired {
-    lock_addr().map(acquire_at).unwrap_or_else(|reason| {
-        // 锁地址常量写错属于构建期错误，不该让 App 静默退出。
-        Acquired::PrimaryWithoutLock(reason)
-    })
-}
-
-/// 在指定地址上抢锁，便于用随机端口测试。
-fn acquire_at(addr: SocketAddr) -> Acquired {
-    match TcpListener::bind(addr) {
-        Ok(listener) => Acquired::Primary(listener),
-        Err(bind_err) => match activate_existing_at(addr) {
-            Ok(()) => Acquired::Activated,
-            Err(ActivateFailure::NotListening(connect_err)) => Acquired::PrimaryWithoutLock(format!(
-                "端口 {addr} 被其他程序的连接占用，未发现正在运行的实例: {connect_err}；端口占用错误: {bind_err}"
-            )),
-            Err(ActivateFailure::Rejected(reason)) => {
-                Acquired::Unresponsive(format!("{reason}；端口占用错误: {bind_err}"))
-            }
-        },
+    match am_core::storage::default_base_dir() {
+        Ok(dir) => acquire_in(&dir, GATE_TIMEOUT),
+        Err(e) => Acquired::PrimaryWithoutLock(format!("无法确定数据目录: {e:#}")),
     }
 }
 
-fn lock_addr() -> Result<SocketAddr, String> {
-    LOCK_ADDR
-        .parse()
-        .map_err(|e| format!("非法的单实例锁地址 {LOCK_ADDR}: {e}"))
+fn acquire_in(dir: &Path, gate_timeout: Duration) -> Acquired {
+    match claim(dir, gate_timeout) {
+        Ok(Claim::Won(primary)) => Acquired::Primary(primary),
+        Ok(Claim::Held(endpoint)) => match endpoint.and_then(activate_existing_at) {
+            Ok(()) => Acquired::Activated,
+            Err(reason) => Acquired::Unresponsive(reason),
+        },
+        Ok(Claim::GateStalled) => Acquired::Unresponsive(format!(
+            "另一个实例正在启动但 {gate_timeout:?} 内没有完成交接（{}）",
+            dir.join(ENDPOINT_FILE).display()
+        )),
+        Err(e) => Acquired::PrimaryWithoutLock(format!(
+            "单实例锁不可用（{}）: {e}；照常启动，本轮不启用单实例保护",
+            dir.display()
+        )),
+    }
 }
 
-/// 连接既有实例失败的两类原因：端口上根本没有监听者（别人的连接占着这个本地端口），
-/// 或者有监听者但没能完成激活握手。
-#[derive(Debug)]
-enum ActivateFailure {
-    NotListening(String),
-    Rejected(String),
+enum Claim {
+    Won(Primary),
+    /// 既有实例的激活地址；端点文件内容不合法时为原因。
+    Held(Result<SocketAddr, String>),
+    /// 交接门在时限内一直被别的进程持有。
+    GateStalled,
 }
 
-fn activate_existing_at(addr: SocketAddr) -> Result<(), ActivateFailure> {
-    let mut stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-        Ok(stream) => stream,
-        // 连接被拒说明这个端口上没有进程在 listen：占用它的只是别的程序的连接
-        // （macOS 的临时端口范围覆盖 49271，普通出站连接也会用到它），不是本应用实例。
-        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
-            return Err(ActivateFailure::NotListening(format!(
-                "无法连接既有实例: {e}"
-            )))
+fn claim(dir: &Path, gate_timeout: Duration) -> std::io::Result<Claim> {
+    std::fs::create_dir_all(dir)?;
+    let mut gate = open_lock_file(&dir.join(ENDPOINT_FILE))?;
+    if !lock_within(&gate, gate_timeout)? {
+        return Ok(Claim::GateStalled);
+    }
+
+    let instance_lock = open_lock_file(&dir.join(INSTANCE_LOCK_FILE))?;
+    match instance_lock.try_lock() {
+        Ok(()) => {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            gate.set_len(0)?;
+            gate.seek(SeekFrom::Start(0))?;
+            write!(gate, "{}", listener.local_addr()?)?;
+            Ok(Claim::Won(Primary {
+                _instance_lock: instance_lock,
+                listener,
+            }))
         }
-        Err(e) => return Err(ActivateFailure::Rejected(format!("无法连接既有实例: {e}"))),
-    };
+        Err(TryLockError::WouldBlock) => {
+            let mut recorded = String::new();
+            gate.read_to_string(&mut recorded)?;
+            Ok(Claim::Held(recorded.trim().parse().map_err(|e| {
+                format!("既有实例的激活地址「{}」不合法: {e}", recorded.trim())
+            })))
+        }
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// std 的文件锁只有无限阻塞的 `lock` 和立即返回的 `try_lock`，限时等待只能轮询。
+fn lock_within(file: &File, timeout: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(GATE_RETRY_INTERVAL)
+            }
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn activate_existing_at(addr: SocketAddr) -> Result<(), String> {
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .map_err(|e| format!("无法连接既有实例 {addr}: {e}"))?;
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_read_timeout(Some(ACTIVATE_TIMEOUT));
 
     stream
         .write_all(ACTIVATE_REQUEST)
-        .map_err(|e| ActivateFailure::Rejected(format!("发送激活请求失败: {e}")))?;
+        .map_err(|e| format!("发送激活请求失败: {e}"))?;
     let _ = stream.flush();
 
     let mut buf = [0u8; 32];
     let received = stream
         .read(&mut buf)
-        .map_err(|e| ActivateFailure::Rejected(format!("等待既有实例回执失败: {e}")))?;
+        .map_err(|e| format!("等待既有实例回执失败: {e}"))?;
     if buf[..received].starts_with(ACTIVATE_ACK) {
         Ok(())
     } else {
-        Err(ActivateFailure::Rejected(format!(
+        Err(format!(
             "既有实例回执异常: {}",
             String::from_utf8_lossy(&buf[..received]).trim()
-        )))
+        ))
     }
 }
 
 /// 在首实例中常驻接受激活请求。线程失败不影响应用本体，仅失去「双击图标唤起」能力。
-pub fn spawn_activation_listener(listener: TcpListener, app: tauri::AppHandle) {
+pub fn spawn_activation_listener(primary: Primary, app: tauri::AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("am-instance-activate".into())
-        .spawn(move || {
-            for incoming in listener.incoming() {
-                let Ok(stream) = incoming else { continue };
-                serve_activation(stream, &app);
-            }
-        });
+        .spawn(move || primary.serve(&app));
     if let Err(e) = spawned {
         eprintln!("[SingleInstance] 激活通道线程启动失败: {e}");
     }
@@ -221,7 +285,14 @@ mod tests {
     fn spawn_primary(reply: &'static [u8]) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let addr = listener.local_addr().expect("local addr");
-        let handle = std::thread::spawn(move || {
+        (addr, answer_once(listener, reply))
+    }
+
+    fn answer_once(
+        listener: TcpListener,
+        reply: &'static [u8],
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept activation");
             let mut buf = [0u8; 64];
             let received = stream.read(&mut buf).unwrap_or(0);
@@ -229,8 +300,18 @@ mod tests {
             let _ = stream.write_all(reply);
             let _ = stream.flush();
             request
-        });
-        (addr, handle)
+        })
+    }
+
+    fn fresh_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("am-single-instance-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn expect_primary(acquired: Acquired) -> Primary {
+        match acquired {
+            Acquired::Primary(primary) => primary,
+            other => panic!("应当成为首实例，实际: {}", describe(&other)),
+        }
     }
 
     #[test]
@@ -251,11 +332,8 @@ mod tests {
     fn failed_activation_reply_is_reported_instead_of_silently_accepted() {
         let (addr, primary) = spawn_primary(ACTIVATE_FAIL);
 
-        let err = activate_existing_at(addr).expect_err("回执为失败时不应视为已唤起");
+        let reason = activate_existing_at(addr).expect_err("回执为失败时不应视为已唤起");
 
-        let ActivateFailure::Rejected(reason) = err else {
-            panic!("回执失败属于握手失败，实际: {err:?}");
-        };
         assert!(
             reason.contains("回执异常"),
             "错误应说明回执异常，实际: {reason}"
@@ -265,7 +343,7 @@ mod tests {
 
     #[test]
     fn peer_that_never_answers_is_not_mistaken_for_a_wakeup() {
-        // 端口被其他程序占用：对端不认协议直接断开，必须报错而不是假装已唤起。
+        // 对端不认协议直接断开，必须报错而不是假装已唤起。
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let addr = listener.local_addr().expect("local addr");
         let holder = std::thread::spawn(move || {
@@ -281,42 +359,58 @@ mod tests {
     }
 
     #[test]
-    fn free_port_is_acquired_as_primary() {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("reserve port");
-        let addr = probe.local_addr().expect("local addr");
-        drop(probe);
-
-        match acquire_at(addr) {
-            Acquired::Primary(_listener) => {}
-            other => panic!("空闲端口应当抢占成功，实际: {}", describe(&other)),
-        }
-    }
-
-    #[test]
     fn running_instance_is_activated_instead_of_starting_second() {
-        let (addr, primary) = spawn_primary(ACTIVATE_ACK);
+        let dir = fresh_dir();
+        let Primary {
+            _instance_lock,
+            listener,
+        } = expect_primary(acquire_in(&dir, GATE_TIMEOUT));
+        let primary = answer_once(listener, ACTIVATE_ACK);
 
-        match acquire_at(addr) {
+        match acquire_in(&dir, GATE_TIMEOUT) {
             Acquired::Activated => {}
             other => panic!("已有实例应当被唤醒，实际: {}", describe(&other)),
         }
-        let _ = primary.join();
+        assert!(primary
+            .join()
+            .expect("primary thread")
+            .starts_with(b"AM-ACTIVATE"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn refused_connection_means_nobody_is_listening() {
-        // 端口空闲：connect 被拒说明没有实例监听；这种失败不能被当成「已有实例」。
-        let probe = TcpListener::bind("127.0.0.1:0").expect("reserve port");
-        let addr = probe.local_addr().expect("local addr");
-        drop(probe);
+    fn exited_instance_does_not_block_the_next_launch() {
+        // 进程退出（含崩溃）即关闭锁文件句柄；残留的端点文件不能让下一次启动误判。
+        let dir = fresh_dir();
+        drop(expect_primary(acquire_in(&dir, GATE_TIMEOUT)));
 
-        match activate_existing_at(addr) {
-            Err(ActivateFailure::NotListening(_)) => {}
-            Err(ActivateFailure::Rejected(reason)) => {
-                panic!("连接被拒不应算握手失败，实际: {reason}")
-            }
-            Ok(()) => panic!("没有实例时不应拿到回执"),
+        drop(expect_primary(acquire_in(&dir, GATE_TIMEOUT)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stalled_startup_is_reported_within_the_deadline_and_clears_after_release() {
+        // 持有交接门的进程被挂起：第二实例必须在时限内报错，而不是卡在启动前。
+        let dir = fresh_dir();
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let stalled = open_lock_file(&dir.join(ENDPOINT_FILE)).expect("open gate");
+        stalled.lock().expect("hold gate");
+        let deadline = Duration::from_millis(100);
+
+        let started = Instant::now();
+        match acquire_in(&dir, deadline) {
+            Acquired::Unresponsive(_) => {}
+            other => panic!("交接门被占时应报告不响应，实际: {}", describe(&other)),
         }
+        assert!(
+            started.elapsed() < deadline * 10,
+            "应在时限附近返回，实际用时 {:?}",
+            started.elapsed()
+        );
+
+        drop(stalled);
+        drop(expect_primary(acquire_in(&dir, deadline)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn describe(acquired: &Acquired) -> String {

@@ -137,12 +137,15 @@ fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// 默认与主分支共用目录: ~/.antigravity_tools
+pub fn default_base_dir() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("Cannot resolve user home directory")?;
+    Ok(home.join(".antigravity_tools"))
+}
+
 impl StorageManager {
-    /// 默认与主分支共用目录: ~/.antigravity_tools
     pub fn new() -> Result<Self> {
-        let home = dirs::home_dir().context("Cannot resolve user home directory")?;
-        let base_dir = home.join(".antigravity_tools");
-        Self::with_dir(base_dir)
+        Self::with_dir(default_base_dir()?)
     }
 
     pub fn with_dir(base_dir: PathBuf) -> Result<Self> {
