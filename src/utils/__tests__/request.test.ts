@@ -72,6 +72,25 @@ async function runTests() {
     }
   }
 
+  await test('sends the exact confirmed debug directory in the DELETE body', async () => {
+    const expectedDir = '/tmp/日志 + #1/saved ';
+    await request('clear_debug_files', { expectedDir });
+    assertDeepEqual(captured.pop(), {
+      url: '/api/debug/files',
+      method: 'DELETE',
+      body: JSON.stringify({ expectedDir }),
+    }, 'cleanup confirmation must travel in the JSON body');
+  });
+
+  await test('keeps path and query parameters for other DELETE commands', async () => {
+    await request('delete_account', { accountId: 'a/b', flag: 'test' });
+    assertDeepEqual(captured.pop(), {
+      url: '/api/accounts/a%2Fb?flag=test',
+      method: 'DELETE',
+      body: undefined,
+    }, 'other DELETE commands keep path and query parameters');
+  });
+
   await test('preserves query params matching URL substrings and substitutes path keys', async () => {
     mockJsonResponse = [];
     await request('get_proxy_logs_paginated', {
