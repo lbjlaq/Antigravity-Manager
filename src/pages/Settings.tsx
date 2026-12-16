@@ -50,7 +50,13 @@ function normalizeDataDirDisplay(path: string): string {
     return trimmed;
 }
 
-type DebugFileUsage = { file_count: number; total_bytes: number };
+type DebugFileUsage = {
+    file_count: number;
+    total_bytes: number;
+    managed_file_count: number;
+    managed_bytes: number;
+    resolved_dir: string;
+};
 type DebugCleanupResult = { deleted_files: number; freed_bytes: number };
 
 function DebugUsageRow({ directoryChanged, targetDir }: { directoryChanged: boolean; targetDir: string }) {
@@ -71,11 +77,14 @@ function DebugUsageRow({ directoryChanged, targetDir }: { directoryChanged: bool
     }, [directoryChanged, revision]);
 
     const handleConfirmClear = async () => {
-        if (!usage || usage === 'error' || usage.file_count === 0 || clearing) return;
+        if (!usage || usage === 'error' || usage.managed_file_count === 0 || clearing) return;
+        const confirmedDir = usage.resolved_dir || targetDir;
         setConfirmOpen(false);
         setClearing(true);
         try {
-            const res = await invoke<DebugCleanupResult>('clear_debug_files');
+            const res = await invoke<DebugCleanupResult>('clear_debug_files', {
+                expectedDir: confirmedDir,
+            });
             showToast(
                 t('settings.advanced.debug_clear_success', {
                     files: res.deleted_files.toLocaleString(),
@@ -87,12 +96,14 @@ function DebugUsageRow({ directoryChanged, targetDir }: { directoryChanged: bool
             setRevision(value => value + 1);
         } catch (error) {
             showToast(`${t('common.error')}: ${error}`, 'error');
+            setUsage(null);
+            setRevision(value => value + 1);
         } finally {
             setClearing(false);
         }
     };
 
-    const canClear = !directoryChanged && usage !== null && usage !== 'error' && usage.file_count > 0 && !clearing;
+    const canClear = !directoryChanged && usage !== null && usage !== 'error' && usage.managed_file_count > 0 && !clearing;
 
     return (
         <>
@@ -138,9 +149,11 @@ function DebugUsageRow({ directoryChanged, targetDir }: { directoryChanged: bool
                 message={
                     usage && usage !== 'error'
                         ? t('settings.advanced.debug_clear_confirm', {
+                            managed: usage.managed_file_count.toLocaleString(),
+                            managedSize: formatBytes(usage.managed_bytes),
                             files: usage.file_count.toLocaleString(),
                             size: formatBytes(usage.total_bytes),
-                            dir: targetDir,
+                            dir: usage.resolved_dir || targetDir,
                         })
                         : ''
                 }

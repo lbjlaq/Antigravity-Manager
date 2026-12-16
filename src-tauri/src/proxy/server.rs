@@ -5589,14 +5589,23 @@ async fn admin_get_debug_file_usage(
     run_blocking_json(move || crate::proxy::debug_logger::debug_file_usage(&cfg)).await
 }
 
+#[derive(Deserialize)]
+struct ClearDebugFilesRequest {
+    #[serde(alias = "expectedDir")]
+    expected_dir: String,
+}
+
 async fn admin_clear_debug_files(
     State(state): State<AppState>,
     peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: axum::http::HeaderMap,
+    body: Option<Json<ClearDebugFilesRequest>>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     require_unproxied_loopback(peer, &headers)?;
+    let expected_dir = body.map(|Json(req)| req.expected_dir).unwrap_or_default();
     let cfg = state.debug_logging.read().await.clone();
-    run_blocking_json(move || crate::proxy::debug_logger::clear_debug_files(&cfg)).await
+    run_blocking_json(move || crate::proxy::debug_logger::clear_debug_files(&cfg, &expected_dir))
+        .await
 }
 
 async fn admin_get_debug_console_logs() -> impl IntoResponse {

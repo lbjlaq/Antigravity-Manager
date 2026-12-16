@@ -956,7 +956,7 @@
             "debug_usage_save": "保存后可查看新目录的占用空间。",
             "debug_usage_unavailable": "无法读取占用信息，请在本机重试。",
             "debug_clear_btn": "清理",
-            "debug_clear_confirm": "确定要清理以下目录中的 {{files}} 个调试日志文件（共 {{size}}）吗？\n{{dir}}\n\n仅会删除本程序生成的调试 JSON 文件。",
+            "debug_clear_confirm": "确定要清理以下目录中 {{managed}} 个受管调试文件（{{managedSize}}）吗？（目录估算共 {{files}} 个 · {{size}}）\n{{dir}}\n\n仅会删除已登记且校验通过的本程序调试文件，来源不明或已修改的文件将被保留。",
             "debug_clear_success": "已清理 {{files}} 个调试文件，释放 {{size}}。",
             "debug_max_storage_mb": "最大存储空间 (MB)",
             "debug_max_storage_mb_hint": "总占用超过此上限时自动淘汰最旧文件（0 表示不限制）。",

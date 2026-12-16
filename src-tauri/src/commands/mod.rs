@@ -1287,10 +1287,12 @@ pub async fn get_debug_file_usage() -> Result<crate::proxy::debug_logger::DebugF
 }
 
 #[tauri::command]
-pub async fn clear_debug_files() -> Result<crate::proxy::debug_logger::DebugCleanupResult, String> {
-    tokio::task::spawn_blocking(|| {
+pub async fn clear_debug_files(
+    expected_dir: String,
+) -> Result<crate::proxy::debug_logger::DebugCleanupResult, String> {
+    tokio::task::spawn_blocking(move || {
         let cfg = modules::load_app_config()?.proxy.debug_logging;
-        crate::proxy::debug_logger::clear_debug_files(&cfg)
+        crate::proxy::debug_logger::clear_debug_files(&cfg, &expected_dir)
     })
     .await
     .map_err(|e| e.to_string())?

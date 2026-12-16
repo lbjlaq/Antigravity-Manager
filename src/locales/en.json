@@ -954,7 +954,7 @@
             "debug_usage_save": "Save to check usage in the new folder.",
             "debug_usage_unavailable": "Usage unavailable. Try again on the host computer.",
             "debug_clear_btn": "Clear",
-            "debug_clear_confirm": "Delete {{files}} debug log files ({{size}}) in:\n{{dir}}\n\nOnly recognized Antigravity debug JSON files will be removed.",
+            "debug_clear_confirm": "Delete {{managed}} verified debug files ({{managedSize}}) in:\n{{dir}}\n\n(Estimated total: {{files}} · {{size}}. Unregistered, external, or modified files will be preserved.)",
             "debug_clear_success": "Cleared {{files}} debug files ({{size}} freed).",
             "debug_max_storage_mb": "Max Storage (MB)",
             "debug_max_storage_mb_hint": "Auto-prune oldest debug files when total size exceeds this limit (0 = unlimited).",

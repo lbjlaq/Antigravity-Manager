@@ -822,7 +822,7 @@
             "debug_usage_save": "新しいフォルダの使用量を確認するには保存してください。",
             "debug_usage_unavailable": "使用量を取得できません。ホストマシンで再試行してください。",
             "debug_clear_btn": "クリア",
-            "debug_clear_confirm": "次のフォルダ内の {{files}} 件のデバッグログファイル（{{size}}）を削除しますか？\n{{dir}}\n\n本アプリが生成したデバッグ用 JSON ファイルのみ削除されます。",
+            "debug_clear_confirm": "次のフォルダ内の検証済みデバッグファイル {{managed}} 件（{{managedSize}}）を削除しますか？（推定合計：{{files}} 件 · {{size}}）\n{{dir}}\n\n未登録・外部作成・変更済みのファイルは保持されます。",
             "debug_clear_success": "{{files}} 件のデバッグファイルを削除しました（{{size}} 解放）。",
             "debug_max_storage_mb": "最大保存容量 (MB)",
             "debug_max_storage_mb_hint": "合計サイズが上限を超えると古いファイルから自動削除します（0 で無制限）。",

@@ -826,7 +826,7 @@
             "debug_usage_save": "儲存後可查看新目錄的佔用空間。",
             "debug_usage_unavailable": "無法讀取佔用資訊，請在本機重試。",
             "debug_clear_btn": "清理",
-            "debug_clear_confirm": "確定要清理以下目錄中的 {{files}} 個除錯日誌檔案（共 {{size}}）嗎？\n{{dir}}\n\n僅會刪除本程式產生的除錯 JSON 檔案。",
+            "debug_clear_confirm": "確定要清理以下目錄中 {{managed}} 個受管除錯檔案（{{managedSize}}）嗎？（目錄估算共 {{files}} 個 · {{size}}）\n{{dir}}\n\n僅會刪除已登記且驗證通過的本程式除錯檔案，來源不明或已修改的檔案將被保留。",
             "debug_clear_success": "已清理 {{files}} 個除錯檔案，釋放 {{size}}。",
             "debug_max_storage_mb": "最大儲存空間 (MB)",
             "debug_max_storage_mb_hint": "總佔用超過此上限時自動淘汰最舊檔案（0 表示不限制）。",

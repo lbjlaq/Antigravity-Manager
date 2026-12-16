@@ -806,7 +806,7 @@
             "debug_usage_save": "Yeni klasördeki kullanımı görmek için kaydedin.",
             "debug_usage_unavailable": "Kullanım bilgisi alınamadı. Ana bilgisayarda tekrar deneyin.",
             "debug_clear_btn": "Temizle",
-            "debug_clear_confirm": "Şu klasördeki {{files}} hata ayıklama günlüğü dosyası ({{size}}) silinsin mi?\n{{dir}}\n\nYalnızca tanınan Antigravity hata ayıklama JSON dosyaları silinir.",
+            "debug_clear_confirm": "Şu klasördeki {{managed}} doğrulanmış hata ayıklama dosyası ({{managedSize}}) silinsin mi?\n{{dir}}\n\n(Tahmini toplam: {{files}} · {{size}}. Kayıtsız, harici veya değiştirilmiş dosyalar korunacaktır.)",
             "debug_clear_success": "{{files}} hata ayıklama dosyası temizlendi ({{size}} boşaltıldı).",
             "debug_max_storage_mb": "Maks. Depolama (MB)",
             "debug_max_storage_mb_hint": "Toplam boyut bu sınırı aştığında en eski dosyaları otomatik siler (0 = sınırsız).",

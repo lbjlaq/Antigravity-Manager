@@ -822,7 +822,7 @@
             "debug_usage_save": "Lưu để kiểm tra dung lượng trong thư mục mới.",
             "debug_usage_unavailable": "Không thể đọc dung lượng. Vui lòng thử lại trên máy chủ.",
             "debug_clear_btn": "Dọn dẹp",
-            "debug_clear_confirm": "Xóa {{files}} tệp nhật ký gỡ lỗi ({{size}}) trong:\n{{dir}}\n\nChỉ xóa các tệp JSON gỡ lỗi được Antigravity nhận diện.",
+            "debug_clear_confirm": "Xóa {{managed}} tệp gỡ lỗi đã xác minh ({{managedSize}}) trong:\n{{dir}}\n\n(Ước tính tổng: {{files}} · {{size}}. Các tệp chưa đăng ký, bên ngoài hoặc đã chỉnh sửa sẽ được giữ lại.)",
             "debug_clear_success": "Đã dọn {{files}} tệp gỡ lỗi (giải phóng {{size}}).",
             "debug_max_storage_mb": "Dung lượng tối đa (MB)",
             "debug_max_storage_mb_hint": "Tự động xóa các tệp cũ nhất khi tổng dung lượng vượt giới hạn này (0 = không giới hạn).",

@@ -834,7 +834,7 @@
             "debug_usage_save": "Salve para verificar o uso na nova pasta.",
             "debug_usage_unavailable": "Uso indisponível. Tente novamente no computador host.",
             "debug_clear_btn": "Limpar",
-            "debug_clear_confirm": "Excluir {{files}} arquivos de log de depuração ({{size}}) em:\n{{dir}}\n\nApenas arquivos JSON de depuração reconhecidos pelo Antigravity serão removidos.",
+            "debug_clear_confirm": "Excluir {{managed}} arquivos de depuração verificados ({{managedSize}}) em:\n{{dir}}\n\n(Total estimado: {{files}} · {{size}}. Arquivos não registrados, externos ou modificados serão preservados.)",
             "debug_clear_success": "{{files}} arquivos de depuração limpos ({{size}} liberados).",
             "debug_max_storage_mb": "Armazenamento máximo (MB)",
             "debug_max_storage_mb_hint": "Remove automaticamente os arquivos mais antigos ao exceder este limite (0 = ilimitado).",

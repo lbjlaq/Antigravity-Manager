@@ -822,7 +822,7 @@
             "debug_usage_save": "새 폴더의 사용량을 확인하려면 저장하세요.",
             "debug_usage_unavailable": "사용량을 불러올 수 없습니다. 호스트 컴퓨터에서 다시 시도하세요.",
             "debug_clear_btn": "정리",
-            "debug_clear_confirm": "다음 폴더의 디버그 로그 파일 {{files}}개({{size}})를 삭제하시겠습니까?\n{{dir}}\n\n인식된 Antigravity 디버그 JSON 파일만 삭제됩니다.",
+            "debug_clear_confirm": "다음 폴더의 검증된 디버그 파일 {{managed}}개({{managedSize}})를 삭제하시겠습니까? (추정 전체: {{files}}개 · {{size}})\n{{dir}}\n\n미등록·외부·수정된 파일은 보존됩니다.",
             "debug_clear_success": "디버그 파일 {{files}}개를 정리했습니다({{size}} 확보).",
             "debug_max_storage_mb": "최대 저장 용량 (MB)",
             "debug_max_storage_mb_hint": "전체 용량이 한도를 초과하면 가장 오래된 파일부터 자동 삭제합니다(0 = 무제한).",
