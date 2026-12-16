@@ -9289,6 +9289,51 @@ mod ws_session_cache_tests {
     }
 
     #[test]
+    fn codex_namespace_keeps_tools_parameter_out_of_declaration_root() {
+        use crate::proxy::mappers::openai::{transform_openai_request, OpenAIRequest};
+
+        // #3157: Gemini rejects a namespace's tools array on a function declaration,
+        // but a user-defined parameter named "tools" is part of the function contract.
+        let converted = convert_codex_to_openai_request(json!({
+            "model": "gemini-2.5-flash",
+            "input": [
+                { "type": "additional_tools", "tools": [{
+                    "type": "namespace", "name": "catalog",
+                    "tools": [{
+                        "type": "function", "name": "list",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "tools": { "type": "string" } },
+                            "required": ["tools"]
+                        }
+                    }]
+                }] },
+                { "type": "message", "role": "user", "content": "List tools" }
+            ],
+            "tools": [{ "type": "function", "name": "ping" }]
+        }));
+        let request: OpenAIRequest = serde_json::from_value(converted).unwrap();
+        let (payload, _, _, _) =
+            transform_openai_request(&request, "test-project", "gemini-2.5-flash", None);
+        let declarations: Vec<&Value> = payload["request"]["tools"]
+            .as_array()
+            .expect("Gemini tool groups")
+            .iter()
+            .filter_map(|group| group.get("functionDeclarations")?.as_array())
+            .flatten()
+            .collect();
+        assert_eq!(declarations.len(), 2);
+        assert!(declarations.iter().all(|decl| decl.get("tools").is_none()));
+        assert!(declarations.iter().any(|decl| decl["name"] == "ping"));
+        let list = declarations
+            .iter()
+            .find(|decl| decl["name"] == "catalog__list")
+            .expect("qualified namespace child");
+        assert_eq!(list["parameters"]["properties"]["tools"]["type"], "STRING");
+        assert_eq!(list["parameters"]["required"], json!(["tools"]));
+    }
+
+    #[test]
     fn convert_codex_request_merges_additional_tools_and_qualifies_namespace_history() {
         let codex_req = json!({
             "model": "gpt-5.4",
