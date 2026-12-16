@@ -685,7 +685,7 @@ impl SwitchEngine {
         account: &crate::types::Account,
         require_sqlite: bool,
     ) -> Result<()> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if app_folder == "Antigravity" || app_folder == "Antigravity IDE" {
             Self::sync_unified_app_keyring(account)?;
         }

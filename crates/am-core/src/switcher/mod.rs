@@ -262,7 +262,7 @@ impl SwitchEngine {
     pub fn switch_cli_agy(account: &crate::types::Account) -> Result<()> {
         tracing::info!("[CLI] Switching Antigravity CLI to {}", account.email);
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         Self::sync_unified_app_keyring(account)?;
 
         // 1. 同步写入 CLI 专属文件凭据（antigravity-cli/antigravity-oauth-token、oauth_creds.json、google_accounts.json、active_account.json）
@@ -423,7 +423,6 @@ mod tests {
         assert!(!supports_classic_app_hot_switch(None));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn unified_app_keyring_sync_preserves_metadata_and_rejects_failed_writes() {
         use super::keyring::{

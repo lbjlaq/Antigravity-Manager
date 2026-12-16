@@ -5,6 +5,16 @@
 
 ---
 
+## am-v0.0.18 (2026-12-16)
+
+### English
+
+- **Windows Antigravity 2.40.0+ Unified Credential Sync (App / IDE / CLI)** ([Issue #4312](https://github.com/lbjlaq/Antigravity-Manager/issues/4312)): Extend `antigravity-unified` credential sync to Windows via `advapi32` (`CredReadW` / `CredWriteW` / `CredFree`) for `gemini:antigravity-unified` across App, IDE, and CLI (`agy`) switches—preserving client-owned metadata with read-back verification while keeping full backward compatibility with `< 2.40.0` and unmigrated environments.
+
+### 中文
+
+- **补齐 Windows 端 Antigravity 2.40.0+ 统一凭据同步（App / IDE / CLI）**（[Issue #4312](https://github.com/lbjlaq/Antigravity-Manager/issues/4312)）：在 Windows 端通过 `advapi32`（`CredReadW` / `CredWriteW` / `CredFree`）同步 Windows 凭据管理器中的 `gemini:antigravity-unified` 统一凭据，覆盖 App、IDE 与 CLI（`agy`）切号流程；原地保留客户端元数据并写后读回校验，同时完全兼容 `< 2.40.0` 旧版本及未迁移环境。
+
 ## am-v0.0.17 (2026-12-16)
 
 ### English
