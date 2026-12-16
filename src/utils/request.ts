@@ -136,6 +136,7 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_data_dir_path': { url: '/api/system/data-dir', method: 'GET' },
   'get_internal_error_log_path': { url: '/api/system/error-log-path', method: 'GET' },
   'get_debug_file_usage': { url: '/api/debug/files/usage', method: 'GET' },
+  'clear_debug_files': { url: '/api/debug/files', method: 'DELETE' },
   'get_internal_error_log_disk_size': { url: '/api/system/error-log-size', method: 'GET' },
   'set_data_dir': { url: '/api/system/data-dir', method: 'POST' },
   'get_update_settings': { url: '/api/system/updates/settings', method: 'GET' },

@@ -1153,6 +1153,7 @@ impl AxumServer {
             .route("/debug/disable", post(admin_disable_debug_console))
             .route("/debug/enabled", get(admin_is_debug_console_enabled))
             .route("/debug/files/usage", get(admin_get_debug_file_usage))
+            .route("/debug/files", delete(admin_clear_debug_files))
             .route("/debug/logs", get(admin_get_debug_console_logs))
             .route("/debug/logs/clear", post(admin_clear_debug_console_logs))
             .route("/stats/token/clear", post(admin_clear_token_stats))
@@ -5586,6 +5587,16 @@ async fn admin_get_debug_file_usage(
     require_unproxied_loopback(peer, &headers)?;
     let cfg = state.debug_logging.read().await.clone();
     run_blocking_json(move || crate::proxy::debug_logger::debug_file_usage(&cfg)).await
+}
+
+async fn admin_clear_debug_files(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    require_unproxied_loopback(peer, &headers)?;
+    let cfg = state.debug_logging.read().await.clone();
+    run_blocking_json(move || crate::proxy::debug_logger::clear_debug_files(&cfg)).await
 }
 
 async fn admin_get_debug_console_logs() -> impl IntoResponse {

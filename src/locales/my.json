@@ -778,7 +778,7 @@
             "cache_cleared_success": "Cache berjaya dikosongkan, membebaskan {{size}} MB",
             "cache_not_found": "Tiada direktori cache Antigravity ditemui",
             "debug_logs_title": "Log Nyahpepijat",
-            "debug_logs_enable_desc": "Apabila diaktifkan, rantaian permintaan dan respons penuh akan direkodkan. Disyorkan untuk diaktifkan hanya semasa menyelesaikan masalah.",
+            "debug_logs_enable_desc": "API Proxy တောင်းဆိုမှုများ ရောက်ရှိချိန်မှသာ မူရင်းတောင်းဆိုမှုနှင့် တုံ့ပြန်မှု JSON အပြည့်အစုံကို ဒစ်ခ်ပေါ်သို့ သိမ်းဆည်းမည်။ ပရိုတိုကောပြဿနာ ရှာဖွေချိန်တွင်သာ ဖွင့်ထားရန် အကြံပြုပါသည်။",
             "debug_logs_desc": "Merekod rantaian penuh: input asal, permintaan v1internal yang ditukar, dan respons huluan. Untuk penyelesaian masalah sahaja, mungkin mengandungi data sensitif.",
             "debug_log_dir": "Direktori output log nyahpepijat",
             "debug_log_dir_hint": "Biarkan kosong untuk menggunakan direktori lalai: {{path}}/debug_logs",
@@ -815,7 +815,17 @@
             "antigravity_cli_path_placeholder": "Not set (Will use auto-detection)",
             "antigravity_cli_path_desc": "Set the executable path for the command line client (agy) to bypass account restrictions.",
             "antigravity_cli_path_select": "Select Antigravity CLI (agy) Executable",
-            "antigravity_cli_path_detected": "Detected CLI path updated"
+            "antigravity_cli_path_detected": "Detected CLI path updated",
+            "debug_usage": "Debug ဖိုင်များ - {{files}} · {{size}}",
+            "debug_usage_save": "ဖိုလ်ဒါအသစ်၏ အသုံးပြုမှုကို စစ်ဆေးရန် သိမ်းဆည်းပါ။",
+            "debug_usage_unavailable": "အသုံးပြုမှုအချက်အလက် မရရှိနိုင်ပါ။ ပင်မကွန်ပျူတာတွင် ထပ်မံကြိုးစားပါ။",
+            "debug_clear_btn": "ရှင်းလင်းမည်",
+            "debug_clear_confirm": "အောက်ပါဖိုလ်ဒါရှိ Debug မှတ်တမ်းဖိုင် {{files}} ခု ({{size}}) ကို ဖျက်မည်လား?\n{{dir}}\n\nAntigravity မှ ဖန်တီးသော Debug JSON ဖိုင်များကိုသာ ဖျက်ပါမည်။",
+            "debug_clear_success": "Debug ဖိုင် {{files}} ခုကို ရှင်းလင်းပြီးပါပြီ ({{size}} လွတ်မြောက်)။",
+            "debug_max_storage_mb": "အများဆုံး သိုလှောင်မှု (MB)",
+            "debug_max_storage_mb_hint": "စုစုပေါင်းအရွယ်အစား ဤကန့်သတ်ချက်ထက် ကျော်လွန်ပါက အဟောင်းဆုံးဖိုင်များကို အလိုအလျောက်ဖျက်မည် (0 = ကန့်သတ်ချက်မရှိ)။",
+            "debug_retention_days": "သိမ်းဆည်းရက် (ရက်)",
+            "debug_retention_days_hint": "ဤရက်အရေအတွက်ထက် ပိုဟောင်းသော Debug ဖိုင်များကို အလိုအလျောက်ဖျက်မည် (0 = ကန့်သတ်ချက်မရှိ)။"
         },
         "menu": {
             "title": "Tetapan Paparan Menu",
@@ -912,7 +922,7 @@
         },
         "debug": {
             "title": "Debug Console",
-            "desc": "View real-time application logs for debugging",
+            "desc": "အက်ပ်တစ်ခုလုံး၏ လုပ်ဆောင်ချက်မှတ်တမ်းများကို မမ်မိုရီတွင် တိုက်ရိုက်ကြည့်ရှုမည် (ဒစ်ခ်ပေါ်သို့ မရေးပါ)။",
             "enabled": "Enabled",
             "disabled": "Disabled",
             "disabled_hint": "Debug Console is Off",

@@ -1286,6 +1286,16 @@ pub async fn get_debug_file_usage() -> Result<crate::proxy::debug_logger::DebugF
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn clear_debug_files() -> Result<crate::proxy::debug_logger::DebugCleanupResult, String> {
+    tokio::task::spawn_blocking(|| {
+        let cfg = modules::load_app_config()?.proxy.debug_logging;
+        crate::proxy::debug_logger::clear_debug_files(&cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 内部失败日志当前占用字节数（error.log*）
 #[tauri::command]
 pub async fn get_internal_error_log_disk_size() -> Result<u64, String> {

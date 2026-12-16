@@ -778,7 +778,7 @@
             "cache_cleared_success": "تم مسح ذاكرة التخزين المؤقت، تم تحرير {{size}} ميجابايت",
             "cache_not_found": "لم يتم العثور على دلائل ذاكرة التخزين المؤقت لـ Antigravity",
             "debug_logs_title": "سجل التصحيح",
-            "debug_logs_enable_desc": "عند التفعيل، يتم تسجيل سلسلة الطلب والاستجابة الكاملة. يُنصح بالتفعيل فقط عند استكشاف الأخطاء وإصلاحها.",
+            "debug_logs_enable_desc": "يحفظ حمولات JSON الكاملة لطلبات وردود وكيل API على القرص فقط عند وصول الطلبات. يُنصح بتفعيله فقط عند استكشاف مشكلات البروتوكول.",
             "debug_logs_desc": "يسجل السلسلة الكاملة: المدخل الأصلي، طلب v1internal المحول، واستجابة المنبع. للاستكشاف فقط، قد يحتوي على بيانات حساسة.",
             "debug_log_dir": "دليل إخراج سجل التصحيح",
             "debug_log_dir_hint": "اتركه فارغاً لاستخدام الدليل الافتراضي: {{path}}/debug_logs",
@@ -815,7 +815,17 @@
             "antigravity_cli_path_placeholder": "Not set (Will use auto-detection)",
             "antigravity_cli_path_desc": "Set the executable path for the command line client (agy) to bypass account restrictions.",
             "antigravity_cli_path_select": "Select Antigravity CLI (agy) Executable",
-            "antigravity_cli_path_detected": "Detected CLI path updated"
+            "antigravity_cli_path_detected": "Detected CLI path updated",
+            "debug_usage": "ملفات التصحيح: {{files}} · {{size}}",
+            "debug_usage_save": "احفظ للتحقق من المساحة المستخدمة في المجلد الجديد.",
+            "debug_usage_unavailable": "بيانات المساحة غير متاحة. حاول مرة أخرى على الجهاز المضيف.",
+            "debug_clear_btn": "مسح",
+            "debug_clear_confirm": "هل تريد حذف {{files}} من ملفات سجل التصحيح ({{size}}) في:\n{{dir}}\n\nسيتم حذف ملفات JSON الخاصة بتصحيح Antigravity المعترف بها فقط.",
+            "debug_clear_success": "تم مسح {{files}} من ملفات التصحيح (تم تحرير {{size}}).",
+            "debug_max_storage_mb": "الحد الأقصى للتخزين (MB)",
+            "debug_max_storage_mb_hint": "حذف أقدم الملفات تلقائياً عند تجاوز الحجم الإجمالي لهذا الحد (0 = غير محدود).",
+            "debug_retention_days": "مدة الاحتفاظ (أيام)",
+            "debug_retention_days_hint": "حذف ملفات التصحيح الأقدم من هذا العدد من الأيام تلقائياً (0 = غير محدود)."
         },
         "menu": {
             "title": "إعدادات عرض القائمة",
@@ -912,7 +922,7 @@
         },
         "debug": {
             "title": "Debug Console",
-            "desc": "View real-time application logs for debugging",
+            "desc": "عرض سجلات تشغيل التطبيق بالكامل لحظياً في الذاكرة (لا يكتب على القرص).",
             "enabled": "Enabled",
             "disabled": "Disabled",
             "disabled_hint": "Debug Console is Off",
