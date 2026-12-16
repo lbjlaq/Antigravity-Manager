@@ -120,6 +120,17 @@ fn is_debug_file(name: &str, exchange: bool) -> bool {
     let Some(stem) = rest.strip_prefix('_').and_then(|s| s.strip_suffix(".json")) else {
         return false;
     };
+    // A collision adds a compact UUID before .json. Keep the original trace
+    // and kind checks for both legacy files and collision files.
+    let stem = match stem.rsplit_once('.') {
+        Some((base, suffix))
+            if suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            base
+        }
+        Some(_) => return false,
+        None => stem,
+    };
     let kinds: &[&str] = if exchange {
         &[
             "original_request",
@@ -193,6 +204,29 @@ pub(crate) fn debug_file_usage(cfg: &DebugLoggingConfig) -> Result<DebugFileUsag
     Ok(usage)
 }
 
+// A timestamp and a trace ID are not unique under concurrent retries (#4303).
+// Never truncate an earlier capture, even when two processes share a directory.
+async fn write_new_payload(path: PathBuf, bytes: Vec<u8>) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let create = |path: &std::path::Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+        };
+        let mut file = match create(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let suffix = uuid::Uuid::new_v4().simple();
+                create(&path.with_extension(format!("{suffix}.json")))?
+            }
+            result => result?,
+        };
+        file.write_all(&bytes)
+    })
+    .await?
+}
+
 pub async fn write_debug_payload(
     cfg: &DebugLoggingConfig,
     trace_id: Option<&str>,
@@ -221,7 +255,7 @@ pub async fn write_debug_payload(
 
     match serde_json::to_vec(payload) {
         Ok(bytes) => {
-            if let Err(e) = fs::write(&path, bytes).await {
+            if let Err(e) = write_new_payload(path, bytes).await {
                 tracing::warn!("[Debug-Log] Failed to write file: {}", e);
             }
         }
@@ -259,7 +293,7 @@ pub async fn write_exchange_payload(
 
     match serde_json::to_vec(payload) {
         Ok(bytes) => {
-            if let Err(e) = fs::write(&path, bytes).await {
+            if let Err(e) = write_new_payload(path, bytes).await {
                 tracing::warn!("[Debug-Exchange] Failed to write file: {}", e);
             }
         }
@@ -411,6 +445,74 @@ mod tests {
             output_dir: Some(tmp.path().to_string_lossy().into_owned()),
         };
         assert_eq!(debug_file_usage(&cfg).unwrap().file_count, 0);
+    }
+
+    #[tokio::test]
+    async fn existing_capture_is_not_truncated_on_collision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = build_filename("original_request", Some("same"));
+        let path = tmp.path().join(&name);
+        std::fs::write(&path, b"old").unwrap();
+        write_new_payload(path.clone(), b"new".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let other = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| p != &path)
+            .unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"new");
+        assert!(is_debug_file(
+            other.file_name().unwrap().to_str().unwrap(),
+            false
+        ));
+        assert!(!is_debug_file(
+            &name.replace(".json", ".backup.json"),
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_debug_writes_preserve_every_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let cfg = DebugLoggingConfig {
+            enabled: true,
+            output_dir: Some(root.to_string_lossy().into_owned()),
+        };
+        let trace = "x".repeat(96);
+        let records: Vec<_> = (0..48).map(|i| serde_json::json!({"i": i})).collect();
+        let writes = records.iter().map(|record| async {
+            write_debug_payload(&cfg, Some(&trace), "original_request", record).await;
+            write_exchange_payload(&cfg, None, "upstream_response", record).await;
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            futures::future::join_all(writes),
+        )
+        .await
+        .expect("debug writers stalled");
+
+        let usage = debug_file_usage(&cfg).unwrap();
+        let mut groups = Vec::new();
+        for dir in [root.clone(), root.join("debug_exchanges")] {
+            let mut ids = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    let data = std::fs::read(path).unwrap();
+                    let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                    ids.push(value["i"].as_u64().unwrap());
+                }
+            }
+            ids.sort_unstable();
+            groups.push(ids);
+        }
+        assert_eq!(usage.file_count, 96);
+        for ids in groups {
+            assert_eq!(ids, (0..48).collect::<Vec<u64>>());
+        }
     }
 
     #[tokio::test]
