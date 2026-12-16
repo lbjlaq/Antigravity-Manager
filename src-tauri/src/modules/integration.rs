@@ -2003,12 +2003,12 @@ impl SystemIntegration for DesktopIntegration {
 }
 
 /// 辅助方法：向宿主操作系统的 Keychain/Credentials Manager 写入 Token
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn uses_unified_app_keyring(version: &str) -> bool {
     version::compare_version(version, "2.40.0") != std::cmp::Ordering::Less
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn requires_unified_app_keyring(
     version: Option<&str>,
     marker_exists: bool,
@@ -2023,7 +2023,7 @@ fn requires_unified_app_keyring(
     version.map(uses_unified_app_keyring).unwrap_or(true)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn unified_app_payload(raw: &str, account: &crate::models::Account) -> Result<String, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let raw = raw.trim();
@@ -2126,7 +2126,7 @@ fn security_output_with_timeout(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn sync_unified_with<F, W>(
     account: &crate::models::Account,
     marker_exists: bool,
