@@ -136,6 +136,7 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_data_dir_path': { url: '/api/system/data-dir', method: 'GET' },
   'get_internal_error_log_path': { url: '/api/system/error-log-path', method: 'GET' },
   'get_debug_file_usage': { url: '/api/debug/files/usage', method: 'GET' },
+  'clear_debug_files': { url: '/api/debug/files', method: 'DELETE' },
   'get_internal_error_log_disk_size': { url: '/api/system/error-log-size', method: 'GET' },
   'set_data_dir': { url: '/api/system/data-dir', method: 'POST' },
   'get_update_settings': { url: '/api/system/updates/settings', method: 'GET' },
@@ -281,7 +282,10 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
     },
   };
 
-  if ((mapping.method === 'GET' || mapping.method === 'DELETE') && args) {
+  // The cleanup endpoint validates the confirmed directory in a JSON body.
+  const useQuery = mapping.method === 'GET' ||
+    (mapping.method === 'DELETE' && cmd !== 'clear_debug_files');
+  if (useQuery && args) {
     const params = new URLSearchParams();
     Object.entries(args).forEach(([key, value]) => {
       // [FIX] 跳过已用于路径替换的参数（按 key 精确匹配，避免值出现在路径中导致 query 参数被误丢弃）
@@ -292,7 +296,7 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
     });
     const qs = params.toString();
     if (qs) url += `?${qs}`;
-  } else if ((mapping.method === 'POST' || mapping.method === 'PATCH') && bodyArgs) {
+  } else if (!useQuery && bodyArgs) {
     // [FIX] 如果有 request 包装，提取其内容作为 body
     const body = bodyArgs.request !== undefined ? bodyArgs.request : bodyArgs;
     options.body = JSON.stringify(body);
