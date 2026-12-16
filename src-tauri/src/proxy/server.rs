@@ -6660,9 +6660,21 @@ pub(crate) mod admin_parity_tests {
             let bytes = axum::body::to_bytes(response.into_body(), 1024)
                 .await
                 .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let expected_dir = if expected == 1 {
+                guard.dir.join("debug_logs")
+            } else {
+                guard.dir.join("missing")
+            };
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                serde_json::json!({"file_count":expected,"total_bytes":2*expected})
+                body,
+                serde_json::json!({
+                    "file_count": expected,
+                    "total_bytes": 2 * expected,
+                    "managed_file_count": 0,
+                    "managed_bytes": 0,
+                    "resolved_dir": expected_dir.to_string_lossy().into_owned(),
+                })
             );
             state.debug_logging.write().await.output_dir =
                 Some(guard.dir.join("missing").to_string_lossy().into_owned());
