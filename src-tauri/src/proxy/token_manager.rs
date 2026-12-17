@@ -5461,34 +5461,27 @@ impl TokenManager {
                         }
                     }
 
-                    let selected_opt = if scheduling.resolve_affinity_scope()
-                        == crate::proxy::sticky_config::AffinityScope::ApiKey
-                    {
-                        if let Some(sid) = session_id {
-                            self.select_deterministic_anchor_for_model(
-                                &non_limited,
-                                &attempted,
-                                &normalized_target,
-                                quota_protection_enabled,
-                                sid,
-                            )
-                        } else {
-                            self.select_with_p2c_for_model(
-                                &non_limited,
-                                &attempted,
-                                target_model,
-                                &normalized_target,
-                                quota_protection_enabled,
-                            )
-                        }
-                    } else {
-                        self.select_with_p2c_for_model(
+                    // Only key affinity with an actual key uses a deterministic anchor.
+                    // An exhausted anchor must not trigger a second selection here.
+                    let anchor_key = session_id.filter(|_| {
+                        scheduling.resolve_affinity_scope()
+                            == crate::proxy::sticky_config::AffinityScope::ApiKey
+                    });
+                    let selected_opt = match anchor_key {
+                        Some(sid) => self.select_deterministic_anchor_for_model(
+                            &non_limited,
+                            &attempted,
+                            &normalized_target,
+                            quota_protection_enabled,
+                            sid,
+                        ),
+                        None => self.select_with_p2c_for_model(
                             &non_limited,
                             &attempted,
                             target_model,
                             &normalized_target,
                             quota_protection_enabled,
-                        )
+                        ),
                     };
 
                     if let Some(selected) = selected_opt {
