@@ -1,5 +1,28 @@
 import type { Account } from '../types/account';
 
+/** OAuth scope Antigravity 2.39+ requires on personal accounts. */
+export const AICODE_SCOPE = 'https://www.googleapis.com/auth/aicode';
+
+/**
+ * Personal account whose token is known to lack the aicode scope.
+ *
+ * Antigravity 2.39+ signs such accounts out right after start, and a refresh
+ * token cannot gain the scope later: the account needs a new Google authorization.
+ * Mirrors `TokenData::needs_aicode_reauth` in Rust. Unknown scopes are not flagged;
+ * GCP / enterprise tokens are not affected.
+ */
+export function needsAicodeReauth(account: Pick<Account, 'token'>): boolean {
+    const token = account.token;
+    const scopes = token?.granted_scope?.trim();
+    if (!scopes) return false;
+    if (token.is_gcp_tos) return false;
+    const clientKey = token.oauth_client_key?.trim().toLowerCase();
+    if (clientKey && (clientKey === 'antigravity_gcp' || clientKey.includes('gcp') || clientKey.includes('vertex'))) {
+        return false;
+    }
+    return !scopes.split(/\s+/).includes(AICODE_SCOPE);
+}
+
 export function isValidationBlockActive(
     account: Account,
     _nowSeconds: number = Math.floor(Date.now() / 1000)

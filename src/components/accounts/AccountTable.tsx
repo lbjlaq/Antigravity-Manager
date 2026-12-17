@@ -46,6 +46,7 @@ import {
     Shield,
     Eye,
     EyeOff,
+    KeyRound,
 } from 'lucide-react';
 import { type Account, type ActiveClientsStatus, getAccountTier, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
 import { formatAccountPriorityBadge, formatAccountPriorityTooltip } from '../../utils/modelPriority';
@@ -64,7 +65,7 @@ import { copyToClipboard } from '../../utils/clipboard';
 import AccountSwitchMenu from './AccountSwitchMenu';
 import { QoSStatusBadge } from './QoSStatusBadge';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
-import { isValidationBlockActive } from '../../utils/accountStatus';
+import { isValidationBlockActive, needsAicodeReauth } from '../../utils/accountStatus';
 import { parseTags } from '../../utils/tagUtils';
 import { isFlagshipModel } from '../../utils/modelCategory';
 import {
@@ -517,6 +518,15 @@ function AccountRowContent({
                             <span className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-400 text-[10px] font-bold flex items-center gap-1 shadow-sm border border-amber-200/50">
                                 <Clock className="w-2.5 h-2.5" />
                                 <span>{validationBlockedLabel}</span>
+                            </span>
+                        )}
+                        {needsAicodeReauth(account) && (
+                            <span
+                                className="px-2 py-0.5 rounded-md bg-red-100 dark:bg-red-900/50 text-red-700 dark:text-red-300 text-[10px] font-bold flex items-center gap-1 shadow-sm border border-red-200/50 cursor-help"
+                                title={t('accounts.needs_reauth_tooltip')}
+                            >
+                                <KeyRound className="w-2.5 h-2.5" />
+                                <span>{t('accounts.needs_reauth')}</span>
                             </span>
                         )}
                         {account.forbidden_models && account.forbidden_models.length > 0 && (

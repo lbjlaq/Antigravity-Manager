@@ -14,6 +14,7 @@ import {
     isLocationUnsupportedReason,
     isValidationBlockActive,
     shouldOfferFallbackBanAppeal,
+    needsAicodeReauth,
 } from '../accountStatus';
 
 let passed = 0;
@@ -426,6 +427,39 @@ test('validation lock stays active after re-probe cooldown expires', () => {
     acc.validation_blocked = false;
     acc.validation_blocked_until = undefined;
     assertEqual(isValidationBlockActive(acc, nowSeconds), false);
+});
+
+test('needsAicodeReauth flags only personal tokens known to lack the aicode scope', () => {
+    const withScope = (granted_scope?: string, extra: Partial<Account['token']> = {}) =>
+        makeAccount({ token: { ...makeAccount().token, granted_scope, ...extra } });
+
+    assertEqual(needsAicodeReauth(withScope(undefined)), false, 'unknown scope is not flagged');
+    assertEqual(needsAicodeReauth(withScope('  ')), false, 'blank scope is not flagged');
+    assertEqual(
+        needsAicodeReauth(withScope('openid https://www.googleapis.com/auth/cloud-platform')),
+        true,
+        'missing aicode is flagged'
+    );
+    assertEqual(
+        needsAicodeReauth(withScope('openid https://www.googleapis.com/auth/aicode')),
+        false,
+        'aicode present is not flagged'
+    );
+    assertEqual(
+        needsAicodeReauth(withScope('https://www.googleapis.com/auth/aicode.readonly')),
+        true,
+        'a longer scope name does not count as aicode'
+    );
+    assertEqual(
+        needsAicodeReauth(withScope('openid', { is_gcp_tos: true })),
+        false,
+        'GCP ToS tokens are not flagged'
+    );
+    assertEqual(
+        needsAicodeReauth(withScope('openid', { oauth_client_key: 'antigravity_gcp' })),
+        false,
+        'enterprise client tokens are not flagged'
+    );
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

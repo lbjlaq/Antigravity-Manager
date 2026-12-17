@@ -90,6 +90,8 @@ export interface TokenData {
     project_id?: string;
     is_gcp_tos?: boolean;
     oauth_client_key?: string;
+    /** Space-separated OAuth scopes Google reports for the token; absent until checked. */
+    granted_scope?: string;
 }
 
 export type AccountTier = 'ultra' | 'pro' | 'plus' | 'enterprise' | 'free';

@@ -5579,6 +5579,11 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
                 is_gcp_tos,
                 refreshed.id_token,
             )
+            .with_granted_scope(
+                refreshed
+                    .scope
+                    .or_else(|| account.token.granted_scope.clone()),
+            )
             .with_oauth_client_key(
                 refreshed
                     .oauth_client_key
@@ -7469,6 +7474,34 @@ where
         }
     }
 
+    // 0.5 Record which OAuth scopes the token carries, once, for tokens saved before
+    // granted_scope existed. Antigravity 2.39+ signs out personal accounts whose
+    // token lacks the aicode scope, so the UI flags them for re-authorization.
+    if account.token.granted_scope.is_none() {
+        match oauth::fetch_token_scope(&account.token.access_token, Some(&account.id)).await {
+            Ok(Some(scope)) => {
+                account.token = account.token.clone().with_granted_scope(Some(scope));
+                if account.token.needs_aicode_reauth() {
+                    modules::logger::log_warn(&format!(
+                        "Account {} token lacks {}; Antigravity 2.39+ will sign it out until it is authorized again",
+                        account.email,
+                        crate::models::token::AICODE_SCOPE
+                    ));
+                }
+                if let Err(e) = save_account(account) {
+                    modules::logger::log_warn(&format!("Failed to save token scope: {}", e));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                modules::logger::log_warn(&format!(
+                    "Failed to read token scope for {}: {}",
+                    account.email, e
+                ));
+            }
+        }
+    }
+
     // 1.4 为数据面探针补齐 project 上下文。
     // 控制面 loadCodeAssist 对被封禁账号同样返回 200，因此它只用于提供 project，
     // 绝不能作为封禁判据。
@@ -7632,6 +7665,12 @@ where
                     None,                             // Add None as session_id
                     is_gcp_tos,
                     token_res.id_token.clone(),
+                )
+                .with_granted_scope(
+                    token_res
+                        .scope
+                        .clone()
+                        .or_else(|| account.token.granted_scope.clone()),
                 )
                 .with_oauth_client_key(
                     token_res
@@ -8273,6 +8312,7 @@ pub async fn batch_import_accounts_logic(
                             is_gcp_tos,
                             token_res.id_token,
                         )
+                        .with_granted_scope(token_res.scope)
                         .with_oauth_client_key(token_res.oauth_client_key);
                         existing_acc.name = user_info.get_display_name();
                         existing_acc.email = real_email.clone();
@@ -8289,6 +8329,7 @@ pub async fn batch_import_accounts_logic(
                             is_gcp_tos,
                             token_res.id_token,
                         )
+                        .with_granted_scope(token_res.scope)
                         .with_oauth_client_key(token_res.oauth_client_key);
                         let mut new_acc = crate::models::Account::new(
                             account_id.clone(),

@@ -979,6 +979,7 @@ pub fn find_best_candidate(
             acc.id != current_id
                 && !acc.disabled
                 && !acc.banned
+                && !acc.token.needs_aicode_reauth()
                 && !acc.is_validation_block_active(now)
                 && !is_account_depleted(acc, threshold, monitored_models)
         })
@@ -1335,6 +1336,34 @@ mod tests {
         let best = find_best_candidate("current", &accounts, 10, &monitored);
         assert!(best.is_some());
         assert_eq!(best.unwrap().id, "cand2");
+    }
+
+    #[test]
+    fn test_find_best_candidate_skips_accounts_missing_aicode_scope() {
+        let current = make_test_account("current", "cur@test.com", 5, 5, None);
+        let mut no_aicode = make_test_account("no_aicode", "n@test.com", 90, 90, Some("ULTRA"));
+        no_aicode.token = no_aicode.token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/cloud-platform".to_string(),
+        ));
+        let mut ok = make_test_account("ok", "ok@test.com", 60, 60, Some("FREE"));
+        ok.token = ok.token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/aicode".to_string(),
+        ));
+        let unknown = make_test_account("unknown", "u@test.com", 50, 50, Some("FREE"));
+
+        let monitored = vec!["claude".to_string()];
+        let accounts = vec![current, no_aicode, ok.clone(), unknown];
+
+        let best = find_best_candidate("current", &accounts, 10, &monitored).unwrap();
+        assert_eq!(best.id, "ok");
+
+        // Accounts whose scopes are not known yet stay eligible.
+        let only_unknown = vec![
+            make_test_account("current", "cur@test.com", 5, 5, None),
+            make_test_account("unknown", "u@test.com", 50, 50, Some("FREE")),
+        ];
+        let best = find_best_candidate("current", &only_unknown, 10, &monitored).unwrap();
+        assert_eq!(best.id, "unknown");
     }
 
     #[test]

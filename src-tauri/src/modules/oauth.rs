@@ -17,6 +17,7 @@ pub const BUILTIN_GCP_CLIENT_KEY: &str = "antigravity_gcp";
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
+const TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
 const TOKEN_REFRESH_SKEW_SECONDS: i64 = 900;
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -31,8 +32,17 @@ pub struct TokenResponse {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub id_token: Option<String>,
+    /// Space-separated scopes granted to this token, as Google reports them.
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(skip)]
     pub oauth_client_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenInfoResponse {
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -875,6 +885,37 @@ pub async fn get_user_info_with_options(
     }
 }
 
+/// Ask Google which scopes an access token carries (used once for tokens saved
+/// before `granted_scope` was recorded).
+pub async fn fetch_token_scope(
+    access_token: &str,
+    account_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let client = if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
+        pool.try_get_effective_client(account_id, 15).await?
+    } else {
+        crate::utils::http::get_client()
+    };
+
+    let response = client
+        .post(TOKENINFO_URL)
+        .form(&[("access_token", access_token)])
+        .send()
+        .await
+        .map_err(|e| format!("Token info request failed: {}", e))?;
+
+    if response.status().is_success() {
+        response
+            .json::<TokenInfoResponse>()
+            .await
+            .map(|info| info.scope)
+            .map_err(|e| format!("Token info parsing failed: {}", e))
+    } else {
+        let error_text = response.text().await.unwrap_or_default();
+        Err(format!("Failed to get token info: {}", error_text))
+    }
+}
+
 /// Get user info
 pub async fn get_user_info(
     access_token: &str,
@@ -922,12 +963,31 @@ pub async fn ensure_fresh_token(
         current_token.is_gcp_tos,
         response.id_token.or(current_token.id_token.clone()), // Use new id_token or keep old one
     )
-    .with_oauth_client_key(oauth_client_key))
+    .with_oauth_client_key(oauth_client_key)
+    .with_granted_scope(
+        response
+            .scope
+            .or_else(|| current_token.granted_scope.clone()),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_token_response_reads_scope() {
+        let json = r#"{"access_token":"a","expires_in":3599,"token_type":"Bearer","scope":"openid https://www.googleapis.com/auth/aicode"}"#;
+        let res: TokenResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            res.scope.as_deref(),
+            Some("openid https://www.googleapis.com/auth/aicode")
+        );
+
+        let without = r#"{"access_token":"a","expires_in":3599}"#;
+        let res: TokenResponse = serde_json::from_str(without).unwrap();
+        assert_eq!(res.scope, None);
+    }
 
     #[test]
     fn test_get_auth_url_contains_state() {

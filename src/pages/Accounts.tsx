@@ -42,7 +42,7 @@ import {
   type AccountSortState,
   type QuotaSortMetric,
 } from "../utils/accountSort";
-import { isAccountAbnormal } from "../utils/accountStatus";
+import { isAccountAbnormal, needsAicodeReauth } from "../utils/accountStatus";
 import { cn } from "../utils/cn";
 import { isTauri } from "../utils/env";
 import { request as invoke } from "../utils/request";
@@ -50,7 +50,7 @@ import { useTranslation } from "react-i18next";
 import { motion } from "framer-motion";
 import { useLocation } from "react-router-dom";
 
-type FilterType = "all" | "pro" | "plus" | "ultra" | "enterprise" | "free" | "abnormal";
+type FilterType = "all" | "pro" | "plus" | "ultra" | "enterprise" | "free" | "abnormal" | "reauth";
 type ViewMode = "list" | "grid";
 
 
@@ -413,6 +413,7 @@ function Accounts() {
       enterprise: searchedAccounts.filter((a) => getAccountTier(a) === "enterprise").length,
       free: searchedAccounts.filter((a) => getAccountTier(a) === "free").length,
       abnormal: searchedAccounts.filter(isAccountAbnormal).length,
+      reauth: searchedAccounts.filter(needsAicodeReauth).length,
     };
   }, [searchedAccounts]);
 
@@ -430,6 +431,7 @@ function Accounts() {
   const filteredAccounts = useMemo(() => {
     if (filter === "all") return searchedAccounts;
     if (filter === "abnormal") return searchedAccounts.filter(isAccountAbnormal);
+    if (filter === "reauth") return searchedAccounts.filter(needsAicodeReauth);
     return searchedAccounts.filter((a) => getAccountTier(a) === filter);
   }, [searchedAccounts, filter]);
 
@@ -1290,6 +1292,30 @@ function Accounts() {
               {filterCounts.abnormal}
             </span>
           </button>
+
+          {/* aicode scope missing: Antigravity 2.39+ signs these accounts out */}
+          {(filterCounts.reauth > 0 || filter === 'reauth') && (
+          <button
+            className={cn(
+              "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
+              filter === 'reauth'
+                ? "bg-white dark:bg-base-100 text-red-600 dark:text-red-400 shadow-sm ring-1 ring-red-500/20"
+                : "text-red-600 dark:text-red-400 hover:text-red-700 hover:bg-red-50/50 dark:hover:bg-red-950/20"
+            )}
+            onClick={() => setFilter('reauth')}
+            title={`${t('accounts.needs_reauth_tooltip')} (${filterCounts.reauth})`}
+          >
+            <span className="hidden md:inline">{t('accounts.filter_reauth')}</span>
+            <span className={cn(
+              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              filter === 'reauth'
+                ? "bg-red-100 dark:bg-red-500/20 text-red-600 dark:text-red-400"
+                : "bg-red-100/80 dark:bg-red-900/40 text-red-600 dark:text-red-400 font-extrabold"
+            )}>
+              {filterCounts.reauth}
+            </span>
+          </button>
+          )}
         </div>
 
         <div className="flex-1 min-w-[8px]" />

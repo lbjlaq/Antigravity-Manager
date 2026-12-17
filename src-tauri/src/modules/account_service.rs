@@ -105,7 +105,8 @@ impl AccountService {
             false, // 个人账号默认不开启 GCP TOS
             token_res.id_token.clone(),
         )
-        .with_oauth_client_key(token_res.oauth_client_key.clone());
+        .with_oauth_client_key(token_res.oauth_client_key.clone())
+        .with_granted_scope(token_res.scope.clone());
 
         // 5. 持久化
         let mut account =
@@ -307,7 +308,8 @@ impl AccountService {
             false, // 默认不开启，由后续逻辑或用户手动调整
             token_res.id_token,
         )
-        .with_oauth_client_key(token_res.oauth_client_key.clone());
+        .with_oauth_client_key(token_res.oauth_client_key.clone())
+        .with_granted_scope(token_res.scope.clone());
 
         let account = modules::upsert_account(
             user_info.email.clone(),

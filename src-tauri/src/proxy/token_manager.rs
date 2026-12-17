@@ -5788,8 +5788,13 @@ impl TokenManager {
         let id_token = token_response.id_token.clone();
         let refresh_token = token_response.refresh_token.clone();
         let oauth_client_key = token_response.oauth_client_key.clone();
+        let granted_scope = token_response.scope.clone();
         let expiry_timestamp = now + expires_in;
         update_account_json(&path, move |content| {
+            if let Some(scope) = granted_scope.filter(|s| !s.trim().is_empty()) {
+                content["token"]["granted_scope"] = serde_json::Value::String(scope);
+            }
+
             content["token"]["access_token"] = serde_json::Value::String(access_token);
             content["token"]["expires_in"] = serde_json::Value::Number(expires_in.into());
             content["token"]["expiry_timestamp"] =
