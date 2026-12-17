@@ -584,5 +584,7 @@
   "toolbox_log_guard_open_folder": "Abrir pasta",
   "toolbox_log_guard_toast_cleaned": "{count} log(s) inativos removidos, {size} liberados",
   "toolbox_log_guard_toast_rule_installed": "Regra instalada em ~/.gemini/GEMINI.md",
-  "toolbox_log_guard_toast_rule_uninstalled": "Regra removida de ~/.gemini/GEMINI.md"
+  "toolbox_log_guard_toast_rule_uninstalled": "Regra removida de ~/.gemini/GEMINI.md",
+  "settings_launch_args_title": "Argumentos extras de inicialização",
+  "settings_launch_args_desc": "Separados por espaço; aplicados ao reiniciar (--remote-debugging-port herdado automaticamente)"
 }

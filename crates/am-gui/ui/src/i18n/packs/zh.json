@@ -694,5 +694,7 @@
   "toolbox_log_guard_open_folder": "打开所在目录",
   "toolbox_log_guard_toast_cleaned": "已清理 {count} 个静止大日志，释放 {size}",
   "toolbox_log_guard_toast_rule_installed": "已写入防护规则到 ~/.gemini/GEMINI.md",
-  "toolbox_log_guard_toast_rule_uninstalled": "已从 ~/.gemini/GEMINI.md 无痕卸载防护规则"
+  "toolbox_log_guard_toast_rule_uninstalled": "已从 ~/.gemini/GEMINI.md 无痕卸载防护规则",
+  "settings_launch_args_title": "附加启动参数 (Launch Args)",
+  "settings_launch_args_desc": "空格分隔，切号重启时生效（自动保留 --remote-debugging-port）"
 }

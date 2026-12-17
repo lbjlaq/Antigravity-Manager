@@ -584,5 +584,7 @@
   "toolbox_log_guard_open_folder": "Mở thư mục",
   "toolbox_log_guard_toast_cleaned": "Đã dọn {count} log tĩnh, giải phóng {size}",
   "toolbox_log_guard_toast_rule_installed": "Đã thêm quy tắc bảo vệ vào ~/.gemini/GEMINI.md",
-  "toolbox_log_guard_toast_rule_uninstalled": "Đã gỡ quy tắc bảo vệ khỏi ~/.gemini/GEMINI.md"
+  "toolbox_log_guard_toast_rule_uninstalled": "Đã gỡ quy tắc bảo vệ khỏi ~/.gemini/GEMINI.md",
+  "settings_launch_args_title": "Tham số khởi chạy bổ sung",
+  "settings_launch_args_desc": "Cách nhau bằng dấu cách; áp dụng khi khởi động lại (tự động giữ --remote-debugging-port)"
 }

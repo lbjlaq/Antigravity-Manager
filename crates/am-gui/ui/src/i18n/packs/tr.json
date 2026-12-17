@@ -584,5 +584,7 @@
   "toolbox_log_guard_open_folder": "Klasörü aç",
   "toolbox_log_guard_toast_cleaned": "{count} durgun günlük temizlendi, {size} boşaltıldı",
   "toolbox_log_guard_toast_rule_installed": "Koruma kuralı ~/.gemini/GEMINI.md içine eklendi",
-  "toolbox_log_guard_toast_rule_uninstalled": "Koruma kuralı ~/.gemini/GEMINI.md içinden kaldırıldı"
+  "toolbox_log_guard_toast_rule_uninstalled": "Koruma kuralı ~/.gemini/GEMINI.md içinden kaldırıldı",
+  "settings_launch_args_title": "Ek Başlatma Argümanları",
+  "settings_launch_args_desc": "Boşlukla ayrılmış; yeniden başlatmada uygulanır (--remote-debugging-port otomatik korunur)"
 }

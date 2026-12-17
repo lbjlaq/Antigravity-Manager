@@ -278,6 +278,8 @@ pub struct AppConfig {
     pub ui_state: UiStateConfig,
     #[serde(default)]
     pub update: UpdateConfig,
+    #[serde(default)]
+    pub launch_args: Vec<String>,
 }
 
 static CONFIG_IO_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();

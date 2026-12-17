@@ -220,6 +220,9 @@ enum Commands {
         /// Toggle lightweight mode (destroy WebView process when hidden in tray): on / off
         #[arg(long)]
         lightweight: Option<String>,
+        /// Extra launch args passed to Antigravity on restart (space-separated; pass "" to clear)
+        #[arg(long)]
+        launch_args: Option<String>,
     },
 
     /// 📦 Export all accounts into a portable backup JSON file
@@ -606,6 +609,7 @@ async fn run(cli: Cli) -> Result<()> {
             close_to_tray,
             quiet_autostart,
             lightweight,
+            launch_args,
         }) => {
             handle_config(
                 show,
@@ -618,6 +622,7 @@ async fn run(cli: Cli) -> Result<()> {
                 close_to_tray.as_deref(),
                 quiet_autostart.as_deref(),
                 lightweight.as_deref(),
+                launch_args.as_deref(),
             )?;
         }
         Some(Commands::Export { output }) => {
@@ -2281,6 +2286,7 @@ fn handle_config(
     close_to_tray: Option<&str>,
     quiet_autostart: Option<&str>,
     lightweight: Option<&str>,
+    launch_args: Option<&str>,
 ) -> Result<()> {
     let mut cfg = am_core::AppConfig::load();
     let mut modified = false;
@@ -2404,6 +2410,22 @@ fn handle_config(
         );
     }
 
+    if let Some(args_str) = launch_args {
+        cfg.launch_args = args_str
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        modified = true;
+        println!(
+            "Launch args: {}",
+            if cfg.launch_args.is_empty() {
+                "(none)".yellow().to_string()
+            } else {
+                cfg.launch_args.join(" ").green().to_string()
+            }
+        );
+    }
+
     if modified {
         cfg.save()?;
         println!("{}", "✅ Configuration saved successfully!".green());
@@ -2416,7 +2438,8 @@ fn handle_config(
             && tray_click.is_none()
             && close_to_tray.is_none()
             && quiet_autostart.is_none()
-            && lightweight.is_none())
+            && lightweight.is_none()
+            && launch_args.is_none())
     {
         println!(
             "{}",

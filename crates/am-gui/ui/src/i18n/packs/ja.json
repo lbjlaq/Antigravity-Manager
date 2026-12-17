@@ -584,5 +584,7 @@
   "toolbox_log_guard_open_folder": "フォルダを開く",
   "toolbox_log_guard_toast_cleaned": "停止中の肥大ログ {count} 件を削除（{size} 解放）",
   "toolbox_log_guard_toast_rule_installed": "~/.gemini/GEMINI.md に保護ルールを追加しました",
-  "toolbox_log_guard_toast_rule_uninstalled": "~/.gemini/GEMINI.md から保護ルールを削除しました"
+  "toolbox_log_guard_toast_rule_uninstalled": "~/.gemini/GEMINI.md から保護ルールを削除しました",
+  "settings_launch_args_title": "追加起動引数 (Launch Args)",
+  "settings_launch_args_desc": "スペース区切り、アカウント切替の再起動時に適用（--remote-debugging-port は自動引き継ぎ）"
 }

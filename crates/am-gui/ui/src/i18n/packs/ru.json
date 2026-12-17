@@ -584,5 +584,7 @@
   "toolbox_log_guard_open_folder": "Открыть папку",
   "toolbox_log_guard_toast_cleaned": "Удалено {count} неактивных логов, освобождено {size}",
   "toolbox_log_guard_toast_rule_installed": "Правило добавлено в ~/.gemini/GEMINI.md",
-  "toolbox_log_guard_toast_rule_uninstalled": "Правило удалено из ~/.gemini/GEMINI.md"
+  "toolbox_log_guard_toast_rule_uninstalled": "Правило удалено из ~/.gemini/GEMINI.md",
+  "settings_launch_args_title": "Доп. параметры запуска",
+  "settings_launch_args_desc": "Через пробел; применяются при перезапуске (--remote-debugging-port сохраняется автоматически)"
 }

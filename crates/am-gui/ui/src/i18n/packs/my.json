@@ -584,5 +584,7 @@
   "toolbox_log_guard_open_folder": "ဖိုဒါဖွင့်မည်",
   "toolbox_log_guard_toast_cleaned": "Log {count} ခု ရှင်းလင်းပြီး {size} လွတ်မြောက်သည်",
   "toolbox_log_guard_toast_rule_installed": "~/.gemini/GEMINI.md တွင် ကာကွယ်ရေးစည်းမျဉ်း ထည့်ပြီးပါပြီ",
-  "toolbox_log_guard_toast_rule_uninstalled": "~/.gemini/GEMINI.md မှ ကာကွယ်ရေးစည်းမျဉ်း ဖြုတ်ပြီးပါပြီ"
+  "toolbox_log_guard_toast_rule_uninstalled": "~/.gemini/GEMINI.md မှ ကာကွယ်ရေးစည်းမျဉ်း ဖြုတ်ပြီးပါပြီ",
+  "settings_launch_args_title": "Argumen Pelancaran Tambahan",
+  "settings_launch_args_desc": "Dipisahkan ruang; digunakan semasa mula semula (--remote-debugging-port dikekalkan secara automatik)"
 }

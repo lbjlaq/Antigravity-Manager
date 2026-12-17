@@ -142,6 +142,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
     plugin: '',
     cli: '',
   });
+  const [launchArgs, setLaunchArgs] = useState('');
 
   // 系统遥测与默认路径信息
   const [systemInfo, setSystemInfo] = useState<SystemInfo>({
@@ -190,6 +191,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
       plugin: string;
       cli: string;
     };
+    launchArgs: string;
   };
 
   type ConfigOverrides = Partial<PersistedSettingsState>;
@@ -212,6 +214,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
     lightweightMode: false,
     autoCheckUpdates: true,
     customPaths: { app: '', ide: '', plugin: '', cli: '' },
+    launchArgs: '',
   });
 
   const triggerSaved = useCallback(() => {
@@ -255,6 +258,10 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
           plugin: snapshot.customPaths.plugin.trim() || undefined,
           cli: snapshot.customPaths.cli.trim() || undefined,
         },
+        launch_args: snapshot.launchArgs
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean),
         tray: {
           enabled: snapshot.trayEnabled,
           left_click_action: snapshot.trayClick,
@@ -356,6 +363,9 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
               cli: cfg.custom_paths.cli || '',
             };
           }
+          loaded.launchArgs = Array.isArray(cfg.launch_args)
+            ? cfg.launch_args.join(' ')
+            : '';
 
           if (cfg.tray) {
             loaded.trayEnabled = cfg.tray.enabled ?? true;
@@ -407,6 +417,7 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
         setDefaultStrategy(merged.strategy);
         setDefaultPool(merged.pool);
         setCustomPaths(merged.customPaths);
+        setLaunchArgs(merged.launchArgs);
         setTrayMode(merged.trayEnabled);
         setTrayClickAction(merged.trayClick);
         setCloseToTray(merged.closeToTray);
@@ -961,6 +972,26 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                     setSyncCliOnSwitch(v);
                     persistConfig({ syncCliOnSwitch: v });
                   }}
+                />
+              </div>
+
+              {/* 附加启动参数 */}
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-gray-100 dark:border-white/5">
+                <div className="min-w-[200px] flex-1">
+                  <div className="text-[11.5px] font-semibold text-gray-800 dark:text-zinc-200">
+                    {tUi(lang, 'settings_launch_args_title')}
+                  </div>
+                  <div className="text-[10px] text-gray-400">
+                    {tUi(lang, 'settings_launch_args_desc')}
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  value={launchArgs}
+                  onChange={(e) => setLaunchArgs(e.target.value)}
+                  onBlur={() => persistConfig({ launchArgs })}
+                  placeholder="--remote-debugging-port=9222"
+                  className="w-full sm:w-72 px-3 py-1.5 rounded-xl bg-gray-50/80 dark:bg-white/[0.03] border border-gray-200/80 dark:border-white/10 text-[11px] font-mono text-gray-800 dark:text-zinc-200 focus:outline-none focus:border-blue-500/60"
                 />
               </div>
 

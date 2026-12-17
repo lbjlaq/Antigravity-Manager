@@ -584,5 +584,7 @@
   "toolbox_log_guard_open_folder": "폴더 열기",
   "toolbox_log_guard_toast_cleaned": "비활성 대용량 로그 {count}개 정리 ({size} 확보)",
   "toolbox_log_guard_toast_rule_installed": "~/.gemini/GEMINI.md에 보호 규칙을 설치했습니다",
-  "toolbox_log_guard_toast_rule_uninstalled": "~/.gemini/GEMINI.md에서 보호 규칙을 제거했습니다"
+  "toolbox_log_guard_toast_rule_uninstalled": "~/.gemini/GEMINI.md에서 보호 규칙을 제거했습니다",
+  "settings_launch_args_title": "추가 실행 인수 (Launch Args)",
+  "settings_launch_args_desc": "공백으로 구분, 계정 전환 재시작 시 적용 (--remote-debugging-port 자동 유지)"
 }

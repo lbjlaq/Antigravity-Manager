@@ -5,6 +5,16 @@
 
 ---
 
+## am-v0.0.20 (2026-12-17)
+
+### English
+
+- **Preserve Debug Launch Args & Support Custom `launch_args` on Antigravity 2.40+ Restart** ([Issue #4319](https://github.com/lbjlaq/Antigravity-Manager/issues/4319)): Automatically inherit allowlisted flags (`--remote-debugging-port`, `--user-data-dir`) from the running `Antigravity` / `Antigravity IDE` main process before restart, and add explicit `launch_args` configuration across `config.json`, `AM_LAUNCH_ARGS`, `am config --launch-args`, and the GUI Settings panel (with full 12-language i18n support).
+
+### 中文
+
+- **切号重启 Antigravity 2.40+ 时自动保留调试参数并支持自定义 `launch_args`**（[Issue #4319](https://github.com/lbjlaq/Antigravity-Manager/issues/4319)）：重启杀进程前按严格白名单自动采集运行中 `Antigravity` / `Antigravity IDE` 主进程的 `--remote-debugging-port` 与 `--user-data-dir` 参数，并新增显式 `launch_args` 配置（同步支持 `config.json`、`AM_LAUNCH_ARGS` 环境变量、`am config --launch-args` 及 GUI 设置面板与 12 国语言翻译）。
+
 ## am-v0.0.19 (2026-12-16)
 
 ### English

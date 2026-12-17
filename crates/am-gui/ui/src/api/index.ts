@@ -159,6 +159,7 @@ export interface AppConfig {
   tray?: TrayConfig;
   ui_state?: UiStateConfig;
   update?: UpdateConfig;
+  launch_args?: string[];
 }
 
 export type InstallChannel = 'native' | 'homebrew' | 'manual';
