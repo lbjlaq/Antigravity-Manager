@@ -22,6 +22,8 @@ export interface ModelAccessRule {
 export interface Account {
     id: string;
     email: string;
+    /** Set by the web/headless API, which does not return tokens. */
+    needs_aicode_reauth?: boolean;
     name?: string;
     priority?: number;
     model_priorities?: ModelPriorities;

@@ -4033,6 +4033,66 @@ pub fn update_account_priority_with_models(
     Ok(account.model_priorities)
 }
 
+/// Record the OAuth scopes of a token that was saved before `granted_scope` existed.
+///
+/// Contract: runs at most one scope lookup per call and only while the scope is
+/// unknown; the lookup runs without any lock held, then only `token.granted_scope`
+/// of the latest saved account is written under the account-file lock, so a
+/// concurrent token refresh is never overwritten. A failed or empty lookup leaves
+/// the scope unknown (the account is then never flagged) and does not fail the
+/// caller's quota refresh.
+pub(crate) async fn backfill_granted_scope<F, Fut>(account: &mut Account, fetch_scope: F)
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    if account.token.granted_scope.is_some() {
+        return;
+    }
+
+    let scope = match fetch_scope(account.token.access_token.clone(), account.id.clone()).await {
+        Ok(Some(scope)) if !scope.trim().is_empty() => scope,
+        Ok(_) => return,
+        Err(e) => {
+            modules::logger::log_warn(&format!(
+                "Failed to read token scope for {}: {}",
+                account.email, e
+            ));
+            return;
+        }
+    };
+
+    account.token.granted_scope = Some(scope.clone());
+    if account.token.needs_aicode_reauth() {
+        modules::logger::log_warn(&format!(
+            "Account {} token lacks {}; Antigravity 2.39+ signs it out until it is authorized again",
+            account.email,
+            crate::models::token::AICODE_SCOPE
+        ));
+    }
+
+    if let Err(e) = save_granted_scope(&account.id, &account.token.refresh_token, &scope) {
+        modules::logger::log_warn(&format!(
+            "Failed to save token scope for {}: {}",
+            account.email, e
+        ));
+    }
+}
+
+/// Persist only `token.granted_scope` of the latest saved account file.
+fn save_granted_scope(account_id: &str, refresh_token: &str, scope: &str) -> Result<(), String> {
+    let _account_write = lock_account_file_updates()?;
+    let mut latest = load_account(account_id)?;
+    // The scope belongs to the refresh-token grant; a re-authorized account keeps its own.
+    if latest.token.refresh_token != refresh_token
+        || latest.token.granted_scope.as_deref() == Some(scope)
+    {
+        return Ok(());
+    }
+    latest.token.granted_scope = Some(scope.to_string());
+    save_account(&latest)
+}
+
 /// Update account GCP Project ID.
 ///
 /// When project_id is provided, sets is_gcp_tos to true so the gateway
@@ -7477,30 +7537,10 @@ where
     // 0.5 Record which OAuth scopes the token carries, once, for tokens saved before
     // granted_scope existed. Antigravity 2.39+ signs out personal accounts whose
     // token lacks the aicode scope, so the UI flags them for re-authorization.
-    if account.token.granted_scope.is_none() {
-        match oauth::fetch_token_scope(&account.token.access_token, Some(&account.id)).await {
-            Ok(Some(scope)) => {
-                account.token = account.token.clone().with_granted_scope(Some(scope));
-                if account.token.needs_aicode_reauth() {
-                    modules::logger::log_warn(&format!(
-                        "Account {} token lacks {}; Antigravity 2.39+ will sign it out until it is authorized again",
-                        account.email,
-                        crate::models::token::AICODE_SCOPE
-                    ));
-                }
-                if let Err(e) = save_account(account) {
-                    modules::logger::log_warn(&format!("Failed to save token scope: {}", e));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                modules::logger::log_warn(&format!(
-                    "Failed to read token scope for {}: {}",
-                    account.email, e
-                ));
-            }
-        }
-    }
+    backfill_granted_scope(account, |access_token, account_id| async move {
+        oauth::fetch_token_scope(&access_token, Some(&account_id)).await
+    })
+    .await;
 
     // 1.4 为数据面探针补齐 project 上下文。
     // 控制面 loadCodeAssist 对被封禁账号同样返回 200，因此它只用于提供 project，
@@ -8478,4 +8518,112 @@ pub async fn batch_import_accounts_logic(
         failed: failed_count,
         errors: all_errors,
     })
+}
+
+#[cfg(test)]
+mod granted_scope_backfill_tests {
+    use super::*;
+
+    const NO_AICODE: &str = "openid https://www.googleapis.com/auth/cloud-platform";
+
+    fn saved_account(id: &str) -> Account {
+        let token = TokenData::new(
+            "access".into(),
+            format!("refresh-{id}"),
+            3600,
+            Some(format!("{id}@test.invalid")),
+            None,
+            None,
+            false,
+            None,
+        );
+        let account = Account::new(id.into(), format!("{id}@test.invalid"), token);
+        save_account(&account).expect("save fixture account");
+        account
+    }
+
+    fn unique_id(tag: &str) -> String {
+        format!(
+            "scope-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    #[tokio::test]
+    async fn backfill_records_scope_in_memory_and_on_disk() {
+        let id = unique_id("record");
+        let mut account = saved_account(&id);
+
+        backfill_granted_scope(&mut account, |access, account_id| async move {
+            assert_eq!(access, "access");
+            assert!(account_id.starts_with("scope-record-"));
+            Ok(Some(NO_AICODE.to_string()))
+        })
+        .await;
+
+        assert_eq!(account.token.granted_scope.as_deref(), Some(NO_AICODE));
+        assert!(account.token.needs_aicode_reauth());
+        let on_disk = load_account(&id).unwrap();
+        assert_eq!(on_disk.token.granted_scope.as_deref(), Some(NO_AICODE));
+        let _ = delete_account(&id);
+    }
+
+    #[tokio::test]
+    async fn backfill_skips_lookup_when_scope_is_known() {
+        let id = unique_id("known");
+        let mut account = saved_account(&id);
+        account.token.granted_scope = Some(crate::models::token::AICODE_SCOPE.to_string());
+
+        backfill_granted_scope(&mut account, |_, _| async move {
+            panic!("tokeninfo must not be called when the scope is already known")
+        })
+        .await;
+
+        assert!(!account.token.needs_aicode_reauth());
+        let _ = delete_account(&id);
+    }
+
+    #[tokio::test]
+    async fn backfill_failure_leaves_scope_unknown() {
+        let id = unique_id("fail");
+        let mut account = saved_account(&id);
+
+        backfill_granted_scope(&mut account, |_, _| async move {
+            Err("network down".to_string())
+        })
+        .await;
+        assert_eq!(account.token.granted_scope, None);
+        assert!(!account.token.needs_aicode_reauth());
+
+        backfill_granted_scope(&mut account, |_, _| async move { Ok(None) }).await;
+        assert_eq!(account.token.granted_scope, None);
+        assert_eq!(load_account(&id).unwrap().token.granted_scope, None);
+        let _ = delete_account(&id);
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_overwrite_a_reauthorized_account() {
+        let id = unique_id("reauth");
+        let mut stale = saved_account(&id);
+
+        // The account is authorized again (new refresh token) while the lookup runs.
+        let mut latest = load_account(&id).unwrap();
+        latest.token.refresh_token = "refresh-new-grant".into();
+        save_account(&latest).unwrap();
+
+        backfill_granted_scope(
+            &mut stale,
+            |_, _| async move { Ok(Some(NO_AICODE.to_string())) },
+        )
+        .await;
+
+        let on_disk = load_account(&id).unwrap();
+        assert_eq!(on_disk.token.refresh_token, "refresh-new-grant");
+        assert_eq!(on_disk.token.granted_scope, None);
+        let _ = delete_account(&id);
+    }
 }

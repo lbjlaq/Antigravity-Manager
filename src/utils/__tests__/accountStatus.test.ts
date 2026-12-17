@@ -460,6 +460,21 @@ test('needsAicodeReauth flags only personal tokens known to lack the aicode scop
         false,
         'enterprise client tokens are not flagged'
     );
+    assertEqual(
+        needsAicodeReauth(withScope('openid https://www.googleapis.com/auth/flexible-api')),
+        false,
+        'Unified Google Session tokens are not flagged'
+    );
+    assertEqual(
+        needsAicodeReauth(makeAccount({ needs_aicode_reauth: true, token: undefined as any })),
+        true,
+        'web/headless flag is used when the token is not returned'
+    );
+    assertEqual(
+        needsAicodeReauth(makeAccount({ needs_aicode_reauth: false })),
+        false,
+        'web/headless flag false wins'
+    );
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

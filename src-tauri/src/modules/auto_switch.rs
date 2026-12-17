@@ -605,6 +605,7 @@ pub fn select_candidate_for_target(
                 acc.id == desktop_id
                     && !acc.disabled
                     && !acc.banned
+                    && !acc.token.needs_aicode_reauth()
                     && !acc.is_validation_block_active(now_ts)
                     && !is_account_depleted(acc, threshold, monitored_models)
             }) {

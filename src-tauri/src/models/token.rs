@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 /// token cannot gain the scope later: the account needs a new Google consent.
 pub const AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
 
+/// Scope of the Antigravity 2.40+ Unified Google Session OAuth client. Those sessions
+/// are not signed out by the aicode check, so tokens carrying it are never flagged.
+pub const UNIFIED_SESSION_SCOPE: &str = "https://www.googleapis.com/auth/flexible-api";
+
 fn default_is_gcp_tos() -> bool {
     false
 }
@@ -82,9 +86,15 @@ impl TokenData {
 
     /// Personal account whose token is known to lack the aicode scope.
     /// Antigravity 2.39+ signs such accounts out; they need a new Google authorization.
-    /// GCP / enterprise tokens are not affected.
+    /// GCP / enterprise tokens and Unified Google Session tokens are not affected.
     pub fn needs_aicode_reauth(&self) -> bool {
+        let unified = self.granted_scope.as_deref().is_some_and(|scopes| {
+            scopes
+                .split_whitespace()
+                .any(|s| s == UNIFIED_SESSION_SCOPE)
+        });
         !self.is_gcp_tos
+            && !unified
             && !crate::modules::oauth::is_gcp_enterprise_client(self.oauth_client_key.as_deref())
             && self.has_aicode_scope() == Some(false)
     }
@@ -134,6 +144,9 @@ mod tests {
 
         let enterprise = token(missing).with_oauth_client_key(Some("antigravity_gcp".into()));
         assert!(!enterprise.needs_aicode_reauth());
+
+        let unified = token(Some("openid https://www.googleapis.com/auth/flexible-api"));
+        assert!(!unified.needs_aicode_reauth());
     }
 
     #[test]

@@ -2,6 +2,8 @@ import type { Account } from '../types/account';
 
 /** OAuth scope Antigravity 2.39+ requires on personal accounts. */
 export const AICODE_SCOPE = 'https://www.googleapis.com/auth/aicode';
+/** Antigravity 2.40+ Unified Google Session scope; such sessions are not signed out. */
+export const UNIFIED_SESSION_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
 
 /**
  * Personal account whose token is known to lack the aicode scope.
@@ -9,9 +11,11 @@ export const AICODE_SCOPE = 'https://www.googleapis.com/auth/aicode';
  * Antigravity 2.39+ signs such accounts out right after start, and a refresh
  * token cannot gain the scope later: the account needs a new Google authorization.
  * Mirrors `TokenData::needs_aicode_reauth` in Rust. Unknown scopes are not flagged;
- * GCP / enterprise tokens are not affected.
+ * GCP / enterprise and Unified Google Session tokens are not affected.
  */
-export function needsAicodeReauth(account: Pick<Account, 'token'>): boolean {
+export function needsAicodeReauth(account: Pick<Account, 'token' | 'needs_aicode_reauth'>): boolean {
+    // Web/headless mode: the API computes the flag because it does not return tokens.
+    if (typeof account.needs_aicode_reauth === 'boolean') return account.needs_aicode_reauth;
     const token = account.token;
     const scopes = token?.granted_scope?.trim();
     if (!scopes) return false;
@@ -20,7 +24,8 @@ export function needsAicodeReauth(account: Pick<Account, 'token'>): boolean {
     if (clientKey && (clientKey === 'antigravity_gcp' || clientKey.includes('gcp') || clientKey.includes('vertex'))) {
         return false;
     }
-    return !scopes.split(/\s+/).includes(AICODE_SCOPE);
+    const granted = scopes.split(/\s+/);
+    return !granted.includes(AICODE_SCOPE) && !granted.includes(UNIFIED_SESSION_SCOPE);
 }
 
 export function isValidationBlockActive(

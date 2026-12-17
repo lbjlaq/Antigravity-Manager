@@ -1,7 +1,7 @@
 import { useState, useMemo } from 'react';
 import { TrendingUp, ArrowRightLeft, Zap, Laptop, Code2, Terminal, Blocks, Tag } from 'lucide-react';
 import { Account, ActiveClientsStatus, getAccountTier } from '../../types/account';
-import { isAccountAbnormal } from '../../utils/accountStatus';
+import { isAccountAbnormal, needsAicodeReauth } from '../../utils/accountStatus';
 import { extractGroupQuotaPercentage, findQuotaModel } from '../../config/modelConfig';
 import { useTranslation } from 'react-i18next';
 import { ClientTarget } from '../../utils/dashboardGreeting';
@@ -122,6 +122,7 @@ function BestAccounts({
                 a.id !== currentTargetAccountId
                 && !a.disabled
                 && !isAccountAbnormal(a)
+                && !needsAicodeReauth(a)
                 && !(a.forbidden_models && a.forbidden_models.some(m => m.toLowerCase().includes('gemini')))
             ))
             .map(a => {
@@ -150,6 +151,7 @@ function BestAccounts({
                 a.id !== currentTargetAccountId
                 && !a.disabled
                 && !isAccountAbnormal(a)
+                && !needsAicodeReauth(a)
                 && !(a.forbidden_models && a.forbidden_models.some(m => m.toLowerCase().includes('claude')))
             ))
             .map(a => {

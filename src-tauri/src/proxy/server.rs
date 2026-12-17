@@ -315,6 +315,9 @@ struct AccountResponse {
     qos_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     qos_reset_seconds: Option<u64>,
+    /// Personal token known to lack the aicode scope (see `TokenData::needs_aicode_reauth`).
+    /// The web/headless API does not return tokens, so it carries the flag itself.
+    needs_aicode_reauth: bool,
 }
 
 #[derive(Serialize)]
@@ -436,6 +439,7 @@ fn to_account_response(
         ban_appeal_url: account.ban_appeal_url.clone(),
         qos_status: account.qos_status.clone(),
         qos_reset_seconds: account.qos_reset_seconds,
+        needs_aicode_reauth: account.token.needs_aicode_reauth(),
     }
 }
 
@@ -1818,7 +1822,9 @@ async fn admin_list_accounts(
                 .qos_guardian
                 .get_jailed_remaining_seconds(&acc.id);
 
+            let needs_aicode_reauth = acc.token.needs_aicode_reauth();
             AccountResponse {
+                needs_aicode_reauth,
                 id: acc.id,
                 email: acc.email,
                 name: acc.name,
@@ -1933,7 +1939,9 @@ async fn admin_get_current_account(
                 .qos_guardian
                 .get_jailed_remaining_seconds(&acc.id);
 
+            let needs_aicode_reauth = acc.token.needs_aicode_reauth();
             AccountResponse {
+                needs_aicode_reauth,
                 id: acc.id,
                 email: acc.email,
                 name: acc.name,
@@ -6234,6 +6242,38 @@ mod image_scheduler_tests {
                 "claude": 80
             }))
         );
+    }
+
+    #[test]
+    fn account_web_response_reports_aicode_reauth_flag() {
+        let token = crate::models::TokenData::new(
+            "test".into(),
+            "test".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let mut account = crate::models::Account::new(
+            "test-reauth".into(),
+            "test-reauth@test.invalid".into(),
+            token,
+        );
+        let flag = |account: &crate::models::Account| {
+            let payload = serde_json::to_value(super::to_account_response(account, &None)).unwrap();
+            assert!(payload.get("granted_scope").is_none());
+            payload.get("needs_aicode_reauth").cloned()
+        };
+
+        // Unknown scopes are not flagged.
+        assert_eq!(flag(&account), Some(serde_json::json!(false)));
+        account.token.granted_scope =
+            Some("openid https://www.googleapis.com/auth/cloud-platform".into());
+        assert_eq!(flag(&account), Some(serde_json::json!(true)));
+        account.token.granted_scope = Some(crate::models::token::AICODE_SCOPE.into());
+        assert_eq!(flag(&account), Some(serde_json::json!(false)));
     }
 
     #[test]

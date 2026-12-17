@@ -2216,6 +2216,9 @@ fn describe_cli_account_ineligibility(
         Some("已禁用 / Disabled")
     } else if acc.quota.as_ref().is_some_and(|q| q.is_forbidden) {
         Some("403受限 / 403 Forbidden")
+    } else if acc.token.needs_aicode_reauth() {
+        // Antigravity 2.39+ signs this account out right after the switch.
+        Some("需重新授权 / Re-auth Required")
     } else {
         None
     }
@@ -2234,6 +2237,8 @@ fn format_cli_account_status_badge(
         "\x1b[31m需验证 / Verify Required\x1b[0m"
     } else if full.is_some_and(|a| a.quota.as_ref().is_some_and(|q| q.is_forbidden)) {
         "\x1b[31m403受限 / 403 Forbidden\x1b[0m"
+    } else if full.is_some_and(|a| a.token.needs_aicode_reauth()) {
+        "\x1b[31m需重新授权 / Re-auth Required\x1b[0m"
     } else if summary.proxy_disabled || full.is_some_and(|a| a.proxy_disabled) {
         "\x1b[33m代理停用 / Proxy Off\x1b[0m"
     } else if full.is_some_and(|a| crate::modules::auto_switch::is_account_depleted(a, 0, &[])) {
@@ -3432,6 +3437,17 @@ mod tests {
 
         acc.validation_blocked = false;
         acc.validation_blocked_until = None;
+        acc.token.granted_scope =
+            Some("openid https://www.googleapis.com/auth/cloud-platform".to_string());
+        assert_eq!(
+            describe_cli_account_ineligibility(&acc, now),
+            Some("需重新授权 / Re-auth Required")
+        );
+        let badge_reauth = format_cli_account_status_badge(&summary, Some(&acc), now);
+        assert!(badge_reauth.contains("需重新授权") && badge_reauth.contains("Re-auth Required"));
+        acc.token.granted_scope = None;
+        assert_eq!(describe_cli_account_ineligibility(&acc, now), None);
+
         let mut q_forb = crate::models::QuotaData::new();
         q_forb.is_forbidden = true;
         acc.quota = Some(q_forb);
