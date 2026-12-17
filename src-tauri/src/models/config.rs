@@ -29,6 +29,14 @@ pub struct AppConfig {
     pub proxy: ProxyConfig,
     pub antigravity_executable: Option<String>, // [NEW] Manually specified Antigravity executable path
     pub antigravity_ide_executable: Option<String>, // [NEW] Manually specified Antigravity IDE executable path
+    /// 上次从运行中的客户端进程自动探测到的可执行路径（经典版）。
+    /// 客户端在切号流程中被关闭后，标准安装位置可能探测不到（自定义安装目录），
+    /// 用该缓存路径兜底重启。非用户手动配置，可随时被新的探测结果覆盖。
+    #[serde(default)]
+    pub antigravity_last_detected_executable: Option<String>,
+    /// 上次从运行中的 IDE 客户端进程自动探测到的可执行路径（兜底重启用）。
+    #[serde(default)]
+    pub antigravity_last_detected_ide_executable: Option<String>,
     pub antigravity_cli_executable: Option<String>, // [NEW] Manually specified Antigravity CLI (agy) path
     pub antigravity_args: Option<Vec<String>>,      // [NEW] Antigravity startup arguments
     #[serde(default)]
@@ -293,6 +301,8 @@ impl AppConfig {
             proxy: ProxyConfig::default(),
             antigravity_executable: None,
             antigravity_ide_executable: None,
+            antigravity_last_detected_executable: None,
+            antigravity_last_detected_ide_executable: None,
             antigravity_cli_executable: None,
             antigravity_args: None,
             auto_launch: false,
