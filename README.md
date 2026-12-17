@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> Professional Account Management & Protocol Proxy System for AI Services (v5.0.6)
+> Professional Account Management & Protocol Proxy System for AI Services (v5.0.7)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/v/release/lbjlaq/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/lbjlaq/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.6-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.7-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
@@ -653,7 +653,10 @@ In clients that support OpenAI protocol (e.g., Cherry Studio), you can configure
 
 ## 📝 Changelog
 
-> Latest version **v5.0.6** (2026-12-06): Reliable account ban-probe cooldown persistence and dynamic model selection (Fixes #4201, PR #4218, #4221); Hub desktop credential fallback on account switch (Fixes #4149, PR #4169); configurable non-network `requestType` with the existing default preserved (Fixes #4160, PR #4170); OAuth code resubmission success handling (Fixes #4193, PR #4196); Accounts-page accessibility improvements (PR #4182, #4183); corrected ProxyLane pricing and English README navigation (PR #4197, #4179). (Thanks to @koeria, @chenxiaokeng666-prog, @SwiftAdviser)
+- **v5.0.7 (2026-12-17)**: On Windows, switching agy CLI accounts now syncs credentials to enabled WSL environments while preserving shared Classic credentials. (Fixes #4240, PR #4251, Thanks to @koeria)
+
+
+> **v5.0.6** (2026-12-06): Reliable account ban-probe cooldown persistence and dynamic model selection (Fixes #4201, PR #4218, #4221); Hub desktop credential fallback on account switch (Fixes #4149, PR #4169); configurable non-network `requestType` with the existing default preserved (Fixes #4160, PR #4170); OAuth code resubmission success handling (Fixes #4193, PR #4196); Accounts-page accessibility improvements (PR #4182, #4183); corrected ProxyLane pricing and English README navigation (PR #4197, #4179). (Thanks to @koeria, @chenxiaokeng666-prog, @SwiftAdviser)
 
 👉 **[View Full Changelog → CHANGELOG_EN.md](CHANGELOG_EN.md)**
 

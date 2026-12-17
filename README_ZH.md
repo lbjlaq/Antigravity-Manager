@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> 专业级 AI 账号管理与协议代理系统 (v5.0.6)
+> 专业级 AI 账号管理与协议代理系统 (v5.0.7)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/v/release/lbjlaq/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/lbjlaq/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.6-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.7-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
@@ -653,7 +653,10 @@ response = client.chat.completions.create(
 
 ## 📝 更新日志
 
-> 最新版本 **v5.0.6**（2026-12-06）：修复账号封禁探针冷却时间持久化，并动态解析探针模型 (Fixes #4201, PR #4218, #4221)；切号时同步 Hub 桌面端回退凭据 (Fixes #4149, PR #4169)；新增非联网请求 `requestType` 配置且保持默认行为 (Fixes #4160, PR #4170)；修复 OAuth 回调成功后的授权码补交流程 (Fixes #4193, PR #4196)；改进账户页无障碍支持 (PR #4182, #4183)；修正 ProxyLane 价格及英文 README 导航 (PR #4197, #4179)。(感谢 @koeria、@chenxiaokeng666-prog、@SwiftAdviser)
+- **v5.0.7 (2026-12-17)**: Windows 上切换 agy CLI 账号时，同步启用的 WSL 环境，并避免覆盖 Classic 共用凭据。 (Fixes #4240, PR #4251, Thanks to @koeria)
+
+
+> **v5.0.6**（2026-12-06）：修复账号封禁探针冷却时间持久化，并动态解析探针模型 (Fixes #4201, PR #4218, #4221)；切号时同步 Hub 桌面端回退凭据 (Fixes #4149, PR #4169)；新增非联网请求 `requestType` 配置且保持默认行为 (Fixes #4160, PR #4170)；修复 OAuth 回调成功后的授权码补交流程 (Fixes #4193, PR #4196)；改进账户页无障碍支持 (PR #4182, #4183)；修正 ProxyLane 价格及英文 README 导航 (PR #4197, #4179)。(感谢 @koeria、@chenxiaokeng666-prog、@SwiftAdviser)
 
 👉 **[查看完整更新日志 CHANGELOG.md →](CHANGELOG.md)**
 

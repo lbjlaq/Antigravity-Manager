@@ -3,6 +3,9 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.7 (2026-12-17)**:
+        -   On Windows, switching agy CLI accounts now syncs credentials to enabled WSL environments while preserving shared Classic credentials. (Fixes #4240, PR #4251, Thanks to @koeria)
+
     *   **v5.0.6 (2026-12-06)**:
         > v5.0.6 improves account ban-probe reliability, OAuth and account-switching flows, and Accounts-page accessibility; it also corrects partner pricing and English documentation navigation.
 

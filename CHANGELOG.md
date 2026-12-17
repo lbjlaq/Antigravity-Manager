@@ -3,6 +3,9 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.7 (2026-12-17)**:
+        -   Windows 上切换 agy CLI 账号时，同步启用的 WSL 环境，并避免覆盖 Classic 共用凭据。 (Fixes #4240, PR #4251, Thanks to @koeria)
+
     *   **v5.0.6 (2026-12-06)**:
         > v5.0.6 聚焦账号封禁探针可靠性、OAuth 与切号流程、账户页无障碍体验，并修正合作中转站价格和英文文档导航。
 
