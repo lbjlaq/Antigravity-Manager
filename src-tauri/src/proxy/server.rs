@@ -3662,24 +3662,27 @@ where
     }
 }
 
+impl StatsPeriodQuery {
+    fn minute_window(&self) -> (i64, i64) {
+        (self.minutes.unwrap_or(60), self.step_minutes.unwrap_or(1))
+    }
+}
+
 async fn admin_get_token_stats_minute(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let minutes = p.minutes.unwrap_or(60);
-    let step_minutes = p.step_minutes.unwrap_or(1);
-    let start_ts = p.start_ts;
-    run_blocking_json(move || token_stats::get_minute_stats(minutes, step_minutes, start_ts)).await
+    let (minutes, step_minutes) = p.minute_window();
+    run_blocking_json(move || token_stats::get_minute_stats(minutes, step_minutes, p.start_ts))
+        .await
 }
 
 async fn admin_get_token_stats_model_trend_minute(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let minutes = p.minutes.unwrap_or(60);
-    let step_minutes = p.step_minutes.unwrap_or(1);
+    let (minutes, step_minutes) = p.minute_window();
     let view_mode = p.view_mode;
-    let start_ts = p.start_ts;
     run_blocking_json(move || {
-        token_stats::get_model_trend_minute(minutes, step_minutes, view_mode.as_deref(), start_ts)
+        token_stats::get_model_trend_minute(minutes, step_minutes, view_mode.as_deref(), p.start_ts)
     })
     .await
 }
@@ -3687,11 +3690,9 @@ async fn admin_get_token_stats_model_trend_minute(
 async fn admin_get_token_stats_account_trend_minute(
     Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let minutes = p.minutes.unwrap_or(60);
-    let step_minutes = p.step_minutes.unwrap_or(1);
-    let start_ts = p.start_ts;
+    let (minutes, step_minutes) = p.minute_window();
     run_blocking_json(move || {
-        token_stats::get_account_trend_minute(minutes, step_minutes, start_ts)
+        token_stats::get_account_trend_minute(minutes, step_minutes, p.start_ts)
     })
     .await
 }
