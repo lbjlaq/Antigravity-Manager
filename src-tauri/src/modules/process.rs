@@ -1771,12 +1771,32 @@ fn extract_user_data_dir_from_args(args: &[String]) -> Option<std::path::PathBuf
     None
 }
 
+/// 客户端在运行时记录自动探测到的可执行路径，供客户端关闭后的兜底重启使用。
+/// 仅在路径变化时写盘，失败静默忽略（探测路径只是兜底，不应影响主流程）。
+fn persist_last_detected_executable(target_ide: Option<&str>, path: &std::path::Path) {
+    let new_val = path.to_string_lossy().to_string();
+    let Ok(mut config) = crate::modules::config::load_app_config() else {
+        return;
+    };
+    let field = if target_ide == Some("ide") {
+        &mut config.antigravity_last_detected_ide_executable
+    } else {
+        &mut config.antigravity_last_detected_executable
+    };
+    if field.as_deref() == Some(new_val.as_str()) {
+        return;
+    }
+    *field = Some(new_val);
+    let _ = crate::modules::config::save_app_config(&config);
+}
+
 fn resolve_executable_path_with_running(
     target_ide: Option<&str>,
     running_path: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
     // Strategy 1: Get from running process (supports any location)
     if let Some(path) = running_path {
+        persist_last_detected_executable(target_ide, &path);
         return Some(path);
     }
 
@@ -1790,10 +1810,27 @@ fn resolve_executable_path_with_running(
                         return Some(path);
                     }
                 }
+                // Strategy 2.5: fall back to the last auto-detected path —
+                // the client may have been closed (e.g. killed during a
+                // switch) and no longer appear in the process scan, while
+                // standard locations miss custom install directories.
+                if let Some(ref p) = config.antigravity_last_detected_ide_executable {
+                    let path = std::path::PathBuf::from(p);
+                    if path.exists() {
+                        return Some(path);
+                    }
+                }
             }
             _ => {
                 // Try antigravity_executable first (closest match for target_ide=None)
                 if let Some(ref p) = config.antigravity_executable {
+                    let path = std::path::PathBuf::from(p);
+                    if path.exists() {
+                        return Some(path);
+                    }
+                }
+                // Strategy 2.5: fall back to the last auto-detected path (see above)
+                if let Some(ref p) = config.antigravity_last_detected_executable {
                     let path = std::path::PathBuf::from(p);
                     if path.exists() {
                         return Some(path);
