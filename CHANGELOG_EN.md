@@ -3,6 +3,11 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.6-beta.11 (2026-12-17)**:
+        -   **Debug logs**: View disk usage, set retention limits and clean up managed logs in one tab. Cleanup verifies the confirmed directory and file records. Fixed web confirmation, empty output paths, concurrent filename collisions and recovery after interrupted manifest writes. (#4303, PR #4311, #4313, #4314, #4316, #4317; thanks to @lbjlaq and @cubelikeplayDaniel)
+        -   **Proxy startup**: Preserve the auto-start preference after startup fails so the next launch can retry. (#3105, PR #4318, #4229; thanks to @cubelikeplayDaniel)
+        -   **Regression tests**: Cover conversion of Codex namespace tool declarations to Gemini. (#3157, PR #4320, #4128; thanks to @cubelikeplayDaniel)
+
     *   **v5.0.6-beta.10 (2026-12-16)**:
         -   **Debug logs and settings (Ref #4303, PR #4304, #4307, #4308, #4309, #4310, Thanks to @cubelikeplayDaniel)**: Full payloads are written only when debug logging is enabled. Opening the live console alone no longer creates these files. New files use compact JSON. Settings → Advanced shows the file count and total size for the saved folder even when logging is off. Saving a new folder refreshes usage and preserves untouched settings. Existing files are not deleted automatically.
         -   **Account selection and quotas (Ref #3055, #2333, #3091, #4048, PR #4300, #4298, #4296, Thanks to @cubelikeplayDaniel)**: Preserve account selection when index prefixes differ. The dashboard shows the limiting quota for each window, and refresh ignores reset signals that contain only the Unix epoch.
