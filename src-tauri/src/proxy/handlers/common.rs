@@ -1708,6 +1708,13 @@ mod retry_after_tests {
         }
     }
 
+    fn current_hub_ua() -> String {
+        format!(
+            "antigravity/hub/{} (aidev_client; os_type=windows; arch=amd64; cl=1021296516)",
+            crate::modules::hub_version::get_current_hub_fingerprint().version
+        )
+    }
+
     #[test]
     fn test_check_outdated_user_agent_issue_detects_legacy_ide_ua() {
         let legacy_ua = "antigravity/4.3.0 darwin/arm64";
@@ -1776,15 +1783,13 @@ mod retry_after_tests {
             "gemini-4-argon-high",
             404,
             raw_404,
-            Some(
-                "antigravity/hub/2.32.1 (aidev_client; os_type=windows; arch=amd64; cl=1021296516)"
-            )
+            Some(&current_hub_ua())
         ));
     }
 
     #[test]
     fn test_check_outdated_user_agent_issue_detects_low_version_hub_ua() {
-        // 具有官方 Hub 签名，但版本号 (2.11.0) 低于当前推荐默认基准 (OFFICIAL_HUB_VERSION 2.32.1)
+        // 具有官方 Hub 签名，但版本号 (2.11.0) 低于当前推荐默认基准
         let low_hub_ua =
             "antigravity/hub/2.11.0 (aidev_client; os_type=windows; arch=amd64; cl=1021296516)";
         let raw_404 = r#"HTTP 404: {"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
@@ -1805,8 +1810,7 @@ mod retry_after_tests {
 
     #[test]
     fn test_check_outdated_user_agent_issue_passes_modern_hub_ua() {
-        let modern_ua =
-            "antigravity/hub/2.32.1 (aidev_client; os_type=windows; arch=amd64; cl=1021296516)";
+        let modern_ua = current_hub_ua();
         let raw_404 = r#"HTTP 404: {"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
 
         let res = build_dual_track_error_with_ua(
@@ -1814,7 +1818,7 @@ mod retry_after_tests {
             404,
             "gemini-non-existent",
             raw_404,
-            Some(modern_ua),
+            Some(&modern_ua),
         );
         // 现代 Hub UA 不应误判为 outdated_user_agent，正常走 model_not_found
         assert_eq!(res["error"]["code"], "model_not_found");
