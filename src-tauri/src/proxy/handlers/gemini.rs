@@ -1426,9 +1426,15 @@ pub async fn handle_generate(
 
 pub async fn handle_list_models(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let entries = crate::proxy::handlers::common::collect_model_list_entries(&state, &headers).await;
+    let entries = crate::proxy::handlers::common::collect_model_list_entries_scoped(
+        &state,
+        user_identity.as_ref().map(|e| &e.0),
+    )
+    .await;
     let models: Vec<_> = entries
         .into_iter()
         .map(|entry| {

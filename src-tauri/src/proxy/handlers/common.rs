@@ -402,7 +402,6 @@ pub async fn api_model_entry(
 /// 这里只保留一份数据投影，协议层只负责最终 JSON 形状。
 pub async fn collect_model_list_entries(
     state: &crate::proxy::server::AppState,
-    _headers: &HeaderMap,
 ) -> Vec<ModelListEntry> {
     use crate::proxy::common::model_mapping::{
         get_all_dynamic_models, get_all_dynamic_models_metadata,

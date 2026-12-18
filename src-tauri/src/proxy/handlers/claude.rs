@@ -3570,8 +3570,17 @@ pub async fn handle_messages(
 }
 
 /// 列出可用模型
-pub async fn handle_list_models(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let entries = crate::proxy::handlers::common::collect_model_list_entries(&state, &headers).await;
+pub async fn handle_list_models(
+    State(state): State<AppState>,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
+) -> impl IntoResponse {
+    let entries = crate::proxy::handlers::common::collect_model_list_entries_scoped(
+        &state,
+        user_identity.as_ref().map(|e| &e.0),
+    )
+    .await;
     let data = crate::proxy::handlers::common::openai_style_model_objects(entries);
 
     Json(json!({
