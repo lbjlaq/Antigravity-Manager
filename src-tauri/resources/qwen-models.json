@@ -1,0 +1,74 @@
+[
+  {
+    "slug": "qwen3-coder-plus",
+    "display_name": "Qwen3-Coder-Plus",
+    "context_limit": 1048576,
+    "output_limit": 65536
+  },
+  {
+    "slug": "qwen3-coder-flash",
+    "display_name": "Qwen3-Coder-Flash",
+    "context_limit": 1048576,
+    "output_limit": 65536
+  },
+  {
+    "slug": "qwen3.8-max",
+    "display_name": "Qwen3.8-Max",
+    "context_limit": 131072,
+    "output_limit": 16384
+  },
+  {
+    "slug": "qwen3.8-flash",
+    "display_name": "Qwen3.8-Flash",
+    "context_limit": 131072,
+    "output_limit": 16384
+  },
+  {
+    "slug": "qwen3.7-max",
+    "display_name": "Qwen3.7-Max",
+    "context_limit": 131072,
+    "output_limit": 16384
+  },
+  {
+    "slug": "qwen3.7-plus",
+    "display_name": "Qwen3.7-Plus",
+    "context_limit": 131072,
+    "output_limit": 16384
+  },
+  {
+    "slug": "qwen3.5-plus",
+    "display_name": "Qwen3.5-Plus",
+    "context_limit": 131072,
+    "output_limit": 16384
+  },
+  {
+    "slug": "qwen-max",
+    "display_name": "Qwen-Max",
+    "context_limit": 131072,
+    "output_limit": 8192
+  },
+  {
+    "slug": "qwen-plus",
+    "display_name": "Qwen-Plus",
+    "context_limit": 131072,
+    "output_limit": 8192
+  },
+  {
+    "slug": "qwen-turbo",
+    "display_name": "Qwen-Turbo",
+    "context_limit": 131072,
+    "output_limit": 8192
+  },
+  {
+    "slug": "qwen3-vl-plus",
+    "display_name": "Qwen3-VL-Plus",
+    "context_limit": 131072,
+    "output_limit": 8192
+  },
+  {
+    "slug": "qwq-32b",
+    "display_name": "QwQ-32B",
+    "context_limit": 131072,
+    "output_limit": 8192
+  }
+]

@@ -385,7 +385,8 @@ pub fn save_app_config(config: &AppConfig) -> Result<(), String> {
         .map_err(|e| format!("failed_to_serialize_config: {}", e))?;
 
     crate::utils::fs::write_atomic(&config_path, content.as_bytes())
-        .map_err(|e| format!("failed_to_save_config: {}", e))
+        .map_err(|e| format!("failed_to_save_config: {}", e))?;
+    Ok(())
 }
 
 #[cfg(test)]

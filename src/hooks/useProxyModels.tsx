@@ -1,6 +1,11 @@
 import { useMemo, useEffect, useState } from 'react';
 import { MODEL_CONFIG, compareModelsDesc, inferModelGroup } from '../config/modelConfig';
 import { useAccountStore } from '../stores/useAccountStore';
+import { useCodexAccountStore } from '../stores/useCodexAccountStore';
+import { useFreepiAccountStore } from '../stores/useFreepiAccountStore';
+import { useQwenAccountStore } from '../stores/useQwenAccountStore';
+import { useWorkbuddyAccountStore } from '../stores/useWorkbuddyAccountStore';
+import { useZcodeAccountStore } from '../stores/useZcodeAccountStore';
 import { Bot } from 'lucide-react';
 import { Gemini, Claude, OpenAI } from '@lobehub/icons';
 import { request } from '../utils/request';
@@ -45,6 +50,17 @@ export interface CanonicalFamilyDto {
     display_name: string;
     match_ids: string[];
 }
+
+export type ModelAccountSource = 'antigravity' | 'codex' | 'workbuddy' | 'freepi' | 'qwen' | 'zcode';
+
+export const MODEL_SOURCE_ORDER: Record<ModelAccountSource, number> = {
+    antigravity: 0,
+    codex: 1,
+    workbuddy: 2,
+    freepi: 3,
+    qwen: 4,
+    zcode: 5,
+};
 
 const ALIAS_TO_CANONICAL: Record<string, { id: string; name: string; group: string }> = {
     // Gemini 4 系列 (Neon / Carbon / Argon / Hydrogen + Orchestrators)
@@ -226,6 +242,21 @@ function isCompliantModel(
 
 export const useProxyModels = () => {
     const { accounts, fetchAccounts } = useAccountStore();
+    const codexAccounts = useCodexAccountStore(state => state.accounts);
+    const codexModels = useCodexAccountStore(state => state.models);
+    const loadCodexAccounts = useCodexAccountStore(state => state.loadAccounts);
+    const workbuddyAccounts = useWorkbuddyAccountStore(state => state.accounts);
+    const workbuddyModels = useWorkbuddyAccountStore(state => state.models);
+    const loadWorkbuddyAccounts = useWorkbuddyAccountStore(state => state.loadAccounts);
+    const freepiAccounts = useFreepiAccountStore(state => state.accounts);
+    const freepiModels = useFreepiAccountStore(state => state.models);
+    const loadFreepiAccounts = useFreepiAccountStore(state => state.loadAccounts);
+    const qwenAccounts = useQwenAccountStore(state => state.accounts);
+    const qwenModels = useQwenAccountStore(state => state.models);
+    const loadQwenAccounts = useQwenAccountStore(state => state.loadAccounts);
+    const zcodeAccounts = useZcodeAccountStore(state => state.accounts);
+    const zcodeModels = useZcodeAccountStore(state => state.models);
+    const loadZcodeAccounts = useZcodeAccountStore(state => state.loadAccounts);
     const [canonicalFamilies, setCanonicalFamilies] = useState<CanonicalFamilyDto[]>([]);
 
     useEffect(() => {
@@ -245,8 +276,16 @@ export const useProxyModels = () => {
         return () => { cancelled = true; };
     }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+    useEffect(() => {
+        void loadCodexAccounts().catch(err => console.error('Failed to load Codex models:', err));
+        void loadWorkbuddyAccounts().catch(err => console.error('Failed to load WorkBuddy models:', err));
+        void loadFreepiAccounts().catch(err => console.error('Failed to load Freepi models:', err));
+        void loadQwenAccounts().catch(err => console.error('Failed to load Qwen models:', err));
+        void loadZcodeAccounts().catch(err => console.error('Failed to load ZCode models:', err));
+    }, [loadCodexAccounts, loadWorkbuddyAccounts, loadFreepiAccounts, loadQwenAccounts, loadZcodeAccounts]);
+
     const models = useMemo(() => {
-        const uniqueModelsMap = new Map<string, { id: string; name: string; group: string; icon: React.ReactNode }>();
+        const uniqueModelsMap = new Map<string, { id: string; name: string; group: string; icon: React.ReactNode; source: ModelAccountSource; sourceLabel: string }>();
 
         // 0. 从所有已登录账号中自动汇聚官方接口下发的废弃模型映射表 (deprecatedModelIds / model_forwarding_rules)
         const deprecatedSet = new Set<string>();
@@ -299,6 +338,8 @@ export const useProxyModels = () => {
                         name: canonicalName,
                         group,
                         icon,
+                        source: 'antigravity',
+                        sourceLabel: 'Antigravity',
                     });
                 }
             }
@@ -325,13 +366,21 @@ export const useProxyModels = () => {
                     name: base,
                     group,
                     icon,
+                    source: 'antigravity',
+                    sourceLabel: 'Antigravity',
                 });
             }
         }
 
         // 2. 仅在冷启动（用户完全未添加任何账号）时，才回退补全 MODEL_CONFIG 中的基础核心推荐模型做初始展示；
         // 当已有账号接入时，严格以真实接口返回模型为准，绝不凭空注入任何未在账号中出现的模型！
-        if (accounts.length === 0) {
+        const hasActiveCodex = codexAccounts.some(account => account.enabled && !account.requiresReauth);
+        const hasActiveWorkbuddy = workbuddyAccounts.some(account => account.enabled && !account.requiresReauth);
+        const hasActiveFreepi = freepiAccounts.some(account => account.enabled && !account.requiresReauth);
+        const hasActiveQwen = qwenAccounts.some(account => account.enabled && !account.requiresReauth);
+        const hasActiveZcode = zcodeAccounts.some(account => account.enabled && !account.requiresReauth);
+        if (accounts.length === 0
+            && !hasActiveCodex && !hasActiveWorkbuddy && !hasActiveFreepi && !hasActiveQwen && !hasActiveZcode) {
             for (const [id, config] of Object.entries(MODEL_CONFIG)) {
                 const rawKey = id.toLowerCase();
                 if (!isCompliantModel(rawKey, deprecatedSet, maxGemini3FlashMinor)) {
@@ -348,21 +397,95 @@ export const useProxyModels = () => {
                         name: canonicalName,
                         group,
                         icon: getModelIcon(canonicalId, group),
+                        source: 'antigravity',
+                        sourceLabel: 'Antigravity',
                     });
                 }
+            }
+        }
+
+        if (hasActiveCodex) {
+            for (const model of codexModels) {
+                uniqueModelsMap.set(model.alias, {
+                    id: model.alias,
+                    name: model.displayName,
+                    group: 'Codex',
+                    icon: getModelIcon(model.alias, 'OpenAI'),
+                    source: 'codex',
+                    sourceLabel: 'Codex',
+                });
+            }
+        }
+        if (hasActiveWorkbuddy) {
+            for (const model of workbuddyModels) {
+                uniqueModelsMap.set(model.alias, {
+                    id: model.alias,
+                    name: model.displayName,
+                    group: 'WorkBuddy',
+                    icon: getModelIcon(model.alias, 'WorkBuddy'),
+                    source: 'workbuddy',
+                    sourceLabel: 'WorkBuddy',
+                });
+            }
+        }
+        if (hasActiveFreepi) {
+            for (const model of freepiModels) {
+                uniqueModelsMap.set(model.alias, {
+                    id: model.alias,
+                    name: model.displayName,
+                    group: 'Freepi',
+                    icon: getModelIcon(model.alias, 'Freepi'),
+                    source: 'freepi',
+                    sourceLabel: 'Freepi',
+                });
+            }
+        }
+        if (hasActiveQwen) {
+            for (const model of qwenModels) {
+                uniqueModelsMap.set(model.alias, {
+                    id: model.alias,
+                    name: model.displayName,
+                    group: 'Qwen',
+                    icon: getModelIcon(model.alias, 'Qwen'),
+                    source: 'qwen',
+                    sourceLabel: 'Qwen',
+                });
+            }
+        }
+        if (hasActiveZcode) {
+            for (const model of zcodeModels) {
+                uniqueModelsMap.set(model.alias, {
+                    id: model.alias,
+                    name: model.displayName,
+                    group: 'ZCode',
+                    icon: getModelIcon(model.alias, 'ZCode'),
+                    source: 'zcode',
+                    sourceLabel: 'ZCode',
+                });
             }
         }
 
         return Array.from(uniqueModelsMap.values())
             .map(m => ({
                 id: m.id,
-                name: m.id,
+                name: m.name,
                 desc: m.id,
                 group: m.group,
                 icon: m.icon,
+                source: m.source,
+                sourceLabel: m.sourceLabel,
             }))
-            .sort(compareModelsDesc);
-    }, [accounts, canonicalFamilies]);
+            .sort((a, b) => {
+                const sourceDiff = MODEL_SOURCE_ORDER[a.source] - MODEL_SOURCE_ORDER[b.source];
+                if (sourceDiff !== 0) return sourceDiff;
+                if (a.source === 'freepi') {
+                    const aParticle = a.id.toLowerCase() === 'freepi-particle';
+                    const bParticle = b.id.toLowerCase() === 'freepi-particle';
+                    if (aParticle !== bParticle) return aParticle ? -1 : 1;
+                }
+                return compareModelsDesc(a, b);
+            });
+    }, [accounts, canonicalFamilies, codexAccounts, codexModels, workbuddyAccounts, workbuddyModels, freepiAccounts, freepiModels, qwenAccounts, qwenModels]);
 
     return { models, canonicalFamilies };
 };

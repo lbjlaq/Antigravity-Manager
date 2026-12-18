@@ -1,6 +1,7 @@
 // proxy 模块 - API 反代服务
 
 // 现有模块 (保留)
+pub mod api_accounts;
 pub mod config;
 pub mod project_resolver;
 pub mod security;

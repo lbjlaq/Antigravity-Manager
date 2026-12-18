@@ -481,7 +481,14 @@ impl OfficialModelCatalog {
             models: state.live_models.clone(),
             account_tiered_models: state.account_tiered_models.clone(),
             deprecated_model_ids: state.deprecated_model_ids.clone(),
-            resolved_background_model: Self::resolved_background_model(),
+            // Callers hold the live-store write guard. Resolve from their
+            // snapshot instead of re-entering live_recommended_store().read().
+            resolved_background_model: Self::background_candidates_for_metadata(
+                &state.account_tiered_models,
+                &state.deprecated_model_ids,
+            )
+            .into_iter()
+            .next(),
         }
     }
 
@@ -689,11 +696,18 @@ impl OfficialModelCatalog {
             })
             .unwrap_or_default();
 
+        Self::background_candidates_for_metadata(&account_tiered, &deprecated)
+    }
+
+    fn background_candidates_for_metadata(
+        account_tiered: &HashMap<String, TieredModelConfig>,
+        deprecated: &HashMap<String, String>,
+    ) -> Vec<String> {
         let catalog_guard = DYNAMIC_CATALOG.read().ok();
         if let Some(ref catalog) = catalog_guard {
             if !account_tiered.is_empty() {
                 let candidates =
-                    Self::derive_background_candidates(&account_tiered, &deprecated, catalog);
+                    Self::derive_background_candidates(account_tiered, deprecated, catalog);
                 if !candidates.is_empty() {
                     return candidates;
                 }
@@ -712,7 +726,7 @@ impl OfficialModelCatalog {
         }
 
         if let Some(ref catalog) = catalog_guard {
-            for id in Self::derive_background_candidates(&HashMap::new(), &deprecated, catalog) {
+            for id in Self::derive_background_candidates(&HashMap::new(), deprecated, catalog) {
                 if !fallback.iter().any(|existing| existing == &id) {
                     fallback.push(id);
                 }
@@ -1029,6 +1043,24 @@ impl OfficialModelCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_snapshot_under_live_write_guard_does_not_reenter_store() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _guard = OfficialModelCatalog::live_recommended_store()
+                .write()
+                .unwrap();
+            let snapshot = OfficialModelCatalog::build_cache_snapshot(&LiveCatalogState::default());
+            send.send(snapshot.schema_version).unwrap();
+        });
+        assert_eq!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap(),
+            LIVE_CACHE_SCHEMA_VERSION
+        );
+    }
 
     #[test]
     fn embedded_catalog_accepts_numeric_thinking_level() {

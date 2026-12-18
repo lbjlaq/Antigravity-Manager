@@ -10,6 +10,11 @@ pub mod proxy;
 pub mod autostart;
 // 导出 cloudflared 命令
 pub mod cloudflared;
+pub mod codex;
+pub mod freepi;
+pub mod qwen;
+pub mod workbuddy;
+pub mod zcode;
 // 导出 security 命令 (IP 监控)
 pub mod security;
 // 导出 proxy_pool 命令

@@ -883,6 +883,21 @@ pub async fn handle_messages(
     >,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(response) = crate::proxy::adapters::api_accounts::try_handle(
+        &state,
+        &headers,
+        &body,
+        body.get("model").and_then(Value::as_str).unwrap_or(""),
+        crate::proxy::adapters::api_accounts::ApiProtocol::Claude,
+        user_identity
+            .as_ref()
+            .and_then(|identity| identity.allowed_accounts()),
+        upstream_recorder.as_ref().map(|recorder| &recorder.0),
+    )
+    .await
+    {
+        return response;
+    }
     // [FIX] 保存原始请求体的完整副本，用于日志记录
     // 这确保了即使结构体定义遗漏字段，日志也能完整记录所有参数
     let original_body = body.clone();
@@ -3189,8 +3204,8 @@ pub async fn handle_messages(
 }
 
 /// 列出可用模型
-pub async fn handle_list_models(State(state): State<AppState>) -> impl IntoResponse {
-    let entries = crate::proxy::handlers::common::collect_model_list_entries(&state).await;
+pub async fn handle_list_models(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let entries = crate::proxy::handlers::common::collect_model_list_entries(&state, &headers).await;
     let data = crate::proxy::handlers::common::openai_style_model_objects(entries);
 
     Json(json!({
@@ -3204,6 +3219,7 @@ pub async fn handle_list_models(State(state): State<AppState>) -> impl IntoRespo
 pub async fn handle_retrieve_model(
     State(state): State<AppState>,
     axum::extract::Path(model): axum::extract::Path<String>,
+    headers: HeaderMap,
     user_identity: Option<
         axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
     >,
@@ -3225,6 +3241,10 @@ pub async fn handle_retrieve_model(
         return rejection;
     }
 
+    if let Some(entry) = crate::proxy::handlers::common::api_model_entry(&state, &model, &headers).await {
+        let mut objects = crate::proxy::handlers::common::openai_style_model_objects(vec![entry]);
+        return Json(objects.remove(0)).into_response();
+    }
     let only_raw = *state.only_raw_quota_models.read().await;
     if let Some(matched_id) = find_dynamic_model(
         &state.custom_mapping,

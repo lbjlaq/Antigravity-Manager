@@ -1,7 +1,7 @@
 use crate::proxy::server::AppState;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -173,6 +173,16 @@ pub async fn enforce_model_gate_resolved_scoped(
     upstream_recorder: Option<&crate::proxy::monitor::UpstreamRequestBodyHolder>,
     allowed_accounts: Option<&std::collections::HashSet<String>>,
 ) -> Result<GatedModel, Response> {
+    if let Some((account, _)) = crate::proxy::api_accounts::resolve(
+        requested_model.unwrap_or(""),
+        &*state.custom_mapping.read().await,
+    ) {
+        let _ = account;
+        return Ok(GatedModel {
+            model: requested_model.unwrap_or("").trim().to_string(),
+            from_custom_route: true,
+        });
+    }
     let (decision, from_custom_route) =
         crate::proxy::common::model_gate::gate_inbound_model_scoped_with_origin(
             requested_model,
@@ -227,6 +237,29 @@ pub struct ModelListEntry {
     pub output_limit: i64,
     pub display_name: Option<String>,
     pub metadata: Option<crate::models::quota::ModelListingMeta>,
+    pub supports_count_tokens: bool,
+}
+
+pub async fn api_model_entry(
+    state: &AppState,
+    model: &str,
+    _headers: &HeaderMap,
+) -> Option<ModelListEntry> {
+    let mapping = state.custom_mapping.read().await;
+    let (account, _) = crate::proxy::api_accounts::resolve(model, &mapping)?;
+    drop(mapping);
+    let is_pool = account.is_pool_account();
+    if !account.available {
+        return None;
+    }
+    Some(ModelListEntry {
+        id: model.trim().to_string(),
+        context_limit: 0,
+        output_limit: 0,
+        display_name: Some(account.name),
+        metadata: None,
+        supports_count_tokens: !is_pool,
+    })
 }
 
 /// 统一收集 `/v1/models`、`/v1/models/claude`、`/v1beta/models` 的共同数据
@@ -235,6 +268,7 @@ pub struct ModelListEntry {
 /// 这里只保留一份数据投影，协议层只负责最终 JSON 形状。
 pub async fn collect_model_list_entries(
     state: &crate::proxy::server::AppState,
+    _headers: &HeaderMap,
 ) -> Vec<ModelListEntry> {
     use crate::proxy::common::model_mapping::{
         get_all_dynamic_models, get_all_dynamic_models_metadata,
@@ -250,7 +284,7 @@ pub async fn collect_model_list_entries(
     )
     .await;
 
-    model_ids
+    let mut entries: Vec<ModelListEntry> = model_ids
         .into_iter()
         .map(|id| {
             let (fallback_ctx, fallback_out) =
@@ -276,9 +310,82 @@ pub async fn collect_model_list_entries(
                 output_limit,
                 display_name,
                 metadata: meta,
+                supports_count_tokens: true,
             }
         })
-        .collect()
+        .collect();
+    if crate::modules::codex_accounts::has_available_accounts() {
+        for model in crate::modules::codex_accounts::published_models() {
+            let alias = model.alias();
+            entries.retain(|entry| !entry.id.eq_ignore_ascii_case(&alias));
+            entries.push(ModelListEntry {
+                id: alias,
+                context_limit: 0,
+                output_limit: 0,
+                display_name: Some(format!("Codex · {}", model.display_name)),
+                metadata: None,
+                supports_count_tokens: false,
+            });
+        }
+    }
+    if crate::modules::workbuddy_accounts::has_available_accounts() {
+        for model in crate::modules::workbuddy_accounts::published_models() {
+            let alias = model.alias();
+            entries.retain(|entry| !entry.id.eq_ignore_ascii_case(&alias));
+            entries.push(ModelListEntry {
+                id: alias,
+                context_limit: 0,
+                output_limit: 0,
+                display_name: Some(format!("WorkBuddy · {}", model.display_name)),
+                metadata: None,
+                supports_count_tokens: false,
+            });
+        }
+    }
+    if crate::modules::zcode_accounts::has_available_accounts() {
+        for model in crate::modules::zcode_accounts::published_models() {
+            let alias = model.alias();
+            entries.retain(|entry| !entry.id.eq_ignore_ascii_case(&alias));
+            entries.push(ModelListEntry {
+                id: alias,
+                context_limit: 0,
+                output_limit: 0,
+                display_name: Some(format!("ZCode · {}", model.display_name)),
+                metadata: None,
+                supports_count_tokens: false,
+            });
+        }
+    }
+    if crate::modules::freepi_accounts::has_available_accounts() {
+        for model in crate::modules::freepi_accounts::published_models() {
+            let alias = model.alias();
+            entries.retain(|entry| !entry.id.eq_ignore_ascii_case(&alias));
+            entries.push(ModelListEntry {
+                id: alias,
+                context_limit: 0,
+                output_limit: 0,
+                display_name: Some(format!("Freepi · {}", model.display_name)),
+                metadata: None,
+                supports_count_tokens: false,
+            });
+        }
+    }
+    if crate::modules::qwen_accounts::has_available_accounts() {
+        for model in crate::modules::qwen_accounts::published_models() {
+            let alias = model.alias();
+            entries.retain(|entry| !entry.id.eq_ignore_ascii_case(&alias));
+            entries.push(ModelListEntry {
+                id: alias,
+                context_limit: model.context_limit,
+                output_limit: model.output_limit,
+                display_name: Some(format!("Qwen · {}", model.display_name)),
+                metadata: None,
+                supports_count_tokens: false,
+            });
+        }
+    }
+    entries.sort_by(|left, right| left.id.cmp(&right.id));
+    entries
 }
 
 /// OpenAI / Anthropic 兼容的模型对象投影
@@ -301,6 +408,31 @@ pub fn openai_style_model_objects(entries: Vec<ModelListEntry>) -> Vec<serde_jso
                 "max_output_tokens": entry.output_limit,
                 "output_token_limit": entry.output_limit,
             });
+            // API text sources may not publish context/output limits. Omit
+            // unknown values instead of advertising a zero-token model.
+            if let Some(map) = obj.as_object_mut() {
+                if entry.context_limit <= 0 {
+                    for key in [
+                        "context_length",
+                        "max_context_length",
+                        "max_input_tokens",
+                        "max_model_len",
+                        "max_tokens",
+                        "input_token_limit",
+                    ] {
+                        map.remove(key);
+                    }
+                }
+                if entry.output_limit <= 0 {
+                    for key in [
+                        "max_completion_tokens",
+                        "max_output_tokens",
+                        "output_token_limit",
+                    ] {
+                        map.remove(key);
+                    }
+                }
+            }
             if let Some(meta) = entry.metadata {
                 if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(meta) {
                     if let Some(target) = obj.as_object_mut() {
@@ -325,6 +457,17 @@ pub async fn handle_detect_model(
 
     if model_name.is_empty() {
         return (StatusCode::BAD_REQUEST, "Missing 'model' field").into_response();
+    }
+
+    if let Some((account, upstream_model)) =
+        crate::proxy::api_accounts::resolve(model_name, &*state.custom_mapping.read().await)
+    {
+        let multimodal = account.is_pool_account();
+        return Json(json!({"model": model_name, "mapped_model": upstream_model,
+            "type": "text", "provider": account.name,
+            "features": {"has_web_search": false, "is_image_gen": false,
+                "supports_tool_calls": multimodal, "supports_images": multimodal}}))
+        .into_response();
     }
 
     // 1. Resolve mapping
