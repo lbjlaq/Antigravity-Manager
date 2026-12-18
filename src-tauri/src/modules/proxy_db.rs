@@ -2015,8 +2015,9 @@ fn apply_retention_with_connection(
     // 注意：已移除基于 max_age_days 的按天整行删除逻辑，改为条数上限与空间上限滑动窗口淘汰
     let mut rows_deleted = 0;
     if policy.max_rows > 0 {
+        // idx_timestamp covers rowid: only visit payload rows that actually expire.
         rows_deleted += conn.execute(
-            "DELETE FROM request_logs WHERE id NOT IN (SELECT id FROM request_logs ORDER BY timestamp DESC LIMIT ?1)",
+            "DELETE FROM request_logs WHERE rowid IN (SELECT rowid FROM request_logs ORDER BY timestamp DESC LIMIT -1 OFFSET ?1)",
             [policy.max_rows],
         ).map_err(|e| e.to_string())?;
     }
@@ -2028,7 +2029,17 @@ fn apply_retention_with_connection(
         rows_deleted += evicted;
     }
 
-    reclaim_space(conn)?;
+    // An idle maintenance tick must not rebuild a packed legacy database or
+    // truncate a reusable WAL. Keep reclaiming pending free pages on later ticks.
+    if rows_deleted > 0
+        || conn
+            .pragma_query_value::<u64, _>(None, "freelist_count", |r| r.get(0))
+            .unwrap_or(1)
+            > 0
+        || (budget > 0 && disk_bytes(conn).unwrap_or(budget) >= budget)
+    {
+        reclaim_space(conn)?;
+    }
     Ok((bodies_cleared, rows_deleted))
 }
 
@@ -3184,6 +3195,54 @@ mod retention_tests {
     use super::*;
     use crate::proxy::config::LogRetentionConfig;
     use rusqlite::Connection;
+
+    #[test]
+    fn idle_retention_does_not_rebuild_packed_legacy_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("logs.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA auto_vacuum=NONE;
+            CREATE TABLE request_logs(id TEXT PRIMARY KEY, timestamp INTEGER);
+            INSERT INTO request_logs VALUES ('kept', 1);",
+        )
+        .unwrap();
+        let version = || {
+            conn.pragma_query_value::<i64, _>(None, "schema_version", |r| r.get(0))
+                .unwrap()
+        };
+        let before = version();
+        assert_eq!(
+            apply_retention_with_connection(&conn, &LogRetentionConfig::default()).unwrap(),
+            (0, 0)
+        );
+        assert_eq!(version(), before, "VACUUM rebuilt an unchanged database");
+    }
+
+    #[test]
+    fn retention_keeps_newest_rows_in_timestamp_index_order() {
+        use crate::proxy::monitor::prompt_log_tests::{sample_log, TestDataDir};
+        let _dir = TestDataDir::new();
+        init_db().unwrap();
+        for (id, timestamp) in [("first", 2), ("older", 1), ("second", 2), ("newest", 3)] {
+            let mut log = sample_log(id, 128);
+            log.timestamp = timestamp;
+            save_log(log).unwrap();
+        }
+        let mut policy = LogRetentionConfig::default();
+        policy.max_rows = 4;
+        assert_eq!(apply_retention(&policy).unwrap(), (0, 0));
+        policy.max_rows = 2;
+        assert_eq!(apply_retention(&policy).unwrap(), (0, 2));
+        assert_eq!(apply_retention(&policy).unwrap(), (0, 0));
+        assert!(get_log_detail("older").is_err());
+        assert!(get_log_detail("second").is_err());
+        for id in ["first", "newest"] {
+            assert_eq!(
+                get_log_detail(id).unwrap().response_body,
+                Some("错".repeat(128))
+            );
+        }
+    }
 
     #[test]
     fn prompt_log_disk_budget_cleanup_and_live_config_reload() {
