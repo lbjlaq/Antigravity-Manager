@@ -80,9 +80,11 @@ COPY --from=frontend-builder /app/dist ./dist
 
 # Build the Rust backend in release mode (with BuildKit cache)
 WORKDIR /app/src-tauri
+ARG CARGO_BUILD_JOBS
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/app/src-tauri/target \
+    if [ -z "$CARGO_BUILD_JOBS" ]; then unset CARGO_BUILD_JOBS; fi && \
     cargo build --release --bin antigravity-tools && \
     cp target/release/antigravity-tools /tmp/antigravity-tools
 

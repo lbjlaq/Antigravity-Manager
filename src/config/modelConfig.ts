@@ -591,8 +591,23 @@ export function getGroupPriority(group: string): number {
     if (s.includes('claude')) {
         return 200;
     }
-    if (s.includes('openai') || s.includes('gpt')) {
+    if (s.includes('codex')) {
         return 300;
+    }
+    if (s.includes('openai') || s.includes('gpt')) {
+        return 310;
+    }
+    if (s.includes('workbuddy')) {
+        return 350;
+    }
+    if (s.includes('freepi')) {
+        return 400;
+    }
+    if (s.includes('qwen')) {
+        return 440;
+    }
+    if (s.includes('zcode')) {
+        return 460;
     }
     return 500;
 }
@@ -620,6 +635,10 @@ export function inferModelGroup(modelIdOrName: string): string {
 
     if (s.includes('gpt') || s.includes('openai') || s.includes('o1') || s.includes('o3') || s.includes('o4')) {
         return 'OpenAI';
+    }
+
+    if (s.includes('qwen') || s.includes('qwq')) {
+        return 'Qwen';
     }
 
     return 'Other';

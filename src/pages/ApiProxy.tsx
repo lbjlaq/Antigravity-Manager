@@ -48,7 +48,7 @@ import HelpTooltip from '../components/common/HelpTooltip';
 import ModalDialog from '../components/common/ModalDialog';
 import { showToast } from '../components/common/ToastContainer';
 import { cn } from '../utils/cn';
-import { useProxyModels, getModelIcon } from '../hooks/useProxyModels';
+import { useProxyModels, getModelIcon, MODEL_SOURCE_ORDER, type ModelAccountSource } from '../hooks/useProxyModels';
 import GroupedSelect, { SelectOption } from '../components/common/GroupedSelect';
 import { CliSyncCard } from '../components/proxy/CliSyncCard';
 import { listAccounts } from '../services/accountService';
@@ -294,6 +294,7 @@ export default function ApiProxy() {
     const stopTestingRef = useRef(false);
 
     // 模型多级分组与账号选择器状态
+    const [selectedSourceTab, setSelectedSourceTab] = useState<'all' | ModelAccountSource>('all');
     const [selectedSeriesTab, setSelectedSeriesTab] = useState<string>('all');
     const [expandedFamilies, setExpandedFamilies] = useState<Record<string, boolean>>({});
     const [accountDropdownOpen, setAccountDropdownOpen] = useState(false);
@@ -449,7 +450,10 @@ export default function ApiProxy() {
         setTestingAll(true);
         stopTestingRef.current = false;
 
-        for (const m of filteredModels) {
+        const modelsToTest = filteredModels.filter(m =>
+            selectedSourceTab === 'all' || m.source === selectedSourceTab
+        );
+        for (const m of modelsToTest) {
             if (stopTestingRef.current) break;
             await handleTestModel(m.id);
         }
@@ -1924,51 +1928,65 @@ print(response.choices[0].message.content)`;
             icon: React.ReactNode;
             tierLabel: string;
             isBase: boolean;
+            source: ModelAccountSource;
+            sourceLabel: string;
         }
 
         interface ModelFamilyItem {
+            familyKey: string;
             familyId: string;
             familyName: string;
             group: string;
             icon: React.ReactNode;
+            source: ModelAccountSource;
+            sourceLabel: string;
             baseModel: ModelVariantItem;
             variants: ModelVariantItem[];
         }
 
         const familyMap = new Map<string, {
+            familyKey: string;
             familyId: string;
             familyName: string;
             group: string;
             icon: React.ReactNode;
+            source: ModelAccountSource;
+            sourceLabel: string;
             variants: ModelVariantItem[];
         }>();
 
         for (const m of filteredModels) {
             const famId = getModelFamilyId(m.id);
+            const familyKey = `${m.source}::${m.sourceLabel}::${famId}`;
             const tierLabel = getTierLabel(m.id, famId);
             const isBase = m.id.toLowerCase().trim() === famId.toLowerCase().trim();
 
-            if (!familyMap.has(famId)) {
+            if (!familyMap.has(familyKey)) {
                 const group = m.group || inferModelGroup(famId);
                 const icon = getModelIcon(famId, group);
 
-                familyMap.set(famId, {
+                familyMap.set(familyKey, {
+                    familyKey,
                     familyId: famId,
                     familyName: famId,
                     group,
                     icon,
+                    source: m.source,
+                    sourceLabel: m.sourceLabel,
                     variants: []
                 });
             }
 
-            const fam = familyMap.get(famId)!;
+            const fam = familyMap.get(familyKey)!;
             fam.variants.push({
                 id: m.id,
                 name: m.name,
                 group: m.group,
                 icon: m.icon || getModelIcon(m.id, m.group),
                 tierLabel,
-                isBase
+                isBase,
+                source: m.source,
+                sourceLabel: m.sourceLabel,
             });
         }
 
@@ -1990,37 +2008,81 @@ print(response.choices[0].message.content)`;
             fam.variants.sort((a, b) => tierPriority(a) - tierPriority(b));
             const baseModel = fam.variants.find(v => v.isBase) || fam.variants[0];
             modelFamilyGroups.push({
+                familyKey: fam.familyKey,
                 familyId: fam.familyId,
                 familyName: fam.familyName,
                 group: fam.group,
                 icon: fam.icon,
+                source: fam.source,
+                sourceLabel: fam.sourceLabel,
                 baseModel,
                 variants: fam.variants
             });
         }
 
-        // 按系列过滤
-        const displayedFamilies = modelFamilyGroups.filter(f => {
-            if (selectedSeriesTab === 'all') return true;
-            const g = (f.group || '').toLowerCase();
-            const fid = f.familyId.toLowerCase();
-            if (selectedSeriesTab === 'Gemini 4') {
-                return g.includes('gemini 4') || fid.startsWith('gemini-4') || fid.startsWith('gemini-pro-orchestrator');
-            }
-            if (selectedSeriesTab === 'Gemini 3') {
-                return g.includes('gemini 3') || fid.startsWith('gemini-3');
-            }
-            if (selectedSeriesTab === 'Claude') {
-                return g.includes('claude') || fid.startsWith('claude');
-            }
-            if (selectedSeriesTab === 'Other') {
-                return !fid.startsWith('gemini-') && !fid.startsWith('claude-');
-            }
-            return true;
-        });
+        const sourceCounts: Record<ModelAccountSource, number> = {
+            antigravity: 0,
+            codex: 0,
+            workbuddy: 0,
+            freepi: 0,
+            qwen: 0,
+            zcode: 0,
+        };
+        for (const f of modelFamilyGroups) {
+            sourceCounts[f.source] = (sourceCounts[f.source] || 0) + 1;
+        }
+        const sourceTabs: Array<{ id: 'all' | ModelAccountSource; label: string; count: number }> = [
+            { id: 'all', label: t('proxy.supported_models.all_tabs', 'Tất cả'), count: modelFamilyGroups.length },
+            ...(
+                [
+                    { id: 'antigravity', label: 'Antigravity' },
+                    { id: 'codex', label: 'Codex' },
+                    { id: 'workbuddy', label: 'WorkBuddy' },
+                    { id: 'freepi', label: 'Freepi' },
+                    { id: 'qwen', label: 'Qwen' },
+                    { id: 'zcode', label: 'ZCode' },
+                ] as Array<{ id: ModelAccountSource; label: string }>
+            )
+                .filter(item => sourceCounts[item.id] > 0)
+                .map(item => ({ ...item, count: sourceCounts[item.id] })),
+        ];
+
+        // 按账号来源与系列过滤
+        const displayedFamilies = modelFamilyGroups
+            .filter(f => {
+                if (selectedSourceTab !== 'all' && f.source !== selectedSourceTab) return false;
+                if (selectedSeriesTab === 'all') return true;
+                const g = (f.group || '').toLowerCase();
+                const fid = f.familyId.toLowerCase();
+                if (selectedSeriesTab === 'Gemini 4') {
+                    return g.includes('gemini 4') || fid.includes('gemini-4') || fid.includes('gemini-pro-orchestrator');
+                }
+                if (selectedSeriesTab === 'Gemini 3') {
+                    return g.includes('gemini 3') || fid.includes('gemini-3');
+                }
+                if (selectedSeriesTab === 'Claude') {
+                    return g.includes('claude') || fid.includes('claude');
+                }
+                if (selectedSeriesTab === 'Other') {
+                    return !fid.includes('gemini-') && !fid.includes('claude');
+                }
+                return true;
+            })
+            .sort((a, b) => {
+                const sourceDiff = MODEL_SOURCE_ORDER[a.source] - MODEL_SOURCE_ORDER[b.source];
+                if (sourceDiff !== 0) return sourceDiff;
+                return 0;
+            });
+
+        const sectionCounts = new Map<string, number>();
+        for (const f of displayedFamilies) {
+            const key = `${f.source}::${f.sourceLabel}`;
+            sectionCounts.set(key, (sectionCounts.get(key) || 0) + 1);
+        }
+        const showSectionHeaders = selectedSourceTab === 'all' && sectionCounts.size > 1;
 
         const expandableFamilies = displayedFamilies.filter(f => f.variants.length > 1);
-        const allExpanded = expandableFamilies.length > 0 && expandableFamilies.every(f => expandedFamilies[f.familyId]);
+        const allExpanded = expandableFamilies.length > 0 && expandableFamilies.every(f => expandedFamilies[f.familyKey]);
 
         const toggleAllFamilies = () => {
             if (allExpanded) {
@@ -2028,16 +2090,16 @@ print(response.choices[0].message.content)`;
             } else {
                 const next: Record<string, boolean> = {};
                 for (const f of expandableFamilies) {
-                    next[f.familyId] = true;
+                    next[f.familyKey] = true;
                 }
                 setExpandedFamilies(next);
             }
         };
 
-        const toggleFamily = (familyId: string) => {
+        const toggleFamily = (familyKey: string) => {
             setExpandedFamilies(prev => ({
                 ...prev,
-                [familyId]: !prev[familyId]
+                [familyKey]: !prev[familyKey]
             }));
         };
 
@@ -2133,15 +2195,42 @@ print(response.choices[0].message.content)`;
                     </div>
                 </div>
 
+                {/* 账号来源过滤栏 */}
+                {sourceTabs.length > 2 && (
+                    <div className="flex items-center gap-1.5 px-4 py-2 bg-gray-50/90 dark:bg-base-200/70 border-b border-gray-100 dark:border-base-200 text-xs flex-wrap">
+                        <span className="text-[11px] font-medium text-gray-400 dark:text-gray-500 mr-1 select-none">
+                            {t('proxy.supported_models.source_filter', 'Nguồn tài khoản:')}
+                        </span>
+                        {sourceTabs.map(tab => (
+                            <button
+                                key={tab.id}
+                                type="button"
+                                onClick={() => setSelectedSourceTab(tab.id)}
+                                className={cn(
+                                    "px-2.5 py-1 rounded-md font-medium text-[11px] transition-all select-none cursor-pointer inline-flex items-center gap-1.5",
+                                    selectedSourceTab === tab.id
+                                        ? "bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-2xs font-semibold border border-gray-200/80 dark:border-base-300"
+                                        : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200 hover:bg-gray-200/50 dark:hover:bg-base-300/50"
+                                )}
+                            >
+                                <span>{tab.label}</span>
+                                <span className="text-[10px] opacity-70 font-mono">{tab.count}</span>
+                            </button>
+                        ))}
+                    </div>
+                )}
+
                 {/* 系列分类快速切换与全部展开/折叠栏 */}
                 <div className="flex items-center gap-1.5 px-4 py-2 bg-gray-50/80 dark:bg-base-200/60 border-b border-gray-100 dark:border-base-200 text-xs flex-wrap">
-                    <span className="text-[11px] font-medium text-gray-400 dark:text-gray-500 mr-1 select-none">系列:</span>
+                    <span className="text-[11px] font-medium text-gray-400 dark:text-gray-500 mr-1 select-none">
+                        {t('proxy.supported_models.series_filter', 'Dòng model:')}
+                    </span>
                     {[
-                        { id: 'all', label: '全部' },
+                        { id: 'all', label: t('proxy.supported_models.all_tabs', 'Tất cả') },
                         { id: 'Gemini 4', label: 'Gemini 4' },
                         { id: 'Gemini 3', label: 'Gemini 3' },
                         { id: 'Claude', label: 'Claude' },
-                        { id: 'Other', label: 'OpenAI / 其他' },
+                        { id: 'Other', label: t('proxy.supported_models.other_series', 'OpenAI / Khác') },
                     ].map(tab => (
                         <button
                             key={tab.id}
@@ -2165,7 +2254,11 @@ print(response.choices[0].message.content)`;
                                 className="text-[11px] text-gray-500 hover:text-blue-600 dark:text-gray-400 dark:hover:text-blue-400 flex items-center gap-1 px-2 py-0.5 rounded hover:bg-gray-200/50 dark:hover:bg-base-300/50 transition-colors select-none cursor-pointer"
                             >
                                 <Layers size={12} />
-                                <span>{allExpanded ? '全部折叠' : '全部展开'}</span>
+                                <span>
+                                    {allExpanded
+                                        ? t('proxy.supported_models.collapse_all', 'Thu gọn tất cả')
+                                        : t('proxy.supported_models.expand_all', 'Mở rộng tất cả')}
+                                </span>
                             </button>
                         </div>
                     )}
@@ -2187,14 +2280,31 @@ print(response.choices[0].message.content)`;
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {displayedFamilies.map((family) => {
-                                        const isExpanded = !!expandedFamilies[family.familyId];
+                                    {displayedFamilies.map((family, famIdx) => {
+                                        const sectionKey = `${family.source}::${family.sourceLabel}`;
+                                        const prevFamily = famIdx > 0 ? displayedFamilies[famIdx - 1] : null;
+                                        const prevSectionKey = prevFamily ? `${prevFamily.source}::${prevFamily.sourceLabel}` : null;
+                                        const isNewSection = showSectionHeaders && sectionKey !== prevSectionKey;
+                                        const sectionTitle = family.sourceLabel;
+                                        const isExpanded = !!expandedFamilies[family.familyKey];
                                         const hasVariants = family.variants.length > 1;
                                         const baseTestStatus = modelTestResults[family.baseModel.id];
                                         const isBaseSelected = selectedModelId === family.baseModel.id;
 
                                         return (
-                                            <React.Fragment key={family.familyId}>
+                                            <React.Fragment key={family.familyKey}>
+                                                {isNewSection && (
+                                                    <tr className="bg-gray-100/80 dark:bg-base-200/70 border-y border-gray-200/70 dark:border-base-300 select-none">
+                                                        <td colSpan={6} className="py-1.5 px-4">
+                                                            <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-gray-600 dark:text-gray-300">
+                                                                <span>{sectionTitle}</span>
+                                                                <span className="font-mono text-[10px] font-semibold text-gray-500 dark:text-gray-400">
+                                                                    {sectionCounts.get(sectionKey)}
+                                                                </span>
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                )}
                                                 {/* 一级界面：模型家族基准模型（默认测活无后缀模型，点击整行直接展开/折叠模型组） */}
                                                 <tr
                                                     className={cn(
@@ -2204,7 +2314,7 @@ print(response.choices[0].message.content)`;
                                                     onClick={() => {
                                                         setSelectedModelId(family.baseModel.id);
                                                         if (hasVariants) {
-                                                            toggleFamily(family.familyId);
+                                                            toggleFamily(family.familyKey);
                                                         }
                                                     }}
                                                 >
@@ -2215,7 +2325,7 @@ print(response.choices[0].message.content)`;
                                                                 type="button"
                                                                 onClick={(e) => {
                                                                     e.stopPropagation();
-                                                                    toggleFamily(family.familyId);
+                                                                    toggleFamily(family.familyKey);
                                                                 }}
                                                                 className="w-6 h-6 flex items-center justify-center rounded hover:bg-gray-200/70 dark:hover:bg-base-300 text-gray-400 hover:text-blue-600 transition-colors cursor-pointer"
                                                                 title={isExpanded ? '折叠档位' : `展开 ${family.variants.length} 个档位`}
@@ -2249,7 +2359,7 @@ print(response.choices[0].message.content)`;
                                                                     type="button"
                                                                     onClick={(e) => {
                                                                         e.stopPropagation();
-                                                                        toggleFamily(family.familyId);
+                                                                        toggleFamily(family.familyKey);
                                                                     }}
                                                                     className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-50 hover:bg-blue-100 text-blue-600 dark:bg-blue-950/40 dark:hover:bg-blue-900/50 dark:text-blue-300 border border-blue-200/70 dark:border-blue-800/50 shadow-2xs transition-colors cursor-pointer select-none"
                                                                     title="点击展开/折叠各个档位"

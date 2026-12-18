@@ -47,6 +47,26 @@ pub async fn handle_generate(
         (model_action, "generateContent".to_string())
     };
 
+    if matches!(method.as_str(), "generateContent" | "streamGenerateContent") {
+        if let Some(response) = crate::proxy::adapters::api_accounts::try_handle(
+            &state,
+            &headers,
+            &body,
+            &model_name,
+            crate::proxy::adapters::api_accounts::ApiProtocol::Gemini {
+                stream: method == "streamGenerateContent",
+            },
+            user_identity
+                .as_ref()
+                .and_then(|identity| identity.allowed_accounts()),
+            upstream_recorder.as_ref().map(|recorder| &recorder.0),
+        )
+        .await
+        {
+            return Ok(response);
+        }
+    }
+
     crate::modules::logger::log_info(&format!(
         "Received Gemini request: {}/{}",
         model_name, method
@@ -1406,20 +1426,19 @@ pub async fn handle_generate(
 
 pub async fn handle_list_models(
     State(state): State<AppState>,
-    user_identity: Option<
-        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
-    >,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let entries = crate::proxy::handlers::common::collect_model_list_entries_scoped(
-        &state,
-        user_identity.as_ref().map(|e| &e.0),
-    )
-    .await;
+    let entries = crate::proxy::handlers::common::collect_model_list_entries(&state, &headers).await;
     let models: Vec<_> = entries
         .into_iter()
         .map(|entry| {
             let display_name = entry.display_name.unwrap_or_else(|| entry.id.clone());
-            json!({
+            let methods = if entry.supports_count_tokens {
+                json!(["generateContent", "countTokens"])
+            } else {
+                json!(["generateContent"])
+            };
+            let mut model = json!({
                 "name": format!("models/{}", entry.id),
                 "version": "001",
                 "displayName": display_name,
@@ -1428,11 +1447,22 @@ pub async fn handle_list_models(
                 "outputTokenLimit": entry.output_limit,
                 "maxTokens": entry.context_limit,
                 "maxOutputTokens": entry.output_limit,
-                "supportedGenerationMethods": ["generateContent", "countTokens"],
+                "supportedGenerationMethods": methods,
                 "temperature": 1.0,
                 "topP": 0.95,
                 "topK": 64
-            })
+            });
+            if let Some(object) = model.as_object_mut() {
+                if entry.context_limit <= 0 {
+                    object.remove("inputTokenLimit");
+                    object.remove("maxTokens");
+                }
+                if entry.output_limit <= 0 {
+                    object.remove("outputTokenLimit");
+                    object.remove("maxOutputTokens");
+                }
+            }
+            model
         })
         .collect();
 
@@ -1442,6 +1472,7 @@ pub async fn handle_list_models(
 pub async fn handle_get_model(
     State(state): State<AppState>,
     Path(model_name): Path<String>,
+    headers: HeaderMap,
     user_identity: Option<
         axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
     >,
@@ -1473,6 +1504,16 @@ pub async fn handle_get_model(
         return rejection;
     }
 
+    if let Some(entry) = crate::proxy::handlers::common::api_model_entry(&state, &model_name, &headers).await
+    {
+        let methods = if entry.supports_count_tokens {
+            json!(["generateContent", "countTokens"])
+        } else {
+            json!(["generateContent"])
+        };
+        return Json(json!({"name": format!("models/{}", entry.id), "version": "001",
+            "displayName": entry.display_name, "supportedGenerationMethods": methods})).into_response();
+    }
     let only_raw = *state.only_raw_quota_models.read().await;
     if let Some(matched_id) = find_dynamic_model(
         &state.custom_mapping,
@@ -1605,6 +1646,20 @@ pub async fn execute_count_tokens(
     gated: crate::proxy::handlers::common::GatedModel,
     mut body: Value,
 ) -> Response {
+    if {
+        let mapping = state.custom_mapping.read().await;
+        let resolved = crate::proxy::api_accounts::mapped_alias(&model_name, &mapping);
+        crate::modules::codex_accounts::model_slug(resolved).is_some()
+            || crate::modules::qwen_accounts::model_slug(resolved).is_some()
+            || crate::modules::workbuddy_accounts::model_slug(resolved).is_some()
+            || crate::modules::zcode_accounts::model_slug(resolved).is_some()
+            || crate::modules::freepi_accounts::model_slug(resolved).is_some()
+    } {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {
+            "code": 400, "message": "Upstream pool models support generateContent for text requests"
+        }}))).into_response();
+    }
+
     // [DEFENSE] 净化 Gemini 原生请求体中的所有 inlineData (过滤或降级空数据/损坏图片)
     crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(&mut body);
 

@@ -480,6 +480,10 @@ impl AxumServer {
         tracing::debug!("only_raw_quota_models 已更新: {}", only_raw);
     }
 
+    pub async fn custom_mapping_snapshot(&self) -> std::collections::HashMap<String, String> {
+        self.custom_mapping.read().await.clone()
+    }
+
     pub async fn update_mapping(&self, config: &crate::proxy::config::ProxyConfig) {
         {
             let mut m = self.custom_mapping.write().await;
@@ -790,7 +794,12 @@ impl AxumServer {
 
         // 2. 构建管理 API (强制鉴权)
         let admin_routes = Router::new()
-            .route("/health", get(admin_health_check_handler))
+            .route("/health", get(health_check_handler))
+            .merge(crate::modules::codex_accounts::admin_routes())
+            .merge(crate::modules::freepi_accounts::admin_routes())
+            .merge(crate::modules::qwen_accounts::admin_routes())
+            .merge(crate::modules::workbuddy_accounts::admin_routes())
+            .merge(crate::modules::zcode_accounts::admin_routes())
             .route(
                 "/accounts",
                 get(admin_list_accounts).post(admin_add_account),
@@ -3141,6 +3150,18 @@ async fn admin_test_model(
     State(state): State<AppState>,
     Json(payload): Json<AdminTestModelRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let mapping = state.custom_mapping.read().await.clone();
+    if let Some(result) = crate::proxy::adapters::api_accounts::probe_model(
+        &payload.model,
+        &mapping,
+        state.request_timeout,
+        payload.target_account_id.as_deref(),
+    )
+    .await
+    {
+        return Ok(Json(result));
+    }
+
     let port = state.port;
     let accounts = crate::modules::account::list_accounts().unwrap_or_default();
 

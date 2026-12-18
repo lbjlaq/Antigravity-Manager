@@ -1125,15 +1125,30 @@ pub async fn test_model_connectivity(
     model: String,
     target_account_id: Option<String>,
 ) -> Result<crate::proxy::handlers::warmup::WarmupResponse, String> {
-    let port = if let Some(server) = state.primary_axum_server().await {
+    let (port, mapping, timeout_secs) = if let Some(server) = state.primary_axum_server().await {
         if *server.is_running.read().await {
-            server.port
+            let mapping = server.custom_mapping_snapshot().await;
+            let timeout = crate::modules::config::load_app_config()
+                .map(|c| c.proxy.request_timeout)
+                .unwrap_or(60);
+            (server.port, mapping, timeout)
         } else {
             return Err("反代服务未运行，请先在代理页面启动反代服务".to_string());
         }
     } else {
         return Err("反代服务未运行，请先在代理页面启动反代服务".to_string());
     };
+
+    if let Some(result) = crate::proxy::adapters::api_accounts::probe_model(
+        &model,
+        &mapping,
+        timeout_secs,
+        target_account_id.as_deref(),
+    )
+    .await
+    {
+        return Ok(result);
+    }
 
     let accounts = crate::modules::account::list_accounts().unwrap_or_default();
 

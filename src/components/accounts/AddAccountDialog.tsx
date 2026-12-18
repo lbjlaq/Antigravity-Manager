@@ -13,34 +13,17 @@ import type { ProxyEntry, ProxyPoolConfig } from '../../types/config';
 
 interface AddAccountDialogProps {
     onAdd: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<void>;
+    onAddCodex?: () => void;
+    onAddWorkbuddy?: () => void;
+    onAddFreepi?: () => void;
+    onAddQwen?: () => void;
+    onAddZcode?: () => void;
     showText?: boolean;
 }
 
 type Status = 'idle' | 'loading' | 'success' | 'error';
 
-const OAUTH_BROADCAST_CHANNEL = 'abv-oauth-channel';
-
-function isLoopbackHostname(hostname: string): boolean {
-    const clean = hostname.trim().replace(/^\[|\]$/g, '').toLowerCase();
-    return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1';
-}
-
-function isTrustedOAuthMessageOrigin(origin: string, currentLocation: Location): boolean {
-    if (!origin) return true;
-    if (origin === currentLocation.origin) return true;
-    try {
-        const parsed = new URL(origin);
-        return (
-            isLoopbackHostname(parsed.hostname) &&
-            isLoopbackHostname(currentLocation.hostname) &&
-            parsed.port === currentLocation.port
-        );
-    } catch {
-        return false;
-    }
-}
-
-function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
+function AddAccountDialog({ onAdd, onAddCodex, onAddWorkbuddy, onAddFreepi, onAddQwen, onAddZcode, showText = true }: AddAccountDialogProps) {
     const { t } = useTranslation();
     const fetchAccounts = useAccountStore(state => state.fetchAccounts);
     const [isOpen, setIsOpen] = useState(false);
@@ -698,7 +681,7 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
 
                         {/* Tab 导航 - 胶囊风格 */}
 
-                        <div className="bg-gray-100 dark:bg-base-200 p-1 rounded-xl mb-6 grid grid-cols-3 gap-1">
+                        <div className={`bg-gray-100 dark:bg-base-200 p-1 rounded-xl mb-6 grid gap-1 ${onAddCodex || onAddWorkbuddy || onAddFreepi || onAddQwen || onAddZcode ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'}`}>
                             <button
                                 className={`py-2 px-3 rounded-lg text-sm font-medium transition-all duration-200 ${activeTab === 'oauth'
                                     ? 'bg-white dark:bg-base-100 shadow-sm text-blue-600 dark:text-blue-400'
@@ -726,6 +709,71 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
                             >
                                 {t('accounts.add.tabs.import')}
                             </button>
+                            {onAddCodex && (
+                                <button
+                                    type="button"
+                                    className="rounded-lg px-3 py-2 text-sm font-medium text-gray-500 transition-colors hover:bg-gray-200/50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-base-300 dark:hover:text-gray-200"
+                                    disabled={status === 'loading'}
+                                    onClick={() => {
+                                        setIsOpen(false);
+                                        onAddCodex();
+                                    }}
+                                >
+                                    Codex
+                                </button>
+                            )}
+                            {onAddWorkbuddy && (
+                                <button
+                                    type="button"
+                                    className="rounded-lg px-3 py-2 text-sm font-medium text-gray-500 transition-colors hover:bg-gray-200/50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-base-300 dark:hover:text-gray-200"
+                                    disabled={status === 'loading'}
+                                    onClick={() => {
+                                        setIsOpen(false);
+                                        onAddWorkbuddy();
+                                    }}
+                                >
+                                    WorkBuddy
+                                </button>
+                            )}
+                            {onAddFreepi && (
+                                <button
+                                    type="button"
+                                    className="rounded-lg px-3 py-2 text-sm font-medium text-gray-500 transition-colors hover:bg-gray-200/50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-base-300 dark:hover:text-gray-200"
+                                    disabled={status === 'loading'}
+                                    onClick={() => {
+                                        setIsOpen(false);
+                                        onAddFreepi();
+                                    }}
+                                >
+                                    Freepi
+                                </button>
+                            )}
+                            {onAddQwen && (
+                                <button
+                                    type="button"
+                                    className="rounded-lg px-3 py-2 text-sm font-medium text-gray-500 transition-colors hover:bg-gray-200/50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-base-300 dark:hover:text-gray-200"
+                                    disabled={status === 'loading'}
+                                    onClick={() => {
+                                        setIsOpen(false);
+                                        onAddQwen();
+                                    }}
+                                >
+                                    Qwen
+                                </button>
+                            )}
+                            {onAddZcode && (
+                                <button
+                                    type="button"
+                                    className="rounded-lg px-3 py-2 text-sm font-medium text-gray-500 transition-colors hover:bg-gray-200/50 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-base-300 dark:hover:text-gray-200"
+                                    disabled={status === 'loading'}
+                                    onClick={() => {
+                                        setIsOpen(false);
+                                        onAddZcode();
+                                    }}
+                                >
+                                    ZCode
+                                </button>
+                            )}
                         </div>
 
                         {/* 账号类型选择：个人账号 vs 企业 / Google Cloud (Vertex AI) 账号 */}

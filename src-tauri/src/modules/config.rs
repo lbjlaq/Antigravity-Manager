@@ -452,7 +452,8 @@ fn save_app_config_unlocked(config: &mut AppConfig) -> Result<(), String> {
         .map_err(|e| format!("failed_to_serialize_config: {}", e))?;
 
     crate::utils::fs::write_atomic(&config_path, content.as_bytes())
-        .map_err(|e| format!("failed_to_save_config: {}", e))
+        .map_err(|e| format!("failed_to_save_config: {}", e))?;
+    Ok(())
 }
 
 /// Save application configuration (atomic write, serialized by `CONFIG_WRITE_LOCK`)

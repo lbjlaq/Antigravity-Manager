@@ -15,9 +15,14 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AccountDetailsDialog from "../components/accounts/AccountDetailsDialog";
 import AccountGrid from "../components/accounts/AccountGrid";
+import CodexAccountsPanel from "../components/accounts/CodexAccountsPanel";
+import FreepiAccountsPanel from "../components/accounts/FreepiAccountsPanel";
+import QwenAccountsPanel from "../components/accounts/QwenAccountsPanel";
+import WorkbuddyAccountsPanel from "../components/accounts/WorkbuddyAccountsPanel";
+import ZcodeAccountsPanel from "../components/accounts/ZcodeAccountsPanel";
 import AccountTable from "../components/accounts/AccountTable";
 import AddAccountDialog from "../components/accounts/AddAccountDialog";
 import RefreshMenuControl from "../components/accounts/RefreshMenuControl";
@@ -29,6 +34,10 @@ import { showToast } from "../components/common/ToastContainer";
 import { exportAccounts } from "../services/accountService";
 import { copyToClipboard } from "../utils/clipboard";
 import { useAccountStore } from "../stores/useAccountStore";
+import { useCodexAccountStore } from "../stores/useCodexAccountStore";
+import { useFreepiAccountStore } from "../stores/useFreepiAccountStore";
+import { useQwenAccountStore } from "../stores/useQwenAccountStore";
+import { useWorkbuddyAccountStore } from "../stores/useWorkbuddyAccountStore";
 import { useConfigStore } from "../stores/useConfigStore";
 import { Account, getAccountTier, ImportAccountEntry } from "../types/account";
 import { parseTags } from "../utils/tagUtils";
@@ -54,6 +63,16 @@ type ViewMode = "list" | "grid";
 
 
 function Accounts() {
+  const [importingCodex, setImportingCodex] = useState(false);
+  const closeImportCodex = useCallback(() => setImportingCodex(false), []);
+  const [importingWorkbuddy, setImportingWorkbuddy] = useState(false);
+  const closeImportWorkbuddy = useCallback(() => setImportingWorkbuddy(false), []);
+  const [importingFreepi, setImportingFreepi] = useState(false);
+  const closeImportFreepi = useCallback(() => setImportingFreepi(false), []);
+  const [importingQwen, setImportingQwen] = useState(false);
+  const closeImportQwen = useCallback(() => setImportingQwen(false), []);
+  const [importingZcode, setImportingZcode] = useState(false);
+  const closeImportZcode = useCallback(() => setImportingZcode(false), []);
   const { t } = useTranslation();
   const {
     accounts,
@@ -787,9 +806,263 @@ function Accounts() {
     return results;
   };
 
+  const isWorkbuddyImportJson = (content: string): boolean => {
+    try {
+      const parsed = JSON.parse(content.replace(/^\uFEFF/, ""));
+      const items = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray(parsed.accounts)
+          ? parsed.accounts
+          : parsed && typeof parsed === "object"
+            ? [parsed]
+            : [];
+      return items.some((item: any) => {
+        if (!item || typeof item !== "object") return false;
+        const domain = String(item.domain ?? item.auth?.domain ?? "").toLowerCase();
+        const id = String(item.id ?? "").toLowerCase();
+        if (
+          id.startsWith("workbuddy") ||
+          domain.includes("workbuddy") ||
+          domain.includes("codebuddy")
+        ) {
+          return true;
+        }
+        return Boolean(
+          (item.auth?.accessToken && item.account?.uid) ||
+            (item.auth_raw?.auth?.accessToken && (item.uid || item.access_token)),
+        );
+      });
+    } catch {
+      return false;
+    }
+  };
+
+  const isFreepiImportJson = (content: string): boolean => {
+    try {
+      const parsed = JSON.parse(content.replace(/^\uFEFF/, ""));
+      const items = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray(parsed.accounts)
+          ? parsed.accounts
+          : parsed && typeof parsed === "object" && Array.isArray(parsed.data)
+            ? parsed.data
+            : parsed && typeof parsed === "object"
+              ? [parsed]
+              : [];
+      return items.some((item: any) => {
+        if (!item || typeof item !== "object") return false;
+        const issuer = String(item.issuer ?? "").toLowerCase();
+        const id = String(item.id ?? "").toLowerCase();
+        if (issuer.includes("freepi.ai") || id.startsWith("freepi")) {
+          return true;
+        }
+        return Boolean(
+          item.token &&
+            (item.remaining_credits_today !== undefined ||
+              item.allowance_credits !== undefined ||
+              item.handle !== undefined),
+        );
+      });
+    } catch {
+      return false;
+    }
+  };
+
+  const isQwenImportJson = (content: string): boolean => {
+    try {
+      const parsed = JSON.parse(content.replace(/^\uFEFF/, ""));
+      const items = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray(parsed.accounts)
+          ? parsed.accounts
+          : parsed && typeof parsed === "object"
+            ? [parsed]
+            : [];
+      return items.some((item: any) => {
+        if (!item || typeof item !== "object") return false;
+        const id = String(item.id ?? "").toLowerCase();
+        const issuer = String(item.issuer ?? "").toLowerCase();
+        const origin = String(
+          item.inference_origin ??
+            item.inferenceOrigin ??
+            item.base_url ??
+            item.baseUrl ??
+            item.resource_url ??
+            item.resourceUrl ??
+            "",
+        ).toLowerCase();
+        const region = String(item.region ?? "").toLowerCase();
+        if (
+          id.startsWith("qwen_") ||
+          issuer.includes("chat.qwen.ai") ||
+          origin.includes("qwen.ai") ||
+          origin.includes("dashscope")
+        ) {
+          return true;
+        }
+        return Boolean(
+          (item.api_key || item.apiKey) &&
+            ["intl", "cn", "us", "portal"].includes(region),
+        );
+      });
+    } catch {
+      return false;
+    }
+  };
+
+  const isCodexImportJson = (content: string): boolean => {
+    try {
+      const parsed = JSON.parse(content.replace(/^\uFEFF/, ""));
+      const items = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray(parsed.accounts)
+          ? parsed.accounts
+          : parsed && typeof parsed === "object"
+            ? [parsed]
+            : [];
+      return items.some((item: any) => {
+        if (!item || typeof item !== "object") return false;
+        const mode = String(item.auth_mode ?? item.authMode ?? "").toLowerCase();
+        return Boolean(
+          item.tokens?.access_token ||
+            item.tokens?.accessToken ||
+            item.access_token ||
+            item.accessToken ||
+            ["oauth", "chatgpt", "chatgptauthtokens", "chatgpt_auth_tokens"].includes(mode),
+        );
+      });
+    } catch {
+      return false;
+    }
+  };
+
   const processImportData = async (content: string, sourcePath?: string) => {
     const validEntries = parseImportEntries(content);
     if (validEntries.length === 0) {
+      if (isWorkbuddyImportJson(content)) {
+        try {
+          const result = await invoke<{
+            imported: number;
+            updated: number;
+            unchanged: number;
+            rejected: string[];
+          }>("import_workbuddy_accounts", { jsonContent: content });
+          await useWorkbuddyAccountStore.getState().loadAccounts();
+          if (
+            result.imported === 0 &&
+            result.updated === 0 &&
+            result.unchanged === 0 &&
+            result.rejected.length > 0
+          ) {
+            showToast(result.rejected[0], "error");
+          } else {
+            showToast(
+              t("workbuddy_accounts.import_summary", {
+                imported: result.imported,
+                updated: result.updated,
+                unchanged: result.unchanged,
+              }),
+              "success",
+            );
+          }
+        } catch (error) {
+          showToast(String(error), "error");
+        }
+        return;
+      }
+      if (isFreepiImportJson(content)) {
+        try {
+          const result = await invoke<{
+            imported: number;
+            updated: number;
+            unchanged: number;
+            rejected: string[];
+          }>("import_freepi_accounts", { jsonContent: content });
+          await useFreepiAccountStore.getState().loadAccounts();
+          if (
+            result.imported === 0 &&
+            result.updated === 0 &&
+            result.unchanged === 0 &&
+            result.rejected.length > 0
+          ) {
+            showToast(result.rejected[0], "error");
+          } else {
+            showToast(
+              t("freepi_accounts.import_summary", {
+                imported: result.imported,
+                updated: result.updated,
+                unchanged: result.unchanged,
+              }),
+              "success",
+            );
+          }
+        } catch (error) {
+          showToast(String(error), "error");
+        }
+        return;
+      }
+      if (isQwenImportJson(content)) {
+        try {
+          const result = await invoke<{
+            imported: number;
+            updated: number;
+            unchanged: number;
+            rejected: string[];
+          }>("import_qwen_accounts", { jsonContent: content });
+          await useQwenAccountStore.getState().loadAccounts();
+          if (
+            result.imported === 0 &&
+            result.updated === 0 &&
+            result.unchanged === 0 &&
+            result.rejected.length > 0
+          ) {
+            showToast(result.rejected[0], "error");
+          } else {
+            showToast(
+              t("qwen_accounts.import_summary", {
+                imported: result.imported,
+                updated: result.updated,
+                unchanged: result.unchanged,
+              }),
+              "success",
+            );
+          }
+        } catch (error) {
+          showToast(String(error), "error");
+        }
+        return;
+      }
+      if (isCodexImportJson(content)) {
+        try {
+          const result = await invoke<{
+            imported: number;
+            updated: number;
+            unchanged: number;
+            rejected: string[];
+          }>("import_codex_accounts", { jsonContent: content });
+          await useCodexAccountStore.getState().loadAccounts();
+          if (
+            result.imported === 0 &&
+            result.updated === 0 &&
+            result.unchanged === 0 &&
+            result.rejected.length > 0
+          ) {
+            showToast(result.rejected[0], "error");
+          } else {
+            showToast(
+              t("codex_accounts.import_summary", {
+                imported: result.imported,
+                updated: result.updated,
+                unchanged: result.unchanged,
+              }),
+              "success",
+            );
+          }
+        } catch (error) {
+          showToast(String(error), "error");
+        }
+        return;
+      }
       showToast(t("accounts.import_invalid_format"), "error");
       return;
     }
@@ -902,12 +1175,13 @@ function Accounts() {
   };
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.2, ease: "easeOut" }}
-      className="h-full flex flex-col p-5 gap-4 max-w-7xl mx-auto w-full"
-    >
+    <div className="h-full w-full overflow-y-auto">
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.2, ease: "easeOut" }}
+        className="min-h-full flex flex-col p-5 gap-4 max-w-7xl mx-auto w-full"
+      >
       {/* 测试按钮 - 在最顶部 */}
       <input
         ref={fileInputRef}
@@ -1206,7 +1480,15 @@ function Accounts() {
 
         {/* 操作按钮组 */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <AddAccountDialog onAdd={handleAddAccount} showText={false} />
+          <AddAccountDialog
+            onAdd={handleAddAccount}
+            onAddCodex={() => setImportingCodex(true)}
+            onAddWorkbuddy={() => setImportingWorkbuddy(true)}
+            onAddFreepi={() => setImportingFreepi(true)}
+            onAddQwen={() => setImportingQwen(true)}
+            onAddZcode={() => setImportingZcode(true)}
+            showText={false}
+          />
 
           <RefreshMenuControl
             onRefresh={handleRefreshClick}
@@ -1413,7 +1695,12 @@ function Accounts() {
       )}
 
       {/* 账号列表内容区域 */}
-      <div className="flex-1 min-h-0 relative" ref={containerRef}>
+      <CodexAccountsPanel importing={importingCodex} onCloseImport={closeImportCodex} />
+      <WorkbuddyAccountsPanel importing={importingWorkbuddy} onCloseImport={closeImportWorkbuddy} />
+      <FreepiAccountsPanel importing={importingFreepi} onCloseImport={closeImportFreepi} />
+      <QwenAccountsPanel importing={importingQwen} onCloseImport={closeImportQwen} />
+      <ZcodeAccountsPanel importing={importingZcode} onCloseImport={closeImportZcode} />
+      <div className="flex-1 min-h-[360px] relative" ref={containerRef}>
         {viewMode === "list" ? (
           <div className="h-full bg-white dark:bg-base-100 rounded-2xl shadow-sm border border-gray-100 dark:border-base-200 flex flex-col overflow-hidden">
             <div className="flex-1 overflow-y-auto">
@@ -1644,7 +1931,8 @@ function Accounts() {
           </div>
         </div>
       )}
-    </motion.div>
+      </motion.div>
+    </div>
   );
 }
 

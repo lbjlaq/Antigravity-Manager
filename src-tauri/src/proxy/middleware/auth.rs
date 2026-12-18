@@ -62,9 +62,25 @@ pub(crate) fn is_admin_headers_authorized(
 /// 3. x-goog-api-key header (Google Gemini / Google Cloud)
 /// 4. URL query 参数 ?key=... (Google Gemini 官方 REST 协议规范)
 pub fn extract_api_key<B>(request: &Request<B>) -> Option<Cow<'_, str>> {
+    if let Some(key) = extract_header_key(request.headers()) {
+        return Some(Cow::Borrowed(key));
+    }
+    if let Some(query) = request.uri().query() {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == "key" && !value.trim().is_empty() {
+                return Some(match value {
+                    Cow::Borrowed(value) => Cow::Borrowed(value.trim()),
+                    Cow::Owned(value) => Cow::Owned(value.trim().to_string()),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn extract_header_key(headers: &axum::http::HeaderMap) -> Option<&str> {
     // 1. Authorization header
-    if let Some(auth_val) = request
-        .headers()
+    if let Some(auth_val) = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
     {
@@ -79,53 +95,29 @@ pub fn extract_api_key<B>(request: &Request<B>) -> Option<Cow<'_, str>> {
             trimmed
         };
         if !token.is_empty() {
-            return Some(Cow::Borrowed(token));
+            return Some(token);
         }
     }
 
     // 2. x-api-key header
-    if let Some(val) = request
-        .headers()
+    if let Some(val) = headers
         .get("x-api-key")
         .and_then(|h| h.to_str().ok())
     {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
-            return Some(Cow::Borrowed(trimmed));
+            return Some(trimmed);
         }
     }
 
     // 3. x-goog-api-key header
-    if let Some(val) = request
-        .headers()
+    if let Some(val) = headers
         .get("x-goog-api-key")
         .and_then(|h| h.to_str().ok())
     {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
-            return Some(Cow::Borrowed(trimmed));
-        }
-    }
-
-    // 4. URL query 参数 (?key=...)
-    if let Some(query) = request.uri().query() {
-        for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-            if k == "key" {
-                match v {
-                    Cow::Borrowed(s) => {
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            return Some(Cow::Borrowed(trimmed));
-                        }
-                    }
-                    Cow::Owned(s) => {
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            return Some(Cow::Owned(trimmed.to_string()));
-                        }
-                    }
-                }
-            }
+            return Some(trimmed);
         }
     }
 

@@ -78,6 +78,7 @@ tauri-plugin-updater = "2"
 reqwest_0_13 = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
 tauri-plugin-process = "2"
 sha2 = "0.10"
+ring = "0.17"
 toml = "0.8"
 toml_edit = "0.22"
 parking_lot = "0.12.5"

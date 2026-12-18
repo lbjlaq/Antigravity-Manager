@@ -1,5 +1,10 @@
 pub mod account;
 pub mod account_service;
+pub mod codex_accounts;
+pub mod freepi_accounts;
+pub mod qwen_accounts;
+pub mod workbuddy_accounts;
+pub mod zcode_accounts;
 pub mod auto_refresh;
 pub mod auto_switch;
 pub mod cache;

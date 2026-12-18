@@ -106,6 +106,24 @@ pub trait ProtocolStreamHandler: Send + 'static {
     fn on_finish(&mut self) {}
 }
 
+/// An emitted terminal error is already a complete protocol response. Passing
+/// a transport Err afterward makes Hyper abort the body and can discard those
+/// frames. Keep the transport fallback when neither renderer handles the error.
+fn terminal_error_frames<H: ProtocolStreamHandler>(
+    handler: &mut H,
+    report: &StreamErrorReport,
+) -> (Vec<Bytes>, bool) {
+    let mut frames = if handler.has_thinking() {
+        Vec::new()
+    } else {
+        handler.emit_initial_error(report)
+    };
+    let initial_handled = !frames.is_empty();
+    let (final_frames, final_handled) = handler.emit_error_finalize(report);
+    frames.extend(final_frames);
+    (frames, initial_handled || final_handled)
+}
+
 /// 流生命周期通用配置
 #[derive(Debug, Clone)]
 pub struct StreamLifecycleConfig {
@@ -343,15 +361,8 @@ where
                                     );
 
                                     // 若首包前发生异常（未产生任何正文与思考），下发协议专属的初始错误事件
-                                    if !handler.has_thinking() {
-                                        let err_chunks = handler.emit_initial_error(&report);
-                                        for c in err_chunks {
-                                            yield Ok(c);
-                                        }
-                                    }
-                                    // 协议可选择自行下发终结错误帧并吞掉底层 Err（如 Responses 的 error + response.failed）
                                     let (error_frames, error_handled) =
-                                        handler.emit_error_finalize(&report);
+                                        terminal_error_frames(&mut handler, &report);
                                     for c in error_frames {
                                         yield Ok(c);
                                     }
@@ -408,14 +419,8 @@ where
                                     handler.has_thinking(),
                                     report.client_message()
                                 );
-                                if !handler.has_thinking() {
-                                    let err_chunks = handler.emit_initial_error(&report);
-                                    for c in err_chunks {
-                                        yield Ok(c);
-                                    }
-                                }
                                 let (error_frames, error_handled) =
-                                    handler.emit_error_finalize(&report);
+                                    terminal_error_frames(&mut handler, &report);
                                 for c in error_frames {
                                     yield Ok(c);
                                 }
@@ -496,15 +501,8 @@ where
                         );
 
                         // 若首包前发生异常（未产生任何正文与思考），下发协议专属的初始错误事件
-                        if !handler.has_thinking() {
-                            let err_chunks = handler.emit_initial_error(&report);
-                            for c in err_chunks {
-                                yield Ok(c);
-                            }
-                        }
-                        // 协议可选择自行下发终结错误帧并吞掉底层 Err
                         let (error_frames, error_handled) =
-                            handler.emit_error_finalize(&report);
+                            terminal_error_frames(&mut handler, &report);
                         for c in error_frames {
                             yield Ok(c);
                         }
@@ -583,7 +581,7 @@ where
                     yield Ok(c);
                 }
             }
-            let (error_frames, error_handled) = handler.emit_error_finalize(&report);
+            let (error_frames, error_handled) = terminal_error_frames(&mut handler, &report);
             for c in error_frames {
                 yield Ok(c);
             }
@@ -732,9 +730,8 @@ mod tests {
 
         let mut output = Vec::new();
         while let Some(item) = stream.next().await {
-            if let Ok(b) = item {
-                output.push(String::from_utf8_lossy(&b).to_string());
-            }
+            let bytes = item.expect("a rendered terminal error must not abort the HTTP body");
+            output.push(String::from_utf8_lossy(&bytes).to_string());
         }
 
         let full_output = output.join("");
