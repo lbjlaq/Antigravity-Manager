@@ -250,7 +250,7 @@ pub fn record_usage(
     reasoning_tokens: u32,
     ttft_ms: Option<f64>,
 ) -> Result<(), String> {
-    let conn = connect_db()?;
+    let mut conn = connect_db()?;
     let now = chrono::Local::now();
     let timestamp = now.timestamp();
     // Canonicalize input tokens when protocol reports uncached incremental prompt tokens separately from cached tokens
@@ -261,15 +261,17 @@ pub fn record_usage(
     };
     let total_tokens = canonical_input.saturating_add(output_tokens);
 
-    // Insert into raw usage table
-    conn.execute(
+    let hour_bucket = now.format("%Y-%m-%d %H:00").to_string();
+
+    // Commit the detail and hourly totals together so a failed update leaves neither behind.
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "INSERT INTO token_usage (timestamp, account_email, model, requested_model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![timestamp, account_email, model, requested_model, canonical_input, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms],
     ).map_err(|e| e.to_string())?;
 
-    let hour_bucket = now.format("%Y-%m-%d %H:00").to_string();
-    conn.execute(
+    tx.execute(
         "INSERT INTO token_stats_hourly (hour_bucket, account_email, total_input_tokens, total_output_tokens, total_cached_tokens, total_reasoning_tokens, total_tokens, request_count)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
          ON CONFLICT(hour_bucket, account_email) DO UPDATE SET
@@ -282,7 +284,7 @@ pub fn record_usage(
         params![hour_bucket, account_email, canonical_input, output_tokens, cached_tokens, reasoning_tokens, total_tokens],
     ).map_err(|e| e.to_string())?;
 
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Attach current weekly usage without loading raw history or persisting derived totals.
@@ -1816,6 +1818,47 @@ mod tests {
         populate_weekly_usage_with_conn(&conn, &mut accounts, reset + 101).unwrap();
         assert_eq!(buckets(&accounts[0]), vec![None, None, Some(0)]);
         assert_eq!(buckets(&accounts[1]), vec![None, None, None]);
+    }
+
+    #[test]
+    fn record_usage_rolls_back_detail_when_hourly_write_fails() {
+        let _dir = crate::proxy::monitor::prompt_log_tests::TestDataDir::new();
+        init_db().unwrap();
+        let conn = connect_db().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_hourly BEFORE INSERT ON token_stats_hourly
+             BEGIN SELECT RAISE(ABORT, 'hourly failure'); END;",
+        )
+        .unwrap();
+        let record = || {
+            record_usage(
+                "test@example.invalid",
+                "actual",
+                Some("alias"),
+                3,
+                5,
+                10,
+                2,
+                Some(7.5),
+            )
+        };
+        assert!(record().unwrap_err().contains("hourly failure"));
+        let count = || {
+            conn.query_row("SELECT COUNT(*) FROM token_usage", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(count(), 0);
+
+        conn.execute_batch("DROP TRIGGER fail_hourly").unwrap();
+        record().unwrap();
+        assert_eq!(count(), 1);
+        let totals: (i64, i64, i64) = conn.query_row(
+            "SELECT request_count, total_tokens, total_reasoning_tokens FROM token_stats_hourly",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(totals, (1, 18, 2));
     }
 
     #[test]
