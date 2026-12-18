@@ -477,6 +477,28 @@ test('needsAicodeReauth flags only personal tokens known to lack the aicode scop
     );
 });
 
+test('re-auth warning clears once the reloaded account carries aicode', () => {
+    const NO_AICODE = 'openid https://www.googleapis.com/auth/cloud-platform';
+    const WITH_AICODE = `${NO_AICODE} https://www.googleapis.com/auth/aicode`;
+    const before = [
+        makeAccount({ id: 'legacy', token: { ...makeAccount().token, granted_scope: NO_AICODE } }),
+        makeAccount({ id: 'other', token: { ...makeAccount().token, granted_scope: WITH_AICODE } }),
+    ];
+    assertEqual(before.filter(needsAicodeReauth).length, 1, 'one account needs re-auth before');
+
+    // Desktop: fetchAccounts() after OAuth returns the token with the new grant.
+    const desktopAfter = before.map(a =>
+        a.id === 'legacy' ? { ...a, token: { ...a.token, granted_scope: WITH_AICODE } } : a
+    );
+    assertEqual(desktopAfter.filter(needsAicodeReauth).length, 0, 'desktop warning clears');
+
+    // Web / headless: the reloaded API account carries the server flag instead.
+    const webBefore = makeAccount({ needs_aicode_reauth: true, token: undefined as any });
+    const webAfter = makeAccount({ needs_aicode_reauth: false, token: undefined as any });
+    assertEqual(needsAicodeReauth(webBefore), true, 'web flag before');
+    assertEqual(needsAicodeReauth(webAfter), false, 'web warning clears');
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) {
     throw new Error(`${failed} test(s) failed`);

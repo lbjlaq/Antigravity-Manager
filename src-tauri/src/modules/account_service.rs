@@ -95,18 +95,12 @@ impl AccountService {
         .ok();
 
         // 4. 构造 TokenData
-        let token = TokenData::new(
-            token_res.access_token.clone(),
+        let token = oauth_token_data(
+            &token_res,
             refresh_token.to_string(),
-            token_res.expires_in,
-            Some(user_info.email.clone()),
+            user_info.email.clone(),
             project_id,
-            None,
-            false, // 个人账号默认不开启 GCP TOS
-            token_res.id_token.clone(),
-        )
-        .with_oauth_client_key(token_res.oauth_client_key.clone())
-        .with_granted_scope(token_res.scope.clone());
+        );
 
         // 5. 持久化
         let mut account =
@@ -282,6 +276,7 @@ impl AccountService {
 
         let refresh_token = token_res
             .refresh_token
+            .clone()
             .ok_or_else(|| "未获取到 Refresh Token。请撤销权限后重试。".to_string())?;
 
         let user_info = modules::oauth::get_user_info_with_options(
@@ -298,18 +293,12 @@ impl AccountService {
         .await
         .ok();
 
-        let token_data = crate::models::TokenData::new(
-            token_res.access_token,
+        let token_data = oauth_token_data(
+            &token_res,
             refresh_token,
-            token_res.expires_in,
-            Some(user_info.email.clone()),
+            user_info.email.clone(),
             project_id,
-            None,
-            false, // 默认不开启，由后续逻辑或用户手动调整
-            token_res.id_token,
-        )
-        .with_oauth_client_key(token_res.oauth_client_key.clone())
-        .with_granted_scope(token_res.scope.clone());
+        );
 
         let account = modules::upsert_account(
             user_info.email.clone(),
@@ -324,4 +313,27 @@ impl AccountService {
 
         Ok(account)
     }
+}
+
+/// TokenData for an account added or re-authorized through Google OAuth (refresh-token
+/// import or authorization code). The scopes of the response are kept, so a
+/// re-authorization that grants aicode clears the Re-auth flag right away.
+pub(crate) fn oauth_token_data(
+    token_res: &modules::oauth::TokenResponse,
+    refresh_token: String,
+    email: String,
+    project_id: Option<String>,
+) -> TokenData {
+    TokenData::new(
+        token_res.access_token.clone(),
+        refresh_token,
+        token_res.expires_in,
+        Some(email),
+        project_id,
+        None,
+        false, // 个人账号默认不开启 GCP TOS，由后续逻辑或用户手动调整
+        token_res.id_token.clone(),
+    )
+    .with_oauth_client_key(token_res.oauth_client_key.clone())
+    .with_granted_scope(token_res.scope.clone())
 }

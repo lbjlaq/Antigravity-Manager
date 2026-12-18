@@ -18,6 +18,9 @@ pub const BUILTIN_GCP_CLIENT_KEY: &str = "antigravity_gcp";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
+/// tokeninfo only fills in optional metadata. The bound is set on the request, so it
+/// holds whichever client (proxy pool or default) sends it.
+const TOKENINFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const TOKEN_REFRESH_SKEW_SECONDS: i64 = 900;
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -896,9 +899,20 @@ pub async fn fetch_token_scope(
     } else {
         crate::utils::http::get_client()
     };
+    request_token_scope(&client, TOKENINFO_URL, access_token, TOKENINFO_TIMEOUT).await
+}
 
+/// One tokeninfo request. A timeout or any other failure is returned as an error;
+/// callers then leave the scope unknown, so the account is not flagged.
+pub(crate) async fn request_token_scope(
+    client: &rquest::Client,
+    url: &str,
+    access_token: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, String> {
     let response = client
-        .post(TOKENINFO_URL)
+        .post(url)
+        .timeout(timeout)
         .form(&[("access_token", access_token)])
         .send()
         .await
@@ -972,8 +986,79 @@ pub async fn ensure_fresh_token(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Minimal local tokeninfo endpoint: answers with `body`, or never answers when `None`.
+    pub(crate) async fn local_tokeninfo(body: Option<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            match body {
+                Some(body) => {
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+                None => tokio::time::sleep(std::time::Duration::from_secs(30)).await,
+            }
+        });
+        format!("http://{addr}/tokeninfo")
+    }
+
+    pub(crate) fn local_client() -> rquest::Client {
+        rquest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn tokeninfo_timeout_is_an_error_and_returns_promptly() {
+        let url = local_tokeninfo(None).await;
+        let started = std::time::Instant::now();
+        let result = request_token_scope(
+            &local_client(),
+            &url,
+            "access",
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a hanging tokeninfo must not yield a scope"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn tokeninfo_reads_scope() {
+        let url = local_tokeninfo(Some(
+            r#"{"scope":"openid https://www.googleapis.com/auth/aicode"}"#,
+        ))
+        .await;
+        let scope = request_token_scope(
+            &local_client(),
+            &url,
+            "access",
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scope.as_deref(),
+            Some("openid https://www.googleapis.com/auth/aicode")
+        );
+    }
+
+    #[test]
+    fn tokeninfo_timeout_is_bounded() {
+        assert!(TOKENINFO_TIMEOUT <= std::time::Duration::from_secs(15));
+    }
 
     #[test]
     fn test_token_response_reads_scope() {

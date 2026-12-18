@@ -1668,6 +1668,33 @@ mod tests {
         assert_eq!(picked_no_desktop.id, "pool_hi");
     }
 
+    #[test]
+    fn test_select_candidate_aligns_with_running_desktop_account_only_after_aicode_reauth() {
+        let monitored = vec!["gemini".to_string()];
+        let agy_cur = make_test_account("agy_cur", "agy@test.com", 0, 0, Some("PRO"));
+        let mut desk = make_test_account("desk", "desk@test.com", 40, 100, Some("PRO"));
+        desk.token = desk.token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/cloud-platform".to_string(),
+        ));
+        let pool = make_test_account("pool", "pool@test.com", 30, 100, Some("PRO"));
+        let mut accounts = vec![agy_cur, desk, pool];
+
+        // The running desktop account would be signed out: agy does not align with it.
+        let picked =
+            select_candidate_for_target("agy", "agy_cur", &accounts, 10, &monitored, &["desk"])
+                .unwrap();
+        assert_eq!(picked.id, "pool");
+
+        // After re-authorization with aicode, agy aligns with the desktop account again.
+        accounts[1].token = accounts[1].token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/aicode".to_string(),
+        ));
+        let picked =
+            select_candidate_for_target("agy", "agy_cur", &accounts, 10, &monitored, &["desk"])
+                .unwrap();
+        assert_eq!(picked.id, "desk");
+    }
+
     static TEST_SCHEDULER_LOCK: Lazy<tokio::sync::Mutex<()>> =
         Lazy::new(|| tokio::sync::Mutex::new(()));
 
@@ -1932,6 +1959,72 @@ mod tests {
                 ("agy".to_string(), "cand_best".to_string()),
                 ("acp".to_string(), "cand_best".to_string()),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_and_auto_switch_all_selects_account_again_after_aicode_reauth() {
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.lock().await;
+        let mut cfg = crate::models::AppConfig::new();
+        cfg.classic_auto_switch.enabled = true;
+        cfg.classic_auto_switch.threshold_percentage = 10;
+        cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        cfg.classic_auto_switch.targets = vec!["classic".to_string()];
+
+        let status = ActiveClientsStatus {
+            classic_account_id: Some("classic_cur".to_string()),
+            classic_email: Some("classic@test.com".to_string()),
+            ..Default::default()
+        };
+        let mut legacy = make_test_account("legacy", "legacy@test.com", 90, 100, Some("PRO"));
+        legacy.token = legacy.token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/cloud-platform".to_string(),
+        ));
+        let accounts = vec![
+            make_test_account("classic_cur", "classic@test.com", 5, 100, Some("PRO")),
+            legacy,
+        ];
+
+        let mock = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg, true, false, false, status, accounts,
+        ));
+        let _seam_guard = install_test_seam(mock.clone());
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        // Before re-authorization the only candidate would be signed out by the client.
+        let switched = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("run before re-authorization timed out")
+        .unwrap();
+        assert!(switched.is_empty());
+        assert!(mock.recorded_switches.lock().unwrap().is_empty());
+
+        // Re-authorization replaces the token; the new grant includes aicode.
+        {
+            let mut accounts = mock.accounts.lock().unwrap();
+            let legacy = accounts.iter_mut().find(|a| a.id == "legacy").unwrap();
+            legacy.token = legacy.token.clone().with_granted_scope(Some(
+                "openid https://www.googleapis.com/auth/aicode".to_string(),
+            ));
+        }
+
+        let switched = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("run after re-authorization timed out")
+        .unwrap();
+        assert_eq!(
+            switched,
+            vec![("classic".to_string(), "legacy@test.com".to_string())]
+        );
+        assert_eq!(
+            *mock.recorded_switches.lock().unwrap(),
+            vec![("classic".to_string(), "legacy".to_string())]
         );
     }
 

@@ -8588,6 +8588,96 @@ mod granted_scope_backfill_tests {
     }
 
     #[tokio::test]
+    async fn legacy_account_tokeninfo_timeout_then_reauthorization_clears_flag() {
+        let _sandbox = crate::modules::config::TestDataDirGuard::new("aicode_reauth");
+        let email = "legacy@test.invalid";
+        let legacy_token = TokenData::new(
+            "old-access".into(),
+            "old-refresh".into(),
+            3600,
+            Some(email.into()),
+            None,
+            None,
+            false,
+            None,
+        );
+        let legacy = upsert_account(email.into(), None, legacy_token).unwrap();
+        let mut account = load_account(&legacy.id).unwrap();
+        assert_eq!(
+            account.token.granted_scope, None,
+            "saved before scopes were recorded"
+        );
+
+        // tokeninfo times out: the scope stays unknown, nothing is flagged or written.
+        let url = crate::modules::oauth::tests::local_tokeninfo(None).await;
+        backfill_granted_scope(&mut account, |access, _| async move {
+            crate::modules::oauth::request_token_scope(
+                &crate::modules::oauth::tests::local_client(),
+                &url,
+                &access,
+                std::time::Duration::from_millis(300),
+            )
+            .await
+        })
+        .await;
+        assert_eq!(account.token.granted_scope, None);
+        assert!(!account.token.needs_aicode_reauth());
+        assert_eq!(load_account(&legacy.id).unwrap().token.granted_scope, None);
+
+        // A later lookup succeeds and finds no aicode: the account is flagged.
+        backfill_granted_scope(&mut account, |_, _| async move {
+            Ok(Some(NO_AICODE.to_string()))
+        })
+        .await;
+        assert!(load_account(&legacy.id)
+            .unwrap()
+            .token
+            .needs_aicode_reauth());
+
+        // Re-authorization through Google OAuth: the token response grants aicode.
+        let token_res: crate::modules::oauth::TokenResponse = serde_json::from_str(
+            r#"{"access_token":"new-access","expires_in":3599,"refresh_token":"new-refresh","scope":"openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/aicode"}"#,
+        )
+        .unwrap();
+        let token = crate::modules::account_service::oauth_token_data(
+            &token_res,
+            "new-refresh".into(),
+            email.into(),
+            None,
+        );
+        let reauthorized = upsert_account(email.into(), None, token).unwrap();
+        assert_eq!(
+            reauthorized.id, legacy.id,
+            "re-authorization updates the same account"
+        );
+
+        // Reload: the flag is gone, also in the account list the UI reads.
+        let mut reloaded = load_account(&legacy.id).unwrap();
+        assert_eq!(
+            reloaded.token.has_aicode_scope(),
+            Some(true),
+            "new grant is saved"
+        );
+        assert!(!reloaded.token.needs_aicode_reauth());
+        let listed = list_accounts().unwrap();
+        let listed = listed.iter().find(|a| a.id == legacy.id).unwrap();
+        assert!(!listed.token.needs_aicode_reauth());
+
+        // A lookup still in flight for the old token cannot bring the flag back,
+        // and the new token is not looked up again.
+        save_granted_scope(&legacy.id, "old-refresh", NO_AICODE).unwrap();
+        assert!(!load_account(&legacy.id)
+            .unwrap()
+            .token
+            .needs_aicode_reauth());
+        backfill_granted_scope(&mut reloaded, |_, _| async move {
+            panic!("a known scope must not be looked up again")
+        })
+        .await;
+        assert!(!reloaded.token.needs_aicode_reauth());
+    }
+
+    #[tokio::test]
     async fn backfill_failure_leaves_scope_unknown() {
         let id = unique_id("fail");
         let mut account = saved_account(&id);
