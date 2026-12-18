@@ -3366,6 +3366,23 @@ impl TokenManager {
         Ok(false)
     }
 
+    // Only match the advertised catalog. Cold-start and quota fallbacks differ by caller.
+    fn catalog_matches_model(available: &HashSet<String>, target: &str, base: &str) -> bool {
+        if available.contains(target) {
+            return true;
+        }
+        if base.is_empty() {
+            return false;
+        }
+        available.contains(base)
+            || available.iter().any(|model| {
+                crate::proxy::common::model_mapping::strip_tier_suffix(model) == base
+                    || model
+                        .strip_prefix(base)
+                        .is_some_and(|suffix| suffix.starts_with('-') || suffix.starts_with('@'))
+            })
+    }
+
     /// 动态检测账号是否支持指定的高阶模型（如 Claude >= 5.0 系列）。
     ///
     /// 匹配策略：
@@ -4781,24 +4798,8 @@ impl TokenManager {
                     // 该账号尚未刷新 available_models（冷启动未刷新的账号）：退回 model_quotas 归一化桶兜底
                     return t.model_quotas.contains_key(&normalized_target);
                 }
-                // Step A: 精确匹配（含档位后缀的完整名，如 gemini-4-argon-high / claude-opus-5-5-high / claude-opus-4-6-thinking）
-                if t.available_models.contains(&target_lower) {
+                if Self::catalog_matches_model(&t.available_models, &target_lower, &base_name) {
                     return true;
-                }
-                // Step B: 基名匹配（剥离档位后缀，如 gemini-4-argon-high → gemini-4-argon，或 claude-opus-4-6 → claude-opus-4-6-thinking）
-                if !base_name.is_empty() {
-                    if t.available_models.contains(&base_name) {
-                        return true;
-                    }
-                    if t.available_models.iter().any(|m| {
-                        let m_base = crate::proxy::common::model_mapping::strip_tier_suffix(m);
-                        m == &base_name
-                            || m_base == base_name
-                            || m.starts_with(&format!("{}-", base_name))
-                            || m.starts_with(&format!("{}@", base_name))
-                    }) {
-                        return true;
-                    }
                 }
                 // Step C: 高阶模型与专属独立配额组能力推导（对齐 line 2613 accounts_with_capability 判定，涵盖 Argon 独立配额组）
                 if Self::token_supports_advanced_model(t, target_model) {
@@ -6679,17 +6680,7 @@ impl TokenManager {
                 let has_cap = if token.available_models.is_empty() {
                     token.model_quotas.contains_key(&normalized_target)
                 } else {
-                    token.available_models.contains(&target_lower)
-                        || (!base_name.is_empty() && token.available_models.contains(&base_name))
-                        || (!base_name.is_empty()
-                            && token.available_models.iter().any(|m| {
-                                let m_base =
-                                    crate::proxy::common::model_mapping::strip_tier_suffix(m);
-                                m == &base_name
-                                    || m_base == base_name
-                                    || m.starts_with(&format!("{}-", base_name))
-                                    || m.starts_with(&format!("{}@", base_name))
-                            }))
+                    Self::catalog_matches_model(&token.available_models, &target_lower, &base_name)
                         || Self::token_supports_advanced_model(token, target_model)
                         || (normalized_target != "claude"
                             && token.model_quotas.contains_key(&normalized_target))
