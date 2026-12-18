@@ -1272,7 +1272,8 @@ mod tests {
                 &[60, 300],
             )
             .unwrap();
-        assert_eq!(text_model.retry_after_sec, 300);
+        // #4274: 文本模型同样保留上游明确给出的恢复时间。
+        assert_eq!(text_model.retry_after_sec, 72 * 3600);
 
         let broad_quota = tracker
             .parse_from_error(
@@ -1721,8 +1722,16 @@ mod tests {
             "gemini-2.5-pro",
         ));
         assert!(tracker.is_rate_limited("acc_text", Some("gemini-2.5-pro")));
-        // 归一化标准 ID 也能探测到该锁定
-        assert!(tracker.is_rate_limited("acc_text", Some("gemini-3-pro-high")));
+        // 持久化的文本配额锁只影响同一配额桶，不跨代传播。
+        assert!(!tracker.is_rate_limited("acc_text", Some("gemini-3-pro-high")));
+        assert!(tracker.restore_persisted_long_limit(
+            "acc_tier",
+            reset_time,
+            detected_at,
+            "gemini-3.1-pro-high",
+        ));
+        assert!(tracker.is_rate_limited("acc_tier", Some("gemini-3.1-pro")));
+        assert!(tracker.is_rate_limited("acc_tier", Some("gemini-3.1-pro-low")));
     }
 
     #[test]
@@ -1730,7 +1739,7 @@ mod tests {
         let tracker = RateLimitTracker::new();
         let model = Some("gemini-2.5-pro".to_string());
 
-        // 1. 模拟遭遇一次配额耗尽锁定（受 backoff_steps 上限约束为 300 秒）
+        // 1. 上游明确给出恢复时间时，保留完整锁定时长（#4274）。
         let quota_body = r#"{
             "error": {
                 "details": [
@@ -1751,7 +1760,7 @@ mod tests {
                 &[60, 300],
             )
             .unwrap();
-        assert_eq!(info1.retry_after_sec, 300);
+        assert_eq!(info1.retry_after_sec, 3600);
 
         // 2. 紧接着并发请求返回了一个无明确延时的通用 429（默认回退为较短的 60 秒退避）
         let generic_429_body = r#"{"error":{"message":"Rate limit exceeded"}}"#;
@@ -1768,12 +1777,9 @@ mod tests {
 
         // [防倒退校验] info2 必须保留现有的较长锁定，不能被 60s 冲刷覆盖！
         let wait = tracker.get_remaining_wait("acc-anti-reg", model.as_deref());
-        assert!(
-            wait > 250,
-            "现有锁定时间被冲刷！期望 >250s，实际: {}s",
-            wait
-        );
-        assert_eq!(info2.retry_after_sec, 300);
+        assert!(wait > 300, "显式锁定被缩短至退避上限: {wait}s");
+        assert_eq!(info2.reset_time, info1.reset_time);
+        assert_eq!(info2.retry_after_sec, info1.retry_after_sec);
     }
 
     #[test]
