@@ -12145,14 +12145,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_optimistic_reset_rescues_all_accounts_transiently_rate_limited() {
+    async fn test_get_token_waits_for_transient_cooldown() {
         let temp_dir = tempfile::tempdir().unwrap();
         let manager = TokenManager::new(temp_dir.path().to_path_buf());
 
+        const MODEL: &str = "gemini-3.1-pro-high";
+        let bucket = crate::proxy::common::model_mapping::normalize_to_standard_id(MODEL).unwrap();
         let mut quotas = HashMap::new();
-        quotas.insert("gemini-3-pro-high".to_string(), 100);
+        quotas.insert(bucket.clone(), 100);
         let mut limits = HashMap::new();
-        limits.insert("gemini-3-pro-high".to_string(), 64000);
+        limits.insert(bucket.clone(), 64000);
 
         let token1 = ProxyToken {
             account_id: "acc_transient_1".to_string(),
@@ -12162,7 +12164,7 @@ mod tests {
             timestamp: chrono::Utc::now().timestamp() + 3600,
             email: "acc1@example.com".to_string(),
             account_path: temp_dir.path().join("acc1.json"),
-            project_id: None,
+            project_id: Some("test-project".to_string()),
             subscription_tier: Some("PRO".to_string()),
             remaining_quota: Some(100),
             priority: 0,
@@ -12194,38 +12196,32 @@ mod tests {
 
         manager.tokens.insert(token1.account_id.clone(), token1);
 
-        // 模拟遭遇单次 429 导致账号被锁定 5 秒 (wait_sec = 5 > 2s)
-        manager.rate_limit_tracker.parse_from_error(
+        // #3685: a short 429 must expire before the account can be reused.
+        let tracker = &manager.rate_limit_tracker;
+        tracker.parse_from_error(
             "acc_transient_1",
             429,
-            None,
-            r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota)."}}"#,
-            Some("gemini-3-pro-high".to_string()),
-            &[60, 300],
+            Some("2"),
+            r#"{"error":{"code":429,"message":"Rate limit exceeded"}}"#,
+            Some(bucket.clone()),
+            &[2],
         );
-
-        assert!(manager
-            .rate_limit_tracker
-            .is_rate_limited("acc_transient_1", Some("gemini-3-pro-high")));
-        let wait = manager
-            .rate_limit_tracker
-            .get_remaining_wait("acc_transient_1", Some("gemini-3-pro-high"));
+        let limited = || tracker.is_rate_limited("acc_transient_1", Some(&bucket));
+        assert!(limited());
+        let request = manager.get_token("gemini", false, None, MODEL);
+        tokio::pin!(request);
         assert!(
-            wait > 2,
-            "Wait must be > 2s to test Layer 2 optimistic reset trigger"
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut request)
+                .await
+                .is_err()
         );
-
-        // [Issue #3506 核心断言] 发起新请求时，TokenManager 检测到全池受限但仅为瞬态 RateLimitExceeded，
-        // 必须成功触发乐观重置并解救账号，严禁直接抛出 503 "All accounts limited"
-        let res = manager
-            .get_token("gemini", false, None, "gemini-3.1-pro-high")
-            .await;
-        assert!(
-            res.is_ok(),
-            "Optimistic reset must rescue transiently rate limited account instead of returning 503 error"
-        );
-        let (token_str, _, _, _, _) = res.unwrap();
-        assert_eq!(token_str, "token1");
+        assert!(limited(), "selection must not erase a live cooldown");
+        let (token, _, _, _, _) = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+            .await
+            .expect("selection stalled")
+            .expect("account should recover after cooldown");
+        assert_eq!(token, "token1");
+        assert!(!limited());
     }
 
     #[tokio::test]
