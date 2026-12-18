@@ -224,7 +224,8 @@
         "desc": "客户端直控模式与自定义 Token 档位已下线：具备 thinkingLevel 的模型由模型档位直接决定等级（low / medium / high），其余模型沿用官方 thinkingBudget 默认值。客户端传入的思考档位仅在无后缀（裸）模型上生效，用于选择具体档位模型。"
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}}，如果请求正常请忽略"
+        "available": "antigravity hub latest: {{version}}，如果请求正常请忽略",
+        "dont_show_again": "不再提示"
     },
     "common": {
         "loading": "加载中...",
@@ -332,7 +333,8 @@
         "mini_view": "迷你悬浮窗"
     },
     "dashboard": {
-        "hello": "你好, 用户 👋",
+        "hello": "你好",
+        "hello_named": "你好，{{name}}",
         "refresh_quota": "刷新配额",
         "refreshing": "刷新中...",
         "total_accounts": "总账号数",
@@ -480,12 +482,13 @@
             "release_success": "已成功解除该账号的小黑屋限制，恢复正常调度"
         },
         "account": "账号",
-        "search_placeholder": "搜索邮箱...",
+        "search_placeholder": "搜索邮箱、名称或标签...",
         "all": "全部",
         "available": "可用",
         "low_quota": "低配额",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "异常",
         "forbidden_model_tooltip": "该模型已被 403 冻结，其他模型仍可调度",
@@ -575,6 +578,20 @@
         "forbidden_badge": "403",
         "forbidden_tooltip": "API 返回 403 Forbidden，账号无权使用 Gemini Code Assist",
         "forbidden_msg": "账号无权限，已跳过自动刷新",
+        "model_access": {
+            "title": "模型准入控制",
+            "desc": "控制当前账号允许或拒绝处理的模型请求。未配置时默认响应所有模型。",
+            "mode_all": "全部允许 (默认)",
+            "mode_allow": "仅允许白名单",
+            "mode_deny": "拒绝黑名单",
+            "badge_allow": "白名单",
+            "badge_deny": "黑名单",
+            "empty_allow_hint": "未添加任何模式，将无法响应任何模型请求",
+            "empty_deny_hint": "未添加任何模式，将不阻止任何模型",
+            "presets": "快捷通配符:",
+            "pattern_placeholder": "如 *claude*, gemini-2.5*"
+        },
+        "model_access_updated": "模型准入规则已更新",
         "status": {
             "forbidden": "403 Forbidden",
             "disabled": "账号已禁用",
@@ -767,7 +784,18 @@
             "last_used": "最后使用",
             "actions": "操作",
             "sort_by_reset_time": "点击按配额重置时间排序",
-            "sort_by_last_used": "点击按最后使用时间排序"
+            "sort_by_last_used": "点击按最后使用时间排序",
+            "quota_sort_target": "配额排序维度",
+            "sort_by_quota_metric": "按 {{metric}} 排序",
+            "sort_metric_gemini_5h": "Gemini · 5H",
+            "sort_metric_gemini_weekly": "Gemini · 周配额",
+            "sort_metric_claude_5h": "Claude/GPT · 5H",
+            "sort_metric_claude_weekly": "Claude/GPT · 周配额",
+            "sort_metric_argon_weekly": "Gemini 4 · 周配额",
+            "sort_metric_reset_time": "最早重置",
+            "sort_announcement": "已按 {{column}}（{{direction}}）排序，共 {{count}} 个账号",
+            "sort_direction_asc": "升序",
+            "sort_direction_desc": "降序"
         },
         "drag_to_reorder": "拖拽排序",
         "drag_disabled_during_sort": "已激活列排序，拖拽排序已暂停",
@@ -877,7 +905,11 @@
         "warmup_success": "账号重新测活成功！已恢复正常",
         "warmup_failed_warning": "锁定已清除，但测活仍未完全通过，请检查代理节点",
         "warmup_failed_warning_with_reason": "锁定已清除，但重新测活未通过：{{reason}}",
-        "clear_forbidden_failed": "解除 403 状态失败"
+        "clear_forbidden_failed": "解除 403 状态失败",
+        "selected_count": "已选 {{count}} 项",
+        "clear_selection": "取消选择",
+        "select_all": "全选账号",
+        "select_account": "选择 {{email}}"
     },
     "settings": {
         "save": "保存设置",
@@ -985,6 +1017,16 @@
             "title": "代理设置"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "推荐代理合作伙伴",
+                "title_pre": "Antigravity 账号专用",
+                "title_highlight": "静态住宅 IP",
+                "title_post": "",
+                "subtitle": "一个账号绑定一个独享 IP，HTTP / SOCKS5，不限流量，$4.90 起",
+                "discount": "8 折",
+                "copy": "复制优惠码",
+                "copied": "优惠码已复制"
+            },
             "title": "代理池",
             "strategy_priority": "按权重随机",
             "strategy_round_robin": "顺序循环",
@@ -1260,6 +1302,7 @@
         "status": {
             "running": "服务运行中",
             "stopped": "服务已停止",
+            "admin_only_port_hint": "管理监听就绪，AI 转发已关闭",
             "accounts_available": "{{count}} 个账号可用",
             "processing": "处理中..."
         },
@@ -1652,7 +1695,42 @@
                 "guide_preset_relay_desc": "推荐填写 <1>150 ~ 300 轮</1>。内存优先倾斜给长连接池，长对话冷历史托付 SQLite。",
                 "guide_preset_cluster_title": "1W+ ~ 10W+ 海量并发集群:",
                 "guide_preset_cluster_desc": "推荐填写 <1>50 ~ 100 轮</1>。单机无压承载数万并发会话，WAL 高速索引并发无锁秒级响应。",
-                "gemini_soft_budget_note": "⚠️ 思考预算特性说明：Google Gemini 上游将 thinkingBudget 视为启发式偏好（Soft Target）。面对超长 Prompt、复杂代码推演或 Agent 任务时，上游推理引擎会自动深入展开思考链，可能突破所设数值；设置为 0 则彻底关闭思考。"
+                "gemini_soft_budget_note": "⚠️ 思考预算特性说明：Google Gemini 上游将 thinkingBudget 视为启发式偏好（Soft Target）。面对超长 Prompt、复杂代码推演或 Agent 任务时，上游推理引擎会自动深入展开思考链，可能突破所设数值；设置为 0 则彻底关闭思考。",
+                "mode_mapping_title": "跨协议思考模式映射 (Thinking Mode Mapping)",
+                "mode_mapping_active": "单次映射生效中",
+                "mode_mapping_disabled": "已旁路透传",
+                "mode_mapping_desc": "统一接管 Claude / OpenAI / Responses / Gemini 传入的思考开关与强度（如 output_config.effort、reasoning_effort、thinkingLevel），在模型分档与 thinkingConfig 注入前执行单次映射，不再硬编码把 Max 压回 HIGH。",
+                "mode_presets_label": "快捷预设:",
+                "mode_preset_default": "官方对齐 (Max→XHigh)",
+                "mode_preset_force_xhigh": "默认拉满 (缺省→XHigh)",
+                "mode_preset_low_cost": "轻量省额 (降一档)",
+                "mode_reset_btn": "恢复默认",
+                "mode_source_default": "缺省 / Auto",
+                "mode_source_default_hint": "未传或 default / adaptive",
+                "mode_source_off": "关闭 / Off",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "跟随模型默认 (Auto)",
+                "mode_target_off": "关闭思考 (Off)",
+                "mode_target_minimal": "极低 (MINIMAL)",
+                "mode_target_low": "低 (LOW)",
+                "mode_target_medium": "中 (MEDIUM)",
+                "mode_target_high": "高 (HIGH)",
+                "mode_target_xhigh": "极高 (XHIGH / 100)",
+                "override_suffixed_title": "允许映射/客户端强度覆盖具名档位后缀",
+                "override_suffixed_desc": "默认关闭：仅裸模型（如 gemini-4-hydrogen）按思考强度选档，具名模型（如 -high）锁定后缀档位。开启后，当请求/映射给出显式强度时，将对多档位模型族重新分档，同时自动保护 gpt-oss-120b-medium、claude-opus-4-6-thinking 等单名模型。",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "超时设置"
@@ -1965,6 +2043,25 @@
             "original_placeholder": "原始名 (如 gemini-3.x-flash，x必须大于8)",
             "wildcard_rule_notice": "通配符规则（x 必须大于 8，如 3.9、3.10 自动转为 3.x-flash-tiered）",
             "wildcard_only_gemini_3x": "仅允许内置通配符 gemini-3.x-flash（x 必须大于 8），其他请填写具体模型 ID"
+        },
+        "model_bindings": {
+            "title": "全局模型-账号定向绑定",
+            "subtitle": "针对特定模型或通配符规则，将请求锁定或优先分配给指定账号集合。",
+            "add_rule": "添加定向绑定",
+            "empty": "暂无定向绑定规则，所有模型遵循全局负载均衡与账号准入策略。",
+            "pattern_label": "模型匹配模式 (通配符)",
+            "pattern_placeholder": "如 *claude*, *gemini*pro*, *opus*",
+            "policy_label": "调度策略",
+            "policy_exclusive": "专属锁定 (Exclusive)",
+            "policy_exclusive_desc": "仅由指定账号处理；指定账号全部满额或故障时直接失败，绝不外溢至其他账号",
+            "policy_priority": "优先调度 (Priority)",
+            "policy_priority_desc": "优先调度指定账号；当指定账号满额或进入冷却小黑屋时，优雅降级回退到常规账号池",
+            "accounts_label": "绑定账号集合",
+            "accounts_selected": "已选择 {{count}} 个账号",
+            "select_all": "全选",
+            "deselect_all": "清空选择",
+            "enabled_label": "启用状态",
+            "specificity_tip": "特异度评分: {{spec}} (非通配符字符越多优先级越高；相同特异度下专属策略优先)"
         },
         "examples": {
             "title": "使用示例"
@@ -2485,9 +2582,14 @@
         "minute": "分钟",
         "minute_1h": "1小时 (1m)",
         "minute_24h": "24小时 (5m)",
-        "hourly": "小时",
-        "daily": "日",
-        "weekly": "周",
+        "minute_tip": "按分钟粒度查看近 1 小时 / 24 小时",
+        "hourly": "24小时",
+        "hourly_tip": "近 24 小时滚动统计 (按小时聚合)",
+        "daily": "今日",
+        "daily_tip": "今日 00:00 至今 (按小时聚合)",
+        "weekly": "近7天",
+        "weekly_tip": "近 7 天含今日 (按日聚合)",
+        "all_time_tip": "全部历史记录 (按日聚合)",
         "total_tokens": "总 Token",
         "input_tokens": "输入 Token",
         "output_tokens": "输出 Token",
@@ -2526,7 +2628,7 @@
         "no_data": "暂无数据",
         "mode_cockpit": "总览看板",
         "mode_insights": "深度洞察",
-        "empty_range_hint": "当前时段无调用，可切换至「周」或「全部历史」",
+        "empty_range_hint": "当前时段无调用，可切换至「近7天」或「全部历史」",
         "mode_classic": "经典看板",
         "activity": "活跃度",
         "weeks_count": "{{count}} 周",
@@ -2836,12 +2938,25 @@
         "account_disabled": "已禁用",
         "account_proxy_disabled": "已停用代理",
         "missing_accounts_warning": "部分绑定的账号已不存在，可在下方移除。",
-        "all_accounts_hint": "此 Token 可访问账号池中的所有可用账号。"
+        "all_accounts_hint": "此 Token 可访问账号池中的所有可用账号。",
+        "model_scope": "模型范围",
+        "model_mode_all": "全部模型",
+        "model_mode_allow": "允许白名单",
+        "model_mode_deny": "禁止黑名单",
+        "model_allow_count": "允许 {{count}} 项",
+        "model_deny_count": "禁用 {{count}} 项",
+        "all_models_hint": "此 Token 可访问所有已启用的反代模型。",
+        "model_empty_allow_hint": "暂未添加规则：空白名单将拒绝所有模型请求。",
+        "model_empty_deny_hint": "暂未添加规则：所有模型均保持允许。",
+        "model_pattern_placeholder": "如 *claude*, gemini-2.5-*（支持 * 和 ? 通配符）",
+        "model_add_pattern": "添加",
+        "model_presets": "常用通配符：",
+        "search_models_placeholder": "搜索并勾选模型 ID...",
+        "no_models_found": "未找到匹配的模型 ID"
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN 中转站",
         "eyebrow": "中转站",
-        "double11Badge": "双 11 特惠中",
         "description": "Antigravity Tools 官方合作中转站，为用户提供稳定、开放、高性价比的大模型 API 接入服务。支持 Claude、OpenAI、Gemini 等主流模型，适合在 Codex、Gemini CLI、Claude Code 及其他开发工具中统一配置使用。通过 Antigravity Tools 专属链接注册，可享受最高充值永久 95 折优惠。",
         "viewNow": "立即查看",
         "usage": {

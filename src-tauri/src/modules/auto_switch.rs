@@ -277,7 +277,8 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
         if let Some(ref tier) = q.subscription_tier {
             match tier.to_uppercase().as_str() {
                 "ULTRA" => score += 2000,
-                "PRO" => score += 1000,
+                "PRO" | "ENTERPRISE" => score += 1000,
+                "PLUS" => score += 500,
                 _ => {}
             }
         }
@@ -601,6 +602,27 @@ mod tests {
         let best = find_best_candidate("current", &accounts, 10, &monitored);
         assert!(best.is_some());
         assert_eq!(best.unwrap().id, "cand2");
+    }
+
+    #[test]
+    fn test_calculate_candidate_score_tier_hierarchy() {
+        let monitored = vec!["claude".to_string()];
+        let ultra = make_test_account("u", "u@test.com", 50, 50, Some("ULTRA"));
+        let pro = make_test_account("p", "p@test.com", 50, 50, Some("PRO"));
+        let enterprise = make_test_account("e", "e@test.com", 50, 50, Some("ENTERPRISE"));
+        let plus = make_test_account("pl", "pl@test.com", 50, 50, Some("PLUS"));
+        let free = make_test_account("f", "f@test.com", 50, 50, Some("FREE"));
+
+        let s_ultra = calculate_candidate_score(&ultra, &monitored);
+        let s_pro = calculate_candidate_score(&pro, &monitored);
+        let s_ent = calculate_candidate_score(&enterprise, &monitored);
+        let s_plus = calculate_candidate_score(&plus, &monitored);
+        let s_free = calculate_candidate_score(&free, &monitored);
+
+        assert!(s_ultra > s_pro);
+        assert_eq!(s_pro, s_ent);
+        assert!(s_pro > s_plus);
+        assert!(s_plus > s_free);
     }
 
     #[test]

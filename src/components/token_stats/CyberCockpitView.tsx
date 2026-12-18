@@ -33,6 +33,8 @@ interface CyberCockpitViewProps {
     modelShareItems: ModelShareItem[];
     accountData: AccountTokenStats[];
     timeRange: 'minute' | 'hourly' | 'daily' | 'weekly' | 'all';
+    minuteSpan?: '1h' | '24h';
+    rankingQuery?: { timeRange: 'minute' | 'hourly' | 'daily' | 'weekly' | 'all'; startTs: number; seq: number } | null;
     totalEstimatedCost: number;
     cacheMetrics: { hitRate: number; savings: number };
     formatNumber: (n: number) => string;
@@ -64,6 +66,8 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
     modelShareItems = [],
     accountData = [],
     timeRange,
+    minuteSpan,
+    rankingQuery,
     totalEstimatedCost,
     cacheMetrics,
     formatNumber,
@@ -81,13 +85,14 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
 
     // 获取用户 Token 消耗排行榜数据
     useEffect(() => {
+        if (!rankingQuery) return;
         let isMounted = true;
         const fetchUserRankings = async () => {
             try {
                 setUserTokensLoading(true);
                 const res = await invoke<UserTokenRankItem[]>('get_user_tokens_ranking', {
-                    timeRange,
-                    time_range: timeRange,
+                    timeRange: rankingQuery.timeRange,
+                    startTs: rankingQuery.startTs,
                 });
                 if (isMounted && Array.isArray(res)) {
                     setUserTokensRank(res);
@@ -104,7 +109,7 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
         return () => {
             isMounted = false;
         };
-    }, [timeRange, summary]);
+    }, [rankingQuery]);
 
     // 1. 输入输出比例与生成比（兼顾 Claude 历史未合并 prompt 模式）
     const inOutRatio = useMemo(() => {
@@ -380,13 +385,13 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                                     {t('token_stats.cockpit_period_label', '周期')}:{' '}
                                     <strong className="text-gray-900 dark:text-white">
                                         {timeRange === 'minute'
-                                            ? t('token_stats.minute', '分钟')
-                                            : timeRange === 'hourly'
-                                            ? t('token_stats.hourly', '小时')
+                                            ? `${t('token_stats.minute', '分钟')} (${minuteSpan || '1h'})`
                                             : timeRange === 'daily'
-                                            ? t('token_stats.daily', '日')
+                                            ? t('token_stats.daily', '今日')
+                                            : timeRange === 'hourly'
+                                            ? t('token_stats.hourly', '24小时')
                                             : timeRange === 'weekly'
-                                            ? t('token_stats.weekly', '周')
+                                            ? t('token_stats.weekly', '近7天')
                                             : t('token_stats.all_time', '全部历史')}
                                     </strong>
                                 </span>

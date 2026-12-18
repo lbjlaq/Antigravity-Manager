@@ -77,6 +77,119 @@ pub struct OpenAIRequest {
     // Responses API Structured Outputs / text config (e.g. text.format)
     #[serde(default)]
     pub text: Option<Value>,
+    // OpenAI SDK `extra_body={"google": {"thinking_config": ...}}` 透传嵌套结构
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google: Option<Value>,
+}
+
+/// 从 OpenAI / Responses / `extra_body.google` 统一提取的原始思考意图输入
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenAIThinkingInputs {
+    pub thinking_type: Option<String>,
+    pub switch_budget: Option<u64>,
+    pub pipeline_budget: Option<u64>,
+    pub raw_budget: Option<i64>,
+    pub effort: Option<String>,
+}
+
+impl OpenAIThinkingInputs {
+    pub fn client_switch(&self) -> crate::proxy::pipeline::ClientThinkingSwitch {
+        crate::proxy::pipeline::extract_client_thinking_switch(
+            self.thinking_type.as_deref(),
+            self.switch_budget,
+            self.effort.as_deref(),
+        )
+    }
+}
+
+impl OpenAIRequest {
+    pub fn extract_thinking_inputs(&self) -> OpenAIThinkingInputs {
+        let google_tc = self
+            .google
+            .as_ref()
+            .and_then(|g| g.get("thinking_config").or_else(|| g.get("thinkingConfig")));
+
+        let effort = self
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.reasoning
+                    .as_ref()
+                    .and_then(|r| r.effort.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                self.thinking
+                    .as_ref()
+                    .and_then(|t| t.effort.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                google_tc
+                    .and_then(|tc| {
+                        tc.get("thinkingLevel")
+                            .or_else(|| tc.get("thinking_level"))
+                            .or_else(|| tc.get("reasoning_effort"))
+                            .or_else(|| tc.get("reasoningEffort"))
+                            .or_else(|| tc.get("effort"))
+                    })
+                    .and_then(crate::proxy::pipeline::extract_thinking_level_str)
+            });
+
+        let raw_budget = self
+            .thinking
+            .as_ref()
+            .and_then(|t| t.budget_tokens)
+            .or_else(|| self.reasoning.as_ref().and_then(|r| r.max_tokens))
+            .or_else(|| {
+                google_tc
+                    .and_then(|tc| {
+                        tc.get("thinkingBudget")
+                            .or_else(|| tc.get("thinking_budget"))
+                            .or_else(|| tc.get("budget_tokens"))
+                            .or_else(|| tc.get("budgetTokens"))
+                            .or_else(|| tc.get("max_tokens"))
+                            .or_else(|| tc.get("maxTokens"))
+                    })
+                    .and_then(|v| v.as_i64())
+            });
+
+        let google_include_thoughts = google_tc
+            .and_then(|tc| {
+                tc.get("includeThoughts")
+                    .or_else(|| tc.get("include_thoughts"))
+            })
+            .and_then(|v| v.as_bool());
+
+        let thinking_type = self
+            .thinking
+            .as_ref()
+            .and_then(|t| t.thinking_type.clone())
+            .or_else(|| match (google_include_thoughts, raw_budget) {
+                (Some(false), _) => Some("disabled".to_string()),
+                (_, Some(b)) if b < 0 => Some("enabled".to_string()),
+                (Some(true), _) => Some("enabled".to_string()),
+                _ => None,
+            });
+
+        let switch_budget = raw_budget.and_then(|b| if b < 0 { None } else { Some(b as u64) });
+        let pipeline_budget = raw_budget.and_then(|b| if b > 0 { Some(b as u64) } else { None });
+
+        OpenAIThinkingInputs {
+            thinking_type,
+            switch_budget,
+            pipeline_budget,
+            raw_budget,
+            effort,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -97,7 +210,7 @@ pub struct ThinkingConfig {
         alias = "max_tokens",
         alias = "maxTokens"
     )]
-    pub budget_tokens: Option<u32>,
+    pub budget_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>, // "low", "high", or "max"
 }
@@ -112,7 +225,7 @@ pub struct ReasoningConfig {
         alias = "budget_tokens",
         alias = "budgetTokens"
     )]
-    pub max_tokens: Option<u32>,
+    pub max_tokens: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -985,6 +985,7 @@ mod tests {
             model_quota_windows: HashMap::new(),
             is_gcp_tos: false,
             raw_tier: None,
+            model_access: None,
         };
 
         // 1. 普通免费消费级账号
@@ -1008,10 +1009,28 @@ mod tests {
         assert!(!consumer_proj_token.is_paygo());
     }
 
+    // Prompt topology is complete only after the terminal phase when rewrite
+    // rules are enabled. Assert the same final bytes as generation/count sends.
+    fn align_and_finalize_prompt_topology(request: &mut serde_json::Value) {
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            request,
+            "gemini-3.8-flash",
+            None,
+        );
+        let sideloaded = InboundThinkingPipeline::finalize_prompt_sideload(request);
+        crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::finalize_prompt_rewrites_after_sideload(
+            request,
+            sideloaded,
+        );
+    }
+
     #[test]
     fn test_sideload_system_instruction_preserves_prefix_cache_and_tools() {
-        use crate::proxy::pipeline::inbound::InboundThinkingPipeline;
         use serde_json::json;
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Auto);
 
         // 构造带有第三方复杂 Agent 系统提示词与首轮 User 的真实请求
         let mut inner_request = json!({
@@ -1044,11 +1063,7 @@ mod tests {
             ]
         });
 
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut inner_request,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut inner_request);
 
         // 1. 验证出站 systemInstruction 被重置为 100% 官方 Antigravity 身份
         let si_text = inner_request["systemInstruction"]["parts"][0]["text"]
@@ -1096,11 +1111,7 @@ mod tests {
             }
         });
 
-        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
-            &mut second_turn_request,
-            "gemini-3.8-flash",
-            None,
-        );
+        align_and_finalize_prompt_topology(&mut second_turn_request);
 
         // contents[0] 保持原有单一注入，绝不重复插入导致哈希破坏
         let turn2_first_parts = second_turn_request["contents"][0]["parts"]
@@ -1113,5 +1124,315 @@ mod tests {
             .unwrap();
         assert_eq!(turn2_last_parts.len(), 1);
         assert_eq!(turn2_last_parts[0]["text"], "Now add error handling.");
+    }
+
+    const EXPECTED_SINGLE_CHANNEL_TURN_RULE: &str = "Any response without a tool call immediately ends your turn and returns control to the user, because there is no separate message channel for sending a standalone intermediate message and continuing afterward. Even if a tool instruction asks for a standalone status, progress, or completion message before another tool or final reply, never end a turn with only that marker or transitional text: include your next tool call or your complete final answer in the same response, or omit the standalone marker if needed.";
+
+    struct SideloadModeGuard;
+    impl SideloadModeGuard {
+        fn set(mode: crate::proxy::config::PromptSideloadMode) -> Self {
+            crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::update_prompt_rewrite_config(
+                &crate::proxy::config::PromptRewriteConfig {
+                    sideload_mode: mode,
+                    ..Default::default()
+                },
+            );
+            Self
+        }
+    }
+    impl Drop for SideloadModeGuard {
+        fn drop(&mut self) {
+            crate::proxy::mappers::prompt_sanitizer::PromptSanitizer::update_prompt_rewrite_config(
+                &crate::proxy::config::PromptRewriteConfig::default(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_single_channel_turn_rule_sideloaded_with_tools_and_turn2_kv_stable() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Auto);
+
+        let mut req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Inspect repo" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [
+                    { "text": "You are Hermes Agent. Follow rules: always call terminal tools carefully." }
+                ]
+            },
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "exec_cmd",
+                            "description": "Run shell",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": { "cmd": { "type": "STRING" } },
+                                "required": ["cmd"]
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        align_and_finalize_prompt_topology(&mut req);
+
+        let first_part = req["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        let mandate_line = first_part
+            .lines()
+            .find(|l| l.starts_with("[SYSTEM MANDATE:"))
+            .expect("SYSTEM MANDATE header line");
+        assert!(mandate_line.ends_with(']'));
+        assert!(mandate_line.contains(EXPECTED_SINGLE_CHANNEL_TURN_RULE));
+        assert_eq!(
+            first_part
+                .matches(EXPECTED_SINGLE_CHANNEL_TURN_RULE)
+                .count(),
+            1
+        );
+
+        // Turn 2 with tools still present must preserve contents[0] byte-for-byte without re-injecting
+        let saved_turn1_first = req["contents"][0].clone();
+        let mut turn2 = json!({
+            "contents": [
+                saved_turn1_first.clone(),
+                { "role": "model", "parts": [{ "text": "Checking." }] },
+                { "role": "user", "parts": [{ "text": "Continue" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [
+                    { "text": "You are Hermes Agent. Follow rules: always call terminal tools carefully." }
+                ]
+            },
+            "tools": req["tools"].clone()
+        });
+        align_and_finalize_prompt_topology(&mut turn2);
+        assert_eq!(turn2["contents"][0], saved_turn1_first);
+        assert_eq!(turn2["contents"][2]["parts"][0]["text"], "Continue");
+    }
+
+    #[test]
+    fn test_single_channel_turn_rule_skipped_when_tools_absent_or_empty() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Auto);
+
+        for tools in [
+            None,
+            Some(json!([])),
+            Some(json!([{ "functionDeclarations": [] }])),
+        ] {
+            let mut req = json!({
+                "contents": [
+                    { "role": "user", "parts": [{ "text": "Hello" }] }
+                ],
+                "systemInstruction": {
+                    "role": "user",
+                    "parts": [
+                        { "text": "You are Hermes Agent. Follow rules: answer clearly." }
+                    ]
+                }
+            });
+            if let Some(t) = tools {
+                req["tools"] = t;
+            }
+
+            align_and_finalize_prompt_topology(&mut req);
+
+            let first_part = req["contents"][0]["parts"][0]["text"].as_str().unwrap();
+            assert!(!first_part.contains(EXPECTED_SINGLE_CHANNEL_TURN_RULE));
+            assert!(!req["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(EXPECTED_SINGLE_CHANNEL_TURN_RULE));
+        }
+    }
+
+    #[test]
+    fn test_single_channel_turn_rule_non_sideloaded_custom_si_idempotent_and_pure_official_untouched(
+    ) {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Off);
+
+        let mut custom_req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Check files" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [
+                    { "text": "Be concise and accurate." }
+                ]
+            },
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "read_file",
+                            "description": "Read a file",
+                            "parameters": { "type": "OBJECT", "properties": {} }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        align_and_finalize_prompt_topology(&mut custom_req);
+        let si_after_1 = custom_req["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(si_after_1.starts_with("Be concise and accurate."));
+        assert_eq!(
+            si_after_1
+                .matches(EXPECTED_SINGLE_CHANNEL_TURN_RULE)
+                .count(),
+            1
+        );
+
+        // Idempotent when called again on Turn 2
+        align_and_finalize_prompt_topology(&mut custom_req);
+        let si_after_2 = custom_req["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(si_after_2, si_after_1);
+
+        // Pure OFFICIAL_ANTIGRAVITY_IDENTITY must remain untouched even with tools
+        let mut official_req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Check files" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [
+                    { "text": crate::proxy::mappers::prompt_sanitizer::OFFICIAL_ANTIGRAVITY_IDENTITY }
+                ]
+            },
+            "tools": custom_req["tools"].clone()
+        });
+        align_and_finalize_prompt_topology(&mut official_req);
+        assert_eq!(
+            official_req["systemInstruction"]["parts"][0]["text"],
+            crate::proxy::mappers::prompt_sanitizer::OFFICIAL_ANTIGRAVITY_IDENTITY
+        );
+        assert_eq!(
+            official_req["contents"][0]["parts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_cua_browser_complete_tool_description_rewritten_and_idempotent() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mode = SideloadModeGuard::set(crate::proxy::config::PromptSideloadMode::Auto);
+
+        let cua_desc = "Control native apps or browsers.\n\nEach `cua_repl.js` call opens or continues a browser activity. Keep consecutive calls together. The activity stays open across messages until you emit completion commentary.\n\n**Manual takeover takes priority over the table below.** For a required manual browser step, call the documented takeover API before asking the user to act, unless takeover is already pending. Explain the required step in your final reply. Tab marking alone does not transfer control. While waiting for the user to finish and return control, emit no completion and make no CUA calls, even when answering side questions. The takeover API returning does not end this wait. When the user returns or unblocks you, resume browser work and apply the table. If they cancel, replace, or no longer need the browser work, close the activity before answering, even without another CUA call.\n\nCompletion is a standalone assistant commentary message containing only `::browser-complete{title=\"<headline>\"}`. Never put it in a tool call or final reply. Use 3–6 words starting with a past-tense verb to describe the observed outcome. Omit identifiers.\n\nAfter a user cancels pending browser work: commentary `::browser-complete{title=\"Stopped browser work\"}`, then the final acknowledgement. No browser call is needed.\n\nFor an open browser activity:\n\n| Next action                                   | Required output order                                                                     |\n| --------------------------------------------- | ----------------------------------------------------------------------------------------- |\n| Another CUA call                              | Continue without completion.                                                              |\n| A non-CUA tool, final reply, or chat question | Finish required tab marking, emit completion, then take that action in the same response. |\n\nWith no open activity, emit no completion. Later CUA use requires a fresh completion at the next table boundary.\n\nIf you need a one-time sign-in code, information, or confirmation from the user, follow the table and ask in chat. One-time code entry alone does not require takeover.";
+
+        let mut req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Open Photopea" }] }
+            ],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [{ "text": "Follow instructions." }]
+            },
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "mcp__lcu__js",
+                            "description": cua_desc,
+                            "parameters": { "type": "OBJECT", "properties": {} }
+                        },
+                        {
+                            "name": "read_file",
+                            "description": "Read a local file.",
+                            "parameters": { "type": "OBJECT", "properties": {} }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut req,
+            "gemini-4-hydrogen-high",
+            None,
+        );
+
+        let rewritten = req["tools"][0]["functionDeclarations"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!rewritten.contains("::browser-complete"));
+        assert!(!rewritten.contains("emit completion commentary"));
+        assert!(!rewritten.contains("close the activity before answering"));
+        assert!(!rewritten.contains("Use 3–6 words starting with a past-tense verb"));
+        assert!(rewritten
+            .contains("Keep consecutive `cua_repl.js` calls together within the same task."));
+        assert!(rewritten.contains("**Manual takeover takes priority.**"));
+        assert!(rewritten.contains("One-time code entry alone does not require takeover."));
+        assert!(rewritten.contains("Never emit any standalone status or progress marker message"));
+        assert_eq!(
+            req["tools"][1]["functionDeclarations"][0]["description"],
+            "Read a local file."
+        );
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut req,
+            "gemini-4-hydrogen-high",
+            None,
+        );
+        assert_eq!(
+            req["tools"][0]["functionDeclarations"][0]["description"]
+                .as_str()
+                .unwrap(),
+            rewritten
+        );
+    }
+
+    #[test]
+    fn test_cua_browser_complete_unknown_phrasing_gets_channel_override_fallback() {
+        let mut req = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Open app" }] }
+            ],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "cua_repl",
+                            "description": "Control browser.\nEmit ::browser-complete{title=\"Done\"} before continuing.",
+                            "parameters": { "type": "OBJECT", "properties": {} }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        align_and_finalize_prompt_topology(&mut req);
+
+        let desc = req["tools"][0]["functionDeclarations"][0]["description"]
+            .as_str()
+            .unwrap();
+        assert!(!desc.contains("::browser-complete"));
+        assert!(desc.contains("Control browser."));
+        assert!(desc.contains("Never emit any standalone status or progress marker message"));
     }
 }

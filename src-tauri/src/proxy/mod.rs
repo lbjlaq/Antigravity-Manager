@@ -33,6 +33,7 @@ pub mod session_manager; // 会话指纹管理
 pub mod signature_cache; // Signature Cache (v3.3.16)
 pub mod stage_trace; // 请求阶段时间线（可观测性）
 pub mod sticky_config; // 粘性调度配置
+pub mod text_scheduler; // 文本请求账号级并发与 RPM 调度器
 pub mod thinking_store; // 服务端完整思考块存储
 pub mod upstream; // 上游客户端
 pub mod video; // 视频处理模块
@@ -46,6 +47,8 @@ pub use config::update_multimodal_config;
 pub use config::update_stream_timeout_config;
 pub use config::update_thinking_budget_config;
 pub use config::update_upload_timeout_config;
+pub use config::ModelAccountBinding;
+pub use config::ModelBindingPolicy;
 pub use config::ProxyAuthMode;
 pub use config::ProxyConfig;
 pub use config::ProxyPoolConfig;

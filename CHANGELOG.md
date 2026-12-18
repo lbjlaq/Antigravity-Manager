@@ -3,6 +3,88 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.7 (2026-12-17)**:
+        -   Windows 上切换 agy CLI 账号时，同步启用的 WSL 环境，并避免覆盖 Classic 共用凭据。 (Fixes #4240, PR #4251, Thanks to @koeria)
+
+    *   **v5.0.6 (2026-12-06)**:
+        > v5.0.6 聚焦账号封禁探针可靠性、OAuth 与切号流程、账户页无障碍体验，并修正合作中转站价格和英文文档导航。
+
+        -   **账号封禁探针持久化与模型解析修复**: 仅在探针得到权威 `NotBanned` 结果后持久化冷却时间；遇到 `Unknown` 时允许后续刷新立即重试，并动态解析可用的后台探针模型 (Fixes #4201, Ref #4200, PR #4218, #4221, Thanks to @koeria)。
+        -   **Hub 桌面端切号凭据回退**: 切换账号时同步更新 Hub 桌面端的数据目录凭据文件，避免系统钥匙串不可用时仍停留在欢迎页 (Fixes #4149, PR #4169, Thanks to @koeria)。
+        -   **非联网请求类型配置**: 新增实验性 `request_type_mode` 配置，可为非联网请求选择 `agent`、`standard` 或 `none`；默认保持原有行为 (Fixes #4160, PR #4170, Thanks to @koeria)。
+        -   **OAuth 补交授权码状态修复**: 若 OAuth 回调已保存账号，之后补交授权码会正确显示成功 (Fixes #4193, PR #4196, Thanks to @koeria)。
+        -   **账户页无障碍改进**: 为每页条数选择器关联可访问名称，并向列表/网格视图按钮公开选中状态 (PR #4182, #4183, Thanks to @chenxiaokeng666-prog)。
+        -   **合作伙伴信息与文档修正**: 将 ProxyLane 展示价格更正为 `$4.90`，并修复英文 README 的章节导航链接 (PR #4197, Thanks to @SwiftAdviser; PR #4179, Thanks to @chenxiaokeng666-prog)。
+
+    *   **v5.0.5 (2026-12-03)**:
+        > 从 v5.0.4 演进至 v5.0.5，历经 11 个预览版持续迭代，系统完成了文本请求按账号主动并发/RPM 限流、Token 级模型权限管控与账号绑定、CLI/Headless 生态加固及 UI 交互全面打磨：
+
+        -   **调度内核与限流**: 新增进程级 `TextScheduler` 实现文本请求按账号主动并发上限与 60s 严格滑动窗口 RPM 限流（支持 `ABV_TEXT_*` 环境变量与热更新），`CacheFirst` 饱和原地等待不解绑、`Balance` 自动溢出；支持模型账号绑定（Exclusive/Priority）、Google AI Plus 订阅识别与 `/v1/quota` 编程接口 (Ref #4174, Fixes #4004, #470, PR #4161)。
+        -   **Token 权限与统计治理**: 支持 UserToken 按模型通配符白名单/黑名单、别名搜索与多标签管理；统一 Token 统计时间窗语义并复用 `token_stats_hourly` 边界切分，修复 0–59 分整点桶偏移与今日真实请求数统计 (Fixes #1817, #3039, #4147, PR #4145, #4146, #4148, #4152, #4158, Thanks to @Lin-xun1113, @UnnamedPeople-Chin)。
+        -   **CLI 与平台安全加固**: 修复 macOS 被动 Keychain 无弹窗与 `changeAcl` 死锁、隔离 ACP 凭据；CLI `switch -c` 基于 `workspace_uris` 精准续接会话并加固 `Ctrl+Z` / `SIGTTOU` 锁清理；支持 Headless 独立产物与双端安装脚本 (Fixes #4043, PR #4062, #4091, #4097, #4114, #4167, Thanks to @zainulhasan, @r4p0)。
+        -   **前端体验与可访问性**: 账号列表新增持久化 `Claude/GPT` 配额显隐开关、自适应进度条与单行工具栏对齐；Hub 更新提示支持持久化关闭，新增无障碍 `SelectionCheckbox` 与 12 语种同步 (Fixes #4166, #4171, PR #4100, #4101, #4172, Thanks to @UnnamedPeople-Chin)。
+
+    *   **v5.0.5-beta.11 (2026-12-03)**:
+        -   **[调度内核与限流] 文本请求按账号主动并发与滑动窗口 RPM 限流 (Ref #4174)**:
+            -   **进程级 `TextScheduler` 与热更新配置**: 新增 `proxy.text_scheduler`（支持 `per_account_concurrency`、`per_account_rpm`、`per_account_model_rpm`、`saturation_wait_seconds` 及 `ABV_TEXT_*` 环境变量覆写，默认 `0` 不限制，配置保存即时热生效），在选号准入阶段原子占位并支持 429 + `Retry-After` 响应。
+            -   **粘性会话保护与全协议统一接入**: 统一接入 Gemini / Claude / OpenAI Chat / Responses 四条文本链路及 `RetrySameAccount` 重试路径；未发往上游前取消自动回滚 RPM 计数，已发往上游后 SSE 断流仅释放并发槽位；`CacheFirst` 饱和原地等待不解绑会话，`Balance` / `PerformanceFirst` 自动溢出切换。
+
+    *   **v5.0.5-beta.10 (2026-12-03)**:
+        -   **[账号列表配额筛选与 UI 全面打磨、Hub 更新提示持久化] (Fixes #4166, Fixes #4171, PR #4172, Thanks to @UnnamedPeople-Chin)**:
+            -   **Claude/GPT 配额显隐开关与自适应进度条**: 在账号列表「模型配额」表头新增持久化 `Claude/GPT` 显隐切换（同步作用于首页与 Mini 窗口），自动隐藏无配额数据账号的空占位卡片，并将配额条升级为全高度柔和进度填充与精简分组名称（`Gemini` / `Claude`），同时隐藏 0 数量等级标签使顶部工具栏单行对齐。(Fixes #4166)
+            -   **Hub 更新提示持久化与表格交互优化**: 为 Hub 更新 Toast 新增「不再提示」持久化开关并调整至底部居中避免遮挡工具栏；新增无障碍 `SelectionCheckbox` 替换变形的复选框并同步 12 语种文案。(Fixes #4171, PR #4172, Thanks to @UnnamedPeople-Chin)
+        -   **[Google AI Plus 等级支持、CLI `switch -c` 会话精准续接与上游流水线对齐] (PR #4158, PR #4159, PR #4161, PR #4163, PR #4167, Thanks to @zainulhasan)**:
+            -   **CLI `switch -c` 工作区会话解析与锁加固**: 基于 `workspace_uris` 精准匹配当前目录会话，修复 `Ctrl+Z` 挂起进程残留锁与 `SIGTTOU` 二次挂起问题。(PR #4167, Thanks to @zainulhasan)
+            -   **Plus 订阅识别与核心流水线优化**: 识别 `g1-plus-tier`（Google AI Plus）订阅等级与自动切号门禁；在最终信封构建后执行 Prompt 重写并对齐捕获快照；复用 `token_stats_hourly` 边界切分优化统计查询性能，防止旧配额快照覆盖新桶。(PR #4158, PR #4159, PR #4161, PR #4163)
+
+    *   **v5.0.5-beta.9 (2026-12-01)**:
+        -   **[Token 统计时间范围统一与跨模块口径对齐、UserToken 今日请求真实统计] (Fixes #4147, PR #4148, PR #4152, Thanks to @Lin-xun1113, @UnnamedPeople-Chin)**:
+            -   **统一时间窗语义与精确截止边界**: 将 Token 统计页顶部切换整理为严格单调的时间范围（`分钟 (1h|24h)` → `今日` → `24小时` → `近7天` → `全部历史`），前端刷新时冻结统一 `startTs` 并透传至全部 Tauri 与 HTTP 接口；后端 `hourly/daily/account/summary` 统一查询 `token_usage` 消除 0–59 分钟整点桶偏移与 `daily` 多算 1 天的问题，对齐用户排行并同步全部 12 语种文案。(Fixes #4147, PR #4148, Thanks to @Lin-xun1113)
+            -   **UserToken 概览接入今日真实请求数**: 在 `user_token_db` 新增基于本地午夜的 `count_today_requests()` 查询，替换 `get_user_token_summary` 中硬编码的 `today_requests: 0`。(PR #4152, Thanks to @UnnamedPeople-Chin)
+        -   **[最终出站模型 ACL 校验、账号范围自适应路由与配置并发发布序列化] (Ref #1817, PR #4153, PR #4154, Thanks to @DNAlec)**:
+            -   **协议无关最终模型准入与授权账号配额路由**: 在协议无关的上游传输入口校验最终规范模型（封堵分层路由与图片别名绕过黑名单），规则随请求上下文透传至图片子任务与 WebSocket 请求，拒绝直接返回 `403` 且不重试、不惩罚账号、不解绑会话（Claude 保留本地 `403` 不再转 `503`）；Opus 自适应路由改为仅统计 Token 授权账号的正配额。(Ref #1817, PR #4153, Thanks to @DNAlec)
+            -   **配置版本乐观锁（HTTP 409）与运行态发布序列化**: 引入 `config_revision` 原子版本校验以拒绝并发旧快照覆盖（旧快照返回 `409 Conflict`，成功返回完整配置与新版本）；通用保存与模型映射、安全设置、日志开关、固定账号及代理绑定共享异步发布锁（先落盘再更新内存）；配套前端 `configCoordinator` 排队保存与字段级草稿合并，并更新 `docs/API_REFERENCE.md`。(PR #4154, Thanks to @DNAlec)
+
+    *   **v5.0.5-beta.8 (2026-11-30)**:
+        -   **[UserToken 模型黑白名单、`GET /v1/quota` 端点、429/403 故障转移加固与 `/health` 状态对齐] (Fixes #1817, Fixes #470, Fixes #2235, Fixes #2355, Fixes #2338, Fixes #2312, Fixes #2183, Fixes #3204, Fixes #3213, PR #4124, PR #4133, PR #4134, PR #4135, PR #4143, PR #4144, PR #4146, Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)**:
+            -   **细粒度 UserToken 模型准入与 `count_tokens` 映射校验**: 为每个代理令牌新增通配符模型白名单/黑名单（`Allow`/`Deny`/`All`），并在 Claude `/v1/messages/count_tokens` 入口同步解析 `custom_mapping` 后执行模型准入校验，防止受限令牌通过自定义别名探测禁用目标模型。(Fixes #1817, PR #4146, Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)
+            -   **多账号 429 快速轮换与出口 IP 地区 403 内存守卫**: 将 `scheduling_allows_grace(mode, pool_size)` 接入 OpenAI Chat Completions、Responses 与 Gemini 处理器，使多账号 `Balance` 与 `PerformanceFirst` 模式遭遇 429 时立即切号而不再原地 `GraceRetry`；新增 `ForbiddenApplyResult::Skipped`，避免出口 IP 地区限制 403 清空粘性会话或污染内存 `forbidden_models`；同时将 `INSUFFICIENT_G1_CREDITS_BALANCE` 归类为硬配额耗尽以快速避让。(Fixes #3213, Fixes #3204, PR #4124, Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)
+            -   **新增 `/v1/quota` 接口、停服 `/health` 返回 503 与音频/监控加固**: 新增 `GET /v1/quota` 编程式配额查询接口；代理停服时公开 `/health` 与 `/healthz` 返回 `503` 并支持停服状态下加载与编辑账号代理绑定；音频转写补充模型校验、容量错误切号及思考/拒答片段过滤，非 200 日志补全上游账号邮箱记录，Claude `count_tokens` 标记为 `offline-estimate`。(Fixes #470, Fixes #2235, Fixes #2183, Fixes #2312, Fixes #2355, Fixes #2338, PR #4133, PR #4134, PR #4135, PR #4143, PR #4144, Thanks to @UnnamedPeople-Chin)
+        -   **[跨协议思考模式映射、参数兼容与单通道流水线加固] (Fixes #4137, Ref #4019, Ref #3937, Ref #4129, Ref #4130, PR #4129, PR #4131, PR #4138, PR #4140, Thanks to @cubelikeplayDaniel, @charzhou)**:
+            -   **可配置思考模式映射与多客户端兼容**: 新增跨协议思考模式映射与动态档位覆盖面板，统一兼容客户端省略 `thinking.type` 及多协议推理强度参数，并优先采纳对话中途 `system` 控制消息中的 `output_config.effort`。(Fixes #4137, Ref #4019, Ref #3937, PR #4129, PR #4138, PR #4140, Thanks to @cubelikeplayDaniel, @charzhou)
+            -   **单通道轮次守卫与 CUA 标记清洗**: 强化跨协议单通道回合规范并清洗冗余的 CUA `::browser-complete` 子句，避免客户端过早截断工具调用或回复流。(Ref #4130, PR #4131, Thanks to @cubelikeplayDaniel)
+        -   **[账号标签与配额排序增强、双端 `storage.json` 兼容、WSL 同步与后台刷新优化] (Fixes #3039, Fixes #3115, Fixes #3258, Fixes #2340, Fixes #3173, Fixes #3199, Fixes #4121, Ref #3985, Ref #3993, Ref #3990, Ref #4120, PR #4122, PR #4125, PR #4126, PR #4132, PR #4136, PR #4139, PR #4142, PR #4145, Thanks to @UnnamedPeople-Chin, @zainulhasan, @koeria)**:
+            -   **账号管理与配额维度升级**: 支持别名搜索、多标签保存、快捷编辑及仪表盘标签展示；账号页与列表新增按细粒度模型与 5H/Weekly 窗口配额排序。(Fixes #3039, PR #4139, PR #4145, Thanks to @UnnamedPeople-Chin)
+            -   **跨环境凭据、OAuth、窗口状态与后台调度修复**: 兼容 Classic/IDE 双端及全新目录的 `storage.json` 解析，支持 WSL root 用户目录凭据同步与远程 NAS OAuth 回调端口保持；按操作范围精准收敛配额刷新并封堵静默模式泄漏、抖动批量轮询、预热系列去重以及恢复主窗口时保留最大化/全屏状态。(Fixes #3115, Fixes #3258, Fixes #2340, Fixes #4121, Fixes #3199, Fixes #3173, Ref #3985, Ref #3993, Ref #3990, Ref #4120, PR #4122, PR #4125, PR #4126, PR #4132, PR #4136, PR #4142, Thanks to @UnnamedPeople-Chin, @zainulhasan, @koeria)
+        -   **[原生 Headless 安装产物与 CI 回归构建解耦] (Ref #4043, Ref #4103, Ref #4104, Ref #4114, PR #4062, PR #4116, Thanks to @r4p0, @zainulhasan)**:
+            -   **Headless 独立发布与 CI 编译超时解耦**: 新增原生 Headless 服务端构建产物与一键安装脚本，并将 CI Rust 测试编译阶段与 5 分钟回归执行超时阈值解耦。(Ref #4043, Ref #4103, Ref #4104, Ref #4114, PR #4062, PR #4116, Thanks to @r4p0, @zainulhasan)
+
+    *   **v5.0.5-beta.7 (2026-11-28)**:
+        -   **[修复 Codex `additional_tools` / `type: "custom"` 工具透传、HTTP `101` 状态归类与账号异常筛选口径对齐] (PR #4128, Thanks to @cubelikeplayDaniel)**:
+            -   **Codex `additional_tools`、`custom` 工具与命名空间历史保真**: 在 Responses SSE / 非流式 / WebSocket 全路径合并 `input` 项中的 `additional_tools`，为 `type: "custom"` 工具合成 `{ input: string }` 参数 Schema 并将 `custom_tool_call` 的 `input` 文本解包严格限定于已注册的 `type: "custom"` 工具名（避免误伤 OpenClaw `exec` 等标准 `function` 工具）；修复 Turn 2 工具历史 `namespace` 回填、`mcp__` 前缀边界限定以及 `payload_audit` 对 `name` / `namespace` / `input` / `tools` 的脱敏保留。(PR #4128, Thanks to @cubelikeplayDaniel)
+            -   **HTTP `101 Switching Protocols` WebSocket 成功态统一归类**: 在 `ProxyMonitor`、`proxy_db`（统计与 `errors_only` 过滤）和 `user_token_db` 中将 `101` 纳入成功状态；前端新增 `httpStatus.ts` 判定与 HAR `Switching Protocols` 状态文本并更新监控列表、请求详情、Postman 视图、API 代理测活与 IP 访问日志 5 处展示，同时在隐藏健康检查日志时继续保留 `GET 101` WebSocket 记录可见。(PR #4128, Thanks to @cubelikeplayDaniel)
+            -   **账号异常筛选口径与仪表盘细分对齐**: 在 `accountStatus.ts` 中拆分 `isAccountRestricted`（上游风控 / 封禁 / 403 锁定）与 `isAccountAbnormal`（含 `disabled` 停用账号），使账号页「异常」筛选与禁用态对齐，同时保持 Dashboard 中“停用”与“上游风控异常”的独立统计分类。(PR #4128, Thanks to @cubelikeplayDaniel)
+
+    *   **v5.0.5-beta.6 (2026-11-28)**:
+        -   **[修复配额刷新 `RwLock` 自死锁、新增 `/health?deep=1` 深度健康检查与 Unix `SIGTERM` 优雅退出] (Fixes #4103, Fixes #4104, Ref #2200, PR #4105, PR #4110, Thanks to @koeria, @d7do7e)**:
+            -   **消除 `build_cache_snapshot` 同线程读写自死锁**: 新增 `OfficialModelCatalog::resolved_background_model_from_state(state)` 直接复用已持有的 `&LiveCatalogState`，避免 `sync_live_catalog` / `remove_live_account` 在持有 `live_recommended_store` 写锁期间重入读锁引发服务无响应，并补充真实入口 5 秒超时防死锁回归测试。(Fixes #4103, Fixes #4104, PR #4105, Thanks to @koeria)
+            -   **非破坏性深度就绪探针与 Headless 优雅退出**: 为 `/health?deep=1` 与 `/api/health?deep=1` 新增非阻塞目录锁探测（`try_health_check`）等深度就绪检查（保留默认 `/health` 向后兼容）；Headless 服务端新增 Unix `SIGTERM` 信号处理，实现无痕优雅关闭且不篡改 `gui_config.json`。(Ref #2200, Ref #4103, Ref #4104, PR #4110, Thanks to @d7do7e)
+        -   **[macOS Keychain 弹窗与 `changeAcl` 死锁根治、静默 FFI 预检与 `apple-tool:` 分区互通] (Fixes #4043, Ref #4087, PR #4097, PR #4111, PR #4114, Thanks to @zainulhasan, @cubelikeplayDaniel)**:
+            -   **静默 FFI 预检与精确 Decrypt ACL 校验**: 通过 `ScopedNoKeychainUi`（`SecKeychainSetUserInteractionAllowed(0)`）互斥序列化读写，调用 `/usr/bin/security` 前先静默校验默认钥匙串已解锁、`PartitionID` 仅含 `apple-tool:` 且无 `cdhash:`、以及 `Decrypt ACL` 通过 `SecTrustedApplicationCopyData` 明确信任 `/usr/bin/security`（或 `<ANY>`）且无密码标记，并加 5 秒子进程超时保护；被动轮询复用同一安全预检与 60s 缓存，既对 `cdhash:`/`teamid:` 与锁钥匙串保持 0 弹窗、0 子进程，又与 `agy` CLI / Antigravity 2.0 实时同步。(Fixes #4043, Ref #4087, PR #4097, PR #4111, PR #4114, Thanks to @zainulhasan, @cubelikeplayDaniel)
+            -   **先删后增写入消除 `-U` 死锁与 ACP 凭据隔离**: `<=3.9KB` 写入改为先静默删除旧条目再通过 `/usr/bin/security -i` 新增（不再传递 `-U`，彻底绕开空 `ChangeACL` 触发的 `SSKey::changeAcl` 死锁）以保住 `apple-tool:` 互通，大载荷平滑降级走原生 FFI；ACP 凭据优先读取本地 `acp_token.json`，并在 `GEMINI_HOME` 测试环境下严格隔离宿主机钥匙串。(Fixes #4043, PR #4097, PR #4111, PR #4114, Thanks to @zainulhasan, @cubelikeplayDaniel)
+        -   **[账号级别模型准入名单与全局模型定向绑定] (Fixes #4004, PR #4021, Thanks to @cubelikeplayDaniel)**:
+            -   **细粒度账号模型准入与通配符路由仲裁**: 新增账号级 `ModelAccessRule`（支持 `all` / `allow` / `deny` 及 $O(1)$ 零分配通配符匹配）与全局 `ModelAccountBinding`（支持专属独占 `exclusive` 与优先调度 `priority`，按通配符特异度与排他策略仲裁），并在账号详情、盾牌状态角标及代理路由设置中提供完整管理界面。(Fixes #4004, PR #4021, Thanks to @cubelikeplayDaniel)
+        -   **[配置写入序列化、防旧配置覆盖与 Headless 热重载同步] (Ref #4064, Ref #820, PR #4109, Thanks to @d7do7e)**:
+            -   **配置持久化原子性与前后端状态同步**: 序列化配置文件并发写入，防止通用 `save_config` 覆盖专用字段并同步 Headless 热重载状态；前端在代理/安全专用变更后同步更新 `useConfigStore`，消除陈旧状态回写覆盖。(Ref #4064, Ref #820, PR #4109, Thanks to @d7do7e)
+        -   **[剪贴板图片兼容净化与跨平台 IDE 日志目录预建] (Fixes #4106, Fixes #4057, PR #4112, Thanks to @cubelikeplayDaniel)**:
+            -   **多模态图片鲁棒性增强与启动日志目录保障**: 支持剪贴板/微信 BMP 图片内存转码为 PNG、放宽 JPEG/PNG 尾部 EXIF/填充校验、剥离 Base64 内 RFC 2045 空白并归一化 `image/jpg`；跨 macOS / Windows / Linux 预建 Antigravity IDE 日志目录以消除 `ENOENT` 启动报错。(Fixes #4106, Fixes #4057, PR #4112, Thanks to @cubelikeplayDaniel)
+        -   **[Dashboard 问候语与账号池刷新、无障碍体验与动效/暗色样式优化] (Ref #3617, Ref #3619, Ref #3768, Ref #3189, PR #4099, PR #4100, PR #4101, Thanks to @UnnamedPeople-Chin)**:
+            -   **仪表盘与交互无障碍全面改进**: 修复 Dashboard 本地化问候语、同步客户端目标 Tab 与全账号池刷新；提升导航栏、原生弹窗、Toast 与配额卡的键盘语义与对比度；尊重系统 `prefers-reduced-motion` 并统一暗色表面 CSS Token。(Ref #3617, Ref #3619, Ref #3768, Ref #3189, PR #4099, PR #4100, PR #4101, Thanks to @UnnamedPeople-Chin)
+        -   **[共享 2 组配额去重展示与 `Neon / Carbon` 旗舰能力徽标修复] (Ref #4048, Ref #4050)**:
+            -   **消除共享池克隆的第 3 组配额卡片与旗舰徽标错显**: 上游仅下发 2 组配额（`Gemini Models` + `Claude and GPT models`）时，不再复制第 1 组配额桶伪造重复的第 3 组 `Gemini 4 Carbon / Neon` 进度条，仅在上游真实返回独立第 3 组配额桶时才渲染第 3 组，并将共享池内的 `gemini-4-neon` / `gemini-4-carbon` 纳入 `Gemini` 组支持模型与保护状态判定；同时新增 `formatFlagshipBadgeLabel` 仅从旗舰模型提取代号，修复 Pro/Ultra 账号徽标被 `Hydrogen` 抢占误显的问题，准确展示 `Neon / Carbon`。(Ref #4048, Ref #4050)
+        -   **[CI 关键路径 Rust 回归门禁与重复 PR 真机验证防线] (Ref #4043, Ref #4103, Ref #4104, PR #4114)**:
+            -   **防回归自动化门禁与工程规范加固**: 在三端 CI 启用 13 个核心模块离线 Rust 回归测试门禁（`--test-threads=1` + 5 分钟超时）及 Linux 管理端/深度健康检查测试，新增针对 OS 强耦合改动与重复修复 Issue 的 PR 真机验证提醒，并同步更新 `AGENTS.md` 与 PR 模板。(Ref #4043, Ref #4103, Ref #4104, PR #4114)
+
     *   **v5.0.5-beta.5 (2026-11-27)**:
         -   **[Keychain 原生 FFI 写入与防弹窗抑制、`cloudflared` 探测缓存及前端可见性门控] (Fixes #4043, Ref #3726, Ref #4073, PR #4087, Thanks to @zainulhasan)**:
             -   **macOS Keychain 原生 FFI 与 Linux 凭据抑制**: macOS 端改用 `Security.framework` / `CoreFoundation` 原生 FFI（`SecItemAdd` + `SecAccessCreate`）写入大体积 OAuth JSON（突破 4KB 管道限制且不暴露 `argv`）；将 `KeychainReadCoordinator` 扩展至 Linux，被动缓存 TTL 设为 60s 并在拒绝后持久抑制被动重试，同时修复 Linux `secret-tool` 良性 GTK/GLib 警告误判。(Fixes #4043, Ref #3726, PR #4087, Thanks to @zainulhasan)

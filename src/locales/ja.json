@@ -5,7 +5,8 @@
         "desc": "クライアント直接制御とカスタム Token 階層は廃止されました。thinkingLevel を持つモデルはモデル階層（low / medium / high）でレベルが決まり、それ以外は公式の thinkingBudget 既定値に従います。クライアント指定の思考強度は接尾辞なし（ベース）モデルでの階層選択にのみ使用されます。"
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — リクエストが正常であれば無視してください"
+        "available": "antigravity hub latest: {{version}} — リクエストが正常であれば無視してください",
+        "dont_show_again": "今後表示しない"
     },
     "common": {
         "loading": "読み込み中...",
@@ -115,7 +116,8 @@
         "mini_view": "ミニビュー"
     },
     "dashboard": {
-        "hello": "こんにちは 👋",
+        "hello": "こんにちは",
+        "hello_named": "こんにちは、{{name}}",
         "refresh_quota": "クォータ更新",
         "refreshing": "更新中...",
         "total_accounts": "合計アカウント数",
@@ -249,6 +251,7 @@
         "low_quota": "低クォータ",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "異常",
         "edit_label": "ラベルを編集",
@@ -542,7 +545,11 @@
         "warmup_success": "アカウントの再検証に成功しました！正常に復帰しました。",
         "warmup_failed_warning": "ロックは解除されましたが、検証に完全にはパスしませんでした。プロキシを確認してください。",
         "warmup_failed_warning_with_reason": "ロックは解除されましたが、再検証に失敗しました: {{reason}}",
-        "clear_forbidden_failed": "403状態の解除に失敗しました"
+        "clear_forbidden_failed": "403状態の解除に失敗しました",
+        "selected_count": "{{count}} 件選択中",
+        "clear_selection": "選択解除",
+        "select_all": "すべてのアカウントを選択",
+        "select_account": "{{email}} を選択"
     },
     "settings": {
         "save": "設定を保存",
@@ -650,6 +657,16 @@
             "title": "APIプロキシサービス"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "推奨プロキシパートナー",
+                "title_pre": "Antigravity アカウント専用",
+                "title_highlight": "静的住宅 IP",
+                "title_post": "",
+                "subtitle": "1 アカウントに専用 IP を 1 つ、HTTP / SOCKS5、通信量無制限、$4.90 から",
+                "discount": "20% OFF",
+                "copy": "プロモコードをコピー",
+                "copied": "プロモコードをコピーしました"
+            },
             "title": "プロキシプール",
             "strategy_priority": "優先度順",
             "strategy_round_robin": "ラウンドロビン",
@@ -1296,7 +1313,42 @@
                 "clear_confirm_btn": "クリアを確認",
                 "clear_success": "思考ブロックストレージを正常にクリアしました（計 {{count}} 件の履歴を削除）",
                 "clear_error": "思考ブロックのクリアに失敗しました: {{error}}",
-                "gemini_soft_budget_note": "⚠️ 思考予算の仕様について：Google Gemini 上流では thinkingBudget をヒューリスティックなソフトターゲットとして扱います。長いプロンプトや複雑なコード推論、エージェントタスクではモデルが自律的に思考チェーンを拡張し設定値を超える場合があります。0 に設定すると思考を完全に無効化します。"
+                "gemini_soft_budget_note": "⚠️ 思考予算の仕様について：Google Gemini 上流では thinkingBudget をヒューリスティックなソフトターゲットとして扱います。長いプロンプトや複雑なコード推論、エージェントタスクではモデルが自律的に思考チェーンを拡張し設定値を超える場合があります。0 に設定すると思考を完全に無効化します。",
+                "mode_mapping_title": "クロスプロトコル思考モードマッピング",
+                "mode_mapping_active": "単一パス有効",
+                "mode_mapping_disabled": "バイパス中",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "プリセット:",
+                "mode_preset_default": "公式準拠 (Max→XHigh)",
+                "mode_preset_force_xhigh": "常に最大 (Default→XHigh)",
+                "mode_preset_low_cost": "軽量 (-1 段階)",
+                "mode_reset_btn": "リセット",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "モデル既定に従う (Auto)",
+                "mode_target_off": "思考オフ (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "サフィックス付きモデルへの強度上書きを許可",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "タイムアウト設定"
@@ -2023,9 +2075,17 @@
     },
     "token_stats": {
         "title": "トークン統計",
-        "hourly": "時間単位",
-        "daily": "日単位",
-        "weekly": "週単位",
+        "minute": "分",
+        "minute_1h": "1時間 (1m)",
+        "minute_24h": "24時間 (5m)",
+        "minute_tip": "分単位の推移 (過去 1時間 / 24時間)",
+        "hourly": "24時間",
+        "hourly_tip": "過去 24 時間 (時間別)",
+        "daily": "今日",
+        "daily_tip": "本日 00:00 から現在まで (時間別)",
+        "weekly": "7日間",
+        "weekly_tip": "過去 7 日間・本日含む (日別)",
+        "all_time_tip": "全履歴 (日別)",
         "total_tokens": "総トークン",
         "input_tokens": "入力トークン",
         "output_tokens": "出力トークン",
@@ -2058,7 +2118,7 @@
         "metric_tokens": "トークン",
         "metric_cost": "コスト",
         "mode_insights": "インサイト",
-        "empty_range_hint": "対象期間のリクエストはありません。「週」または「全履歴」に切り替えてください。",
+        "empty_range_hint": "対象期間のリクエストはありません。「7日間」または「全履歴」に切り替えてください。",
         "mode_classic": "クラシック",
         "activity": "アクティビティ",
         "weeks_count": "{{count}} 週間",

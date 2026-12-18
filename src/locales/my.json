@@ -5,7 +5,8 @@
         "desc": "Client ကိုယ်တိုင်ထိန်းချုပ်မုဒ်နှင့် စိတ်ကြိုက် Token အဆင့်များ ပိတ်သိမ်းပြီးဖြစ်သည်- thinkingLevel ပါသော မော်ဒယ်များသည် မော်ဒယ်အဆင့် (low / medium / high) မှ အဆင့်ကို ယူမည်ဖြစ်ပြီး ကျန်မော်ဒယ်များသည် တရားဝင် thinkingBudget မူလတန်ဖိုးကို လိုက်နာမည်။ Client မှ ပေးပို့သော တွေးခေါ်မှုအားသည် suffix မပါသော မော်ဒယ်များတွင်သာ သီးခြားအဆင့်မော်ဒယ် ရွေးချယ်ရန် အသုံးပြုမည်။"
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — တောင်းဆိုမှုများ ပုံမှန်အတိုင်း အလုပ်လုပ်နေပါက လျစ်လျူရှုပါ"
+        "available": "antigravity hub latest: {{version}} — တောင်းဆိုမှုများ ပုံမှန်အတိုင်း အလုပ်လုပ်နေပါက လျစ်လျူရှုပါ",
+        "dont_show_again": "Jangan tunjuk lagi"
     },
     "common": {
         "loading": "Memuatkan...",
@@ -113,7 +114,8 @@
         "mini_view": "Mini View"
     },
     "dashboard": {
-        "hello": "Hai, Pengguna 👋",
+        "hello": "Selamat datang",
+        "hello_named": "Hai, {{name}}",
         "refresh_quota": "Muat Semula Kuota",
         "refreshing": "Memuat semula...",
         "total_accounts": "Jumlah Akaun",
@@ -247,6 +249,7 @@
         "low_quota": "Kuota Rendah",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "PERCUMA",
         "filter_abnormal": "Tidak Normal",
         "edit_label": "Sunting Label",
@@ -540,7 +543,11 @@
         "warmup_success": "အကောင့်စစ်ဆေးခြင်း အောင်မြင်ပါသည်! ပုံမှန်အခြေအနေသို့ ပြန်လည်ရောက်ရှိပါပြီ။",
         "warmup_failed_warning": "လော့ခ်ဖယ်ရှားပြီးဖြစ်သော်လည်း စစ်ဆေးမှု လုံးဝမအောင်မြင်သေးပါ၊ ပရောက်စီကို စစ်ဆေးပါ။",
         "warmup_failed_warning_with_reason": "လော့ခ်ဖယ်ရှားပြီးဖြစ်သော်လည်း ပြန်လည်စစ်ဆေးမှု မအောင်မြင်ပါ: {{reason}}",
-        "clear_forbidden_failed": "403 အခြေအနေ ရှင်းလင်းခြင်း မအောင်မြင်ပါ"
+        "clear_forbidden_failed": "403 အခြေအနေ ရှင်းလင်းခြင်း မအောင်မြင်ပါ",
+        "selected_count": "{{count}} dipilih",
+        "clear_selection": "Kosongkan",
+        "select_all": "Pilih semua akaun",
+        "select_account": "Pilih {{email}}"
     },
     "settings": {
         "save": "Simpan Tetapan",
@@ -648,6 +655,16 @@
             "title": "Tetapan Proksi"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "အကြံပြုထားသော proxy မိတ်ဖက်",
+                "title_pre": "",
+                "title_highlight": "Static residential IP များ",
+                "title_post": " Antigravity အကောင့်များအတွက်",
+                "subtitle": "အကောင့်တစ်ခုလျှင် သီးသန့် IP တစ်ခု၊ HTTP / SOCKS5၊ traffic အကန့်အသတ်မရှိ၊ $4.90 မှစ",
+                "discount": "20% လျှော့",
+                "copy": "Promo code ကူးယူရန်",
+                "copied": "Promo code ကူးယူပြီးပါပြီ"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",
@@ -1229,7 +1246,42 @@
                 "clear_confirm_btn": "Sahkan Padam",
                 "clear_success": "Berjaya memadam storan pemikiran ({{count}} rekod dibersihkan)",
                 "clear_error": "Gagal memadam blok pemikiran: {{error}}",
-                "gemini_soft_budget_note": "⚠️ စဉ်းစားတွေးခေါ်မှု ဘတ်ဂျက် သဘောသဘာဝ- Google Gemini သည် thinkingBudget ကို အကြံပြုချက် (Soft Target) အဖြစ်သာ မှတ်ယူသည်။ ရှည်လျားသော Prompt သို့မဟုတ် ရှုပ်ထွေးသော ကုဒ်သုံးသပ်မှုများတွင် စဉ်းစားမှု သတ်မှတ်ချက်ကို ကျော်လွန်နိုင်ပါသည်။ စဉ်းစားမှုကို အပြီးပိတ်ရန် 0 သတ်မှတ်ပါ။"
+                "gemini_soft_budget_note": "⚠️ စဉ်းစားတွေးခေါ်မှု ဘတ်ဂျက် သဘောသဘာဝ- Google Gemini သည် thinkingBudget ကို အကြံပြုချက် (Soft Target) အဖြစ်သာ မှတ်ယူသည်။ ရှည်လျားသော Prompt သို့မဟုတ် ရှုပ်ထွေးသော ကုဒ်သုံးသပ်မှုများတွင် စဉ်းစားမှု သတ်မှတ်ချက်ကို ကျော်လွန်နိုင်ပါသည်။ စဉ်းစားမှုကို အပြီးပိတ်ရန် 0 သတ်မှတ်ပါ။",
+                "mode_mapping_title": "Cross-Protocol Thinking Mode Mapping",
+                "mode_mapping_active": "Single-Pass Active",
+                "mode_mapping_disabled": "Bypassed",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "Presets:",
+                "mode_preset_default": "Official (Max→XHigh)",
+                "mode_preset_force_xhigh": "Always Max (Default→XHigh)",
+                "mode_preset_low_cost": "Eco (-1 Tier)",
+                "mode_reset_btn": "Reset",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "Follow Model Default (Auto)",
+                "mode_target_off": "Disable Thinking (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "Allow mapping/effort to override suffixed models",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "အချိန်ကန့်သတ် ဆက်တင်များ"
@@ -1989,9 +2041,17 @@
     },
     "token_stats": {
         "title": "Statistik Penggunaan Token",
-        "hourly": "Jam",
-        "daily": "Hari",
-        "weekly": "Minggu",
+        "minute": "Minit",
+        "minute_1h": "1j (1m)",
+        "minute_24h": "24j (5m)",
+        "minute_tip": "Pecahan mengikut minit (1j / 24j lepas)",
+        "hourly": "24j",
+        "hourly_tip": "24 jam lepas (mengikut jam)",
+        "daily": "Hari ini",
+        "daily_tip": "Hari ini sejak 00:00 (mengikut jam)",
+        "weekly": "7h",
+        "weekly_tip": "7 hari lepas termasuk hari ini (harian)",
+        "all_time_tip": "Semua sejarah (harian)",
         "total_tokens": "Jumlah Token",
         "input_tokens": "Token Input",
         "output_tokens": "Token Output",
@@ -2024,7 +2084,7 @@
         "metric_tokens": "တိုကင်များ",
         "metric_cost": "ကုန်ကျစရိတ်",
         "mode_insights": "အသေးစိတ် အမြင်",
-        "empty_range_hint": "လက်ရှိကာလတွင် တောင်းဆိုမှုမရှိပါ။ အပတ်စဉ် သို့မဟုတ် သမိုင်းကြောင်းအားလုံးသို့ ပြောင်းပါ။",
+        "empty_range_hint": "Tiada permintaan dalam julat semasa. Tukar kepada 7h atau Semua Sejarah.",
         "mode_classic": "ဂန္ထဝင် ဘုတ်",
         "activity": "လှုပ်ရှားမှု",
         "weeks_count": "{{count}} ပတ်",

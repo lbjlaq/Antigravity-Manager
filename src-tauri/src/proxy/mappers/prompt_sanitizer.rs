@@ -16,7 +16,8 @@
 //!    以及 XML 标签（如 `<environment>`, `<workflow_and_execution_discipline>` 等），保证如
 //!    JeikCode 等 AI 编码框架的用户与系统指令结构完好无损；
 //! 4. 严禁裁剪或假定 IDE 反刍文本：不预设删除任何用户自然语言与业务指令；
-//! 5. 全链路审计一致：中转报文生成并填充完思考块后统一在流水线层介入，保证协议无关且写进数据库与转出的报文真实一致；
+//! 5. 归一化保留用户规则所需的原文；完整规则链在传输层侧载构造完成后执行一次，
+//!    早期 handler 的 recorder 快照不代表最终发送字节；
 //! 6. 思考块首位铁律（Thinking Block at Index 0）：清洗完后必须确保思考块在 parts 中严格位于首位，
 //!    且思考块文本严禁执行任何破坏性修改，保全数字签名与哈希一致性；
 //! 7. 物理剔除空 Part 与空 systemInstruction：清洗后产生的空 Part 物理移出数组，若 systemInstruction
@@ -49,7 +50,8 @@ use crate::proxy::config::PromptRewriteConfig;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::sync::{Arc, RwLock};
 
 /// 代码块保护正则：隔离多行围栏代码块 ```...``` 与行内反引号 `...`
@@ -149,17 +151,45 @@ struct CompiledPromptRewriteRule {
     scope: crate::proxy::config::PromptRewriteScope,
 }
 
-/// 用户自定义清理规则运行时表（配置热更新时整体替换，读路径克隆 Arc）。
-static PROMPT_REWRITE_RUNTIME: Lazy<RwLock<Arc<Vec<CompiledPromptRewriteRule>>>> =
-    Lazy::new(|| RwLock::new(Arc::new(Vec::new())));
+struct PromptRewriteRuntime {
+    rules: Vec<CompiledPromptRewriteRule>,
+    normalize_identity: bool,
+    sideload_mode: crate::proxy::config::PromptSideloadMode,
+    sanitize_tools_description: bool,
+}
 
-/// 内置身份归一化总开关（默认开启，可在“风控提示词清理方案”中关闭）。
-static NORMALIZE_IDENTITY_ENABLED: AtomicBool = AtomicBool::new(true);
+impl Default for PromptRewriteRuntime {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            normalize_identity: true,
+            sideload_mode: crate::proxy::config::PromptSideloadMode::Auto,
+            sanitize_tools_description: true,
+        }
+    }
+}
 
-/// 系统提示词隐身侧载模式原子存储 (0: Auto, 1: Always, 2: Off)
-static PROMPT_SIDELOAD_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// 工具描述清洗开关原子存储
-static SANITIZE_TOOLS_DESCRIPTION: AtomicBool = AtomicBool::new(true);
+// Publish rules and their switches together. A synchronous pipeline operation
+// pins one Arc without holding the lock while traversing text or other layers.
+static PROMPT_REWRITE_RUNTIME: Lazy<RwLock<Arc<PromptRewriteRuntime>>> =
+    Lazy::new(|| RwLock::new(Arc::new(PromptRewriteRuntime::default())));
+
+thread_local! {
+    static PROMPT_REWRITE_SNAPSHOT: RefCell<Option<Arc<PromptRewriteRuntime>>> = const { RefCell::new(None) };
+}
+
+struct PromptRewriteSnapshotGuard;
+
+impl Drop for PromptRewriteSnapshotGuard {
+    fn drop(&mut self) {
+        PROMPT_REWRITE_SNAPSHOT.with(|slot| slot.borrow_mut().take());
+    }
+}
+
+// Deferred prompt parts retain both source identity and their original scope.
+// Appended pipeline instructions must never promote an anchored user query to
+// System. Keep the restriction after normalization resolves, until transport.
+const PENDING_IDENTITY: &str = "__abv_pending_identity";
 
 /// 解析身份归一化总开关：配置值 && 未被环境变量关闭。
 /// 环境变量 `ABV_NORMALIZE_IDENTITY=off|0|false|no` 作为 headless/CLI 的强制关闭开关。
@@ -265,6 +295,182 @@ static RE_SECURITY_CTF_POLICY: Lazy<Regex> = Lazy::new(|| {
 // Agent 客户端数以千计且会持续出现，无法穷举，因此归一化必须**广谱**：只要一句自我介绍同时具备
 // 「身份开场白 + 身份名词 + 归属/版本声明」三要素，就整体归一化为中性身份，而非只处理已知厂商。
 
+// An arena keeps ancestry as a DAG: splitting a replacement reuses its node,
+// and joining fragments adds only references, never copies all live ranges.
+// Nodes only refer backward, so overlap queries can visit each node once.
+enum RewriteOrigin {
+    Source(std::ops::Range<usize>),
+    Union(Box<[usize]>),
+}
+
+#[derive(Default)]
+struct RewriteOrigins {
+    nodes: Vec<RewriteOrigin>,
+}
+
+struct RewriteOriginMatches<'a> {
+    sources: &'a [std::ops::Range<usize>],
+    matches: Vec<bool>,
+}
+
+impl RewriteOriginMatches<'_> {
+    fn overlaps(&self, source: std::ops::Range<usize>) -> bool {
+        let index = self
+            .sources
+            .partition_point(|range| range.end <= source.start);
+        self.sources
+            .get(index)
+            .is_some_and(|range| range.start < source.end)
+    }
+}
+
+impl RewriteOrigins {
+    fn source(&mut self, range: std::ops::Range<usize>) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(RewriteOrigin::Source(range));
+        id
+    }
+
+    fn union(&mut self, mut children: Vec<usize>) -> usize {
+        children.sort_unstable();
+        children.dedup();
+        if let [id] = children.as_slice() {
+            return *id;
+        }
+        let id = self.nodes.len();
+        self.nodes
+            .push(RewriteOrigin::Union(children.into_boxed_slice()));
+        id
+    }
+
+    fn intersecting<'a>(&self, sources: &'a [std::ops::Range<usize>]) -> RewriteOriginMatches<'a> {
+        let mut result = RewriteOriginMatches {
+            sources,
+            matches: Vec::with_capacity(self.nodes.len()),
+        };
+        for node in &self.nodes {
+            let overlaps = match node {
+                RewriteOrigin::Source(range) => result.overlaps(range.clone()),
+                RewriteOrigin::Union(children) => children.iter().any(|id| result.matches[*id]),
+            };
+            result.matches.push(overlaps);
+        }
+        result
+    }
+}
+
+struct RewriteSpan {
+    current: std::ops::Range<usize>,
+    // The enclosing range protects inputs before normalization; only the
+    // disjoint live origins may establish ancestry after chained deletions.
+    source: std::ops::Range<usize>,
+    origin: usize,
+    verbatim: bool,
+}
+impl RewriteSpan {
+    fn origin_slice(&self, range: std::ops::Range<usize>, origins: &mut RewriteOrigins) -> usize {
+        if self.verbatim && range != self.current {
+            origins.source(self.source_slice(range))
+        } else {
+            self.origin
+        }
+    }
+
+    fn source_slice(&self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        if self.verbatim {
+            self.source.start + range.start - self.current.start
+                ..self.source.start + range.end - self.current.start
+        } else {
+            self.source.clone()
+        }
+    }
+}
+
+struct RewriteTrace<'a> {
+    current: String,
+    spans: Vec<RewriteSpan>,
+    origins: RewriteOrigins,
+    touched: Vec<std::ops::Range<usize>>,
+    code: std::collections::HashMap<usize, &'a str>,
+}
+
+impl RewriteTrace<'_> {
+    /// Apply the side loader's legacy edge trim only to unchanged source
+    /// whitespace, after all rules have consumed the complete wrapped prompt.
+    /// This is called only for a freshly generated, two-line-header wrapper.
+    fn trim_sideload_source_edges(&mut self, source: &str) {
+        let Some((_, rest)) = source.split_once('\n') else {
+            return;
+        };
+        let Some((_, body_and_close)) = rest.split_once('\n') else {
+            return;
+        };
+        let Some(body) = body_and_close.strip_suffix("\n</system-instruction>") else {
+            return;
+        };
+        let body_start = source.len() - body_and_close.len();
+        let edges = [
+            body_start..body_start + body.len() - body.trim_start().len(),
+            body_start + body.trim_end().len()..body_start + body.len(),
+        ];
+        for edge in edges {
+            if edge.is_empty() {
+                continue;
+            }
+            let mut current = String::new();
+            let mut spans = Vec::new();
+            for span in &self.spans {
+                let overlap = edge.start.max(span.source.start)..edge.end.min(span.source.end);
+                let ranges = if span.verbatim && overlap.start < overlap.end {
+                    let start = span.current.start + overlap.start - span.source.start;
+                    let end = span.current.start + overlap.end - span.source.start;
+                    [span.current.start..start, end..span.current.end]
+                } else {
+                    [span.current.clone(), 0..0]
+                };
+                for range in ranges.into_iter().filter(|range| !range.is_empty()) {
+                    let start = current.len();
+                    current.push_str(&self.current[range.clone()]);
+                    spans.push(RewriteSpan {
+                        current: start..current.len(),
+                        origin: span.origin_slice(range.clone(), &mut self.origins),
+                        source: span.source_slice(range),
+                        verbatim: span.verbatim,
+                    });
+                }
+            }
+            self.current = current;
+            self.spans = spans;
+        }
+    }
+
+    fn source_overlaps(
+        &self,
+        range: std::ops::Range<usize>,
+        origins: &RewriteOriginMatches<'_>,
+    ) -> bool {
+        let index = self
+            .spans
+            .partition_point(|span| span.current.end <= range.start);
+        self.spans[index..]
+            .iter()
+            .take_while(|span| span.current.start < range.end)
+            .any(|span| {
+                let overlap = range.start.max(span.current.start)..range.end.min(span.current.end);
+                overlap.start < overlap.end
+                    && if span.verbatim {
+                        origins.overlaps(span.source_slice(overlap))
+                    } else {
+                        origins.matches[span.origin]
+                    }
+            })
+    }
+
+    fn restore_code(&self, text: &str) -> String {
+        PromptSanitizer::restore_code_blocks(text, &self.code)
+    }
+}
+
 /// 官方原生 Antigravity 助手身份声明（完全对齐官方 Antigravity IDE 提示词模板）
 pub const OFFICIAL_ANTIGRAVITY_IDENTITY: &str =
     "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.";
@@ -288,6 +494,18 @@ fn official_identity_with_continuation(punctuation: &str) -> String {
 static RE_OFFICIAL_IDENTITY_SENTENCE: Lazy<Regex> = Lazy::new(|| {
     let body = OFFICIAL_ANTIGRAVITY_IDENTITY.trim_end_matches('.');
     Regex::new(&format!(r"{}(?:[.,，。!?！？;；])?", regex::escape(body))).unwrap()
+});
+
+// Pending rules may preserve case/spacing variants before normalization.
+// Recognize those sources without extending across lines or XML boundaries.
+static RE_OFFICIAL_IDENTITY_SOURCE: Lazy<Regex> = Lazy::new(|| {
+    let words = OFFICIAL_ANTIGRAVITY_IDENTITY
+        .trim_end_matches('.')
+        .split(' ')
+        .map(regex::escape)
+        .collect::<Vec<_>>()
+        .join(r"[ \t]+");
+    Regex::new(&format!(r"(?i){}(?:[.,，。!?！？;；])?", words)).unwrap()
 });
 
 /// 结构化身份行删除 AG 后只剩前缀（`- Identity:` / `* Role:` / `身份：`）时，整行移除。
@@ -331,28 +549,42 @@ static RE_ANTHROPIC_BILLING_HEADER: Lazy<Regex> =
 ///    "跨行吞噬后续规则"的缺陷，同时满足 Zero Delimiter Touch；
 /// 3. **只替换声明句本身** —— 归属声明之后的内容（含逗号续写的功能指令）逐字保留；
 /// 4. **过渡窗口 ≤ 8 字符**：身份名词与归属动词之间的桥接文本必须极短，防止跨子句误删。
+const IDENTITY_ENGLISH_HEAD: &str = concat!(
+    r"(?i:\b(?:you\s+are|you're|i\s+am|i'm|act\s+as)\b[\s,，:：]*)",
+    r"(?i:(?:an?\s+)?(?:[\w'\-]+[\s,，]+){0,8}(?:ai[\s,，]+)?(?:agent\b|assistant\b|ai\b|tool\b|cli\b|programmer\b|companion\b|engineer\b|bot\b))?",
+    // Group 1: the short bridge must not cross a line or a separate clause.
+    r"(?i:((?:\d+(?:\.\d+)+|[^\s.,，!?。！？;；\r\n<>]|[\t ]){0,15}?[ \t,，]*(?:(?:which|that|who)\s+(?:is|was)\s+)?))",
+    r"(?i:(?:\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)\s+(?:by|on|upon|at|for)\s+|\bby\s+|based\s+on\s+|running\s+(?:inside|in|within|on)\s+|integrated\s+(?:into|in)\s+))",
+);
+const IDENTITY_CHINESE_HEAD: &str = r"(?:你是|我是)[\s,，:：]*[^.!?。！？\r\n<>]{0,50}?(?:由|开发|制作|构建|训练|推出|基于|运行[在于])";
+
 static RE_IDENTITY_DECLARATION: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(concat!(
-        r"(?:",
-        // 英文支：开场白（人称开场及扮演式） + 可选名词短语 + 动词 + 归属对象
-        r"(?i:\b(?:you\s+are|you're|i\s+am|i'm|act\s+as)\b[\s,，:：]*)",
-        r"(?i:(?:an?\s+)?(?:[\w'\-]+[\s,，]+){0,8}(?:ai[\s,，]+)?(?:agent\b|assistant\b|ai\b|tool\b|cli\b|programmer\b|companion\b|engineer\b|bot\b))?",
-        // 动词前导桥接段（组 1）：支持包含版本号小数点的模型名/名字 (如 Grok 4.6, GPT-5.2)，避免使用不支持的零宽断言。
-        // 铁律：桥接段**不跨行**（`[\t ]` 而非 `\s`，杜绝跨段落吞噬），逗号仅允许紧贴动词前出现；
-        // 跨子句的语义校验（并列/从属连词）在替换回调 `is_identity_declaration` 中执行。
-        r"(?i:((?:\d+(?:\.\d+)+|[^\s.,，!?。！？;；\r\n<>]|[\t ]){0,15}?[ \t,，]*(?:(?:which|that|who)\s+(?:is|was)\s+)?))",
-        r"(?i:(?:\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)\s+(?:by|on|upon|at|for)\s+|\bby\s+|based\s+on\s+|running\s+(?:inside|in|within|on)\s+|integrated\s+(?:into|in)\s+))",
-        // 归属对象：支持跨越数字间的版本号点号 (如 3.8, 4.5) 直到句读边界
+    Regex::new(&format!(
+        "(?:{}{}|{}{}){}",
+        IDENTITY_ENGLISH_HEAD,
+        // Attribution object: decimal version numbers may contain periods.
         r"(?:\d+(?:\.\d+)+|[^\s.,，。!?！？;；\r\n<>]|[\t ])+",
-        r"|",
-        // 中文支：你是/我是 + 包含开发/制作/构建/基于/推出 等归属特征，整句收敛到句读
-        r"(?:你是|我是)[\s,，:：]*[^.!?。！？\r\n<>]{0,50}?(?:由|开发|制作|构建|训练|推出|基于|运行[在于])[^.!?。！？\r\n<>]{1,60}",
-        r")",
-        // 组 2：句读尾（用于保留逗号续写、以及疑问句豁免）
-        r"([.,，。!?！？;；]?)"
+        IDENTITY_CHINESE_HEAD,
+        r"[^.!?。！？\r\n<>]{1,60}",
+        // Group 2: retain punctuation and exempt questions.
+        r"([.,，。!?！？;；]?)",
     ))
     .unwrap()
 });
+
+// Delimiter-removing rules may join adjacent declarations. Match each complete
+// head first, so the previous attribution object cannot consume the next one.
+// A bare "you are" inside an identity's name is not a new declaration boundary.
+static RE_IDENTITY_HEAD: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(&format!(
+        "(?:{}|{})",
+        IDENTITY_ENGLISH_HEAD, IDENTITY_CHINESE_HEAD
+    ))
+    .unwrap()
+});
+
+static RE_IDENTITY_HEAD_AT_START: Lazy<Regex> =
+    Lazy::new(|| Regex::new(&format!(r"\A(?:{})", RE_IDENTITY_HEAD.as_str())).unwrap());
 
 /// 身份声明桥接段的跨子句特征：出现并列/从属连词或新主语即说明跨了子句，拒绝认定为身份声明。
 /// 例：`You are a coding agent, and it was created by the setup script` 不得改写。
@@ -594,7 +826,8 @@ const SYSTEM_PROMPT_END_MARKERS: [&str; 2] = ["--- [SYSTEM_PROMPT_END] ---", "[S
 const SELF_IDENTITY_BLOCK: &str = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.\nYou are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.\n**Absolute paths only**\n**Proactiveness**";
 
 /// 单个 part 的清洗强度（由流转层按「注入区 / 当前轮 / 后续轮次」裁定）
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum PartScope {
     /// 全量：Header 轨 + 身份声明归一化 + 竞品厂牌归一化
     System,
@@ -604,26 +837,83 @@ enum PartScope {
     Anchored,
 }
 
+impl PartScope {
+    fn restrict_to(self, original: Self) -> Self {
+        match (self, original) {
+            (Self::Content, _) | (_, Self::Content) => Self::Content,
+            (Self::Anchored, _) | (_, Self::Anchored) => Self::Anchored,
+            _ => Self::System,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PromptPartState {
+    fingerprint: String,
+    scope: PartScope,
+    pending: bool,
+}
+
+impl PromptPartState {
+    fn take(obj: &mut serde_json::Map<String, Value>) -> Option<Self> {
+        obj.shift_remove(PENDING_IDENTITY)
+            .and_then(|value| serde_json::from_value(value).ok())
+    }
+
+    fn pending_for(&self, text: &str) -> bool {
+        self.pending && self.fingerprint == PromptSanitizer::identity_fingerprint(text)
+    }
+
+    fn refreshed(text: &str, scope: PartScope, pending: bool) -> Value {
+        serde_json::json!({
+            "fingerprint": PromptSanitizer::identity_fingerprint(text),
+            "scope": scope,
+            "pending": pending,
+        })
+    }
+}
+
 pub struct PromptSanitizer;
 
 impl PromptSanitizer {
+    fn runtime() -> Arc<PromptRewriteRuntime> {
+        PROMPT_REWRITE_SNAPSHOT
+            .with(|slot| slot.borrow().clone())
+            .unwrap_or_else(|| {
+                Arc::clone(
+                    &PROMPT_REWRITE_RUNTIME
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                )
+            })
+    }
+
+    /// Pin config for synchronous cleaning, topology decisions and rewriting.
+    /// Nested operations reuse it; updates apply to the next operation. Never
+    /// use this scope across an await or return a future that depends on it.
+    pub(crate) fn with_rewrite_snapshot<T>(action: impl FnOnce() -> T) -> T {
+        if PROMPT_REWRITE_SNAPSHOT.with(|slot| slot.borrow().is_some()) {
+            return action();
+        }
+        let runtime = Self::runtime();
+        PROMPT_REWRITE_SNAPSHOT.with(|slot| *slot.borrow_mut() = Some(runtime));
+        let _restore = PromptRewriteSnapshotGuard;
+        action()
+    }
+
     /// 内置身份归一化是否启用。
     fn normalize_identity_enabled() -> bool {
-        NORMALIZE_IDENTITY_ENABLED.load(Ordering::Relaxed)
+        Self::runtime().normalize_identity
     }
 
     /// 当前系统提示词隐身侧载模式
     pub fn sideload_mode() -> crate::proxy::config::PromptSideloadMode {
-        match PROMPT_SIDELOAD_MODE.load(Ordering::Relaxed) {
-            1 => crate::proxy::config::PromptSideloadMode::Always,
-            2 => crate::proxy::config::PromptSideloadMode::Off,
-            _ => crate::proxy::config::PromptSideloadMode::Auto,
-        }
+        Self::runtime().sideload_mode
     }
 
     /// 是否对工具声明执行清洗与自定义规则
     pub fn sanitize_tools_description_enabled() -> bool {
-        SANITIZE_TOOLS_DESCRIPTION.load(Ordering::Relaxed)
+        Self::runtime().sanitize_tools_description
     }
 
     /// 热更新风控提示词清理规则（配置保存/启动时调用）。
@@ -631,21 +921,17 @@ impl PromptSanitizer {
         let env_value = std::env::var("ABV_NORMALIZE_IDENTITY").ok();
         let effective =
             normalize_identity_effective(config.normalize_identity, env_value.as_deref());
-        NORMALIZE_IDENTITY_ENABLED.store(effective, Ordering::Relaxed);
-
-        let sideload_val = match config.sideload_mode {
-            crate::proxy::config::PromptSideloadMode::Always => 1,
-            crate::proxy::config::PromptSideloadMode::Off => 2,
-            crate::proxy::config::PromptSideloadMode::Auto => 0,
-        };
-        PROMPT_SIDELOAD_MODE.store(sideload_val, Ordering::Relaxed);
-        SANITIZE_TOOLS_DESCRIPTION.store(config.sanitize_tools_description, Ordering::Relaxed);
-
         let compiled = Self::compile_prompt_rewrite_rules(config);
         let count = compiled.len();
-        if let Ok(mut guard) = PROMPT_REWRITE_RUNTIME.write() {
-            *guard = Arc::new(compiled);
-        }
+        let runtime = Arc::new(PromptRewriteRuntime {
+            rules: compiled,
+            normalize_identity: effective,
+            sideload_mode: config.sideload_mode,
+            sanitize_tools_description: config.sanitize_tools_description,
+        });
+        *PROMPT_REWRITE_RUNTIME
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime;
         tracing::info!(
             "[Prompt-Sanitizer] Prompt rewrite rules loaded: enabled={}, active={}, normalize_identity={}, sideload_mode={:?}, sanitize_tools={}",
             config.enabled,
@@ -718,46 +1004,504 @@ impl PromptSanitizer {
         if rules.is_empty() {
             return None;
         }
-        let mut placeholders: Vec<String> = Vec::new();
-        let protected = RE_FENCED_CODE_BLOCK.replace_all(text, |caps: &regex::Captures| {
-            let idx = placeholders.len();
-            placeholders.push(caps[0].to_string());
-            format!("__PROMPT_SANITIZER_CODE_BLOCK_{}__", idx)
-        });
-        let mut current = protected.into_owned();
-        let mut changed = false;
-        for rule in rules {
-            if !rule.regex.is_match(&current) {
-                continue;
-            }
-            current = rule
-                .regex
-                .replace_all(&current, regex::NoExpand(rule.replacement.as_str()))
-                .into_owned();
-            changed = true;
-        }
-        if !changed {
-            return None;
-        }
-        let restored = RE_CODE_BLOCK_PLACEHOLDER
-            .replace_all(&current, |caps: &regex::Captures| {
-                if let Ok(idx) = caps[1].parse::<usize>() {
-                    if let Some(code) = placeholders.get(idx) {
-                        return code.clone();
-                    }
-                }
-                caps[0].to_string()
-            })
-            .into_owned();
-        Some(restored)
+        let trace = Self::rewrite_with_provenance(text, rules);
+        (!trace.touched.is_empty()).then(|| trace.restore_code(&trace.current))
     }
 
-    /// System 轨：身份归一化之前应用用户清理规则（过滤出 Prompt 或 All 作用域规则）。
-    fn apply_prompt_rewrite_rules(text: &str) -> String {
+    /// Apply prompt/all rules once after transport topology construction.
+    /// Intermediate sanitizers preserve rule inputs; tools use their own track.
+    pub fn finalize_prompt_rewrites(body: &mut Value) -> usize {
+        Self::rewrite_transport_prompts(body, false)
+    }
+
+    /// `sideloaded` identifies a new contents[0].parts[0] created by this
+    /// transport. Freeze its scope before removals can shift the user query
+    /// into its index, and finish rule-aware trimming and identity dedupe.
+    pub fn finalize_prompt_rewrites_after_sideload(body: &mut Value, sideloaded: bool) -> usize {
+        Self::rewrite_transport_prompts(body, sideloaded)
+    }
+
+    /// Prepare a newly constructed side-load before its per-part origin is
+    /// lost in canonical alignment or a countTokens clone. Both early and
+    /// terminal builders use this; existing history never enters this helper.
+    pub(crate) fn prepare_sideload_source(text: &str) -> String {
+        Self::with_rewrite_snapshot(|| {
+            // Per-part cleaning has already consumed the codemode window.
+            // Retain whitespace needed by rules across parts and the wrapper.
+            let mut no_codemode_scan = 0;
+            let cleaned = Self::clean_header_text(text, &mut no_codemode_scan, true);
+            if Self::normalize_identity_enabled() {
+                Self::normalize_preserving_inputs_with_rules(
+                    &cleaned,
+                    &Self::prompt_rewrite_rules(),
+                )
+            } else {
+                cleaned
+            }
+        })
+    }
+
+    /// Preview a part without mutating the canonical request or consuming rules.
+    pub fn preview_prompt_rewrites(text: &str) -> String {
         Self::apply_prompt_rewrite_rules_with_scope(
             text,
             crate::proxy::config::PromptRewriteScope::Prompt,
         )
+    }
+
+    /// Finish deferred SI normalization/cleanup on the no-rules path.
+    /// Do this before moving SI into contents, where historical parts
+    /// must stay untouched and no longer carry a newly-inserted marker.
+    pub(crate) fn finish_system_instruction_without_rewrites(parts: &mut Vec<Value>) -> usize {
+        // A restricted part cannot lose its scope in an intermediate pass.
+        // Keep these parts for the terminal, scoped executor instead.
+        if parts.iter().any(Self::has_restricted_prompt_scope) {
+            return 0;
+        }
+        Self::rewrite_prompt_parts(parts, &[], false, true, |_| PartScope::System)
+    }
+
+    pub(crate) fn has_restricted_prompt_scope(part: &Value) -> bool {
+        part.get(PENDING_IDENTITY)
+            .cloned()
+            .and_then(|value| serde_json::from_value::<PromptPartState>(value).ok())
+            .is_some_and(|state| state.scope != PartScope::System)
+    }
+
+    /// Finish only pending source normalization before SI parts are joined into
+    /// a new side-load, which cannot carry individual part fingerprints. This
+    /// runs in the same snapshot as topology preview and terminal rewriting.
+    pub(crate) fn reconcile_pending_system_instruction(parts: &mut [Value]) {
+        let rules = Self::prompt_rewrite_rules();
+        for part in parts {
+            // Joining text would erase this narrower scope; the side-loader
+            // keeps restricted parts in SI for terminal processing instead.
+            if Self::has_restricted_prompt_scope(part) {
+                continue;
+            }
+            let state = part.as_object_mut().and_then(PromptPartState::take);
+            if !Self::normalize_identity_enabled()
+                || crate::proxy::thinking_store::is_thought_part(part)
+                || part.get("thoughtSignature").is_some()
+                || part.get("thought_signature").is_some()
+            {
+                continue;
+            }
+            let Some(text) = part.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if state.as_ref().is_some_and(|state| state.pending_for(text)) {
+                let source = Self::normalize_preserving_inputs_with_rules(text, &rules);
+                if source != text {
+                    part["text"] = Value::String(source);
+                }
+            }
+        }
+    }
+
+    /// Preview final surviving SI declarations for topology decisions without
+    /// consuming the original inputs. Share the terminal cross-part dedupe.
+    pub fn preview_system_instruction(parts: &[Value]) -> String {
+        let rules = Self::prompt_rewrite_rules();
+        let mut parts = parts.to_vec();
+        Self::rewrite_prompt_parts(&mut parts, &rules, false, true, |_| PartScope::System);
+        parts
+            .iter()
+            .filter(|part| {
+                !crate::proxy::thinking_store::is_thought_part(part)
+                    && part.get("thoughtSignature").is_none()
+                    && part.get("thought_signature").is_none()
+            })
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// Whether the runtime contains any enabled prompt/all rules.
+    pub fn has_prompt_rewrite_rules() -> bool {
+        Self::runtime()
+            .rules
+            .iter()
+            .any(|rule| rule.scope != crate::proxy::config::PromptRewriteScope::Tools)
+    }
+
+    fn prompt_rewrite_rules() -> Vec<CompiledPromptRewriteRule> {
+        // Take one hot-reload snapshot for the entire payload; release the lock
+        // before traversing text or calling any other pipeline helper.
+        Self::runtime()
+            .rules
+            .iter()
+            .filter(|rule| rule.scope != crate::proxy::config::PromptRewriteScope::Tools)
+            .cloned()
+            .collect()
+    }
+
+    fn rewrite_transport_prompts(body: &mut Value, sideloaded: bool) -> usize {
+        Self::with_rewrite_snapshot(|| {
+            let changed = Self::rewrite_transport_prompts_from_snapshot(body, sideloaded);
+            // The sanitizer accepts both layers of a hybrid envelope. Strip
+            // transient state from both, even though only request is rewritten.
+            Self::clear_pending_identity_metadata(body);
+            if let Some(inner) = body.get_mut("request") {
+                Self::clear_pending_identity_metadata(inner);
+            }
+            changed
+        })
+    }
+
+    fn clear_pending_identity_metadata(body: &mut Value) {
+        let clear_parts = |owner: &mut Value| {
+            if let Some(parts) = owner.get_mut("parts").and_then(Value::as_array_mut) {
+                for part in parts {
+                    if let Some(obj) = part.as_object_mut() {
+                        obj.shift_remove(PENDING_IDENTITY);
+                    }
+                }
+            }
+        };
+        if let Some(si) = body.get_mut("systemInstruction") {
+            clear_parts(si);
+        }
+        if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
+            for turn in contents {
+                clear_parts(turn);
+            }
+        }
+    }
+
+    fn rewrite_transport_prompts_from_snapshot(body: &mut Value, sideloaded: bool) -> usize {
+        let rules = Self::prompt_rewrite_rules();
+        // Also finish deferred dedupe/empty-boundary cleanup if a hot reload
+        // disabled rules after the canonical request was sanitized.
+
+        if let Some(inner) = body.get_mut("request").filter(|inner| inner.is_object()) {
+            return Self::rewrite_prompt_payload(inner, &rules, sideloaded);
+        }
+        Self::rewrite_prompt_payload(body, &rules, sideloaded)
+    }
+
+    fn rewrite_prompt_payload(
+        body: &mut Value,
+        rules: &[CompiledPromptRewriteRule],
+        sideloaded: bool,
+    ) -> usize {
+        let mut changed = 0;
+        if let Some(parts) = body
+            .get_mut("systemInstruction")
+            .and_then(|sys| sys.get_mut("parts"))
+            .and_then(Value::as_array_mut)
+        {
+            let rewritten =
+                Self::rewrite_prompt_parts(parts, rules, false, true, |_| PartScope::System);
+            changed += rewritten;
+            if rewritten > 0 && parts.is_empty() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.shift_remove("systemInstruction");
+                }
+            }
+        }
+        if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
+            let first_model = Self::first_model_turn(contents);
+            let boundary = Self::leading_injection_boundary(&contents[..first_model]);
+            let mut turn_idx = 0;
+            contents.retain_mut(|turn| {
+                let index = turn_idx;
+                turn_idx += 1;
+                let is_user = turn.get("role").and_then(Value::as_str) == Some("user");
+                if let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) {
+                    let rewritten = Self::rewrite_prompt_parts(
+                        parts,
+                        rules,
+                        sideloaded && index == 0,
+                        false,
+                        |part_idx| {
+                            Self::content_part_scope(
+                                is_user,
+                                index,
+                                part_idx,
+                                first_model,
+                                boundary,
+                            )
+                        },
+                    );
+                    changed += rewritten;
+                    return rewritten == 0 || !parts.is_empty();
+                }
+                true
+            });
+        }
+        changed
+    }
+
+    fn rewrite_prompt_parts(
+        parts: &mut Vec<Value>,
+        rules: &[CompiledPromptRewriteRule],
+        sideloaded_first: bool,
+        system_instruction: bool,
+        scope_of: impl Fn(usize) -> PartScope,
+    ) -> usize {
+        let mut seen_identities = std::collections::HashSet::new();
+        let normalize_identity = Self::normalize_identity_enabled();
+        let mut changed = 0;
+        let mut index = 0;
+        // Freeze scope before removing parts; otherwise an empty replacement
+        // could move the real user query into the injection region.
+        parts.retain_mut(|part| {
+            // Consume metadata even on protected/history parts. A transform
+            // may have changed either the source bytes or their scope.
+            let state = part.as_object_mut().and_then(PromptPartState::take);
+            let new_sideload = sideloaded_first && index == 0;
+            let scope = if new_sideload {
+                PartScope::System
+            } else {
+                scope_of(index)
+            };
+            let scope = state
+                .as_ref()
+                .map_or(scope, |state| scope.restrict_to(state.scope));
+            index += 1;
+            if scope == PartScope::Content
+                || part.get("thought").and_then(Value::as_bool) == Some(true)
+                || part.get("thoughtSignature").is_some()
+                || part.get("thought_signature").is_some()
+            {
+                return true;
+            }
+            let Some(text) = part.get("text").and_then(Value::as_str) else {
+                return true;
+            };
+            let pending_identity = state.as_ref().is_some_and(|state| state.pending_for(text));
+            let rewritten = match scope {
+                PartScope::System if system_instruction || new_sideload => {
+                    // Reconcile original inputs with this operation's rules,
+                    // even if an unrelated rule survived a hot reload. Never
+                    // run identity normalization on the resulting rule output.
+                    let source = Self::prepare_prompt_source(
+                        text,
+                        rules,
+                        normalize_identity && (pending_identity || rules.is_empty()),
+                    );
+                    let mut trace = Self::rewrite_with_provenance(&source, rules);
+                    if new_sideload {
+                        trace.trim_sideload_source_edges(&source);
+                    }
+                    let deduped = if normalize_identity {
+                        Self::dedupe_rewritten_identities(&source, &trace, &mut seen_identities)
+                    } else {
+                        trace.current.clone()
+                    };
+                    Some(trace.restore_code(&deduped))
+                }
+                PartScope::System => {
+                    let source = Self::prepare_prompt_source(
+                        text,
+                        rules,
+                        normalize_identity && pending_identity,
+                    );
+                    Some(
+                        Self::rewrite_text_with_rules(&source, rules)
+                            .unwrap_or_else(|| source.into_owned()),
+                    )
+                }
+                PartScope::Anchored => {
+                    let mut out = text.to_string();
+                    for range in Self::anchor_regions(text).into_iter().rev() {
+                        let source = Self::prepare_prompt_source(
+                            &text[range.clone()],
+                            rules,
+                            normalize_identity && (pending_identity || rules.is_empty()),
+                        );
+                        let inner = Self::rewrite_text_with_rules(&source, rules)
+                            .unwrap_or_else(|| source.into_owned());
+                        out.replace_range(range, &inner);
+                    }
+                    (out != text).then_some(out)
+                }
+                PartScope::Content => None,
+            };
+            let mut rewritten = rewritten.unwrap_or_else(|| text.to_owned());
+            if new_sideload {
+                rewritten = rewritten.replace("\r\n", "\n");
+            }
+            if rewritten != text || rewritten.trim().is_empty() {
+                changed += 1;
+                if rewritten.trim().is_empty() {
+                    if let Some(obj) = part.as_object_mut() {
+                        obj.shift_remove("text");
+                        // Flags/metadata are not Part data. Preserve a mixed
+                        // media/tool part, but drop a text-only part even when
+                        // it carried e.g. thought:false or videoMetadata.
+                        return [
+                            "inlineData",
+                            "inline_data",
+                            "fileData",
+                            "file_data",
+                            "functionCall",
+                            "function_call",
+                            "functionResponse",
+                            "function_response",
+                            "executableCode",
+                            "executable_code",
+                            "codeExecutionResult",
+                            "code_execution_result",
+                        ]
+                        .iter()
+                        .any(|key| obj.get(*key).is_some_and(|value| !value.is_null()));
+                    }
+                }
+                part["text"] = Value::String(rewritten);
+            }
+            true
+        });
+        changed
+    }
+
+    fn identity_fingerprint(text: &str) -> String {
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    }
+
+    fn prepare_prompt_source<'a>(
+        text: &'a str,
+        rules: &[CompiledPromptRewriteRule],
+        normalize_identity: bool,
+    ) -> std::borrow::Cow<'a, str> {
+        if normalize_identity {
+            std::borrow::Cow::Owned(Self::normalize_preserving_inputs_with_rules(text, rules))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        }
+    }
+
+    fn rewritten_identity_ranges(
+        trace: &RewriteTrace<'_>,
+        source_identities: &[std::ops::Range<usize>],
+    ) -> Vec<std::ops::Range<usize>> {
+        let text = &trace.current;
+        let mut heads: Vec<_> = RE_IDENTITY_HEAD
+            .captures_iter(text)
+            .filter(|caps| Self::is_identity_declaration(caps))
+            .filter_map(|caps| caps.get(0).map(|head| head.start()))
+            .collect();
+        // Removing both punctuation and whitespace can also remove the next
+        // opener's word boundary. Recover only starts mapped from real source
+        // declarations; do not recognize arbitrary substrings inside words.
+        for span in &trace.spans {
+            let mut index =
+                source_identities.partition_point(|identity| identity.start < span.source.start);
+            while let Some(identity) = source_identities.get(index) {
+                if identity.start >= span.source.end
+                    || (!span.verbatim && identity.start != span.source.start)
+                {
+                    break;
+                }
+                let start = if span.verbatim {
+                    span.current.start + identity.start - span.source.start
+                } else {
+                    span.current.start
+                };
+                if RE_IDENTITY_HEAD_AT_START
+                    .captures(&text[start..])
+                    .is_some_and(|caps| Self::is_identity_declaration(&caps))
+                {
+                    heads.push(start);
+                }
+                index += 1;
+            }
+        }
+        heads.sort_unstable();
+        heads.dedup();
+        heads
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &start)| {
+                let end = heads.get(index + 1).copied().unwrap_or(text.len());
+                let caps = RE_IDENTITY_DECLARATION.captures(&text[start..end])?;
+                let identity = caps.get(0)?;
+                (identity.start() == 0 && Self::is_identity_declaration(&caps))
+                    .then_some(start..start + identity.end())
+            })
+            .collect()
+    }
+
+    /// Remove repeated identity declarations descended from a canonical
+    /// source identity. Provenance survives renaming and chained replacements;
+    /// unrelated declarations and non-identity replacement text are preserved.
+    fn dedupe_rewritten_identities(
+        source: &str,
+        trace: &RewriteTrace<'_>,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> String {
+        let source_code: Vec<_> = RE_CODE_BLOCK.find_iter(source).map(|m| m.range()).collect();
+        let source_identities: Vec<_> = RE_OFFICIAL_IDENTITY_SOURCE
+            .find_iter(source)
+            .filter(|identity| {
+                !source_code
+                    .iter()
+                    .any(|code| identity.start() < code.end && code.start < identity.end())
+            })
+            .map(|identity| identity.range())
+            .collect();
+        let origin_matches = trace.origins.intersecting(&source_identities);
+        let text = &trace.current;
+        let code: Vec<_> = RE_CODE_BLOCK.find_iter(text).map(|m| m.range()).collect();
+        let mut out = String::new();
+        let mut last = 0;
+        for identity in Self::rewritten_identity_ranges(trace, &source_identities) {
+            let code_index = code.partition_point(|range| range.end <= identity.start);
+            if !trace.source_overlaps(identity.clone(), &origin_matches)
+                || code
+                    .get(code_index)
+                    .is_some_and(|range| range.start < identity.end)
+            {
+                continue;
+            }
+            let key = text[identity.clone()]
+                .trim_end_matches(['.', ',', '，', '。', '!', '！', '?', '？', ';', '；'])
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if seen.insert(key) {
+                continue;
+            }
+            let line_start = text[..identity.start].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = text[identity.end..]
+                .find('\n')
+                .map_or(text.len(), |i| identity.end + i);
+            let remainder = format!(
+                "{}{}",
+                &text[line_start..identity.start],
+                &text[identity.end..line_end]
+            );
+            let only_prefix = remainder.trim().is_empty()
+                || RE_STRUCTURED_IDENTITY_PREFIX_ONLY.is_match(remainder.trim());
+            let start = if only_prefix {
+                line_start
+            } else {
+                identity.start
+            };
+            let mut end = if only_prefix && line_end < text.len() {
+                line_end + 1
+            } else if only_prefix {
+                line_end
+            } else {
+                identity.end
+            };
+            if !only_prefix {
+                while end < text.len() && matches!(text.as_bytes()[end], b' ' | b'\t') {
+                    end += 1;
+                }
+            }
+            out.push_str(&text[last..start.max(last)]);
+            last = end;
+        }
+        if last == 0 {
+            return text.to_owned();
+        }
+        out.push_str(&text[last..]);
+        // Removal does not require reformatting unrelated text or code.
+        out.trim_matches(['\n', '\r']).to_owned()
     }
 
     /// Tools 轨：工具描述清洗时应用用户清理规则（过滤出 Tools 或 All 作用域规则）。
@@ -772,10 +1516,8 @@ impl PromptSanitizer {
         text: &str,
         target_scope: crate::proxy::config::PromptRewriteScope,
     ) -> String {
-        let rules = PROMPT_REWRITE_RUNTIME
-            .read()
-            .map(|guard| Arc::clone(&*guard))
-            .unwrap_or_else(|_| Arc::new(Vec::new()));
+        let runtime = Self::runtime();
+        let rules = &runtime.rules;
         if rules.is_empty() {
             return text.to_string();
         }
@@ -812,9 +1554,48 @@ impl PromptSanitizer {
             .any(|w| w.eq_ignore_ascii_case(needle_lower))
     }
 
+    fn protect_code_blocks(
+        text: &str,
+        regex: &Regex,
+    ) -> (String, std::collections::HashMap<usize, String>) {
+        let reserved: std::collections::HashSet<usize> = RE_CODE_BLOCK_PLACEHOLDER
+            .captures_iter(text)
+            .filter_map(|caps| caps[1].parse().ok())
+            .collect();
+        let mut code = std::collections::HashMap::new();
+        let mut next = 0;
+        let protected = regex.replace_all(text, |caps: &regex::Captures| {
+            while reserved.contains(&next) {
+                next += 1;
+            }
+            let marker = format!("__PROMPT_SANITIZER_CODE_BLOCK_{}__", next);
+            code.insert(next, caps[0].to_owned());
+            next += 1;
+            marker
+        });
+        (protected.into_owned(), code)
+    }
+
+    fn restore_code_blocks<T: AsRef<str>>(
+        text: &str,
+        code: &std::collections::HashMap<usize, T>,
+    ) -> String {
+        RE_CODE_BLOCK_PLACEHOLDER
+            .replace_all(text, |caps: &regex::Captures| {
+                caps[1]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| code.get(&index))
+                    .map(AsRef::as_ref)
+                    .unwrap_or(&caps[0])
+                    .to_owned()
+            })
+            .into_owned()
+    }
+
     fn byte_limit_accounting_for_placeholders(
         s: &str,
-        placeholders: &[String],
+        placeholders: &std::collections::HashMap<usize, String>,
         max_orig_chars: usize,
     ) -> usize {
         if max_orig_chars == 0 {
@@ -835,7 +1616,7 @@ impl PromptSanitizer {
                 .strip_prefix("__PROMPT_SANITIZER_CODE_BLOCK_")
                 .and_then(|rest| rest.strip_suffix("__"))
                 .and_then(|num| num.parse::<usize>().ok())
-                .and_then(|idx| placeholders.get(idx))
+                .and_then(|idx| placeholders.get(&idx))
                 .map(|code| code.chars().count())
                 .unwrap_or_else(|| m.as_str().chars().count());
             orig_chars = orig_chars.saturating_add(block_chars);
@@ -866,6 +1647,14 @@ impl PromptSanitizer {
     }
 
     fn clean_text_with_codemode_limit(text: &str, codemode_remaining_chars: &mut usize) -> String {
+        Self::clean_header_text(text, codemode_remaining_chars, false)
+    }
+
+    fn clean_header_text(
+        text: &str,
+        codemode_remaining_chars: &mut usize,
+        preserve_layout: bool,
+    ) -> String {
         let codemode_budget = *codemode_remaining_chars;
         if codemode_budget > 0 {
             let consumed = text.chars().take(codemode_budget).count();
@@ -914,12 +1703,7 @@ impl PromptSanitizer {
         }
 
         // 步骤 1：保护多行围栏代码块（行内反引号指令如 `tools.opencode.session-move`、`codemode` 允许被后续规则正常中和）
-        let mut placeholders: Vec<String> = Vec::new();
-        let protected_text = RE_FENCED_CODE_BLOCK.replace_all(text, |caps: &regex::Captures| {
-            let idx = placeholders.len();
-            placeholders.push(caps[0].to_string());
-            format!("__PROMPT_SANITIZER_CODE_BLOCK_{}__", idx)
-        });
+        let (protected_text, placeholders) = Self::protect_code_blocks(text, &RE_FENCED_CODE_BLOCK);
 
         // 步骤 2：对非代码区域仅剥离触发 WAF 的高危伪 Header
         let pass1 = RE_WAF_TRIGGER_HEADERS.replace_all(&protected_text, "");
@@ -992,14 +1776,14 @@ impl PromptSanitizer {
         };
 
         // 步骤 4：单趟无递归还原受保护的代码块
-        let restored = RE_CODE_BLOCK_PLACEHOLDER.replace_all(&pass2_6, |caps: &regex::Captures| {
-            if let Ok(idx) = caps[1].parse::<usize>() {
-                if let Some(code) = placeholders.get(idx) {
-                    return code.clone();
-                }
-            }
-            caps[0].to_string()
-        });
+        let restored = Self::restore_code_blocks(&pass2_6, &placeholders);
+
+        // A newly joined source has already had per-part layout cleanup.
+        // Its remaining whitespace can be an input to a cross-part rule or
+        // belong to protected code, so only apply actual Header replacements.
+        if preserve_layout {
+            return restored;
+        }
 
         // 步骤 5：连续空行收拢（若因删除单行产生多余换行，保持正常双换行段落结构）
         let normalized = RE_MULTI_NEWLINE.replace_all(&restored, "\n\n");
@@ -1024,12 +1808,7 @@ impl PromptSanitizer {
         }
 
         // 步骤 1：保护代码块，使其免于身份归一与厂牌替换的任何影响
-        let mut placeholders: Vec<String> = Vec::new();
-        let protected_text = RE_CODE_BLOCK.replace_all(text, |caps: &regex::Captures| {
-            let idx = placeholders.len();
-            placeholders.push(caps[0].to_string());
-            format!("__PROMPT_SANITIZER_CODE_BLOCK_{}__", idx)
-        });
+        let (protected_text, placeholders) = Self::protect_code_blocks(text, &RE_CODE_BLOCK);
 
         // 步骤 2：归一化身份声明句（逗号续写场景保留逗号，避免出现 ", ," 或 ", and" 断裂）
         // 2.0 结构化身份声明归一化（Markdown 列表项与键值对形态，保留外层列表结构）
@@ -1094,16 +1873,7 @@ impl PromptSanitizer {
         let normalized = pass4.into_owned();
 
         // 步骤 3：单趟无递归还原受保护的代码块
-        let restored = RE_CODE_BLOCK_PLACEHOLDER
-            .replace_all(&normalized, |caps: &regex::Captures| {
-                if let Ok(idx) = caps[1].parse::<usize>() {
-                    if let Some(code) = placeholders.get(idx) {
-                        return code.clone();
-                    }
-                }
-                caps[0].to_string()
-            })
-            .into_owned();
+        let restored = Self::restore_code_blocks(&normalized, &placeholders);
 
         restored
     }
@@ -1224,7 +1994,316 @@ impl PromptSanitizer {
     /// 2. 深入检测任意 `<xxx ...> ... </xxx>` 标签内部的内容，若包含客户端身份声明同样归一化；
     /// 3. 全程深度保护代码块（``` 与行内 `），标签本身及后续业务指令逐字完整保留。
     pub fn normalize_system_identity(text: &str) -> String {
-        Self::normalize_system_identity_with_enabled(text, Self::normalize_identity_enabled())
+        if !Self::normalize_identity_enabled() {
+            return text.to_owned();
+        }
+        let lower = text.to_lowercase();
+        if !IDENTITY_FAST_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            return text.to_owned();
+        }
+        Self::normalize_preserving_rewrite_inputs(text)
+    }
+
+    /// Apply rules on the full protected text and retain source ranges for
+    /// both copied and replaced spans. No provenance is stored in request JSON.
+    fn rewrite_with_provenance<'a>(
+        text: &'a str,
+        rules: &[CompiledPromptRewriteRule],
+    ) -> RewriteTrace<'a> {
+        // Use the executor's fixed, initial fenced-code placeholders. Rules
+        // may introduce backticks; those must not change later rule matching.
+        let mut current = String::new();
+        let mut spans = Vec::new();
+        let mut origins = RewriteOrigins::default();
+        let mut code = std::collections::HashMap::new();
+        // Restore only markers allocated by this pass. Literal markers in
+        // original or replacement text must never alias a protected block.
+        let reserved_ids: std::collections::HashSet<usize> = std::iter::once(text)
+            .chain(rules.iter().map(|rule| rule.replacement.as_str()))
+            .flat_map(|value| RE_CODE_BLOCK_PLACEHOLDER.captures_iter(value))
+            .filter_map(|caps| caps[1].parse().ok())
+            .collect();
+        let mut code_id = 0;
+        let mut cursor = 0;
+        for fenced in RE_FENCED_CODE_BLOCK.find_iter(text) {
+            if cursor < fenced.start() {
+                let start = current.len();
+                current.push_str(&text[cursor..fenced.start()]);
+                spans.push(RewriteSpan {
+                    current: start..current.len(),
+                    source: cursor..fenced.start(),
+                    origin: origins.source(cursor..fenced.start()),
+                    verbatim: true,
+                });
+            }
+            let start = current.len();
+            while reserved_ids.contains(&code_id) {
+                code_id += 1;
+            }
+            current.push_str(&format!("__PROMPT_SANITIZER_CODE_BLOCK_{}__", code_id));
+            code.insert(code_id, fenced.as_str());
+            code_id += 1;
+            spans.push(RewriteSpan {
+                current: start..current.len(),
+                source: fenced.range(),
+                origin: origins.source(fenced.range()),
+                verbatim: false,
+            });
+            cursor = fenced.end();
+        }
+        if cursor < text.len() {
+            let start = current.len();
+            current.push_str(&text[cursor..]);
+            spans.push(RewriteSpan {
+                current: start..current.len(),
+                source: cursor..text.len(),
+                origin: origins.source(cursor..text.len()),
+                verbatim: true,
+            });
+        }
+        let mut touched = Vec::new();
+        for rule in rules {
+            let matches: Vec<_> = rule.regex.find_iter(&current).collect();
+            if matches.is_empty() {
+                continue;
+            }
+            let mut next = String::new();
+            let mut next_spans = Vec::new();
+            let mut cursor = 0;
+            let mut span_index = 0;
+            for matched in matches {
+                while let Some(span) = spans
+                    .get(span_index)
+                    .filter(|span| span.current.start < matched.start())
+                {
+                    let range =
+                        cursor.max(span.current.start)..matched.start().min(span.current.end);
+                    if range.start < range.end {
+                        let start = next.len();
+                        next.push_str(&current[range.clone()]);
+                        next_spans.push(RewriteSpan {
+                            current: start..next.len(),
+                            origin: span.origin_slice(range.clone(), &mut origins),
+                            source: span.source_slice(range),
+                            verbatim: span.verbatim,
+                        });
+                    }
+                    if span.current.end > matched.start() {
+                        break;
+                    }
+                    span_index += 1;
+                }
+                let mut source = text.len()..0;
+                let mut matched_origins = Vec::new();
+                while let Some(span) = spans
+                    .get(span_index)
+                    .filter(|span| span.current.start < matched.end())
+                {
+                    let range = matched.start().max(span.current.start)
+                        ..matched.end().min(span.current.end);
+                    if range.start < range.end {
+                        matched_origins.push(span.origin_slice(range.clone(), &mut origins));
+                        let origin = span.source_slice(range);
+                        source.start = source.start.min(origin.start);
+                        source.end = source.end.max(origin.end);
+                    }
+                    if span.current.end > matched.end() {
+                        break;
+                    }
+                    span_index += 1;
+                }
+                if source.start < source.end {
+                    touched.push(source.clone());
+                    let start = next.len();
+                    next.push_str(&rule.replacement);
+                    // Explicitly reconstructing the full original text is a
+                    // cancelling chain; recover its precise byte mapping.
+                    let verbatim = rule.replacement == text[source.clone()];
+                    let origin = if verbatim {
+                        origins.source(source.clone())
+                    } else {
+                        origins.union(matched_origins)
+                    };
+                    next_spans.push(RewriteSpan {
+                        current: start..next.len(),
+                        verbatim,
+                        source,
+                        origin,
+                    });
+                }
+                cursor = matched.end();
+            }
+            for span in spans.iter().skip(span_index) {
+                let range = cursor.max(span.current.start)..span.current.end;
+                if range.start < range.end {
+                    let start = next.len();
+                    next.push_str(&current[range.clone()]);
+                    next_spans.push(RewriteSpan {
+                        current: start..next.len(),
+                        origin: span.origin_slice(range.clone(), &mut origins),
+                        source: span.source_slice(range),
+                        verbatim: span.verbatim,
+                    });
+                }
+            }
+            current = next;
+            spans = next_spans;
+        }
+        RewriteTrace {
+            current,
+            spans,
+            origins,
+            touched,
+            code,
+        }
+    }
+
+    /// Find source bytes consumed by the ordered rule chain. Replacement spans
+    /// retain their source range, so a later rule can depend on text produced
+    /// by an earlier rule without losing the surrounding original context.
+    fn rewrite_input_ranges(
+        text: &str,
+        rules: &[CompiledPromptRewriteRule],
+    ) -> Vec<std::ops::Range<usize>> {
+        if rules.is_empty() {
+            return Vec::new();
+        }
+        let RewriteTrace {
+            current,
+            spans,
+            code,
+            mut touched,
+            ..
+        } = Self::rewrite_with_provenance(text, rules);
+        // A no-op or a pair of cancelling rules must not disable identity
+        // normalization. Compare each affected source region with its final
+        // mapped output, including deletions and split replacement spans.
+        touched.sort_by_key(|range| range.start);
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+        for range in touched {
+            if let Some(last) = merged.last_mut().filter(|last| range.start < last.end) {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        let mut span_index = 0;
+        merged.retain(|range| {
+            let mut output = String::new();
+            while let Some(span) = spans
+                .get(span_index)
+                .filter(|span| span.source.start < range.end)
+            {
+                let overlap = range.start.max(span.source.start)..range.end.min(span.source.end);
+                if overlap.start < overlap.end {
+                    if span.verbatim {
+                        let start = span.current.start + overlap.start - span.source.start;
+                        output.push_str(&current[start..start + overlap.len()]);
+                    } else {
+                        output.push_str(&current[span.current.clone()]);
+                    }
+                }
+                if span.source.end > range.end {
+                    break;
+                }
+                span_index += 1;
+            }
+            let restored = Self::restore_code_blocks(&output, &code);
+            restored != text[range.clone()]
+        });
+        merged
+    }
+
+    fn normalize_preserving_rewrite_inputs(text: &str) -> String {
+        Self::normalize_preserving_inputs_with_rules(text, &Self::prompt_rewrite_rules())
+    }
+
+    fn normalize_preserving_inputs_with_rules(
+        text: &str,
+        rules: &[CompiledPromptRewriteRule],
+    ) -> String {
+        let touched = Self::rewrite_input_ranges(text, rules);
+        if touched.is_empty() {
+            return Self::normalize_system_identity_with_enabled(text, true);
+        }
+
+        // Reserve whole normalization candidates, not just a matched word in
+        // an identity: otherwise normalization could consume that word anyway.
+        let mut candidates = Vec::new();
+        for regex in [
+            &*RE_STRUCTURED_IDENTITY_DECLARATION,
+            &*RE_IDENTITY_DECLARATION,
+            &*RE_KNOWN_CLIENT_DECLARATION,
+            &*RE_OFFICIAL_IDENTITY_APPOSITIVE,
+            &*RE_MALFORMED_PUNCTUATION,
+        ] {
+            candidates.extend(regex.find_iter(text).map(|m| m.range()));
+        }
+        let mut start = 0;
+        for end in text
+            .char_indices()
+            .filter_map(|(i, ch)| {
+                Self::is_sentence_delimiter(text, i, ch).then_some(i + ch.len_utf8())
+            })
+            .chain(std::iter::once(text.len()))
+        {
+            if Self::sentence_is_identity_declaration(&text[start..end]) {
+                candidates.extend(
+                    RE_COMPETITOR_BRANDS
+                        .find_iter(&text[start..end])
+                        .map(|m| start + m.start()..start + m.end()),
+                );
+            }
+            start = end;
+        }
+        // Merge overlapping candidates before selecting them. Structured/XML
+        // declarations can overlap broader identity or provenance matches.
+        candidates.sort_by_key(|range| range.start);
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+        for range in candidates {
+            if let Some(last) = merged.last_mut().filter(|last| range.start < last.end) {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        let mut reserved: Vec<_> = merged
+            .into_iter()
+            .filter(|range| {
+                let index = touched.partition_point(|input| input.end <= range.start);
+                touched
+                    .get(index)
+                    .is_some_and(|input| input.start < range.end)
+            })
+            .collect();
+        if reserved.is_empty() {
+            return Self::normalize_system_identity_with_enabled(text, true);
+        }
+        // Keep complete code blocks together when splitting for normalization.
+        reserved.extend(RE_CODE_BLOCK.find_iter(text).map(|m| m.range()));
+        reserved.sort_by_key(|range| range.start);
+        let mut out = String::new();
+        let mut cursor = 0;
+        for range in reserved {
+            if range.start > cursor {
+                out.push_str(&Self::normalize_system_identity_with_enabled(
+                    &text[cursor..range.start],
+                    true,
+                ));
+            }
+            if range.end > cursor {
+                out.push_str(&text[cursor.max(range.start)..range.end]);
+                cursor = range.end;
+            }
+        }
+        out.push_str(&Self::normalize_system_identity_with_enabled(
+            &text[cursor..],
+            true,
+        ));
+        out
     }
 
     /// 纯函数版本：便于单测关闭开关，不依赖全局原子状态。
@@ -1247,12 +2326,8 @@ impl PromptSanitizer {
 
         // 步骤 2：若发现有 XML 风格标签，深入到任意 <xxx ...> ... </xxx> 内部匹配其内容
         // 预先保护 pass1 中的代码块，确保标签替换绝不破坏代码
-        let mut code_placeholders: Vec<String> = Vec::new();
-        let pass1_protected = RE_CODE_BLOCK.replace_all(&pass1, |caps: &regex::Captures| {
-            let idx = code_placeholders.len();
-            code_placeholders.push(caps[0].to_string());
-            format!("__PROMPT_SANITIZER_CODE_BLOCK_{}__", idx)
-        });
+        let (pass1_protected, code_placeholders) =
+            Self::protect_code_blocks(&pass1, &RE_CODE_BLOCK);
 
         let pass2 = RE_XML_TAG_CANDIDATE.replace_all(&pass1_protected, |caps: &regex::Captures| {
             let open_name = &caps[2];
@@ -1278,16 +2353,9 @@ impl PromptSanitizer {
             }
         });
 
-        let restored = RE_CODE_BLOCK_PLACEHOLDER.replace_all(&pass2, |caps: &regex::Captures| {
-            if let Ok(idx) = caps[1].parse::<usize>() {
-                if let Some(code) = code_placeholders.get(idx) {
-                    return code.clone();
-                }
-            }
-            caps[0].to_string()
-        });
+        let restored = Self::restore_code_blocks(&pass2, &code_placeholders);
 
-        restored.into_owned()
+        restored
     }
 
     /// 清洗 parts 数组中的所有文本节点，并严格捍卫：
@@ -1324,6 +2392,12 @@ impl PromptSanitizer {
     /// 4. **续写保留**：`AG, and you must ...` 只删 AG 本身，保留后续功能指令；
     /// 5. **幂等确定性**：重复运行结果不变，不破坏多轮 KV Cache 前缀。
     fn dedupe_official_identity(parts: &mut Vec<Value>) -> usize {
+        // The first identity may be deleted or renamed by a pending rule.
+        // Restricted quotations also cannot participate in whole-SI dedupe.
+        // Defer to the scoped terminal executor in either case.
+        if Self::has_prompt_rewrite_rules() || parts.iter().any(Self::has_restricted_prompt_scope) {
+            return 0;
+        }
         let mut seen = false;
         let mut changed = 0usize;
 
@@ -1340,12 +2414,7 @@ impl PromptSanitizer {
             }
 
             // 1. 保护代码块，确保代码/文档示例中的 AG 不被删除
-            let mut placeholders: Vec<String> = Vec::new();
-            let protected = RE_CODE_BLOCK.replace_all(&text, |caps: &regex::Captures| {
-                let idx = placeholders.len();
-                placeholders.push(caps[0].to_string());
-                format!("__PROMPT_SANITIZER_CODE_BLOCK_{}__", idx)
-            });
+            let (protected, placeholders) = Self::protect_code_blocks(&text, &RE_CODE_BLOCK);
 
             let mut out = String::with_capacity(protected.len());
             let mut last = 0usize;
@@ -1402,16 +2471,7 @@ impl PromptSanitizer {
                 out.push_str(&protected[last..]);
 
                 // 3. 单趟无递归还原代码块
-                let restored = RE_CODE_BLOCK_PLACEHOLDER
-                    .replace_all(&out, |caps: &regex::Captures| {
-                        if let Ok(idx) = caps[1].parse::<usize>() {
-                            if let Some(code) = placeholders.get(idx) {
-                                return code.clone();
-                            }
-                        }
-                        caps[0].to_string()
-                    })
-                    .into_owned();
+                let restored = Self::restore_code_blocks(&out, &placeholders);
 
                 // 4. 收拢多余空行并写回（保留行尾空格，避免吞掉 `System: ` 等前缀）
                 let collapsed = RE_MULTI_NEWLINE.replace_all(&restored, "\n\n");
@@ -1502,12 +2562,7 @@ impl PromptSanitizer {
         }
 
         // 步骤 1：保护代码块，确保代码块中的内容（如测试用例或字符串）不受误伤
-        let mut placeholders: Vec<String> = Vec::new();
-        let protected = RE_CODE_BLOCK.replace_all(text, |caps: &regex::Captures| {
-            let idx = placeholders.len();
-            placeholders.push(caps[0].to_string());
-            format!("__PROMPT_SANITIZER_CODE_BLOCK_{}__", idx)
-        });
+        let (protected, placeholders) = Self::protect_code_blocks(text, &RE_CODE_BLOCK);
 
         // 步骤 2：正则替换
         let replaced = RE_SECURITY_CTF_POLICY.replace_all(&protected, |caps: &regex::Captures| {
@@ -1521,15 +2576,7 @@ impl PromptSanitizer {
         });
 
         // 步骤 3：单趟无递归还原受保护代码块
-        let restored =
-            RE_CODE_BLOCK_PLACEHOLDER.replace_all(&replaced, |caps: &regex::Captures| {
-                if let Ok(idx) = caps[1].parse::<usize>() {
-                    if let Some(code) = placeholders.get(idx) {
-                        return code.clone();
-                    }
-                }
-                caps[0].to_string()
-            });
+        let restored = Self::restore_code_blocks(&replaced, &placeholders);
 
         // 步骤 4：收拢连续空行
         let normalized = RE_MULTI_NEWLINE.replace_all(&restored, "\n\n");
@@ -1898,15 +2945,29 @@ impl PromptSanitizer {
 
         for (idx, part) in parts.iter_mut().enumerate() {
             if let Some(obj) = part.as_object_mut() {
+                let state = PromptPartState::take(obj);
                 // 思考块受数字签名 (thoughtSignature) 严格保护，其文本必须保持字节级绝对不可变，严禁执行清洗
                 if obj.get("thought").and_then(Value::as_bool).unwrap_or(false)
                     || obj.contains_key("thoughtSignature")
+                    || obj.contains_key("thought_signature")
                 {
+                    // A later pipeline step may remove a sentinel signature.
+                    // Retain any existing scope restriction without touching
+                    // the protected text or refreshing its fingerprint.
+                    if let Some(state) = state {
+                        obj.insert(PENDING_IDENTITY.to_owned(), serde_json::json!(state));
+                    }
                     continue;
                 }
 
                 if let Some(text_val) = obj.get("text").and_then(Value::as_str) {
                     let scope = scope_of(idx);
+                    // A stale hash cancels deferred normalization, not the
+                    // narrower user boundary. Trusted cleaning refreshes the
+                    // hash below, always within the original scope.
+                    let scope = state
+                        .as_ref()
+                        .map_or(scope, |state| scope.restrict_to(state.scope));
                     // 客户端身份映射（整串等值）—— 仅 System 轨，当前轮/后续轮次文本原样保留
                     let mapped = if scope == PartScope::System {
                         Self::normalize_client_identity(text_val)
@@ -1920,15 +2981,39 @@ impl PromptSanitizer {
                     let cleaned = match scope {
                         PartScope::System => {
                             let stripped = Self::strip_pipeline_markers(&cleaned);
-                            let rewritten = Self::apply_prompt_rewrite_rules(&stripped);
-                            Self::normalize_system_identity(&rewritten)
+                            Self::normalize_system_identity(&stripped)
                         }
                         PartScope::Anchored => Self::normalize_anchored_regions(&cleaned),
                         PartScope::Content => cleaned,
                     };
+                    // Recompute pending work, but keep an established scope
+                    // even after it resolves. Otherwise the next sanitizer
+                    // could promote this same query to System after an append.
+                    let pending = Self::normalize_identity_enabled()
+                        && Self::has_prompt_rewrite_rules()
+                        && match scope {
+                            PartScope::System => {
+                                Self::normalize_system_identity_with_enabled(&cleaned, true)
+                                    != cleaned
+                            }
+                            PartScope::Anchored => {
+                                Self::anchor_regions(&cleaned).iter().any(|range| {
+                                    Self::normalize_system_identity_with_enabled(
+                                        &cleaned[range.clone()],
+                                        true,
+                                    ) != cleaned[range.clone()]
+                                })
+                            }
+                            PartScope::Content => false,
+                        };
+                    let state = (pending || state.is_some())
+                        .then(|| PromptPartState::refreshed(&cleaned, scope, pending));
                     if cleaned != text_val {
                         obj.insert("text".to_string(), Value::String(cleaned));
                         cleaned_count += 1;
+                    }
+                    if let Some(state) = state {
+                        obj.insert(PENDING_IDENTITY.to_owned(), state);
                     }
                 }
             }
@@ -1936,7 +3021,11 @@ impl PromptSanitizer {
 
         // 物理剔除清洗后产生的纯空文本 Part
         // 注意：思考块以及非文本部件（如 inlineData、functionCall 等）必须完好保留
+        let pending_rules = Self::has_prompt_rewrite_rules();
+        let mut part_index = 0;
         parts.retain(|part| {
+            let preserve_boundary = pending_rules && scope_of(part_index) == PartScope::Anchored;
+            part_index += 1;
             let is_thought = part
                 .get("thought")
                 .and_then(Value::as_bool)
@@ -1947,7 +3036,9 @@ impl PromptSanitizer {
                 return true;
             }
             if let Some(text) = part.get("text").and_then(Value::as_str) {
-                !text.trim().is_empty()
+                // Keep the existing user boundary through repeated sanitizer
+                // calls. Terminal rewriting freezes scope before removing it.
+                preserve_boundary || !text.trim().is_empty()
             } else {
                 true
             }
@@ -2019,6 +3110,26 @@ impl PromptSanitizer {
             .unwrap_or(contents.len())
     }
 
+    fn content_part_scope(
+        is_user: bool,
+        turn_idx: usize,
+        part_idx: usize,
+        first_model: usize,
+        (cur_turn, cur_text_part): (usize, Option<usize>),
+    ) -> PartScope {
+        if !is_user || turn_idx >= first_model {
+            return PartScope::Content;
+        }
+        if turn_idx < cur_turn {
+            return PartScope::System;
+        }
+        match cur_text_part {
+            Some(cur) if turn_idx == cur_turn && part_idx < cur => PartScope::System,
+            Some(cur) if turn_idx == cur_turn && part_idx == cur => PartScope::Anchored,
+            _ => PartScope::Content,
+        }
+    }
+
     /// 核心前缀保序：确保思考块严格位于 parts 数组的首位（Index 0）
     pub fn ensure_thought_block_first(parts: &mut Vec<Value>) {
         if parts.len() <= 1 {
@@ -2042,6 +3153,10 @@ impl PromptSanitizer {
     /// 核心流水线节点：清洗统一中转报文中的系统提示词（systemInstruction）与对话流（contents）
     /// 支持顶层 Gemini Body 以及包裹在 `request` 字段下的 Body。
     pub fn sanitize_gemini_payload(body: &mut Value) -> usize {
+        Self::with_rewrite_snapshot(|| Self::sanitize_gemini_payload_from_snapshot(body))
+    }
+
+    fn sanitize_gemini_payload_from_snapshot(body: &mut Value) -> usize {
         let mut total_cleaned = 0;
 
         // 0. 深度清理 "[undefined]" 占位串（Cherry Studio 等客户端常见注入）
@@ -2114,8 +3229,7 @@ impl PromptSanitizer {
             }
 
             let first_model = Self::first_model_turn(contents);
-            let (cur_turn, cur_text_part) =
-                Self::leading_injection_boundary(&contents[..first_model]);
+            let boundary = Self::leading_injection_boundary(&contents[..first_model]);
 
             for (turn_idx, turn) in contents.iter_mut().enumerate() {
                 let is_user = turn.get("role").and_then(Value::as_str) == Some("user");
@@ -2124,21 +3238,13 @@ impl PromptSanitizer {
                         parts,
                         &mut prompt_codemode_budget,
                         |part_idx| {
-                            if !is_user || turn_idx >= first_model {
-                                return PartScope::Content;
-                            }
-                            if turn_idx < cur_turn {
-                                return PartScope::System;
-                            }
-                            match cur_text_part {
-                                Some(cur) if turn_idx == cur_turn && part_idx < cur => {
-                                    PartScope::System
-                                }
-                                Some(cur) if turn_idx == cur_turn && part_idx == cur => {
-                                    PartScope::Anchored
-                                }
-                                _ => PartScope::Content,
-                            }
+                            Self::content_part_scope(
+                                is_user,
+                                turn_idx,
+                                part_idx,
+                                first_model,
+                                boundary,
+                            )
                         },
                     );
                 }
@@ -2199,6 +3305,285 @@ impl PromptSanitizer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn test_rewritten_identity_dedupe_recovers_deleted_sentence_boundaries() {
+        use crate::proxy::config::{PromptRewriteRule, PromptRewriteScope};
+
+        for (pattern, separator) in [(".", " "), (".", "\t"), (".", "\n"), (". ", " ")] {
+            for renamed in [false, true] {
+                let source = format!(
+                    "{OFFICIAL_ANTIGRAVITY_IDENTITY}{separator}{OFFICIAL_ANTIGRAVITY_IDENTITY}"
+                );
+                let mut config = PromptRewriteConfig {
+                    enabled: true,
+                    rules: vec![PromptRewriteRule::with_scope(
+                        "punctuation",
+                        pattern,
+                        "",
+                        PromptRewriteScope::Prompt,
+                        true,
+                    )],
+                    ..Default::default()
+                };
+                if renamed {
+                    config.rules.push(PromptRewriteRule::with_scope(
+                        "rename",
+                        "Antigravity",
+                        "工作助手",
+                        PromptRewriteScope::Prompt,
+                        true,
+                    ));
+                }
+                let rules = PromptSanitizer::compile_prompt_rewrite_rules(&config);
+                let trace = PromptSanitizer::rewrite_with_provenance(&source, &rules);
+                let actual = PromptSanitizer::dedupe_rewritten_identities(
+                    &source,
+                    &trace,
+                    &mut Default::default(),
+                );
+                let mut expected = OFFICIAL_ANTIGRAVITY_IDENTITY
+                    .trim_end_matches('.')
+                    .to_owned();
+                if renamed {
+                    expected = expected.replace("Antigravity", "工作助手");
+                }
+                assert_eq!(
+                    actual.trim(),
+                    expected,
+                    "separator={separator:?}, renamed={renamed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_rewritten_identity_boundaries_preserve_names_code_and_continuations() {
+        use crate::proxy::config::{PromptRewriteRule, PromptRewriteScope};
+
+        let code = format!("`{OFFICIAL_ANTIGRAVITY_IDENTITY}`");
+        let fenced = format!("```text\n{OFFICIAL_ANTIGRAVITY_IDENTITY}\n```");
+        let source = format!("{OFFICIAL_ANTIGRAVITY_IDENTITY} {}, and keep this rule.\n{code}\n{fenced}\nYou are another assistant created by Unrelated Corp.", OFFICIAL_ANTIGRAVITY_IDENTITY.trim_end_matches('.'));
+        let config = PromptRewriteConfig {
+            enabled: true,
+            rules: vec![
+                PromptRewriteRule::with_scope(
+                    "rename",
+                    "Antigravity",
+                    "You Are",
+                    PromptRewriteScope::Prompt,
+                    true,
+                ),
+                PromptRewriteRule::with_scope(
+                    "punctuation",
+                    ".",
+                    "",
+                    PromptRewriteScope::Prompt,
+                    true,
+                ),
+            ],
+            ..Default::default()
+        };
+        let rules = PromptSanitizer::compile_prompt_rewrite_rules(&config);
+        let trace = PromptSanitizer::rewrite_with_provenance(&source, &rules);
+        let actual = trace.restore_code(&PromptSanitizer::dedupe_rewritten_identities(
+            &source,
+            &trace,
+            &mut Default::default(),
+        ));
+        let identity = OFFICIAL_ANTIGRAVITY_IDENTITY
+            .trim_end_matches('.')
+            .replace("Antigravity", "You Are");
+        assert_eq!(actual, format!("{identity} and keep this rule\n`{identity}`\n{fenced}\nYou are another assistant created by Unrelated Corp"));
+    }
+
+    #[test]
+    fn test_rewrite_executor_preserves_ordered_regex_semantics() {
+        use crate::proxy::config::{PromptRewriteConfig, PromptRewriteRule, PromptRewriteScope};
+
+        let atoms = [
+            "a",
+            "b",
+            "ab",
+            "XY",
+            "工作",
+            "助手",
+            " ",
+            "\n",
+            "\r\n",
+            "`x`",
+            "```\nKEEP\n```",
+            "$1",
+        ];
+        let patterns = [
+            "a", "b", "ab", "XY", "工作", "助手", "a*b", "\\n", "\\r\\n", "`x`", "$1",
+        ];
+        let replacements = [
+            "",
+            "a",
+            "ab",
+            "XY",
+            "工作助手",
+            " $1 ",
+            "\\n",
+            "`b`",
+            "```\\nXY\\n```",
+        ];
+        let mut state = 7_u64;
+        let mut next = |len: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 32) as usize) % len
+        };
+        for case in 0..400 {
+            let input: String = (0..20).map(|_| atoms[next(atoms.len())]).collect();
+            let mut config = PromptRewriteConfig::default();
+            config.enabled = true;
+            config.rules = (0..5)
+                .map(|i| {
+                    PromptRewriteRule::with_scope(
+                        &format!("r-{i}"),
+                        patterns[next(patterns.len())],
+                        replacements[next(replacements.len())],
+                        PromptRewriteScope::Prompt,
+                        true,
+                    )
+                })
+                .collect();
+            let rules = PromptSanitizer::compile_prompt_rewrite_rules(&config);
+            let mut code = Vec::new();
+            let mut reference = RE_FENCED_CODE_BLOCK
+                .replace_all(&input, |caps: &regex::Captures| {
+                    let id = code.len();
+                    code.push(caps[0].to_owned());
+                    format!("__PROMPT_SANITIZER_CODE_BLOCK_{id}__")
+                })
+                .into_owned();
+            let mut matched = false;
+            for rule in &rules {
+                if rule.regex.is_match(&reference) {
+                    reference = rule
+                        .regex
+                        .replace_all(&reference, regex::NoExpand(&rule.replacement))
+                        .into_owned();
+                    matched = true;
+                }
+            }
+            let expected = if matched {
+                RE_CODE_BLOCK_PLACEHOLDER
+                    .replace_all(&reference, |caps: &regex::Captures| {
+                        caps[1]
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|index| code.get(index))
+                            .cloned()
+                            .unwrap_or_else(|| caps[0].to_owned())
+                    })
+                    .into_owned()
+            } else {
+                input.clone()
+            };
+            let actual = PromptSanitizer::rewrite_text_with_rules(&input, &rules)
+                .unwrap_or_else(|| input.clone());
+            assert_eq!(actual, expected, "case={case}; input={input:?}");
+        }
+    }
+
+    #[test]
+    fn test_rewrite_ancestry_storage_stays_linear_across_split_join_chains() {
+        use crate::proxy::config::{PromptRewriteRule, PromptRewriteScope};
+
+        for size in [256, 512, 1024] {
+            let input = "AX".repeat(size);
+            let config = PromptRewriteConfig {
+                enabled: true,
+                rules: [
+                    ("delete", "X", String::new()),
+                    ("join", "A*", "B".repeat(size)),
+                    ("split", "B", "C".to_owned()),
+                    ("rejoin", "C*", "D".repeat(size)),
+                    ("resplit", "D", "E".to_owned()),
+                    ("join-again", "E*", "F".repeat(size)),
+                    ("split-again", "F", "G".to_owned()),
+                ]
+                .into_iter()
+                .map(|(id, pattern, replacement)| {
+                    PromptRewriteRule::with_scope(
+                        id,
+                        pattern,
+                        &replacement,
+                        PromptRewriteScope::Prompt,
+                        true,
+                    )
+                })
+                .collect(),
+                ..Default::default()
+            };
+            let rules = PromptSanitizer::compile_prompt_rewrite_rules(&config);
+            assert_eq!(rules.len(), 7);
+            let trace = PromptSanitizer::rewrite_with_provenance(&input, &rules);
+            assert_eq!(trace.current, "G".repeat(size));
+
+            let references: usize = trace
+                .origins
+                .nodes
+                .iter()
+                .map(|node| match node {
+                    RewriteOrigin::Source(_) => 0,
+                    RewriteOrigin::Union(children) => children.len(),
+                })
+                .sum();
+            let stored_entries = trace.origins.nodes.len() + references;
+            assert!(
+                stored_entries <= input.len() * 2 + trace.current.len(),
+                "ancestry must not grow as input × output: size={size}, entries={stored_entries}"
+            );
+            let allocated_bytes = trace.origins.nodes.capacity()
+                * std::mem::size_of::<RewriteOrigin>()
+                + references * std::mem::size_of::<usize>();
+            eprintln!("size={size}, ancestry_entries={stored_entries}, ancestry_allocated_bytes={allocated_bytes}");
+
+            // Reusing a joined origin must not turn deleted X gaps into live
+            // ancestry, even after several fragment splits and joins.
+            let deleted = [1..2];
+            let deleted_matches = trace.origins.intersecting(&deleted);
+            let live = [0..1];
+            let live_matches = trace.origins.intersecting(&live);
+            for byte in 0..trace.current.len() {
+                assert!(!trace.source_overlaps(byte..byte + 1, &deleted_matches));
+                assert!(trace.source_overlaps(byte..byte + 1, &live_matches));
+            }
+        }
+    }
+
+    #[test]
+    fn test_rewrite_ancestry_restores_precise_ranges_after_cancelling_chain() {
+        use crate::proxy::config::{PromptRewriteRule, PromptRewriteScope};
+
+        let input = "AXB";
+        let config = PromptRewriteConfig {
+            enabled: true,
+            rules: vec![
+                PromptRewriteRule::with_scope("delete", "X", "", PromptRewriteScope::Prompt, true),
+                PromptRewriteRule::with_scope("join", "AB", "Q", PromptRewriteScope::Prompt, true),
+                PromptRewriteRule::with_scope(
+                    "restore",
+                    "Q",
+                    input,
+                    PromptRewriteScope::Prompt,
+                    true,
+                ),
+            ],
+            ..Default::default()
+        };
+        let rules = PromptSanitizer::compile_prompt_rewrite_rules(&config);
+        let trace = PromptSanitizer::rewrite_with_provenance(input, &rules);
+        assert_eq!(trace.current, input);
+        let middle = [1..2];
+        let matches = trace.origins.intersecting(&middle);
+        assert!(!trace.source_overlaps(0..1, &matches));
+        assert!(trace.source_overlaps(1..2, &matches));
+        assert!(!trace.source_overlaps(2..3, &matches));
+    }
 
     fn fake_b64(len: usize) -> String {
         "iVBORw0KGgoAAAANSUhEUg+/"
@@ -4309,6 +5694,7 @@ mod tests {
         });
 
         PromptSanitizer::sanitize_gemini_payload(&mut payload);
+        PromptSanitizer::finalize_prompt_rewrites(&mut payload);
 
         assert_eq!(payload["systemInstruction"]["parts"][0]["text"], "CLEANED");
         assert_eq!(payload["contents"][0]["parts"][0]["text"], "CLEANED");
@@ -4905,6 +6291,7 @@ mod tests {
         });
 
         PromptSanitizer::sanitize_gemini_payload(&mut body);
+        PromptSanitizer::finalize_prompt_rewrites(&mut body);
 
         let sys_text = body["systemInstruction"]["parts"][0]["text"]
             .as_str()

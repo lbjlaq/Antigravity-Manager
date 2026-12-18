@@ -146,7 +146,9 @@ pub fn exit_lightweight_mode(app: &AppHandle) -> Result<WebviewWindow, String> {
         #[cfg(target_os = "macos")]
         {
             let _ = window.show();
-            let _ = window.unminimize();
+            if window.is_minimized().unwrap_or(false) {
+                let _ = window.unminimize();
+            }
             let _ = window.set_focus();
         }
 
@@ -154,7 +156,9 @@ pub fn exit_lightweight_mode(app: &AppHandle) -> Result<WebviewWindow, String> {
         if already_running {
             ensure_window_on_visible_screen(&window);
             let _ = window.show();
-            let _ = window.unminimize();
+            if window.is_minimized().unwrap_or(false) {
+                let _ = window.unminimize();
+            }
             let _ = window.set_focus();
         }
 
@@ -243,12 +247,49 @@ pub fn clamp_bounds_to_monitors(window: RectBounds, monitors: &[RectBounds]) -> 
     (center_x, center_y)
 }
 
+fn has_visible_monitor_overlap(window: RectBounds, monitors: &[RectBounds]) -> bool {
+    let win_right = window.x.saturating_add(window.width as i32);
+    let win_bottom = window.y.saturating_add(window.height as i32);
+
+    monitors.iter().any(|m| {
+        let m_right = m.x.saturating_add(m.width as i32);
+        let m_bottom = m.y.saturating_add(m.height as i32);
+        let overlap_w = win_right.min(m_right).saturating_sub(window.x.max(m.x));
+        let overlap_h = win_bottom.min(m_bottom).saturating_sub(window.y.max(m.y));
+        overlap_w >= 120 && overlap_h >= 40
+    })
+}
+
+pub fn should_reposition_window(
+    window: RectBounds,
+    monitors: &[RectBounds],
+    is_minimized: bool,
+    is_maximized_or_fullscreen: bool,
+) -> Option<(i32, i32)> {
+    if is_minimized || window.width == 0 || window.height == 0 || monitors.is_empty() {
+        return None;
+    }
+
+    if is_maximized_or_fullscreen {
+        if has_visible_monitor_overlap(window, monitors) {
+            return None;
+        }
+        return Some((monitors[0].x, monitors[0].y));
+    }
+
+    let (x, y) = clamp_bounds_to_monitors(window, monitors);
+    (x != window.x || y != window.y).then_some((x, y))
+}
+
 /// 确保窗口坐标位于有效的多显示器可视区域内，自愈漂移与出界
 #[cfg(not(target_os = "android"))]
 pub fn ensure_window_on_visible_screen(window: &WebviewWindow) {
-    if window.is_minimized().unwrap_or(false) {
+    let is_minimized = window.is_minimized().unwrap_or(false);
+    if is_minimized {
         return;
     }
+    let is_maximized = window.is_maximized().unwrap_or(false);
+    let is_fullscreen = window.is_fullscreen().unwrap_or(false);
 
     let outer_pos = match window.outer_position() {
         Ok(p) => p,
@@ -302,9 +343,12 @@ pub fn ensure_window_on_visible_screen(window: &WebviewWindow) {
         height: outer_sz.height,
     };
 
-    let (safe_x, safe_y) = clamp_bounds_to_monitors(current, &mon_bounds);
-
-    if safe_x != outer_pos.x || safe_y != outer_pos.y {
+    if let Some((safe_x, safe_y)) = should_reposition_window(
+        current,
+        &mon_bounds,
+        is_minimized,
+        is_maximized || is_fullscreen,
+    ) {
         tracing::info!(
             "[Lightweight] 窗口坐标漂移自愈 (Fixes #3985): ({}, {}) -> ({}, {})",
             outer_pos.x,
@@ -315,6 +359,10 @@ pub fn ensure_window_on_visible_screen(window: &WebviewWindow) {
         let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
             safe_x, safe_y,
         )));
+        // `set_outer_position` clears Windows `WS_MAXIMIZE`, so restore maximization on the fallback monitor.
+        if is_maximized {
+            let _ = window.maximize();
+        }
     }
 }
 
@@ -501,5 +549,84 @@ mod tests {
         }];
         let (x, y) = clamp_bounds_to_monitors(win, &monitors);
         assert_eq!((x, y), (448, 190));
+    }
+
+    #[test]
+    fn test_maximized_win32_window_with_negative_border_is_not_repositioned() {
+        let win = RectBounds {
+            x: -8,
+            y: -8,
+            width: 1936,
+            height: 1056,
+        };
+        let monitors = [RectBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+        assert_eq!(should_reposition_window(win, &monitors, false, true), None);
+    }
+
+    #[test]
+    fn test_maximized_window_on_connected_secondary_monitor_is_not_repositioned() {
+        let win = RectBounds {
+            x: 1912,
+            y: -8,
+            width: 1936,
+            height: 1096,
+        };
+        let monitors = [
+            RectBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            RectBounds {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        assert_eq!(should_reposition_window(win, &monitors, false, true), None);
+    }
+
+    #[test]
+    fn test_maximized_window_on_disconnected_secondary_monitor_rescues_to_primary() {
+        let win = RectBounds {
+            x: 1912,
+            y: -8,
+            width: 1936,
+            height: 1096,
+        };
+        let monitors = [RectBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+        assert_eq!(
+            should_reposition_window(win, &monitors, false, true),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn test_minimized_window_is_never_repositioned() {
+        let win = RectBounds {
+            x: -32000,
+            y: -32000,
+            width: 160,
+            height: 28,
+        };
+        let monitors = [RectBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+        assert_eq!(should_reposition_window(win, &monitors, true, false), None);
     }
 }

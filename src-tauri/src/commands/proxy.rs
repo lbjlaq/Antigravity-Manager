@@ -136,13 +136,11 @@ pub async fn start_proxy_service(
 
     // [FIX desktop] 对齐 Web/Docker admin_start_proxy_service (#1166):
     // 持久化 auto_start = true，确保重启后自动拉起反代服务
-    if let Ok(mut app_config) = crate::modules::config::load_app_config() {
+    match crate::modules::config::update_app_config(|app_config| {
         app_config.proxy.auto_start = true;
-        if let Err(e) = crate::modules::config::save_app_config(&app_config) {
-            tracing::warn!("[Desktop] Failed to persist auto_start=true: {}", e);
-        } else {
-            tracing::info!("[Desktop] Persisted auto_start=true to gui_config.json");
-        }
+    }) {
+        Ok(_) => tracing::info!("[Desktop] Persisted auto_start=true to gui_config.json"),
+        Err(e) => tracing::warn!("[Desktop] Failed to persist auto_start=true: {}", e),
     }
 
     Ok(result)
@@ -249,6 +247,11 @@ pub async fn internal_start_proxy_service(
         tracing::info!("🔒 [FIX #820] Fixed account mode restored: {}", account_id);
     }
 
+    // 🆕 [FIX #4004] 恢复模型账号绑定设置
+    token_manager
+        .update_model_bindings(config.model_bindings.clone())
+        .await;
+
     // 3. 加載賬號（即使当前 0 个启用账号也完成反代状态与实例初始化，
     // 避免后续在管理界面启用/刷新账号时陷入 instance=None 的分裂状态）
     let active_accounts = token_manager.load_accounts().await.unwrap_or(0);
@@ -318,6 +321,7 @@ async fn start_admin_axum_server(
         proxy_pool,
         config.only_raw_quota_models,
         config.image_scheduler.clone(),
+        config.text_scheduler,
     )
     .await
     .map_err(|e| format!("启动管理服务器失败: {}", e))
@@ -382,6 +386,7 @@ pub async fn ensure_admin_server(
         Some(config.experimental.thinking_max_memory_turns),
         Some(config.experimental.enable_global_compaction_strip),
     );
+    crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
 
     // Ensure monitor exists
     let monitor = {
@@ -543,6 +548,7 @@ pub async fn ensure_admin_server(
         Some(config.experimental.thinking_max_memory_turns),
         Some(config.experimental.enable_global_compaction_strip),
     );
+    crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
 
     Ok(())
 }
@@ -582,16 +588,41 @@ pub async fn stop_proxy_service(state: State<'_, ProxyServiceState>) -> Result<(
 
     // [FIX desktop] 对齐 Web/Docker admin_stop_proxy_service (#1166):
     // 持久化 auto_start = false，确保重启后不会自动拉起反代服务
-    if let Ok(mut app_config) = crate::modules::config::load_app_config() {
+    match crate::modules::config::update_app_config(|app_config| {
         app_config.proxy.auto_start = false;
-        if let Err(e) = crate::modules::config::save_app_config(&app_config) {
-            tracing::warn!("[Desktop] Failed to persist auto_start=false: {}", e);
-        } else {
-            tracing::info!("[Desktop] Persisted auto_start=false to gui_config.json");
-        }
+    }) {
+        Ok(_) => tracing::info!("[Desktop] Persisted auto_start=false to gui_config.json"),
+        Err(e) => tracing::warn!("[Desktop] Failed to persist auto_start=false: {}", e),
     }
 
     Ok(())
+}
+
+/// 优雅关闭无头模式下的反代与管理服务（用于 SIGINT/SIGTERM）。
+/// 绝不修改 `gui_config.json`（保留 `auto_start` 等持久化配置），并释放监听端口与后台任务。
+pub async fn shutdown_headless_service(state: &ProxyServiceState) {
+    let instance_opt = {
+        let mut instance_lock = state.instance.write().await;
+        instance_lock.take()
+    };
+    if let Some(instance) = instance_opt {
+        instance.token_manager.abort_background_tasks().await;
+        instance.axum_server.set_running(false).await;
+    }
+
+    let admin_opt = {
+        let mut admin_lock = state.admin_server.write().await;
+        admin_lock.take()
+    };
+    if let Some(admin) = admin_opt {
+        admin
+            .axum_server
+            .token_manager
+            .abort_background_tasks()
+            .await;
+        admin.axum_server.set_running(false).await;
+        admin.stop().await;
+    }
 }
 
 pub(crate) fn snapshot_proxy_status(state: &ProxyServiceState) -> ProxyStatus {
@@ -692,6 +723,15 @@ pub async fn set_proxy_monitor_enabled(
     state: State<'_, ProxyServiceState>,
     enabled: bool,
 ) -> Result<(), String> {
+    let _publication = crate::modules::config::lock_config_publication().await?;
+    crate::modules::config::update_app_config_if(|cfg| {
+        if cfg.proxy.enable_logging != enabled {
+            cfg.proxy.enable_logging = enabled;
+            true
+        } else {
+            false
+        }
+    })?;
     let monitor_lock = state.monitor.read().await;
     if let Some(monitor) = monitor_lock.as_ref() {
         monitor.set_enabled(enabled);
@@ -705,6 +745,15 @@ pub async fn set_proxy_capture_health_logs(
     state: State<'_, ProxyServiceState>,
     enabled: bool,
 ) -> Result<(), String> {
+    let _publication = crate::modules::config::lock_config_publication().await?;
+    crate::modules::config::update_app_config_if(|cfg| {
+        if cfg.proxy.capture_health_logs != enabled {
+            cfg.proxy.capture_health_logs = enabled;
+            true
+        } else {
+            false
+        }
+    })?;
     let monitor_lock = state.monitor.read().await;
     if let Some(monitor) = monitor_lock.as_ref() {
         monitor.set_capture_health_logs(enabled);
@@ -885,17 +934,15 @@ pub async fn update_model_mapping(
     config: ProxyConfig,
     state: State<'_, ProxyServiceState>,
 ) -> Result<(), String> {
-    // 1. 如果服务正在运行，立即同步所有活跃服务器实例的内存映射
+    let _publication = crate::modules::config::lock_config_publication().await?;
+    let saved = crate::modules::config::update_app_config(|app_config| {
+        app_config.proxy.custom_mapping = config.custom_mapping;
+        app_config.proxy.custom_mapping_expose = config.custom_mapping_expose;
+    })?;
     for server in state.active_axum_servers().await {
-        server.update_mapping(&config).await;
+        server.update_mapping(&saved.proxy).await;
         tracing::debug!("后端服务已接收全量模型映射配置");
     }
-
-    // 2. 无论是否运行，都保存到全局配置持久化
-    let mut app_config = crate::modules::config::load_app_config().map_err(|e| e)?;
-    app_config.proxy.custom_mapping = config.custom_mapping;
-    app_config.proxy.custom_mapping_expose = config.custom_mapping_expose;
-    crate::modules::config::save_app_config(&app_config).map_err(|e| e)?;
 
     Ok(())
 }
@@ -952,6 +999,7 @@ pub async fn set_preferred_account(
     state: State<'_, ProxyServiceState>,
     account_id: Option<String>,
 ) -> Result<(), String> {
+    let _publication = crate::modules::config::lock_config_publication().await?;
     let managers = state.active_token_managers().await;
     if managers.is_empty() {
         return Err("服务未运行".to_string());
@@ -960,17 +1008,17 @@ pub async fn set_preferred_account(
     // 过滤空字符串为 None
     let cleaned_id = account_id.filter(|s| !s.trim().is_empty());
 
-    // 1. 更新内存状态
+    // 1. 先持久化到配置文件，避免写盘失败导致内存状态与磁盘不一致
+    let persisted_id = cleaned_id.clone();
+    crate::modules::config::update_app_config(|app_config| {
+        app_config.proxy.preferred_account_id = persisted_id;
+    })
+    .map_err(|e| format!("保存配置失败: {}", e))?;
+
+    // 2. 更新内存状态
     for tm in managers {
         tm.set_preferred_account(cleaned_id.clone()).await;
     }
-
-    // 2. 持久化到配置文件 (修复 Issue #820 自动关闭问题)
-    let mut app_config =
-        crate::modules::config::load_app_config().map_err(|e| format!("加载配置失败: {}", e))?;
-    app_config.proxy.preferred_account_id = cleaned_id.clone();
-    crate::modules::config::save_app_config(&app_config)
-        .map_err(|e| format!("保存配置失败: {}", e))?;
 
     if let Some(ref id) = cleaned_id {
         tracing::info!(
@@ -1399,6 +1447,12 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_service_state_helpers_cover_admin_only_and_deduplicate() {
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env_guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let temp_dir =
             std::env::temp_dir().join(format!("abv_proxy_state_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
@@ -1428,6 +1482,7 @@ mod tests {
             config.proxy_pool.clone(),
             config.only_raw_quota_models,
             config.image_scheduler.clone(),
+            config.text_scheduler,
         )
         .await
         .expect("AxumServer::start on ephemeral port");
@@ -1569,5 +1624,105 @@ mod tests {
             std::env::remove_var("ABV_DATA_DIR");
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_headless_service_does_not_mutate_auto_start() {
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env_guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        struct EnvRestore(Option<String>, std::path::PathBuf);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                if let Some(ref prev) = self.0 {
+                    std::env::set_var("ABV_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("ABV_DATA_DIR");
+                }
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let prev_data_dir = std::env::var("ABV_DATA_DIR").ok();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ag_headless_shutdown_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let mut app_cfg = crate::models::AppConfig::new();
+        app_cfg.proxy.auto_start = true;
+        // Seed gui_config.json BEFORE publishing temp_dir via ABV_DATA_DIR so no concurrent
+        // reader can observe an empty data dir and initialize default auto_start=false.
+        std::fs::write(
+            temp_dir.join("gui_config.json"),
+            serde_json::to_string_pretty(&app_cfg).expect("serialize seeded config"),
+        )
+        .expect("write seeded config");
+        let _restore = EnvRestore(prev_data_dir, temp_dir.clone());
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut cfg = ProxyConfig::default();
+        cfg.port = port;
+        cfg.allow_lan_access = false;
+
+        let state = ProxyServiceState::new();
+        let cf_state = Arc::new(crate::commands::cloudflared::CloudflaredState::new());
+        ensure_admin_server(
+            cfg.clone(),
+            &state,
+            crate::modules::integration::SystemManager::Headless,
+            cf_state,
+        )
+        .await
+        .expect("start admin server");
+
+        // Populate state.instance (matching internal_start_proxy_service) so shutdown_headless_service
+        // exercises both the instance_opt and admin_opt teardown paths.
+        let axum_server = {
+            let admin_lock = state.admin_server.read().await;
+            admin_lock.as_ref().unwrap().axum_server.clone()
+        };
+        axum_server.set_running(true).await;
+        {
+            let mut instance_lock = state.instance.write().await;
+            *instance_lock = Some(ProxyServiceInstance {
+                config: cfg,
+                token_manager: axum_server.token_manager.clone(),
+                axum_server: axum_server.clone(),
+            });
+        }
+        assert!(state.instance.read().await.is_some());
+        assert!(*axum_server.is_running.read().await);
+
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok(),
+            "listener should accept connections before shutdown"
+        );
+
+        shutdown_headless_service(&state).await;
+
+        assert!(state.admin_server.read().await.is_none());
+        assert!(state.instance.read().await.is_none());
+        assert!(
+            !*axum_server.is_running.read().await,
+            "shutdown_headless_service must mark axum_server as not running"
+        );
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "listener port must be released after headless shutdown"
+        );
+        let after_cfg = crate::modules::config::load_app_config().expect("reload config");
+        assert!(
+            after_cfg.proxy.auto_start,
+            "shutdown_headless_service must not overwrite auto_start in gui_config.json"
+        );
     }
 }

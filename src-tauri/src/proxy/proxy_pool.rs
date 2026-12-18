@@ -60,6 +60,14 @@ pub async fn init_or_update_global_proxy_pool(
         .clone()
 }
 
+/// Load `proxy.proxy_pool` from disk config and sync into `GLOBAL_PROXY_POOL` for offline callers.
+pub async fn get_or_init_global_proxy_pool_from_config() -> Arc<ProxyPoolManager> {
+    let pool_cfg = crate::modules::config::load_app_config()
+        .map(|cfg| cfg.proxy.proxy_pool)
+        .unwrap_or_default();
+    init_or_update_global_proxy_pool(pool_cfg).await
+}
+
 /// RAII 并发连接守卫：释放时自动递减对应代理的活跃连接计数
 #[derive(Debug)]
 pub struct ProxyInFlightGuard {
@@ -287,34 +295,36 @@ pub async fn bind_account_proxy_persistent(
         return pool.bind_account_to_proxy(account_id, proxy_id).await;
     }
 
-    let mut app_config = crate::modules::config::load_app_config()
-        .map_err(|e| format!("Failed to load config for proxy binding: {}", e))?;
-    let entry = app_config
-        .proxy
-        .proxy_pool
-        .proxies
-        .iter()
-        .find(|p| p.id == proxy_id)
-        .ok_or_else(|| format!("Proxy {} not found", proxy_id))?
-        .clone();
+    let _publication = crate::modules::config::lock_config_publication().await?;
+    crate::modules::config::try_update_app_config(|app_config| {
+        let entry = app_config
+            .proxy
+            .proxy_pool
+            .proxies
+            .iter()
+            .find(|p| p.id == proxy_id)
+            .ok_or_else(|| format!("Proxy {} not found", proxy_id))?
+            .clone();
 
-    check_max_accounts_limit(
-        &entry,
-        &account_id,
+        check_max_accounts_limit(
+            &entry,
+            &account_id,
+            app_config
+                .proxy
+                .proxy_pool
+                .account_bindings
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        )?;
+
         app_config
             .proxy
             .proxy_pool
             .account_bindings
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone())),
-    )?;
-
-    app_config
-        .proxy
-        .proxy_pool
-        .account_bindings
-        .insert(account_id.clone(), proxy_id.clone());
-    crate::modules::config::save_app_config(&app_config)?;
+            .insert(account_id.clone(), proxy_id.clone());
+        Ok(())
+    })
+    .map_err(|e| format!("Failed to persist proxy binding: {}", e))?;
     tracing::info!(
         "[ProxyPool] Bound account {} to proxy {} (offline config persisted)",
         account_id,
@@ -1055,6 +1065,7 @@ impl ProxyPoolManager {
         account_id: String,
         proxy_id: String,
     ) -> Result<(), String> {
+        let _publication = crate::modules::config::lock_config_publication().await?;
         // 检查代理是否存在
         {
             let config = self.config.read().await;
@@ -1074,12 +1085,16 @@ impl ProxyPoolManager {
             )?;
         }
 
-        // 更新内存中的绑定
-        self.account_bindings
-            .insert(account_id.clone(), proxy_id.clone());
-
-        // 持久化到配置文件
-        self.persist_bindings().await;
+        // Persist first, preserving bindings written through other server instances.
+        let saved = crate::modules::config::update_app_config(|app_config| {
+            app_config
+                .proxy
+                .proxy_pool
+                .account_bindings
+                .insert(account_id.clone(), proxy_id.clone());
+        })?;
+        self.config.write().await.account_bindings = saved.proxy.proxy_pool.account_bindings;
+        self.sync_bindings_from_config().await;
 
         tracing::info!(
             "[ProxyPool] Bound account {} to proxy {}",
@@ -1090,13 +1105,19 @@ impl ProxyPoolManager {
     }
 
     /// 解绑账号代理
-    pub async fn unbind_account_proxy(&self, account_id: String) {
-        self.account_bindings.remove(&account_id);
-
-        // 持久化到配置文件
-        self.persist_bindings().await;
-
+    pub async fn unbind_account_proxy(&self, account_id: String) -> Result<(), String> {
+        let _publication = crate::modules::config::lock_config_publication().await?;
+        let saved = crate::modules::config::update_app_config(|app_config| {
+            app_config
+                .proxy
+                .proxy_pool
+                .account_bindings
+                .remove(&account_id);
+        })?;
+        self.config.write().await.account_bindings = saved.proxy.proxy_pool.account_bindings;
+        self.sync_bindings_from_config().await;
         tracing::info!("[ProxyPool] Unbound account {}", account_id);
+        Ok(())
     }
 
     /// 获取账号当前绑定的代理ID
@@ -1133,27 +1154,6 @@ impl ProxyPoolManager {
             "[ProxyPool] Re-synced {} account bindings from config (hot-reload)",
             snapshot.len()
         );
-    }
-
-    /// 持久化绑定关系到配置文件
-    async fn persist_bindings(&self) {
-        // 获取当前绑定快照
-        let bindings = self.get_all_bindings_snapshot();
-
-        // 更新配置中的绑定关系
-        {
-            let mut config = self.config.write().await;
-            config.account_bindings = bindings;
-        }
-
-        // 保存到磁盘
-        if let Ok(mut app_config) = crate::modules::config::load_app_config() {
-            let config = self.config.read().await;
-            app_config.proxy.proxy_pool = config.clone();
-            if let Err(e) = crate::modules::config::save_app_config(&app_config) {
-                tracing::error!("[ProxyPool] Failed to persist bindings: {}", e);
-            }
-        }
     }
 
     /// 批量检查代理健康状态
@@ -1438,6 +1438,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_bound_account_prevents_direct_leak_when_unhealthy() {
+        let _guard = crate::modules::config::TestDataDirGuard::new("proxy_pool_unhealthy");
         let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig {
             enabled: true,
             auto_failover: true,
@@ -1474,6 +1475,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_bound_account_fails_over_to_healthy_pool_proxy() {
+        let _guard = crate::modules::config::TestDataDirGuard::new("proxy_pool_failover");
         let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig {
             enabled: true,
             auto_failover: true,
@@ -1540,9 +1542,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_strict_mode_prevents_failover_and_rejects_disabled_or_missing_bound_proxy() {
-        let _guard = crate::proxy::config::TEST_CONFIG_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::modules::config::TestDataDirGuard::new("proxy_pool_strict");
         let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig {
             enabled: true,
             auto_failover: true,
@@ -1587,9 +1587,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_bind_account_allows_rebinding_same_account_at_max_accounts() {
-        let _guard = crate::proxy::config::TEST_CONFIG_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::modules::config::TestDataDirGuard::new("proxy_pool_max_accounts");
         let mut entry = make_test_proxy_entry("capped_node", "http://127.0.0.1:18083", true, true);
         entry.max_accounts = Some(1);
 

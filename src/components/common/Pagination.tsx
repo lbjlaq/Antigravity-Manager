@@ -1,4 +1,5 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
 
 interface PaginationProps {
@@ -21,6 +22,7 @@ function Pagination({
     pageSizeOptions = [10, 20, 50, 100]
 }: PaginationProps) {
     const { t } = useTranslation();
+    const pageSizeId = useId();
 
     if (totalPages <= 1 && !onPageSizeChange) return null;
 
@@ -76,8 +78,9 @@ function Pagination({
                     {/* 分页大小选择器 */}
                     {onPageSizeChange && (
                         <div className="flex items-center gap-2">
-                            <span className="text-sm text-gray-600 dark:text-gray-400">{t('common.per_page')}</span>
+                            <label htmlFor={pageSizeId} className="text-sm text-gray-600 dark:text-gray-400">{t('common.per_page')}</label>
                             <select
+                                id={pageSizeId}
                                 value={itemsPerPage}
                                 onChange={(e) => onPageSizeChange(parseInt(e.target.value))}
                                 className="px-2 py-1 text-sm border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-base-100 text-gray-900 dark:text-base-content focus:outline-none focus:ring-2 focus:ring-blue-500"

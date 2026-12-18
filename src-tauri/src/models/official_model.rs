@@ -740,6 +740,31 @@ impl OfficialModelCatalog {
         Self::background_model_candidates().into_iter().next()
     }
 
+    /// 持有 `live_recommended_store` 写锁期间可安全调用的后台轻量模型推导：
+    /// 仅依赖已持有的 `&LiveCatalogState` 与独立锁（`DYNAMIC_CATALOG` / `RESOLVED_BACKGROUND_MODEL`），
+    /// 绝不重入 `live_recommended_store`，否则 std RwLock 写锁内同步申请读锁会同线程自死锁。
+    fn resolved_background_model_from_state(state: &LiveCatalogState) -> Option<String> {
+        let catalog_guard = DYNAMIC_CATALOG.read().ok();
+        let catalog_ref = catalog_guard.as_deref().unwrap_or(&state.live_models);
+        Self::derive_background_candidates(
+            &state.account_tiered_models,
+            &state.deprecated_model_ids,
+            catalog_ref,
+        )
+        .into_iter()
+        .next()
+        .or_else(|| {
+            RESOLVED_BACKGROUND_MODEL
+                .read()
+                .ok()
+                .and_then(|lkg| lkg.clone())
+                .filter(|id| {
+                    !id.trim().is_empty()
+                        && !crate::proxy::common::model_gate::is_retired_model_id(id)
+                })
+        })
+    }
+
     fn is_excluded_internal_model(id: &str) -> bool {
         let lower = id.trim().to_lowercase();
         lower == "gemini-flash-worker-agy"
@@ -959,6 +984,15 @@ impl OfficialModelCatalog {
         } else {
             Vec::new()
         }
+    }
+
+    /// 非阻塞探测内部所有 `std::sync::RwLock` 目录锁是否可立即获取读锁。
+    /// 用于深度健康检查快速发现重入写锁死锁（如 Issue #4103），且不会泄漏阻塞线程。
+    pub fn try_health_check() -> bool {
+        let catalog_ok = DYNAMIC_CATALOG.try_read().is_ok();
+        let live_store_ok = Self::live_recommended_store().try_read().is_ok();
+        let bg_model_ok = RESOLVED_BACKGROUND_MODEL.try_read().is_ok();
+        catalog_ok && live_store_ok && bg_model_ok
     }
 
     /// 根据用户传入的模型 ID（官方标准 ID、别名、路由结果，以及大小写不敏感的精确名）
@@ -1487,5 +1521,201 @@ mod tests {
                 "gemini-4-alpha-low".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_try_health_check_detects_write_lock() {
+        let _env_guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // When uncontended, non-blocking lock probe succeeds.
+        assert!(OfficialModelCatalog::try_health_check());
+
+        // Holding a write guard on live_recommended_store immediately fails try_health_check
+        // without blocking the caller thread.
+        let _live_write = OfficialModelCatalog::live_recommended_store()
+            .write()
+            .unwrap();
+        assert!(!OfficialModelCatalog::try_health_check());
+        drop(_live_write);
+
+        // Holding a write guard on DYNAMIC_CATALOG also fails immediately.
+        let _catalog_write = DYNAMIC_CATALOG.write().unwrap();
+        assert!(!OfficialModelCatalog::try_health_check());
+        drop(_catalog_write);
+
+        // Holding a write guard on RESOLVED_BACKGROUND_MODEL also fails immediately.
+        let _bg_write = RESOLVED_BACKGROUND_MODEL.write().unwrap();
+        assert!(!OfficialModelCatalog::try_health_check());
+        drop(_bg_write);
+
+        assert!(OfficialModelCatalog::try_health_check());
+    }
+
+    #[test]
+    fn sync_live_catalog_and_remove_live_account_do_not_deadlock_on_rwlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _env_guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        struct StateRestore {
+            prev_env: Option<String>,
+            prev_live: Option<LiveCatalogState>,
+            prev_bg: Option<String>,
+            prev_catalog: HashMap<String, OfficialModelInfo>,
+            temp_dir: std::path::PathBuf,
+        }
+
+        impl Drop for StateRestore {
+            fn drop(&mut self) {
+                if let Ok(mut live) = OfficialModelCatalog::live_recommended_store().write() {
+                    *live = self.prev_live.take();
+                }
+                if let Ok(mut bg) = RESOLVED_BACKGROUND_MODEL.write() {
+                    *bg = self.prev_bg.take();
+                }
+                if let Ok(mut catalog) = DYNAMIC_CATALOG.write() {
+                    *catalog = std::mem::take(&mut self.prev_catalog);
+                }
+                if let Some(ref prev) = self.prev_env {
+                    std::env::set_var("ABV_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("ABV_DATA_DIR");
+                }
+                let _ = std::fs::remove_dir_all(&self.temp_dir);
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "abv_sync_live_catalog_deadlock_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let _restore = StateRestore {
+            prev_env: std::env::var("ABV_DATA_DIR").ok(),
+            prev_live: OfficialModelCatalog::live_recommended_store()
+                .read()
+                .unwrap()
+                .clone(),
+            prev_bg: RESOLVED_BACKGROUND_MODEL.read().unwrap().clone(),
+            prev_catalog: DYNAMIC_CATALOG.read().unwrap().clone(),
+            temp_dir: temp_dir.clone(),
+        };
+
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+        *OfficialModelCatalog::live_recommended_store()
+            .write()
+            .unwrap() = None;
+        *RESOLVED_BACKGROUND_MODEL.write().unwrap() = None;
+
+        let run_with_timeout = |label: &'static str, f: Box<dyn FnOnce() + Send>| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                f();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
+                panic!(
+                    "{label} timed out after 5s (suspected std::sync::RwLock write-read self-deadlock)"
+                )
+            });
+        };
+
+        // 1. Real entry point: sync_live_catalog holds live_recommended_store().write()
+        //    and invokes build_cache_snapshot(state). Must never re-enter live_recommended_store().read().
+        run_with_timeout(
+            "sync_live_catalog (account 1)",
+            Box::new(|| {
+                let models = make_catalog(&[
+                    ("gemini-3.5-flash-lite", None, Some(true), None),
+                    ("gemini-4-hydrogen-high", None, Some(true), None),
+                ]);
+                let supported: std::collections::HashSet<String> = [
+                    "gemini-3.5-flash-lite".to_string(),
+                    "gemini-4-hydrogen-high".to_string(),
+                ]
+                .into_iter()
+                .collect();
+                let tiered = HashMap::from([(
+                    "flashLite".to_string(),
+                    vec!["gemini-3.5-flash-lite".to_string()],
+                )]);
+                let deprecated = HashMap::from([(
+                    "legacy-lite".to_string(),
+                    "gemini-3.5-flash-lite".to_string(),
+                )]);
+                OfficialModelCatalog::sync_live_catalog(
+                    Some("acc1@example.com"),
+                    models,
+                    &supported,
+                    Some(&tiered),
+                    Some(&deprecated),
+                );
+            }),
+        );
+
+        assert!(OfficialModelCatalog::try_health_check());
+        assert!(OfficialModelCatalog::has_live_catalog());
+        assert_eq!(
+            OfficialModelCatalog::resolved_background_model().as_deref(),
+            Some("gemini-3.5-flash-lite")
+        );
+
+        let cache_path = temp_dir.join(LIVE_CACHE_FILE_NAME);
+        let persisted = OfficialModelCatalog::load_live_cache_from_path(&cache_path)
+            .expect("sync_live_catalog must persist live cache snapshot");
+        assert_eq!(
+            persisted.resolved_background_model.as_deref(),
+            Some("gemini-3.5-flash-lite")
+        );
+
+        // 2. Sync a second account so removing account 1 hits the non-empty build_cache_snapshot path
+        //    inside remove_live_account's write lock.
+        run_with_timeout(
+            "sync_live_catalog (account 2)",
+            Box::new(|| {
+                let models = make_catalog(&[("gemini-3.5-flash-lite", None, Some(true), None)]);
+                let supported: std::collections::HashSet<String> =
+                    ["gemini-3.5-flash-lite".to_string()].into_iter().collect();
+                let tiered = HashMap::from([(
+                    "flashLite".to_string(),
+                    vec!["gemini-3.5-flash-lite".to_string()],
+                )]);
+                OfficialModelCatalog::sync_live_catalog(
+                    Some("acc2@example.com"),
+                    models,
+                    &supported,
+                    Some(&tiered),
+                    None,
+                );
+            }),
+        );
+
+        run_with_timeout(
+            "remove_live_account (account 1, non-empty snapshot path)",
+            Box::new(|| {
+                OfficialModelCatalog::remove_live_account("acc1@example.com");
+            }),
+        );
+        assert!(OfficialModelCatalog::try_health_check());
+        let after_first_remove = OfficialModelCatalog::load_live_cache_from_path(&cache_path)
+            .expect("cache must remain present while account 2 still exists");
+        assert!(!after_first_remove.accounts.contains_key("acc1@example.com"));
+        assert!(after_first_remove.accounts.contains_key("acc2@example.com"));
+
+        // 3. Removing the last remaining account clears the persisted cache file cleanly.
+        run_with_timeout(
+            "remove_live_account (account 2, empty cleanup path)",
+            Box::new(|| {
+                OfficialModelCatalog::remove_live_account("acc2@example.com");
+            }),
+        );
+        assert!(OfficialModelCatalog::try_health_check());
+        assert!(!cache_path.exists());
     }
 }

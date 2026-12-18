@@ -228,7 +228,8 @@
         "desc": "Client-direct control and custom token tiers are retired: models exposing thinkingLevel take their level from the model tier (low / medium / high), while other models follow the official thinkingBudget default. Client-provided effort only applies to bare (suffix-less) models to pick the concrete tier model."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — ignore if requests are working normally"
+        "available": "antigravity hub latest: {{version}} — ignore if requests are working normally",
+        "dont_show_again": "Don't show again"
     },
     "common": {
         "loading": "Loading...",
@@ -338,7 +339,8 @@
         "mini_view": "Mini View"
     },
     "dashboard": {
-        "hello": "Hello, User 👋",
+        "hello": "Welcome",
+        "hello_named": "Hello, {{name}}",
         "refresh_quota": "Refresh Quota",
         "refreshing": "Refreshing...",
         "total_accounts": "Total Accounts",
@@ -486,12 +488,13 @@
             "release_success": "Successfully released account from QoS jail"
         },
         "account": "Account",
-        "search_placeholder": "Search email...",
+        "search_placeholder": "Search email, name, or tag...",
         "all": "All",
         "available": "Available",
         "low_quota": "Low Quota",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "Abnormal",
         "forbidden_model_tooltip": "This model is frozen due to 403; other models remain available",
@@ -581,6 +584,20 @@
         "forbidden_badge": "403",
         "forbidden_tooltip": "API returned 403 Forbidden, account has no permission for Gemini Code Assist",
         "forbidden_msg": "Forbidden, skip auto-refresh",
+        "model_access": {
+            "title": "Model Access Control",
+            "desc": "Controls which model requests this account is allowed or denied to handle. Responds to all models by default.",
+            "mode_all": "Allow All (Default)",
+            "mode_allow": "Allowlist Only",
+            "mode_deny": "Denylist Only",
+            "badge_allow": "Allowlist",
+            "badge_deny": "Denylist",
+            "empty_allow_hint": "No patterns added. This account will serve no models.",
+            "empty_deny_hint": "No patterns added. No models will be blocked.",
+            "presets": "Wildcard Presets:",
+            "pattern_placeholder": "e.g. *claude*, gemini-2.5*"
+        },
+        "model_access_updated": "Model access rule updated",
         "status": {
             "forbidden": "403 Forbidden",
             "disabled": "Account Disabled",
@@ -773,7 +790,18 @@
             "last_used": "Last Used",
             "actions": "Actions",
             "sort_by_reset_time": "Click to sort by quota reset time",
-            "sort_by_last_used": "Click to sort by last used time"
+            "sort_by_last_used": "Click to sort by last used time",
+            "quota_sort_target": "Quota sort target",
+            "sort_by_quota_metric": "Sort by {{metric}}",
+            "sort_metric_gemini_5h": "Gemini · 5H",
+            "sort_metric_gemini_weekly": "Gemini · Weekly",
+            "sort_metric_claude_5h": "Claude/GPT · 5H",
+            "sort_metric_claude_weekly": "Claude/GPT · Weekly",
+            "sort_metric_argon_weekly": "Gemini 4 · Weekly",
+            "sort_metric_reset_time": "Earliest Reset",
+            "sort_announcement": "Sorted by {{column}}, {{direction}}, {{count}} accounts",
+            "sort_direction_asc": "ascending",
+            "sort_direction_desc": "descending"
         },
         "drag_to_reorder": "Drag to reorder",
         "drag_disabled_during_sort": "Column sorting is active; drag-to-reorder is paused",
@@ -883,7 +911,11 @@
         "warmup_success": "Account re-probe succeeded! Restored to active pool.",
         "warmup_failed_warning": "Lock cleared, but probe did not fully pass. Please check your proxy node.",
         "warmup_failed_warning_with_reason": "Lock cleared, but re-probe failed: {{reason}}",
-        "clear_forbidden_failed": "Failed to clear 403 status"
+        "clear_forbidden_failed": "Failed to clear 403 status",
+        "selected_count": "{{count}} selected",
+        "clear_selection": "Clear",
+        "select_all": "Select all accounts",
+        "select_account": "Select {{email}}"
     },
     "settings": {
         "save": "Save Settings",
@@ -991,6 +1023,16 @@
             "title": "Proxy Settings"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "Recommended proxy partner",
+                "title_pre": "",
+                "title_highlight": "Static residential IPs",
+                "title_post": " for Antigravity accounts",
+                "subtitle": "One dedicated IP per account, HTTP / SOCKS5, unlimited traffic, from $4.90",
+                "discount": "20% off",
+                "copy": "Copy promo code",
+                "copied": "Promo code copied"
+            },
             "title": "Proxy Pool",
             "strategy_priority": "Priority",
             "strategy_round_robin": "Round Robin",
@@ -1273,6 +1315,7 @@
         "status": {
             "running": "Service Running",
             "stopped": "Service Stopped",
+            "admin_only_port_hint": "Admin listener active, AI routes disabled",
             "accounts_available": "{{count}} Accounts Available",
             "processing": "Processing..."
         },
@@ -1665,7 +1708,42 @@
                 "guide_preset_relay_desc": "Recommended: <1>150 ~ 300 turns</1>. Memory prioritized for connection pools; long-turn cold histories safely offloaded to SQLite.",
                 "guide_preset_cluster_title": "10K ~ 100K+ Massive Cluster:",
                 "guide_preset_cluster_desc": "Recommended: <1>50 ~ 100 turns</1>. Effortlessly sustains tens of thousands of concurrent sessions; lock-free WAL index ensures sub-second responses.",
-                "gemini_soft_budget_note": "⚠️ Thinking Budget Behavior: Google Gemini upstream treats thinkingBudget as a heuristic soft target. For long prompts, complex code reasoning, or agent tasks, upstream models dynamically expand their chain-of-thought and may exceed configured budgets; set to 0 to completely disable thinking."
+                "gemini_soft_budget_note": "⚠️ Thinking Budget Behavior: Google Gemini upstream treats thinkingBudget as a heuristic soft target. For long prompts, complex code reasoning, or agent tasks, upstream models dynamically expand their chain-of-thought and may exceed configured budgets; set to 0 to completely disable thinking.",
+                "mode_mapping_title": "Cross-Protocol Thinking Mode Mapping",
+                "mode_mapping_active": "Single-Pass Active",
+                "mode_mapping_disabled": "Bypassed",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "Presets:",
+                "mode_preset_default": "Official (Max→XHigh)",
+                "mode_preset_force_xhigh": "Always Max (Default→XHigh)",
+                "mode_preset_low_cost": "Eco (-1 Tier)",
+                "mode_reset_btn": "Reset",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "Follow Model Default (Auto)",
+                "mode_target_off": "Disable Thinking (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "Allow mapping/effort to override suffixed models",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "Timeout Settings"
@@ -1981,6 +2059,25 @@
             "original_placeholder": "Original model (e.g. gemini-3.x-flash, x must be > 8)",
             "wildcard_rule_notice": "Wildcard rule (x must be > 8, e.g. 3.9, 3.10 routed to 3.x-flash-tiered)",
             "wildcard_only_gemini_3x": "Only wildcard gemini-3.x-flash (x > 8) is supported, please specify exact model ID for others"
+        },
+        "model_bindings": {
+            "title": "Global Model-Account Bindings",
+            "subtitle": "Pin or prioritize specific model patterns to designated account subsets.",
+            "add_rule": "Add Pinning Rule",
+            "empty": "No pinning rules configured. All models follow global load balancing and account access rules.",
+            "pattern_label": "Model Pattern (Wildcard)",
+            "pattern_placeholder": "e.g. *claude*, *gemini*pro*, *opus*",
+            "policy_label": "Scheduling Policy",
+            "policy_exclusive": "Exclusive Lock (Exclusive)",
+            "policy_exclusive_desc": "Strictly restricted to designated accounts. Requests fail when all designated accounts are depleted or limited, never leaking to other accounts.",
+            "policy_priority": "Priority Scheduling (Priority)",
+            "policy_priority_desc": "Prefer designated accounts first; gracefully fall back to the general account pool when designated accounts are depleted or cooling down.",
+            "accounts_label": "Target Account Set",
+            "accounts_selected": "{{count}} accounts selected",
+            "select_all": "Select All",
+            "deselect_all": "Clear Selection",
+            "enabled_label": "Status",
+            "specificity_tip": "Specificity Score: {{spec}} (More non-wildcard chars give higher priority; exclusive policy takes precedence on ties)"
         },
         "multi_protocol": {
             "title": "Model Catalog & Protocols",
@@ -2523,9 +2620,14 @@
         "minute": "Minute",
         "minute_1h": "1h (1m)",
         "minute_24h": "24h (5m)",
-        "hourly": "Hour",
-        "daily": "Day",
-        "weekly": "Week",
+        "minute_tip": "Minute-level breakdown (Past 1h / 24h)",
+        "hourly": "24h",
+        "hourly_tip": "Rolling past 24 hours (hourly)",
+        "daily": "Today",
+        "daily_tip": "Today since 00:00 (hourly)",
+        "weekly": "7d",
+        "weekly_tip": "Past 7 days incl. today (daily)",
+        "all_time_tip": "All-time history (daily)",
         "total_tokens": "Total Tokens",
         "input_tokens": "Input Tokens",
         "output_tokens": "Output Tokens",
@@ -2564,7 +2666,7 @@
         "no_data": "No data available",
         "mode_cockpit": "Overview",
         "mode_insights": "Insights",
-        "empty_range_hint": "No requests in current range. Switch to Weekly or All History.",
+        "empty_range_hint": "No requests in current range. Switch to 7d or All History.",
         "mode_classic": "Classic",
         "activity": "Activity",
         "weeks_count": "{{count}} weeks",
@@ -2874,12 +2976,25 @@
         "account_disabled": "Disabled",
         "account_proxy_disabled": "Proxy Disabled",
         "missing_accounts_warning": "Some bound accounts no longer exist. You can remove them below.",
-        "all_accounts_hint": "This token can access all available accounts in the pool."
+        "all_accounts_hint": "This token can access all available accounts in the pool.",
+        "model_scope": "Model Scope",
+        "model_mode_all": "All Models",
+        "model_mode_allow": "Allowlist",
+        "model_mode_deny": "Blocklist",
+        "model_allow_count": "Allow {{count}}",
+        "model_deny_count": "Deny {{count}}",
+        "all_models_hint": "This token can access all enabled proxy models.",
+        "model_empty_allow_hint": "No rules added yet: an empty allowlist rejects all model requests.",
+        "model_empty_deny_hint": "No rules added yet: all models remain allowed.",
+        "model_pattern_placeholder": "e.g. *claude*, gemini-2.5-* (* and ? wildcards)",
+        "model_add_pattern": "Add",
+        "model_presets": "Quick Wildcards:",
+        "search_models_placeholder": "Filter model IDs to toggle...",
+        "no_models_found": "No matching model IDs"
     },
     "apiKeyFun": {
         "title": "APIKEY.FUN Hub",
         "eyebrow": "Hub",
-        "double11Badge": "Double 11 Promo",
         "description": "The official Antigravity Tools API Hub, providing stable, open, and cost-effective large model API services. Supports mainstream models like Claude, OpenAI, and Gemini. Ideal for unified configuration in Codex, Gemini CLI, Claude Code, and other development tools.",
         "viewNow": "View Now",
         "usage": {

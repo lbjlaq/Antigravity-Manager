@@ -3,6 +3,8 @@ import { listen } from '@tauri-apps/api/event';
 import ModalDialog from '../common/ModalDialog';
 import { useTranslation } from 'react-i18next';
 import { request as invoke } from '../../utils/request';
+import { useConfigStore } from '../../stores/useConfigStore';
+import { rebaseConfigDraft } from '../../services/configCoordinator';
 import { Trash2, Search, X, ChevronLeft, ChevronRight, RefreshCw, User, Clock, Settings, HardDrive, Database, Check, FileWarning } from 'lucide-react';
 
 import { AppConfig, ExperimentalConfig } from '../../types/config';
@@ -11,6 +13,7 @@ import { useAccountStore } from '../../stores/useAccountStore';
 import { isTauri } from '../../utils/env';
 import { RequestDetailModal } from './RequestDetailModal';
 import { QoSStatusBadge } from '../accounts/QoSStatusBadge';
+import { isProxySuccessStatus } from '../../utils/httpStatus';
 
 // 网关前置拦截哨兵：账号列展示高亮角标与全语言可读文案
 const GATE_SENTINEL_BADGES: Record<string, { i18nKey: string; badgeClass: string }> = {
@@ -381,7 +384,7 @@ const LogTable: React.FC<LogTableProps> = ({
                 </thead>
                 <tbody className="divide-y divide-gray-100 dark:divide-base-200">
                     {logs.map((log) => {
-                        const isSuccess = log.status >= 200 && log.status < 400;
+                        const isSuccess = isProxySuccessStatus(log.status);
                         const durationText = log.duration >= 1000 ? `${(log.duration / 1000).toFixed(2)}s` : `${log.duration}ms`;
                         const durationColor = log.duration > 5000 
                             ? 'text-amber-600 dark:text-amber-400 font-medium' 
@@ -630,6 +633,16 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
     // 日志存储与维护配置状态
     const [showLogSettings, setShowLogSettings] = useState(false);
     const [appConfig, setAppConfig] = useState<AppConfig | null>(null);
+    const sharedConfig = useConfigStore(state => state.config);
+    const configBase = useRef<AppConfig | null>(null);
+    useEffect(() => {
+        if (!sharedConfig) return;
+        setAppConfig(current => {
+            const next = rebaseConfigDraft({ base: configBase.current, draft: current ?? sharedConfig, conflict: null }, sharedConfig);
+            configBase.current = next.base;
+            return next.draft;
+        });
+    }, [sharedConfig]);
     const [isSavingConfig, setIsSavingConfig] = useState(false);
     const [saveSuccess, setSaveSuccess] = useState(false);
     const [isClearCacheModalOpen, setIsClearCacheModalOpen] = useState(false);
@@ -732,12 +745,12 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
             ]) as AppConfig;
 
             if (config && config.proxy) {
+                configBase.current = config;
                 setAppConfig(config);
+                useConfigStore.getState().setConfigLocal(config);
                 setIsLoggingEnabled(config.proxy.enable_logging);
                 const healthLogsEnabled = !!config.proxy.capture_health_logs;
                 setCaptureHealthLogs(healthLogsEnabled);
-                await invoke('set_proxy_monitor_enabled', { enabled: config.proxy.enable_logging });
-                await invoke('set_proxy_capture_health_logs', { enabled: healthLogsEnabled });
             }
 
             const errorsOnly = searchFilter === '__ERROR__';
@@ -807,13 +820,15 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
     const toggleLogging = async () => {
         const newState = !isLoggingEnabled;
         try {
-            const config = await invoke<AppConfig>('load_config');
-            if (config && config.proxy) {
-                config.proxy.enable_logging = newState;
-                await invoke('save_config', { config });
-                await invoke('set_proxy_monitor_enabled', { enabled: newState });
-                setIsLoggingEnabled(newState);
-            }
+            await useConfigStore.getState().mutateConfig(() => invoke('set_proxy_monitor_enabled', { enabled: newState }));
+            setIsLoggingEnabled(newState);
+            setAppConfig(prev =>
+                prev ? { ...prev, proxy: { ...prev.proxy, enable_logging: newState } } : prev
+            );
+            useConfigStore.getState().syncConfigLocal(cfg => ({
+                ...cfg,
+                proxy: { ...cfg.proxy, enable_logging: newState },
+            }));
         } catch (e) {
             console.error("Failed to toggle logging", e);
         }
@@ -822,14 +837,16 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
     const toggleCaptureHealthLogs = async () => {
         const newState = !captureHealthLogs;
         try {
-            const config = await invoke<AppConfig>('load_config');
-            if (config && config.proxy) {
-                config.proxy.capture_health_logs = newState;
-                await invoke('save_config', { config });
-                await invoke('set_proxy_capture_health_logs', { enabled: newState });
-                setCaptureHealthLogs(newState);
-                loadData(1, filter, accountFilter);
-            }
+            await useConfigStore.getState().mutateConfig(() => invoke('set_proxy_capture_health_logs', { enabled: newState }));
+            setCaptureHealthLogs(newState);
+            setAppConfig(prev =>
+                prev ? { ...prev, proxy: { ...prev.proxy, capture_health_logs: newState } } : prev
+            );
+            useConfigStore.getState().syncConfigLocal(cfg => ({
+                ...cfg,
+                proxy: { ...cfg.proxy, capture_health_logs: newState },
+            }));
+            loadData(1, filter, accountFilter);
         } catch (e) {
             console.error("Failed to toggle capture health logs", e);
         }
@@ -1043,7 +1060,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
         setAppConfig(updatedConfig);
     };
 
-    const updateExperimentalField = (field: 'payload_storage_mode' | 'thinking_retention_days', value: any) => {
+    const updateExperimentalField = (field: 'payload_storage_mode' | 'request_type_mode' | 'thinking_retention_days', value: any) => {
         if (!appConfig) return;
         const currentExp: ExperimentalConfig = appConfig.proxy?.experimental || {
             enable_usage_scaling: true,
@@ -1066,7 +1083,8 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
         if (!appConfig) return;
         setIsSavingConfig(true);
         try {
-            await invoke('save_config', { config: appConfig });
+            await useConfigStore.getState().saveConfig(appConfig);
+            setAppConfig(useConfigStore.getState().config);
             setSaveSuccess(true);
             fetchDbDiskSize();
             fetchErrorLogDiskSize();
@@ -1313,6 +1331,23 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
                                     </div>
                                     <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight">
                                         {t('proxy.config.experimental.payload_storage_mode_desc', { defaultValue: '简要模式避免工具参数与图片撑爆日志库；排错时可切完整模式。' })}
+                                    </p>
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-medium text-gray-600 dark:text-gray-300 mb-1">
+                                        {t('proxy.config.experimental.request_type_mode_label', { defaultValue: '非联网请求 requestType' })}
+                                    </label>
+                                    <select
+                                        className="select select-xs select-bordered bg-gray-50 dark:bg-base-200 border-gray-300 dark:border-base-300 text-gray-800 dark:text-white w-full text-xs"
+                                        value={appConfig.proxy.experimental?.request_type_mode || 'agent'}
+                                        onChange={(e) => updateExperimentalField('request_type_mode', e.target.value)}
+                                    >
+                                        <option value="agent">{t('proxy.config.experimental.request_type_agent', { defaultValue: 'agent (默认，4× 配额计费)' })}</option>
+                                        <option value="standard">{t('proxy.config.experimental.request_type_standard', { defaultValue: 'standard (1× 配额计费)' })}</option>
+                                        <option value="none">{t('proxy.config.experimental.request_type_none', { defaultValue: 'none (1× 配额计费)' })}</option>
+                                    </select>
+                                    <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight mt-1">
+                                        {t('proxy.config.experimental.request_type_mode_desc', { defaultValue: 'CLI 1.5.17+ 对 custom-agent 请求按 4× 配额计费；切换 standard/none 可按 1× 计费。联网请求不受影响。' })}
                                     </p>
                                 </div>
                             </div>

@@ -16,6 +16,7 @@ import { UpdateNotification } from './components/UpdateNotification';
 import SuggestionDeleteThinkingModal from './components/common/SuggestionDeleteThinkingModal';
 import DebugConsole from './components/debug/DebugConsole';
 import { useEffect, useState } from 'react';
+import { MotionConfig } from 'framer-motion';
 import { useConfigStore, normalizeLanguageCode } from './stores/useConfigStore';
 import { useAccountStore } from './stores/useAccountStore';
 import { useViewStore } from './stores/useViewStore';
@@ -25,6 +26,10 @@ import { isTauri } from './utils/env';
 import { request as invoke } from './utils/request';
 import { AdminAuthGuard } from './components/common/AdminAuthGuard';
 import { showToast } from './components/common/ToastContainer';
+import {
+  dismissHubUpdateNoticePermanently,
+  isHubUpdateNoticeDismissed,
+} from './utils/hubUpdateNotice';
 import MiniView from './components/layout/MiniView';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
@@ -101,6 +106,7 @@ function App() {
     const currentLang = normalizeLanguageCode(i18n.language);
     if (targetLang !== currentLang) {
       i18n.changeLanguage(targetLang);
+      document.documentElement.lang = targetLang;
       document.documentElement.dir = targetLang === 'ar' ? 'rtl' : 'ltr';
     }
   }, [config?.language]);
@@ -203,6 +209,7 @@ function App() {
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
             i18n.changeLanguage(normalized);
+            document.documentElement.lang = normalized;
             document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
           }
         }
@@ -225,6 +232,7 @@ function App() {
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
             i18n.changeLanguage(normalized);
+            document.documentElement.lang = normalized;
             document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
           }
         }
@@ -254,6 +262,7 @@ function App() {
         const lang = event.payload.language;
         const normalized = normalizeLanguageCode(lang);
         i18n.changeLanguage(normalized);
+        document.documentElement.lang = normalized;
         document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
         const current = useConfigStore.getState().config;
         if (current) {
@@ -305,13 +314,13 @@ function App() {
   // 文案走 i18n（hub_update.available），各语言仅翻译尾部说明，版本前缀保持统一
   useEffect(() => {
     if (typeof window !== 'undefined' && window.location.search.includes('mini')) return;
-    if (hubUpdateNoticeShown) return;
+    if (hubUpdateNoticeShown || isHubUpdateNoticeDismissed()) return;
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
         const res = await invoke<{ current: string; latest: string | null; update_available: boolean }>('check_hub_update');
         if (cancelled || hubUpdateNoticeShown) return;
-        if (res?.update_available && res.latest) {
+        if (res?.update_available && res.latest && !isHubUpdateNoticeDismissed(res.latest)) {
           hubUpdateNoticeShown = true;
           showToast(
             t('hub_update.available', {
@@ -319,7 +328,13 @@ function App() {
               defaultValue: 'antigravity hub latest: {{version}}',
             }),
             'info',
-            8000
+            8000,
+            {
+              action: {
+                label: t('hub_update.dont_show_again', "Don't show again"),
+                onClick: () => dismissHubUpdateNoticePermanently(),
+              },
+            }
           );
         }
       } catch {
@@ -363,31 +378,35 @@ function App() {
       }
     }
     return (
-      <AdminAuthGuard>
-        <ThemeManager />
-        <MiniView />
-      </AdminAuthGuard>
+      <MotionConfig reducedMotion="user">
+        <AdminAuthGuard>
+          <ThemeManager />
+          <MiniView />
+        </AdminAuthGuard>
+      </MotionConfig>
     );
   }
 
   return (
-    <AdminAuthGuard>
-      <ThemeManager />
-      <ZoomManager />
-      <DebugConsole />
-      <SuggestionDeleteThinkingModal />
-      {showUpdateNotification && (
-        <UpdateNotification
-          manualTrigger={isManualUpdateTrigger}
-          manualTriggerSeq={manualUpdateTriggerSeq}
-          onClose={() => {
-            setShowUpdateNotification(false);
-            setIsManualUpdateTrigger(false);
-          }}
-        />
-      )}
-      <RouterProvider router={router} />
-    </AdminAuthGuard>
+    <MotionConfig reducedMotion="user">
+      <AdminAuthGuard>
+        <ThemeManager />
+        <ZoomManager />
+        <DebugConsole />
+        <SuggestionDeleteThinkingModal />
+        {showUpdateNotification && (
+          <UpdateNotification
+            manualTrigger={isManualUpdateTrigger}
+            manualTriggerSeq={manualUpdateTriggerSeq}
+            onClose={() => {
+              setShowUpdateNotification(false);
+              setIsManualUpdateTrigger(false);
+            }}
+          />
+        )}
+        <RouterProvider router={router} />
+      </AdminAuthGuard>
+    </MotionConfig>
   );
 }
 

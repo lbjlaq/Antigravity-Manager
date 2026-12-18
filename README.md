@@ -1,5 +1,5 @@
 # Antigravity Tools 🚀
-> Professional Account Management & Protocol Proxy System for AI Services (v5.0.3)
+> Professional Account Management & Protocol Proxy System for AI Services (v5.0.7)
 
 <div align="center">
   <img src="public/icon.png" width="100" height="100" alt="Antigravity Tools Logo">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/v/release/lbjlaq/Antigravity-Manager?color=blue&style=flat-square" alt="GitHub release">
     </a>
     <a href="https://github.com/lbjlaq/Antigravity-Manager">
-      <img src="https://img.shields.io/badge/Version-5.0.3-blue?style=flat-square" alt="Version">
+      <img src="https://img.shields.io/badge/Version-5.0.7-blue?style=flat-square" alt="Version">
     </a>
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
@@ -27,11 +27,11 @@
   </a>
 
   <p>
-    <a href="#detailed-feature-matrix">Features</a> • 
-    <a href="#gui-overview">GUI Overview</a> • 
-    <a href="#architecture">Architecture</a> • 
-    <a href="#installation">Installation</a> • 
-    <a href="#quick-integration-examples">Integration</a>
+    <a href="#-detailed-feature-matrix">Features</a> •
+    <a href="#-gui-overview">GUI Overview</a> •
+    <a href="#%EF%B8%8F-architecture">Architecture</a> •
+    <a href="#-installation">Installation</a> •
+    <a href="#-quick-integration-examples">Integration</a>
   </p>
 
   <p>
@@ -66,6 +66,7 @@ Choose the channel that best fits your workflow (both editions share `~/.antigra
 | <img src="docs/images/APIKEYFUN.png" width="200" alt="APIKEYFUN Logo"> | Thanks to **APIKEY.FUN** for sponsoring this project! APIKEY.FUN is a professional enterprise-grade AI relay station, dedicated to providing stable, efficient, and low-cost AI model API access services for enterprise and individual developers. The platform supports mainstream popular models such as Claude, OpenAI, and Gemini, with prices as low as 7% of the official original price. Register through [this exclusive link](https://apikey.fan/register?aff=AntManager) for this project to enjoy an exclusive offer of up to **permanent 5% off on top-ups**. |
 | <img src="docs/images/claudeapilogo.png" width="200" alt="Claude API Logo"> | Thanks to **Claude API** for supporting this project! claudeapi.com is a **Claude API** relay station built on **official and AWS channels**, focused exclusively on Claude, delivering high stability and low latency with full support for Claude Code. Exclusive offer: register via this [exclusive link](https://console.claudeapi.com/register?source=antigravity) to get **free trial credits — zero setup, get started instantly**; enjoy an extra **5% off** when you top up (Contact Support). |
 | <img src="docs/images/AICodeMirror.jpg" width="200" alt="AICodeMirror Logo"> | Thanks to **AICodeMirror** for sponsoring this project! AICodeMirror provides official high-stability relay services for Claude Code / Codex / Gemini CLI, supporting enterprise-grade concurrency, fast invoicing, and 24/7 dedicated technical support. Claude Code / Codex / Gemini official channels at 38% / 2% / 9% of original price, with extra discounts on top-ups! AICodeMirror offers special benefits for Antigravity-Manager users: register via [this link](https://aicodemirror.ai/register?invitecode=MV5XUM) to enjoy 20% off your first top-up, and enterprise customers can get up to 25% off! |
+| <a href="https://proxylane.dev/go/ag-gh"><img src="docs/images/proxylane_logo.png" width="200" alt="ProxyLane Logo"></a> | Thanks to **ProxyLane** for sponsoring this project! ProxyLane is the recommended proxy partner for the built-in **Proxy Pool**: dedicated static residential (ISP) IPs and rotating residential proxies over HTTP and SOCKS5, so every Antigravity account can run on its own home IP. Static IPs start at $4.90 per IP per month with unlimited traffic; pay by card, PayPal or USDT. Exclusive offer for Antigravity Tools users: register via [this link](https://proxylane.dev/go/ag-gh) and enter the **"ANTIGRAVITY20"** promo code to get **20% off**. Setup guide: [Proxy Pool: one static IP per account](#-proxy-pool-one-static-ip-per-account). |
 
 ### ☕ Support
 
@@ -238,6 +239,82 @@ antigravity-server
 antigravity-server --no-web
 ```
 
+### Option E: Linux / Windows Server Headless (Native, no GUI)
+
+For dedicated servers, each release publishes standalone headless archives containing the native `antigravity-server` binary plus the Web UI assets (`dist/`). One-line installers download and unpack them without installing the desktop GUI:
+
+```bash
+# Linux (x86_64 / aarch64 auto-detected)
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh | bash
+```
+
+```powershell
+# Windows x64 (PowerShell)
+irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1 | iex
+```
+
+#### Installer parameters
+
+**Linux (`install-headless.sh`)** — set as environment variables before the command:
+
+| Variable | Description | Default |
+|---|---|---|
+| `INSTALL_DIR` | **Installation directory** where `antigravity-server` and `dist/` are placed | `$HOME/.local/antigravity-server` |
+| `VERSION` | Release version to install (e.g. `5.0.4`, with or without `v`) | latest release |
+| `DRY_RUN` | Set to `1` to print actions without executing | `0` |
+| `REPO` | Source repository (override for forks) | `lbjlaq/Antigravity-Manager` |
+| `GITHUB_MIRROR` | Download proxy prefix, e.g. `https://gh-proxy.org/` | direct GitHub |
+| `ASSET_DIR` | Local asset directory for offline testing (skips download) | unset |
+
+> The mirror only applies to archive downloads; it does not proxy the GitHub API. If version detection fails due to API rate limits, pass `VERSION=x.y.z` explicitly.
+
+Example — custom install path and a specific version:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh \
+  | INSTALL_DIR=/opt/antigravity-server VERSION=5.0.4 bash
+```
+
+**Windows (`install-headless.ps1`)** — pass as PowerShell parameters:
+
+| Parameter | Description | Default |
+|---|---|---|
+| `-InstallDir` | **Installation directory** where `antigravity-server.exe` and `dist\` are placed | `$env:LOCALAPPDATA\AntigravityServer` |
+| `-Version` | Release version to install (e.g. `5.0.4`) | latest release |
+| `-DryRun` | Print actions without executing | off |
+| `-Repo` | Source repository (override for forks) | `lbjlaq/Antigravity-Manager` |
+| `-GithubMirror` | Download proxy prefix, e.g. `https://gh-proxy.org/` | direct GitHub |
+| `-AssetDir` | Local asset directory for offline testing | unset |
+
+The `irm ... | iex` pipe form cannot pass parameters. To specify a version or install path, invoke the script as a scriptblock:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1))) -InstallDir "$env:LOCALAPPDATA\AntigravityServer" -Version 5.0.4
+```
+
+Both installers place the binary and `dist/` as siblings under the install directory. The layout is:
+
+```
+<INSTALL_DIR>/
+  antigravity-server(.exe)
+  dist/
+  VERSION
+```
+
+Then start the server (headless mode binds `0.0.0.0:8045` by default — set `ABV_API_KEY` for production and `ABV_BIND_LOCAL_ONLY=1` for localhost-only):
+
+```bash
+ABV_API_KEY='your-key' ./antigravity-server -p 8045
+```
+
+> [!NOTE]
+> The headless binary links against GTK/WebKit. On Debian/Ubuntu install the runtime libs first:
+> `sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libsoup-3.0-0 libgdk-pixbuf-2.0-0`
+> (verify with `ldd antigravity-server | grep 'not found'` — it should print nothing).
+
+> [!NOTE]
+> These installers only download and unpack files; they do **not** register any system service. Use systemd / NSSM / Task Scheduler for process management.
+
 > [!TIP]
 > **🧪 Pulling Beta / Preview Images**:
 > To test the latest Beta pre-release features, specify the corresponding Beta version tag (pre-releases are published independently and will never overwrite the `latest` stable tag):
@@ -326,6 +403,31 @@ env WEBKIT_DISABLE_DMABUF_RENDERER=1 ANTIGRAVITY_FORCE_WAYLAND=1 antigravity-too
 4. The app automatically continues the flow and saves the account; if it doesn’t, click “I already authorized, continue” to finish manually.
 
 > Note: the auth URL contains a one-time local callback port. Always use the latest URL shown in the dialog. If the app isn’t running or the dialog is closed during auth, the browser may show `localhost refused connection`.
+
+### 🌐 Proxy Pool: One Static IP per Account
+
+Accounts that share one exit IP, or log in from datacenter IPs, are easier to link together and flag. Antigravity Tools can pin every account to its own proxy in **Settings → Proxy Settings → Proxy Pool**.
+
+1. **Get one proxy per account.** Recommended partner: [ProxyLane](https://proxylane.dev/go/ag-docs) (promo code `ANTIGRAVITY20`, 20% off).
+   - **Static residential (ISP) IP**: the same home IP for the whole rental term, best for long-lived accounts. One IP per account, from $4.90/month, unlimited traffic.
+   - **Rotating residential**: paid per GB; give each account its own sticky session (up to 72 h, a replacement IP stays in the same city).
+2. **Import.** Click **Import** and paste one proxy per line. Supported formats:
+
+   ```text
+   socks5://user:pass@203.0.113.10:1080
+   http://user:pass@203.0.113.11:8080
+   203.0.113.12:8080:user:pass
+   ```
+
+   `host:port:user:pass` lines (the ProxyLane static IP export format) are imported as `http://`. A rotating residential session per account looks like:
+
+   ```text
+   http://USER_c_US_city_Chicago_s_acc01_ttl_72h:PASS@us.gw.proxylane.dev:10000
+   http://USER_c_US_city_Chicago_s_acc02_ttl_72h:PASS@us.gw.proxylane.dev:10000
+   ```
+
+3. **One IP, one account.** Edit each proxy and set **Max Accounts** to `1`, then open **Bindings** (🔗) and bind each account to its proxy. Bindings are saved in `proxy_pool.account_bindings` and survive restarts.
+4. **Enable and test.** Turn on the Proxy Pool switch and click **Test All**; healthy proxies show their latency.
 
 ### How to use with JeikCode? (Recommended)
 [JeikCode](https://github.com/jeikl/JeikCode) is a modern terminal AI Coding Agent crafted by the core maintainer of this project, featuring native deep integration with Antigravity-Manager, delivering **95%+ KV-Cache hit rate** and seamless reasoning level control.
@@ -551,7 +653,10 @@ In clients that support OpenAI protocol (e.g., Cherry Studio), you can configure
 
 ## 📝 Changelog
 
-> Latest version **v5.0.3** (2026-11-06): Quota attribution governance and scheduling-core refactor — internal gateway throttling predicates converged into the single source of truth `policy::is_internal_gateway_exhaustion` (eradicating the 503 misattribution that accounted for 92.6% of all 5xx), plus a dedicated 403 ban attribution code `account_forbidden`; upstream-declared quota exhaustion is fully decoupled from the adaptive circuit breaker (so `QuotaExhausted` accounts stay locked even with the breaker disabled), retry loops now carry `attempted_accounts` to stop hammering the same exhausted account, and the positive-quota filter moved ahead of priority convergence to eliminate the zero-quota high-priority pool-starvation deadlock (Fixes #3838, #3841, PR #3845); pedal mode was rebuilt from hard disabling into top-priority competition, preserving Prompt Cache while spilling concurrency over automatically (PR #3840); the timeout contract removed the 135s/160s hard truncation, restoring a 180s first-byte baseline, a 270s multimodal ceiling, and a single pipeline-level global budget, with Codex / Legacy streams converged onto the shared lifecycle and adaptive thinking-phase promotion (Fixes #3816, #3821, Ref #3763); model routing now gives custom mappings absolute precedence, hard-retires legacy models with map-before-judge ordering, adds pool-adaptive dark routing, and converges the physical upstream model onto `X-Upstream-Model` (Fixes #2065, Ref #3764, #3769, #3815); 400 bad-image in-place self-healing with fingerprint blacklisting, default-on freshness sliding window, and Responses protocol log redaction plus vision-token accounting (Fixes #3758, #3824, #3756); prompt sanitization track separation preserving user text, adaptive CTF policy stripping, and inbound Gzip decompression (Fixes #3764, #3781); GCP Vertex AI enterprise accounts with one-click Project ID fetch, Antigravity IDE 2.6.0+ triple-write account switching with process-identity convergence, account deletion consistency, Web/Docker OAuth and update-settings fixes, and DeepSeek Harness one-click sync (Fixes #3823, #3829, #3806, #3802, #3754); Linux remote-desktop keep-alive, macOS Mini HUD main-thread scheduling, UI/font zoom and tray interaction polish (Fixes #3752, #3757, #3744); tool-signature cache write-amplification mitigation, token dual-perspective stats with TTFT, and QoS deadlock fixes (PR #3765, PR #3774, Fixes #3810, #3749); multi-agent root-session normalization with credential-level stickiness, and 3P phantom-quota governance (Fixes #3789, #3809).
+- **v5.0.7 (2026-12-17)**: On Windows, switching agy CLI accounts now syncs credentials to enabled WSL environments while preserving shared Classic credentials. (Fixes #4240, PR #4251, Thanks to @koeria)
+
+
+> **v5.0.6** (2026-12-06): Reliable account ban-probe cooldown persistence and dynamic model selection (Fixes #4201, PR #4218, #4221); Hub desktop credential fallback on account switch (Fixes #4149, PR #4169); configurable non-network `requestType` with the existing default preserved (Fixes #4160, PR #4170); OAuth code resubmission success handling (Fixes #4193, PR #4196); Accounts-page accessibility improvements (PR #4182, #4183); corrected ProxyLane pricing and English README navigation (PR #4197, #4179). (Thanks to @koeria, @chenxiaokeng666-prog, @SwiftAdviser)
 
 👉 **[View Full Changelog → CHANGELOG_EN.md](CHANGELOG_EN.md)**
 

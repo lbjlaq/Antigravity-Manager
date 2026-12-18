@@ -594,19 +594,25 @@ fn make_compact_json_response(text: &str, model: &str, input_tokens: u32) -> Val
 struct ThinkingHint {
     budget_tokens: Option<u32>,
     level: Option<String>,
+    explicit_disable: bool,
+    explicit_enable: bool,
 }
 
-/// Extract thinking hints from raw request JSON (OpenCode variants compatibility)
-/// Checks multiple possible paths for budget and level configuration
+/// Extract thinking hints from raw request JSON (OpenCode / hybrid clients compatibility)
+/// Checks multiple possible paths for budget, level, and enable/disable configuration
 fn extract_thinking_hint(body: &Value) -> ThinkingHint {
     let mut hint = ThinkingHint {
         budget_tokens: None,
         level: None,
+        explicit_disable: false,
+        explicit_enable: false,
     };
 
-    // Try to extract budget_tokens from various paths
-    // Priority: thinking.budget_tokens > thinking.budgetTokens > thinking.max_tokens > thinking.budget > thinkingConfig.thinkingBudget > reasoning.max_tokens
-    if let Some(budget) = body
+    let google_tc = body
+        .get("google")
+        .and_then(|g| g.get("thinking_config").or_else(|| g.get("thinkingConfig")));
+
+    let raw_budget = body
         .get("thinking")
         .and_then(|t| {
             t.get("budget_tokens")
@@ -615,48 +621,212 @@ fn extract_thinking_hint(body: &Value) -> ThinkingHint {
                 .or_else(|| t.get("maxTokens"))
                 .or_else(|| t.get("budget"))
         })
-        .and_then(|b| b.as_u64())
-    {
-        hint.budget_tokens = Some(budget as u32);
-    } else if let Some(budget) = body
-        .get("thinkingConfig")
-        .and_then(|t| {
-            t.get("thinkingBudget")
-                .or_else(|| t.get("thinking_budget"))
-                .or_else(|| t.get("budget_tokens"))
-                .or_else(|| t.get("budgetTokens"))
+        .and_then(|b| b.as_i64())
+        .or_else(|| {
+            body.get("thinkingConfig")
+                .and_then(|t| {
+                    t.get("thinkingBudget")
+                        .or_else(|| t.get("thinking_budget"))
+                        .or_else(|| t.get("budget_tokens"))
+                        .or_else(|| t.get("budgetTokens"))
+                })
+                .and_then(|b| b.as_i64())
         })
-        .and_then(|b| b.as_u64())
-    {
-        hint.budget_tokens = Some(budget as u32);
-    } else if let Some(budget) = body
-        .get("reasoning")
-        .and_then(|r| {
-            r.get("max_tokens")
-                .or_else(|| r.get("maxTokens"))
-                .or_else(|| r.get("budget_tokens"))
-                .or_else(|| r.get("budgetTokens"))
+        .or_else(|| {
+            body.get("reasoning")
+                .and_then(|r| {
+                    r.get("max_tokens")
+                        .or_else(|| r.get("maxTokens"))
+                        .or_else(|| r.get("budget_tokens"))
+                        .or_else(|| r.get("budgetTokens"))
+                })
+                .and_then(|b| b.as_i64())
         })
-        .and_then(|b| b.as_u64())
-    {
-        hint.budget_tokens = Some(budget as u32);
+        .or_else(|| {
+            google_tc
+                .and_then(|tc| {
+                    tc.get("thinkingBudget")
+                        .or_else(|| tc.get("thinking_budget"))
+                        .or_else(|| tc.get("budget_tokens"))
+                        .or_else(|| tc.get("budgetTokens"))
+                })
+                .and_then(|b| b.as_i64())
+        });
+
+    if let Some(budget) = raw_budget {
+        if budget < 0 {
+            hint.explicit_enable = true;
+        } else if budget == 0 {
+            hint.explicit_disable = true;
+            hint.budget_tokens = Some(0);
+        } else if let Ok(b_u32) = u32::try_from(budget) {
+            hint.budget_tokens = Some(b_u32);
+        }
     }
 
-    // Try to extract level from thinkingLevel / reasoning_effort / output_config.effort / thinking.effort / effort
-    if let Some(level) = body
-        .get("thinkingLevel")
-        .or_else(|| body.get("thinking_level"))
-        .or_else(|| body.get("reasoning_effort"))
-        .or_else(|| body.get("reasoningEffort"))
-        .or_else(|| body.get("output_config").and_then(|o| o.get("effort")))
-        .or_else(|| body.get("thinking").and_then(|t| t.get("effort")))
-        .or_else(|| body.get("effort"))
-        .and_then(crate::proxy::pipeline::extract_thinking_level_str)
+    if let Some(include_thoughts) = google_tc
+        .and_then(|tc| {
+            tc.get("includeThoughts")
+                .or_else(|| tc.get("include_thoughts"))
+        })
+        .and_then(|v| v.as_bool())
     {
+        if include_thoughts {
+            hint.explicit_enable = true;
+        } else {
+            hint.explicit_disable = true;
+        }
+    }
+
+    // Try to extract level from mid-conversation `role: "system"` control messages first
+    // (`mid-conversation-output-config-2026-07-01`), then top-level / nested fields.
+    let mid_convo_level = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .and_then(|messages| {
+            messages.iter().rev().find_map(|msg| {
+                let is_system = msg
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .is_some_and(|r| r.eq_ignore_ascii_case("system"));
+                if !is_system {
+                    return None;
+                }
+                msg.get("output_config")
+                    .and_then(|o| o.get("effort"))
+                    .and_then(crate::proxy::pipeline::extract_thinking_level_str)
+            })
+        });
+
+    if let Some(level) = mid_convo_level.or_else(|| {
+        body.get("thinkingLevel")
+            .or_else(|| body.get("thinking_level"))
+            .or_else(|| body.get("reasoning_effort"))
+            .or_else(|| body.get("reasoningEffort"))
+            .or_else(|| body.get("reasoning").and_then(|r| r.get("effort")))
+            .or_else(|| body.get("output_config").and_then(|o| o.get("effort")))
+            .or_else(|| body.get("thinking").and_then(|t| t.get("effort")))
+            .or_else(|| body.get("effort"))
+            .or_else(|| {
+                google_tc.and_then(|tc| {
+                    tc.get("thinkingLevel")
+                        .or_else(|| tc.get("thinking_level"))
+                        .or_else(|| tc.get("reasoning_effort"))
+                        .or_else(|| tc.get("reasoningEffort"))
+                        .or_else(|| tc.get("effort"))
+                })
+            })
+            .and_then(crate::proxy::pipeline::extract_thinking_level_str)
+    }) {
         hint.level = Some(level.to_lowercase());
     }
 
     hint
+}
+
+/// 解析 Claude 入站请求的客户端思考开关与原始思考强度提示。
+///
+/// 遵循 Anthropic `mid-conversation-output-config-2026-07-01` 规范：
+/// `messages` 中最后一条带非空 `output_config.effort` 的 `role == "system"` 控制消息
+/// 优先覆盖顶层 `output_config.effort`（例如 Pi / Claude 5.x 客户端将顶层固定为 `"low"`），
+/// 并同时兼容省略 `thinking.type`、负预算、顶层/嵌套 `reasoning.effort` 与 `google.thinking_config`。
+fn resolve_claude_inbound_thinking_inputs_with_hint(
+    request: &ClaudeRequest,
+    original_body: &Value,
+) -> (
+    crate::proxy::pipeline::inbound::ClientThinkingSwitch,
+    Option<String>,
+    ThinkingHint,
+) {
+    let thinking_hint = extract_thinking_hint(original_body);
+    let raw_effort = request
+        .effective_effort()
+        .map(str::to_string)
+        .or_else(|| thinking_hint.level.clone());
+    let raw_thinking_type = request
+        .thinking
+        .as_ref()
+        .map(|t| t.type_.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or(if thinking_hint.explicit_disable {
+            Some("disabled")
+        } else if thinking_hint.explicit_enable {
+            Some("enabled")
+        } else {
+            None
+        });
+    let raw_budget_for_switch = request
+        .thinking
+        .as_ref()
+        .and_then(|t| t.budget_tokens.map(|b| b as u64))
+        .or_else(|| thinking_hint.budget_tokens.map(|b| b as u64));
+    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
+        raw_thinking_type,
+        raw_budget_for_switch,
+        raw_effort.as_deref(),
+    );
+    (client_switch, raw_effort, thinking_hint)
+}
+
+#[cfg(test)]
+fn resolve_claude_inbound_thinking_inputs(
+    request: &ClaudeRequest,
+    original_body: &Value,
+) -> (
+    crate::proxy::pipeline::inbound::ClientThinkingSwitch,
+    Option<String>,
+) {
+    let (client_switch, raw_effort, _) =
+        resolve_claude_inbound_thinking_inputs_with_hint(request, original_body);
+    (client_switch, raw_effort)
+}
+
+fn normalize_non_v3_claude_thinking(
+    request: &mut crate::proxy::mappers::claude::models::ClaudeRequest,
+    thinking_hint: &ThinkingHint,
+    raw_effort_signal: &Option<String>,
+) {
+    if request.output_config.is_none() && raw_effort_signal.is_some() {
+        request.output_config = Some(crate::proxy::mappers::claude::models::OutputConfig {
+            effort: raw_effort_signal.clone(),
+        });
+    }
+    let has_positive_budget = request
+        .thinking
+        .as_ref()
+        .and_then(|t| t.budget_tokens)
+        .is_some_and(|b| b > 0);
+    if thinking_hint.explicit_disable || thinking_hint.explicit_enable || has_positive_budget {
+        match request.thinking.as_mut() {
+            Some(t) => {
+                if t.type_.trim().is_empty() {
+                    t.type_ = if thinking_hint.explicit_disable {
+                        "disabled".to_string()
+                    } else {
+                        "enabled".to_string()
+                    };
+                }
+                if t.budget_tokens.is_none() {
+                    t.budget_tokens = thinking_hint.budget_tokens.filter(|&b| b > 0);
+                }
+                if t.effort.is_none() {
+                    t.effort = raw_effort_signal.clone();
+                }
+            }
+            None => {
+                request.thinking = Some(crate::proxy::mappers::claude::models::ThinkingConfig {
+                    type_: if thinking_hint.explicit_disable {
+                        "disabled".to_string()
+                    } else {
+                        "enabled".to_string()
+                    },
+                    budget_tokens: thinking_hint.budget_tokens.filter(|&b| b > 0),
+                    effort: raw_effort_signal.clone(),
+                    display: None,
+                });
+            }
+        }
+    }
 }
 
 // ===== Jitter Configuration (REMOVED) =====
@@ -795,6 +965,159 @@ mod variant_tests {
                 .and_then(|c| c.effort.as_deref()),
             Some("unsupported")
         );
+    }
+
+    #[test]
+    fn mid_conversation_system_output_config_overrides_top_level_low_effort_for_opus_5_5() {
+        let _lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": "low"},
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "system", "content": [], "output_config": {"effort": "medium"}},
+                {"role": "assistant", "content": [{"type": "text", "text": "reply 1"}]},
+                {"role": "user", "content": "turn 2"},
+                {"role": "system", "content": [], "output_config": {"effort": "high"}}
+            ]
+        });
+        let mut request: ClaudeRequest =
+            serde_json::from_value(body.clone()).expect("mid-convo request must deserialize");
+
+        let hint = extract_thinking_hint(&body);
+        assert_eq!(hint.level.as_deref(), Some("high"));
+
+        let (client_switch, raw_effort) = resolve_claude_inbound_thinking_inputs(&request, &body);
+        assert_eq!(
+            client_switch,
+            crate::proxy::pipeline::inbound::ClientThinkingSwitch::Enabled
+        );
+        assert_eq!(raw_effort.as_deref(), Some("high"));
+
+        let intent = crate::proxy::pipeline::resolve_thinking_intent_with_config(
+            client_switch,
+            raw_effort.as_deref(),
+            &crate::proxy::config::ThinkingBudgetConfig::default(),
+        );
+        assert_eq!(intent.routing_effort.as_deref(), Some("high"));
+
+        request.model = crate::proxy::common::model_mapping::finalize_gated_model_route(
+            &request.model,
+            false,
+            intent.routing_effort.as_deref(),
+        );
+        assert_eq!(request.model, "claude-opus-5-5-high");
+
+        let spec =
+            apply_routed_spec(&mut request, None).expect("claude-opus-5-5-high spec must resolve");
+        assert_eq!(spec.id, "claude-opus-5-5-high");
+    }
+
+    #[test]
+    fn mid_conversation_effort_ignores_non_system_messages_and_falls_back_to_top_level() {
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "medium"},
+            "messages": [
+                {"role": "user", "content": "hi", "output_config": {"effort": "high"}},
+                {"role": "system", "content": []}
+            ]
+        });
+        let request: ClaudeRequest =
+            serde_json::from_value(body.clone()).expect("request must deserialize");
+
+        let hint = extract_thinking_hint(&body);
+        assert_eq!(hint.level.as_deref(), Some("medium"));
+
+        let (_, raw_effort) = resolve_claude_inbound_thinking_inputs(&request, &body);
+        assert_eq!(raw_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn mid_conversation_system_message_without_content_deserializes_cleanly() {
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "output_config": {"effort": "xhigh"}}
+            ]
+        });
+        let request: ClaudeRequest = serde_json::from_value(body.clone())
+            .expect("system control message without content must deserialize");
+        let (_, raw_effort) = resolve_claude_inbound_thinking_inputs(&request, &body);
+        assert_eq!(raw_effort.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn extract_thinking_hint_supports_google_nested_and_negative_budget() {
+        let req: ClaudeRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"budget_tokens": -1}
+        }))
+        .expect("negative budget and missing type should deserialize");
+        assert_eq!(req.thinking.as_ref().and_then(|t| t.budget_tokens), None);
+
+        let hint_neg = extract_thinking_hint(&json!({
+            "thinking": {"budget_tokens": -1},
+            "reasoning": {"effort": "high"}
+        }));
+        assert!(hint_neg.explicit_enable);
+        assert!(!hint_neg.explicit_disable);
+        assert_eq!(hint_neg.level.as_deref(), Some("high"));
+
+        let hint_google = extract_thinking_hint(&json!({
+            "google": {
+                "thinking_config": {
+                    "include_thoughts": false,
+                    "thinking_level": "LOW"
+                }
+            }
+        }));
+        assert!(hint_google.explicit_disable);
+        assert_eq!(hint_google.level.as_deref(), Some("low"));
+
+        let mut normalized_req = req;
+        normalize_non_v3_claude_thinking(&mut normalized_req, &hint_neg, &Some("high".to_string()));
+        assert_eq!(
+            normalized_req.thinking.as_ref().map(|t| t.type_.as_str()),
+            Some("enabled")
+        );
+        assert_eq!(
+            normalized_req
+                .output_config
+                .as_ref()
+                .and_then(|o| o.effort.as_deref()),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn mid_conversation_system_output_config_combines_with_omitted_thinking_type_and_negative_budget(
+    ) {
+        let body = json!({
+            "model": "claude-opus-5-5",
+            "thinking": {"budget_tokens": -1},
+            "output_config": {"effort": "low"},
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "system", "content": [], "output_config": {"effort": "high"}}
+            ]
+        });
+        let request: ClaudeRequest =
+            serde_json::from_value(body.clone()).expect("combined request must deserialize");
+        let (client_switch, raw_effort) = resolve_claude_inbound_thinking_inputs(&request, &body);
+        assert_eq!(
+            client_switch,
+            crate::proxy::pipeline::inbound::ClientThinkingSwitch::Enabled
+        );
+        assert_eq!(raw_effort.as_deref(), Some("high"));
     }
 }
 
@@ -967,6 +1290,15 @@ pub async fn handle_messages(
         Ok(gated) => gated,
         Err(rejection) => return rejection,
     };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        request.model.as_str(),
+        Some(&gated.model),
+        "claude",
+        upstream_recorder.as_ref().map(|recorder| &recorder.0),
+    ) {
+        return rejection;
+    }
     let original_requested_model = request.model.clone();
     if gated.model != request.model {
         tracing::info!(
@@ -986,35 +1318,31 @@ pub async fn handle_messages(
         || model_lower.ends_with("-low")
         || model_lower.ends_with("-extra-low");
 
-    let thinking_hint = extract_thinking_hint(&original_body);
-
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        request.thinking.as_ref().map(|t| t.type_.as_str()),
-        request
-            .thinking
-            .as_ref()
-            .and_then(|t| t.budget_tokens.map(|b| b as u64)),
-        request
-            .output_config
-            .as_ref()
-            .and_then(|c| c.effort.as_deref())
-            .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.as_deref())),
-    );
+    let (client_switch, raw_effort, thinking_hint) =
+        resolve_claude_inbound_thinking_inputs_with_hint(&request, &original_body);
     let client_disabled = client_switch.is_disabled();
+    // 保留客户端原始信号（含显式关闭），避免下文标准化 thinking.type_="enabled" 时丢失开关意图
+    let raw_effort_signal = raw_effort.clone().or_else(|| {
+        if client_disabled {
+            Some("none".to_string())
+        } else {
+            None
+        }
+    });
 
     // [USER RULE] 对于 Gemini >= 3 或显式指定档位的模型，进站阶段彻底忽略客户端思考与预算参数，绝不被客户端 1024 或 low 污染
     if is_v3_or_above || is_explicit_tier_model {
         // 无论客户端未提供 thinking，或者传了 disabled，只要是 3+ 或显式模型，强制矫正为 enabled，清理客户端 budget_tokens
-        let effort_in_thinking = request.thinking.as_ref().and_then(|t| t.effort.clone());
         request.thinking = Some(crate::proxy::mappers::claude::models::ThinkingConfig {
             type_: "enabled".to_string(),
             budget_tokens: None,
-            effort: effort_in_thinking,
+            effort: raw_effort_signal.clone(),
             display: None,
         });
     } else {
-        // 非 3.x / 非显式档位模型：保持客户端原样；预算与通道全部交给流水线
-        // （官方目录命中时以官方值，未命中时仅用用户 Custom 配置，不再内置预算表）
+        // 非 3.x / 非显式档位模型：保留客户端显式关闭或顶层混用字段信号（reasoning_effort / thinkingLevel / google.thinking_config），
+        // 确保下游 `build_generation_config` -> `configure_inbound_thinking` 能看到一致的开关与强度。
+        normalize_non_v3_claude_thinking(&mut request, &thinking_hint, &raw_effort_signal);
     }
 
     // [USER RULE] 对显式指定档位或 Gemini >= 3 的思考模型，进站阶段彻底忽略客户端思考预算，绝不参与档位推断
@@ -1026,20 +1354,14 @@ pub async fn handle_messages(
             .and_then(|t| t.get("budget_tokens"))
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
+            .or_else(|| thinking_hint.budget_tokens.filter(|&b| b > 0))
     };
 
-    // 当客户端显式关闭思考或预算为 0 时（如 Claude Desktop 自动模式安全门禁），
-    // 统一归一为 "none"：具体降到哪个档位由路由层根据官方档位数组推导（不再硬编码 low）。
-    // [Pipeline First] 四协议共用同一个 `routing_effort` 抽象，避免各自手写归一规则。
-    let raw_effort = request
-        .output_config
-        .as_ref()
-        .and_then(|config| config.effort.clone())
-        .or_else(|| request.thinking.as_ref().and_then(|t| t.effort.clone()))
-        .or_else(|| thinking_hint.level.clone());
-    let effort_hint =
-        crate::proxy::pipeline::routing_effort(client_disabled, raw_effort.as_deref())
-            .map(str::to_string);
+    // 通过「思考模式映射」单次求值得到路由用档位意图；请求体仍保留 raw_effort_signal，
+    // 确保下游 Pipeline `configure_inbound_thinking` 仅执行一次映射（杜绝二次叠加）。
+    let thinking_intent =
+        crate::proxy::pipeline::resolve_thinking_intent(client_switch, raw_effort.as_deref());
+    let effort_hint = thinking_intent.routing_effort.clone();
     let canonical_model = request.model.clone();
     // [ROUTE SINGLE ENTRY] 路由只由 router 决定；variant 仅根据已路由的物理模型
     // 解析 spec（budget / max / supports_thinking），不再做第二套档位选择。
@@ -1049,10 +1371,10 @@ pub async fn handle_messages(
         effort_hint.as_deref(),
     );
     if let Some(spec) = apply_routed_spec(&mut request, effective_budget_hint) {
-        // 网关权威控制模式（唯一模式）：保留客户端 effort 等级提示供下游 Pipeline 精准感知
+        // 网关权威控制模式（唯一模式）：保留客户端原始 effort/关闭信号供下游 Pipeline 单次映射解析
         if let Some(ref mut t) = request.thinking {
-            if t.effort.is_none() && effort_hint.is_some() {
-                t.effort = effort_hint.clone();
+            if t.effort.is_none() && raw_effort_signal.is_some() {
+                t.effort = raw_effort_signal.clone();
             }
         }
         tracing::info!(
@@ -1718,6 +2040,8 @@ pub async fn handle_messages(
 
     let image_scheduler = state.image_scheduler.clone();
     let mut image_permit = None;
+    let text_scheduler = state.text_scheduler.clone();
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
 
     while let Some(attempt) = super::common::next_rotation_attempt(
         &mut used_attempts,
@@ -1788,6 +2112,30 @@ pub async fn handle_messages(
         drop(image_permit.take());
         // [Rotation] GraceRetry 优先复用上一轮的账号凭据，避免重新选号导致粘性丢失
         let token_result = if let Some(creds) = retry_credentials.take() {
+            if config.request_type != "image_gen" {
+                let norm_model = crate::proxy::common::model_mapping::normalize_to_standard_id(
+                    &config.final_model,
+                )
+                .unwrap_or_else(|| config.final_model.clone());
+                if let Err(retry_after) = text_scheduler
+                    .acquire_retry_rpm_ticket(
+                        &creds.3,
+                        &norm_model,
+                        std::time::Duration::from_secs(state.request_timeout),
+                    )
+                    .await
+                {
+                    return crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                        "claude",
+                        mapped_model.as_str(),
+                        &format!(
+                            "All accounts reached text scheduler concurrency/RPM limit. Retry after {}s.",
+                            retry_after
+                        ),
+                        retry_after,
+                    );
+                }
+            }
             Ok(creds)
         } else if config.request_type == "image_gen" {
             match token_manager
@@ -1808,37 +2156,34 @@ pub async fn handle_messages(
                 Err((_status, err)) => Err(err),
             }
         } else {
-            let mut res = token_manager
-                .get_token_scoped(
-                    &config.request_type,
-                    force_rotate,
-                    session_id,
-                    &config.final_model,
-                    &attempted_accounts,
-                    allowed_accounts.as_ref(),
-                )
-                .await;
-
-            if let Err(ref e) = res {
-                if crate::proxy::handlers::common::is_transient_token_error(e) {
-                    tracing::warn!(
-                        "Token acquisition transient error ({}), retrying once with force_rotate...",
-                        e
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    res = token_manager
-                        .get_token_scoped(
-                            &config.request_type,
-                            true,
-                            session_id,
-                            &config.final_model,
-                            &attempted_accounts,
-                            allowed_accounts.as_ref(),
-                        )
-                        .await;
+            drop(text_permit.take());
+            match crate::proxy::handlers::common::acquire_text_token_and_permit(
+                &token_manager,
+                &text_scheduler,
+                &config.request_type,
+                force_rotate,
+                session_id,
+                &config.final_model,
+                &attempted_accounts,
+                allowed_accounts.as_ref(),
+                state.request_timeout,
+            )
+            .await
+            {
+                Ok((access_token, project_id, email, account_id, wait_ms, permit)) => {
+                    text_permit = Some(permit);
+                    Ok((access_token, project_id, email, account_id, wait_ms))
                 }
+                Err((_status, err, Some(retry_after))) => {
+                    return crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                        "claude",
+                        mapped_model.as_str(),
+                        &err,
+                        retry_after,
+                    );
+                }
+                Err((_status, err, None)) => Err(err),
             }
-            res
         };
 
         let (access_token, project_id, email, account_id, _wait_ms) = match token_result {
@@ -1889,6 +2234,11 @@ pub async fn handle_messages(
                 token_manager.get_in_flight(&account_id)
             ),
         );
+
+        if let Some(ref recorder) = upstream_recorder {
+            recorder.0.set_account_id(account_id.clone());
+            recorder.0.set_account_email(email.clone());
+        }
 
         let mapped_model = token_manager
             .resolve_dynamic_model_for_account(&account_id, &mapped_model)
@@ -2144,6 +2494,9 @@ pub async fn handle_messages(
         );
 
         // 请求级预算硬约束已下沉到 `upstream::client`（谁调谁受约束），此处不再套 timeout。
+        if let Some(ref mut permit) = text_permit {
+            permit.mark_dispatched();
+        }
         let call_result = match upstream
             .call_v1_internal_with_headers(
                 method,
@@ -2424,6 +2777,7 @@ pub async fn handle_messages(
                     });
                     let in_flight_guard_for_stream = Arc::clone(&in_flight_guard);
                     let image_permit_for_stream = image_permit.take();
+                    let text_permit_for_stream = text_permit.take();
                     let track_image_success = config.request_type == "image_gen";
                     let image_success_manager = token_manager.clone();
                     let image_success_account = account_id.clone();
@@ -2432,6 +2786,7 @@ pub async fn handle_messages(
                         claude_stream.map(move |result| -> Result<Bytes, std::io::Error> {
                             let _in_flight = &in_flight_guard_for_stream;
                             let _permit = &image_permit_for_stream;
+                            let _text_permit = &text_permit_for_stream;
                             match result {
                                 Ok(b) => {
                                     if track_image_success
@@ -2657,6 +3012,7 @@ pub async fn handle_messages(
                     Err(e) => {
                         return (
                             StatusCode::BAD_GATEWAY,
+                            [("X-Account-Email", email.as_str())],
                             format!("Failed to read body: {}", e),
                         )
                             .into_response()
@@ -2671,7 +3027,11 @@ pub async fn handle_messages(
                 let gemini_resp: Value = match serde_json::from_slice(&bytes) {
                     Ok(v) => v,
                     Err(e) => {
-                        return (StatusCode::BAD_GATEWAY, format!("Parse error: {}", e))
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            [("X-Account-Email", email.as_str())],
+                            format!("Parse error: {}", e),
+                        )
                             .into_response()
                     }
                 };
@@ -2695,6 +3055,7 @@ pub async fn handle_messages(
                         Err(e) => {
                             return (
                                 StatusCode::INTERNAL_SERVER_ERROR,
+                                [("X-Account-Email", email.as_str())],
                                 format!("Convert error: {}", e),
                             )
                                 .into_response()
@@ -2730,6 +3091,7 @@ pub async fn handle_messages(
                     Err(e) => {
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
+                            [("X-Account-Email", email.as_str())],
                             format!("Transform error: {}", e),
                         )
                             .into_response()
@@ -3184,7 +3546,11 @@ pub async fn handle_messages(
 
     // 所有尝试均失败：仅当全部结构化失败状态均为 429 时返回 429，一旦包含网络/看门狗超时则降级为 504/502/503
     let final_status = failure_statuses.final_status();
-    let response_status = normalize_claude_error_status(final_status.as_u16());
+    let response_status = crate::proxy::pipeline::terminal::protocol_error_status(
+        "claude",
+        final_status.as_u16(),
+        &last_error,
+    );
     let headers = crate::proxy::handlers::common::build_token_error_headers_for_protocol(
         "claude",
         last_mapped_model.as_deref(),
@@ -3229,7 +3595,7 @@ pub async fn handle_retrieve_model(
     };
 
     // [MODEL GATE] GET /v1/models/claude/:model 探测端点同样接入门禁（含已下线模型族 404）
-    if let Err(rejection) = crate::proxy::handlers::common::enforce_model_gate_scoped(
+    let gated_model = match crate::proxy::handlers::common::enforce_model_gate_scoped(
         &state,
         Some(model.as_str()),
         "claude",
@@ -3238,6 +3604,16 @@ pub async fn handle_retrieve_model(
     )
     .await
     {
+        Ok(resolved) => resolved,
+        Err(rejection) => return rejection,
+    };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        model.as_str(),
+        Some(&gated_model),
+        "claude",
+        None,
+    ) {
         return rejection;
     }
 
@@ -3393,12 +3769,29 @@ pub(crate) fn estimate_claude_count_tokens_with_store(
 /// 并计入 ThinkingStore 中当前会话将要回填的历史思考/签名开销 (Fixes #4024)。
 /// 严格遵循官方 Schema 仅返回 input_tokens，彻底移除非标冗余 output_tokens 字段。
 pub async fn handle_count_tokens(
+    State(state): State<AppState>,
     headers: HeaderMap,
     user_identity: Option<
         axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
     >,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(req_model) = body.get("model").and_then(Value::as_str) {
+        let resolved_model = {
+            let mapping = state.custom_mapping.read().await;
+            crate::proxy::common::model_gate::resolve_requested_model(req_model, &mapping)
+        };
+        if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+            user_identity.as_ref().map(|e| &e.0),
+            req_model,
+            Some(resolved_model.as_str()),
+            "claude",
+            None,
+        ) {
+            return rejection;
+        }
+    }
+
     let input_tokens = estimate_claude_count_tokens_with_store(
         &headers,
         &body,
@@ -3408,10 +3801,13 @@ pub async fn handle_count_tokens(
         crate::proxy::thinking_store::ThinkingStore::global(),
     );
 
-    Json(json!({
-        "input_tokens": input_tokens
-    }))
-    .into_response()
+    (
+        [("X-Account-Email", "offline-estimate")],
+        Json(json!({
+            "input_tokens": input_tokens
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -3871,6 +4267,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Warmup".to_string()),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3894,6 +4291,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Warmup function in PyTorch 怎么写？".to_string()),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3921,6 +4319,7 @@ mod warmup_tests {
                     content: serde_json::json!("Warmup failed: connection refused"),
                     is_error: Some(true),
                 }]),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3949,6 +4348,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("./compact".to_string()),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3974,6 +4374,7 @@ mod warmup_tests {
                 content: MessageContent::String(
                     "<system-reminder>some reminder</system-reminder>\n\n./compact".to_string(),
                 ),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -3999,6 +4400,7 @@ mod warmup_tests {
                 content: MessageContent::Array(vec![ContentBlock::Text {
                     text: "./compact please summarize".to_string(),
                 }]),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -4022,6 +4424,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("How to use compact method in Ruby?".to_string()),
+                output_config: None,
             }],
             system: None,
             max_tokens: Some(100),
@@ -4425,6 +4828,7 @@ mod warmup_tests {
                         text: "This session is being continued from a previous conversation that ran out of context.".to_string(),
                     },
                 ]),
+                output_config: None,
             }],
             ..Default::default()
         };
@@ -4440,6 +4844,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Hello, how are you?".to_string()),
+                output_config: None,
             }],
             ..Default::default()
         };
@@ -4555,6 +4960,7 @@ mod warmup_tests {
                     "User turn {}",
                     i
                 )),
+                output_config: None,
             });
             messages.push(Message {
                 role: "assistant".to_string(),
@@ -4568,6 +4974,7 @@ mod warmup_tests {
                         text: format!("Assistant answer {}", i),
                     },
                 ]),
+                output_config: None,
             });
         }
 
@@ -4602,6 +5009,7 @@ mod warmup_tests {
                     "User turn {}",
                     i
                 )),
+                output_config: None,
             });
             large_messages.push(Message {
                 role: "assistant".to_string(),
@@ -4615,6 +5023,7 @@ mod warmup_tests {
                         text: format!("Assistant answer {}", i),
                     },
                 ]),
+                output_config: None,
             });
         }
         let large_req = ClaudeRequest {
@@ -4806,10 +5215,12 @@ mod warmup_tests {
                     content: MessageContent::String(
                         "This session is being continued from a previous conversation that ran out of context".to_string(),
                     ),
+                    output_config: None,
                 },
                 Message {
                     role: "assistant".to_string(),
                     content: MessageContent::String("Understood.".to_string()),
+                    output_config: None,
                 },
             ],
             ..Default::default()
@@ -4902,18 +5313,22 @@ mod warmup_tests {
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("<system-reminder>Token limit warning</system-reminder>".to_string()),
+                    output_config: None,
                 },
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("<environment_details>cwd: /project</environment_details>".to_string()),
+                    output_config: None,
                 },
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("Let's continue working on the task.".to_string()),
+                    output_config: None,
                 },
                 Message {
                     role: "user".to_string(),
                     content: MessageContent::String("Here is the summary of what we did from previous conversation:\n<summary>\n1. Initialized repo\n2. Fixed issue #3639\n</summary>".to_string()),
+                    output_config: None,
                 },
             ],
             ..Default::default()
@@ -4943,6 +5358,7 @@ mod warmup_tests {
                 messages: vec![Message {
                     role: "user".to_string(),
                     content: MessageContent::String(cmd.to_string()),
+                    output_config: None,
                 }],
                 ..Default::default()
             };
@@ -5039,6 +5455,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Physics question discussion".to_string()),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5095,6 +5512,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Long context reasoning".to_string()),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5133,6 +5551,7 @@ mod warmup_tests {
                     content: serde_json::json!("file content"),
                     is_error: None,
                 }]),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5165,6 +5584,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Implement feature".to_string()),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5214,6 +5634,7 @@ mod warmup_tests {
                     content: serde_json::json!("large output"),
                     is_error: None,
                 }]),
+                output_config: None,
             }],
             tools: cowork_tools.clone(),
             ..Default::default()
@@ -5239,6 +5660,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Analyze codebase".to_string()),
+                output_config: None,
             }],
             tools: cowork_tools.clone(),
             ..Default::default()
@@ -5254,6 +5676,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Tool loop iteration".to_string()),
+                output_config: None,
             }],
             tools: cowork_tools.clone(),
             ..Default::default()
@@ -5284,6 +5707,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Agent question".to_string()),
+                output_config: None,
             }],
             tools: None,
             ..Default::default()
@@ -5299,6 +5723,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Extremely large session continuation".to_string()),
+                output_config: None,
             }],
             tools: cowork_tools.clone(),
             ..Default::default()
@@ -5364,6 +5789,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Code task".to_string()),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5392,6 +5818,7 @@ mod warmup_tests {
             messages: vec![Message {
                 role: "user".to_string(),
                 content: MessageContent::String("Ordinary physics discussion".to_string()),
+                output_config: None,
             }],
             tools: None,
             ..Default::default()
@@ -5431,6 +5858,7 @@ mod warmup_tests {
                         text: "<system-reminder>Today is Thursday.</system-reminder>".to_string(),
                     },
                 ]),
+                output_config: None,
             }],
             tools: Some(vec![Tool {
                 type_: None,
@@ -5476,5 +5904,91 @@ mod warmup_tests {
         assert_eq!(with_store, base + 1_125);
 
         let _ = crate::modules::proxy_db::delete_thinking_records_for_session(&scope.store_key);
+    }
+
+    #[tokio::test]
+    async fn handle_count_tokens_tags_response_as_offline_estimate() {
+        let state = crate::proxy::server::admin_parity_tests::build_test_app_state(
+            std::env::temp_dir().join(format!("count-tokens-state-{}", uuid::Uuid::new_v4())),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-session-id",
+            format!("count-tokens-header-{}", uuid::Uuid::new_v4())
+                .parse()
+                .unwrap(),
+        );
+        let resp = super::handle_count_tokens(
+            axum::extract::State(state),
+            headers,
+            None,
+            Json(json!({
+                "model": "claude-sonnet-4-5",
+                "messages": [{ "role": "user", "content": "hello" }]
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("X-Account-Email")
+                .and_then(|v| v.to_str().ok()),
+            Some("offline-estimate")
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_count_tokens_enforces_token_model_access_through_custom_mapping() {
+        use crate::models::account::{ModelAccessMode, ModelAccessRule};
+        use crate::proxy::middleware::auth::UserTokenIdentity;
+
+        let state = crate::proxy::server::admin_parity_tests::build_test_app_state(
+            std::env::temp_dir().join(format!("count-tokens-acl-{}", uuid::Uuid::new_v4())),
+        );
+        {
+            let mut mapping = state.custom_mapping.write().await;
+            mapping.insert(
+                "my-sonnet-alias".to_string(),
+                "gemini-3.8-flash-high".to_string(),
+            );
+            mapping.insert(
+                "my-allowed-alias".to_string(),
+                "claude-sonnet-4-6".to_string(),
+            );
+        }
+        let identity = UserTokenIdentity {
+            token_id: "tok-acl".into(),
+            token: "sk-acl".into(),
+            username: "alice".into(),
+            allowed_account_ids: None,
+            model_access: Some(ModelAccessRule {
+                mode: ModelAccessMode::Deny,
+                patterns: vec!["*gemini*".into()],
+            }),
+        };
+
+        let denied = super::handle_count_tokens(
+            axum::extract::State(state.clone()),
+            HeaderMap::new(),
+            Some(axum::extract::Extension(identity.clone())),
+            Json(json!({
+                "model": "my-sonnet-alias",
+                "messages": [{ "role": "user", "content": "hello" }]
+            })),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let allowed = super::handle_count_tokens(
+            axum::extract::State(state),
+            HeaderMap::new(),
+            Some(axum::extract::Extension(identity)),
+            Json(json!({
+                "model": "my-allowed-alias",
+                "messages": [{ "role": "user", "content": "hello" }]
+            })),
+        )
+        .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
     }
 }

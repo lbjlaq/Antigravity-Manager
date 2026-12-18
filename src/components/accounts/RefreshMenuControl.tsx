@@ -185,12 +185,12 @@ export default function RefreshMenuControl({
     return (
         <div ref={containerRef} className={cn("relative inline-flex items-center shrink-0", className)}>
             {/* Split Button 结构：左侧主刷新，右侧下拉展开 */}
-            <div className="inline-flex items-stretch rounded-lg shadow-sm border border-blue-600/20 dark:border-blue-500/30 overflow-hidden">
+            <div className="inline-flex items-stretch rounded-lg shadow-sm border border-blue-700/30 dark:border-blue-500/30 overflow-hidden">
                 {/* 主按钮：立即刷新 */}
                 <button
                     type="button"
                     className={cn(
-                        "px-2.5 py-2 bg-blue-500 text-white text-xs font-medium hover:bg-blue-600 active:bg-blue-700 transition-colors flex items-center gap-1.5",
+                        "px-2.5 py-2 bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 active:bg-blue-800 transition-colors flex items-center gap-1.5",
                         isRefreshing && "opacity-75 cursor-not-allowed"
                     )}
                     onClick={() => {
@@ -206,14 +206,14 @@ export default function RefreshMenuControl({
                 </button>
 
                 {/* 分割线 */}
-                <div className="w-[1px] bg-blue-400/50 dark:bg-blue-600/50 my-1 self-stretch" />
+                <div className="w-[1px] bg-blue-500/60 dark:bg-blue-400/40 my-1 self-stretch" />
 
                 {/* 下拉按钮：展开选项菜单 */}
                 <button
                     type="button"
                     className={cn(
-                        "px-1.5 py-2 bg-blue-500 text-white text-xs font-medium hover:bg-blue-600 active:bg-blue-700 transition-colors flex items-center justify-center",
-                        isOpen && "bg-blue-600 dark:bg-blue-700"
+                        "px-1.5 py-2 bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 active:bg-blue-800 transition-colors flex items-center justify-center",
+                        isOpen && "bg-blue-700 dark:bg-blue-800"
                     )}
                     onClick={() => {
                         updatePlacement();

@@ -3,8 +3,19 @@ export interface UpstreamProxyConfig {
     url: string;
 }
 
+export type ModelBindingPolicy = 'exclusive' | 'priority';
+
+export interface ModelAccountBinding {
+    id: string;
+    pattern: string;
+    account_ids: string[];
+    policy: ModelBindingPolicy;
+    enabled: boolean;
+}
+
 export interface ProxyConfig {
     enabled: boolean;
+    model_bindings?: ModelAccountBinding[];
     allow_lan_access?: boolean;
     auth_mode?: 'off' | 'strict' | 'all_except_health' | 'auto';
     port: number;
@@ -21,6 +32,7 @@ export interface ProxyConfig {
     internal_error_log_retention?: InternalErrorLogRetentionConfig;
     debug_logging?: DebugLoggingConfig;
     upstream_proxy: UpstreamProxyConfig;
+    preferred_account_id?: string | null;
     scheduling?: StickySessionConfig;
     experimental?: ExperimentalConfig;
     user_agent_override?: string;
@@ -94,6 +106,37 @@ export type ThinkingBudgetMode = 'default' | 'custom' | 'auto' | 'passthrough' |
 /** Thinking Effort 等级 (仅 adaptive 模式) */
 export type ThinkingEffort = 'low' | 'medium' | 'high';
 
+/** 客户端思考模式映射源键 */
+export type ThinkingModeSourceKey =
+    | 'default'
+    | 'off'
+    | 'minimal'
+    | 'low'
+    | 'medium'
+    | 'high'
+    | 'xhigh'
+    | 'max';
+
+/** 网关侧思考模式映射目标档位 */
+export type ThinkingModeTargetValue =
+    | 'auto'
+    | 'off'
+    | 'minimal'
+    | 'low'
+    | 'medium'
+    | 'high'
+    | 'xhigh';
+
+/** 跨协议思考模式映射配置 */
+export interface ThinkingModeMappingConfig {
+    /** 是否启用跨协议思考模式映射 */
+    enabled: boolean;
+    /** 是否允许显式映射强度覆盖具名档位后缀模型（如 -high -> -xhigh） */
+    override_suffixed_models: boolean;
+    /** 客户端源模式 -> 网关目标档位映射表 */
+    rules: Record<string, ThinkingModeTargetValue | string>;
+}
+
 /**
  * Thinking Budget 配置。
  *
@@ -104,6 +147,9 @@ export type ThinkingEffort = 'low' | 'medium' | 'high';
 export interface ThinkingBudgetConfig {
     /** 控制权大选择（仅兼容旧配置；运行期强制 gateway） */
     control_source?: ThinkingControlSource;
+
+    /** 跨协议思考模式映射配置 */
+    mode_mapping?: ThinkingModeMappingConfig;
 
     // --- Gemini Flash 系列（仅官方未收录模型生效；-1 = 自适应）---
     flash_mode?: ThinkingBudgetMode;
@@ -299,6 +345,7 @@ export interface PinnedQuotaModelsConfig {
 export interface ExperimentalConfig {
     enable_usage_scaling: boolean;
     payload_storage_mode?: 'simple' | 'full';
+    request_type_mode?: 'agent' | 'standard' | 'none';
     log_retention_days?: number;
     thinking_store_enabled?: boolean;
     thinking_retention_days?: number;
@@ -322,6 +369,7 @@ export interface ClassicAutoSwitchConfig {
 }
 
 export interface AppConfig {
+    config_revision?: number;
     language: string;
     theme: string;
     auto_refresh: boolean;

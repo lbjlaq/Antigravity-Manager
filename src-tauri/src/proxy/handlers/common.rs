@@ -120,6 +120,74 @@ mod tests {
         all_503.record(StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(all_503.final_status(), StatusCode::SERVICE_UNAVAILABLE);
     }
+
+    #[test]
+    fn enforce_token_model_access_respects_allow_and_deny_rules() {
+        use crate::models::account::{ModelAccessMode, ModelAccessRule};
+        use crate::proxy::middleware::auth::UserTokenIdentity;
+
+        let make_id = |mode: ModelAccessMode, patterns: Vec<&str>| UserTokenIdentity {
+            token_id: "tok-1".into(),
+            token: "sk-test".into(),
+            username: "alice".into(),
+            allowed_account_ids: None,
+            model_access: Some(ModelAccessRule {
+                mode,
+                patterns: patterns.into_iter().map(str::to_string).collect(),
+            }),
+        };
+
+        // Master key (None) is unrestricted
+        assert!(enforce_token_model_access(None, "claude-opus-4-6", None, "openai", None).is_ok());
+
+        // Allowlist permits matching wildcard and rejects others with 403
+        let allow_id = make_id(ModelAccessMode::Allow, vec!["gemini-*", "*sonnet*"]);
+        assert!(enforce_token_model_access(
+            Some(&allow_id),
+            "gemini-2.5-flash",
+            None,
+            "openai",
+            None
+        )
+        .is_ok());
+        assert!(enforce_token_model_access(
+            Some(&allow_id),
+            "models/gemini-2.5-pro",
+            None,
+            "gemini",
+            None
+        )
+        .is_ok());
+        let err_resp = enforce_token_model_access(
+            Some(&allow_id),
+            "claude-opus-4-6",
+            Some("claude-opus-4-6"),
+            "claude",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_resp.status(), StatusCode::FORBIDDEN);
+
+        // Blocklist permits unlisted models and rejects matching requested or resolved targets
+        let deny_id = make_id(ModelAccessMode::Deny, vec!["*opus*", "gpt-4*"]);
+        assert!(enforce_token_model_access(
+            Some(&deny_id),
+            "claude-3-7-sonnet",
+            None,
+            "claude",
+            None
+        )
+        .is_ok());
+        let deny_alias = enforce_token_model_access(
+            Some(&deny_id),
+            "my-alias",
+            Some("claude-opus-4-6"),
+            "openai",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(deny_alias.status(), StatusCode::FORBIDDEN);
+    }
 }
 
 /// 入站模型闸门放行结果（供协议层直接复用，区分是否来自自定义映射/后台别名）。
@@ -227,6 +295,72 @@ pub async fn enforce_model_gate_resolved_scoped(
         Json(body),
     )
         .into_response())
+}
+
+/// Enforce per-UserToken model allowlist / blocklist after model gate normalization.
+#[allow(clippy::result_large_err)]
+pub fn enforce_token_model_access(
+    identity: Option<&crate::proxy::middleware::auth::UserTokenIdentity>,
+    requested_model: &str,
+    resolved_model: Option<&str>,
+    protocol: &str,
+    upstream_recorder: Option<&crate::proxy::monitor::UpstreamRequestBodyHolder>,
+) -> Result<(), Response> {
+    let trimmed = requested_model.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let Some(id) = identity else {
+        return Ok(());
+    };
+    if id.allows_model_request(trimmed, resolved_model) {
+        return Ok(());
+    }
+
+    let reason = format!("Model '{}' is not permitted for this API token", trimmed);
+    tracing::warn!(
+        "[TokenModelAccess] Blocked '{}' for user '{}' (protocol={})",
+        trimmed,
+        id.username,
+        protocol
+    );
+    if let Some(holder) = upstream_recorder {
+        holder.set(
+            serde_json::json!({
+                "stage": "token_model_access",
+                "protocol": protocol,
+                "username": id.username,
+                "requested_model": trimmed,
+                "resolved_model": resolved_model,
+                "reason": reason,
+            })
+            .to_string(),
+        );
+    }
+
+    let body = build_dual_track_error(protocol, StatusCode::FORBIDDEN.as_u16(), trimmed, &reason);
+    Err((
+        StatusCode::FORBIDDEN,
+        [
+            ("X-Account-Email", "token model restricted"),
+            ("X-Mapped-Model", trimmed),
+            ("X-Gateway-Error", "token model restricted"),
+        ],
+        Json(body),
+    )
+        .into_response())
+}
+
+/// 统一收集模型列表，并按可选的用户令牌模型白/黑名单过滤。
+pub async fn collect_model_list_entries_scoped(
+    state: &crate::proxy::server::AppState,
+    identity: Option<&crate::proxy::middleware::auth::UserTokenIdentity>,
+) -> Vec<ModelListEntry> {
+    collect_model_list_entries(state)
+        .await
+        .into_iter()
+        .filter(|entry| identity.is_none_or(|id| id.allows_listed_model(&entry.id)))
+        .collect()
 }
 
 /// 模型列表投影的公共输入（协议无关）
@@ -601,6 +735,88 @@ pub fn build_token_error_response(
     );
     let dual_err = build_dual_track_error(protocol, status.as_u16(), mapped_model, error_text);
     (status, headers, axum::Json(dual_err)).into_response()
+}
+
+/// 文本调度器全员饱和超时时返回带 `Retry-After` 的 429 双轨制响应
+pub fn build_text_scheduler_saturated_response(
+    protocol: &str,
+    mapped_model: &str,
+    error_text: &str,
+    retry_after_secs: u64,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = axum::http::StatusCode::TOO_MANY_REQUESTS;
+    let mut headers =
+        build_token_error_headers_for_protocol(protocol, Some(mapped_model), None, error_text);
+    if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        headers.insert(axum::http::header::RETRY_AFTER, val);
+    }
+    let dual_err = build_dual_track_error(protocol, status.as_u16(), mapped_model, error_text);
+    (status, headers, axum::Json(dual_err)).into_response()
+}
+
+/// 文本请求统一选号与并发/RPM 准入 Helper（含瞬态错误重试）
+#[allow(clippy::too_many_arguments)]
+pub async fn acquire_text_token_and_permit(
+    token_manager: &crate::proxy::token_manager::TokenManager,
+    text_scheduler: &std::sync::Arc<crate::proxy::text_scheduler::TextScheduler>,
+    quota_group: &str,
+    force_rotate: bool,
+    session_id: Option<&str>,
+    target_model: &str,
+    attempted_accounts: &std::collections::HashSet<String>,
+    allowed_accounts: Option<&std::collections::HashSet<String>>,
+    request_timeout: u64,
+) -> Result<
+    (
+        String,
+        String,
+        String,
+        String,
+        u64,
+        crate::proxy::text_scheduler::TextPermit,
+    ),
+    (axum::http::StatusCode, String, Option<u64>),
+> {
+    let mut res = token_manager
+        .get_text_token_scoped(
+            quota_group,
+            force_rotate,
+            session_id,
+            target_model,
+            attempted_accounts,
+            allowed_accounts,
+            text_scheduler,
+            request_timeout,
+        )
+        .await;
+
+    if let Err((status, ref e, retry_after)) = res {
+        if retry_after.is_none()
+            && status != axum::http::StatusCode::TOO_MANY_REQUESTS
+            && is_transient_token_error(e)
+        {
+            tracing::warn!(
+                "Token acquisition transient error ({}), retrying once with force_rotate...",
+                e
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            res = token_manager
+                .get_text_token_scoped(
+                    quota_group,
+                    true,
+                    session_id,
+                    target_model,
+                    attempted_accounts,
+                    allowed_accounts,
+                    text_scheduler,
+                    request_timeout,
+                )
+                .await;
+        }
+    }
+
+    res
 }
 
 fn map_status_code_to_gemini_status(status_code: u16) -> &'static str {

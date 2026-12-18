@@ -211,11 +211,21 @@ export default function MiniView() {
 
     const groupSummaries: GroupQuotaSummary[] = useMemo(() => {
         if (!displayedAccount) return [];
+        let hideClaude = false;
+        try {
+            hideClaude = localStorage.getItem('accounts_hide_claude_gpt_quota') === 'true';
+        } catch {
+            hideClaude = false;
+        }
         return getGroupQuotaSummaries(
             displayedAccount.quota?.quota_groups,
             displayedAccount.quota?.models,
             tier
-        );
+        ).filter((s) => {
+            if (s.key !== 'claude') return true;
+            if (hideClaude) return false;
+            return s.fiveHour != null || s.weekly != null;
+        });
     }, [displayedAccount, tier]);
 
     const isGroupProtected = (key: 'gemini' | 'claude' | 'argon') => {
@@ -225,8 +235,9 @@ export default function MiniView() {
             return displayedAccount.protected_models.some(isArgonModel);
         }
         if (key === 'gemini') {
+            const hasDedicatedArgon = groupSummaries.some((s) => s.key === 'argon');
             return displayedAccount.protected_models.some(
-                (m: string) => m.toLowerCase().includes('gemini') && !isArgonModel(m)
+                (m: string) => m.toLowerCase().includes('gemini') && (!hasDedicatedArgon || !isArgonModel(m))
             );
         }
         return displayedAccount.protected_models.some(
@@ -453,7 +464,7 @@ export default function MiniView() {
                     effectiveVal = qWeekly;
                 }
 
-                const weight = tier === 'ultra' ? 2.0 : tier === 'pro' ? 1.5 : 1.0;
+                const weight = tier === 'ultra' ? 2.0 : tier === 'pro' ? 1.5 : tier === 'plus' ? 1.25 : 1.0;
                 sumWeighted += effectiveVal * weight;
                 totalWeight += weight;
 
@@ -877,6 +888,11 @@ export default function MiniView() {
                                                     PRO
                                                 </span>
                                             )}
+                                            {accTier === 'plus' && (
+                                                <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-teal-100 dark:bg-teal-900/40 text-teal-600 dark:text-teal-400">
+                                                    PLUS
+                                                </span>
+                                            )}
                                             {accTier === 'free' && (
                                                 <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-gray-100 dark:bg-zinc-800 text-gray-500">
                                                     FREE
@@ -948,6 +964,12 @@ export default function MiniView() {
                                         <span className="flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-gradient-to-r from-blue-600 to-cyan-600 text-white text-[9px] font-bold shadow-xs">
                                             <Diamond className="w-2.5 h-2.5 fill-current" />
                                             PRO
+                                        </span>
+                                    )}
+                                    {tier === 'plus' && (
+                                        <span className="flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-gradient-to-r from-teal-500 to-cyan-600 text-white text-[9px] font-bold shadow-xs">
+                                            <Diamond className="w-2.5 h-2.5 fill-current" />
+                                            PLUS
                                         </span>
                                     )}
                                     {tier === 'free' && (

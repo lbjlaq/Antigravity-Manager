@@ -121,6 +121,15 @@ pub async fn handle_generate(
             Ok(gated) => gated,
             Err(rejection) => return Ok(rejection),
         };
+        if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+            user_identity.as_ref().map(|e| &e.0),
+            model_name.as_str(),
+            Some(&gated.model),
+            "gemini",
+            upstream_recorder.as_ref().map(|recorder| &recorder.0),
+        ) {
+            return Ok(rejection);
+        }
         return Ok(execute_count_tokens(
             state,
             headers,
@@ -182,10 +191,20 @@ pub async fn handle_generate(
         Ok(gated) => gated,
         Err(rejection) => return Ok(rejection),
     };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        model_name.as_str(),
+        Some(&gated.model),
+        "gemini",
+        upstream_recorder.as_ref().map(|recorder| &recorder.0),
+    ) {
+        return Ok(rejection);
+    }
 
     // 2. 获取 UpstreamClient 和 TokenManager
     let upstream = state.upstream.clone();
     let image_scheduler = state.image_scheduler.clone();
+    let text_scheduler = state.text_scheduler.clone();
     let request_timeout = state.request_timeout;
     let token_manager = state.token_manager;
     let pool_size = token_manager.len();
@@ -200,27 +219,16 @@ pub async fn handle_generate(
     let mut attempted_accounts: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut image_permit = None;
+    let mut text_permit: Option<crate::proxy::text_scheduler::TextPermit> = None;
     let mut failure_statuses = FailureStatusTracker::default();
     let mut used_attempts = 0;
     let mut retried_without_thinking = false;
     let mut heal_flags = crate::proxy::pipeline::AutoHealFlags::default();
     let mut degraded_wrapped_body: Option<Value> = None;
 
-    let thinking_cfg = body
-        .get("request")
-        .unwrap_or(&body)
-        .get("generationConfig")
-        .and_then(|gc| gc.get("thinkingConfig"));
-    let client_effort = thinking_cfg
-        .and_then(|tc| tc.get("thinkingLevel").or_else(|| tc.get("effort")))
-        .and_then(crate::proxy::pipeline::extract_thinking_level_str);
-    // Gemini 的“关闭思考”表达在 thinkingConfig 内部（includeThoughts=false / budget=0）
-    let explicit_disable = thinking_cfg.map_or(false, |tc| {
-        tc.get("includeThoughts").and_then(|v| v.as_bool()) == Some(false)
-            || tc.get("thinkingBudget").and_then(|v| v.as_i64()) == Some(0)
-    });
-    let route_effort =
-        crate::proxy::pipeline::routing_effort(explicit_disable, client_effort.as_deref());
+    let (_gemini_thinking_fields, thinking_intent) =
+        crate::proxy::pipeline::extract_gemini_thinking_intent(&body);
+    let route_effort = thinking_intent.routing_effort.as_deref();
 
     let initial_mapped_model = crate::proxy::common::model_mapping::finalize_gated_model_route(
         &gated.model,
@@ -298,6 +306,30 @@ pub async fn handle_generate(
         let (access_token, project_id, email, account_id, _wait_ms) = if let Some(credentials) =
             retry_credentials.take()
         {
+            if config.request_type != "image_gen" {
+                let norm_model = crate::proxy::common::model_mapping::normalize_to_standard_id(
+                    &config.final_model,
+                )
+                .unwrap_or_else(|| config.final_model.clone());
+                if let Err(retry_after) = text_scheduler
+                    .acquire_retry_rpm_ticket(
+                        &credentials.3,
+                        &norm_model,
+                        std::time::Duration::from_secs(request_timeout),
+                    )
+                    .await
+                {
+                    return Ok(crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                        "gemini",
+                        mapped_model.as_str(),
+                        &format!(
+                            "All accounts reached text scheduler concurrency/RPM limit. Retry after {}s.",
+                            retry_after
+                        ),
+                        retry_after,
+                    ));
+                }
+            }
             credentials
         } else if config.request_type == "image_gen" {
             drop(image_permit.take());
@@ -323,40 +355,35 @@ pub async fn handle_generate(
                 }
             }
         } else {
-            let mut token_result = token_manager
-                .get_token_scoped(
-                    &config.request_type,
-                    force_rotate,
-                    Some(&affinity_key),
-                    &config.final_model,
-                    &attempted_accounts,
-                    allowed_accounts.as_ref(),
-                )
-                .await;
-
-            if let Err(ref e) = token_result {
-                if is_transient_token_error(e) {
-                    tracing::warn!(
-                            "Token acquisition transient error ({}), retrying once with force_rotate...",
-                            e
-                        );
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    token_result = token_manager
-                        .get_token_scoped(
-                            &config.request_type,
-                            true,
-                            Some(&affinity_key),
-                            &config.final_model,
-                            &attempted_accounts,
-                            allowed_accounts.as_ref(),
-                        )
-                        .await;
+            drop(text_permit.take());
+            match crate::proxy::handlers::common::acquire_text_token_and_permit(
+                &token_manager,
+                &text_scheduler,
+                &config.request_type,
+                force_rotate,
+                Some(&affinity_key),
+                &config.final_model,
+                &attempted_accounts,
+                allowed_accounts.as_ref(),
+                request_timeout,
+            )
+            .await
+            {
+                Ok((access_token, project_id, email, account_id, wait_ms, permit)) => {
+                    text_permit = Some(permit);
+                    (access_token, project_id, email, account_id, wait_ms)
                 }
-            }
-
-            match token_result {
-                Ok(t) => t,
-                Err(e) => {
+                Err((_status, e, retry_after)) => {
+                    if let Some(ra) = retry_after {
+                        return Ok(
+                            crate::proxy::handlers::common::build_text_scheduler_saturated_response(
+                                "gemini",
+                                mapped_model.as_str(),
+                                &e,
+                                ra,
+                            ),
+                        );
+                    }
                     if !failure_statuses.is_empty() {
                         tracing::warn!(
                             "[{}] All available accounts attempted or exhausted for this request, breaking retry loop to return upstream error",
@@ -492,6 +519,9 @@ pub async fn handle_generate(
             crate::proxy::thinking_store::compute_causal_anchor(preceding_turn_anchor.as_ref());
 
         let upstream_req_start = std::time::Instant::now();
+        if let Some(ref mut permit) = text_permit {
+            permit.mark_dispatched();
+        }
         let call_result = match upstream
             .call_v1_internal_with_headers(
                 upstream_method,
@@ -733,6 +763,7 @@ pub async fn handle_generate(
                     holder.set_attempts(fallback_attempts.clone());
                 });
                 let image_permit_for_stream = image_permit.take();
+                let text_permit_for_stream = text_permit.take();
                 let track_image_success = config.request_type == "image_gen";
                 let in_flight_guard_for_stream = Arc::clone(&in_flight_guard);
                 let lifecycle_cfg = crate::proxy::pipeline::StreamLifecycleConfig::new(
@@ -764,6 +795,7 @@ pub async fn handle_generate(
                 let stream = async_stream::stream! {
                     let _in_flight = in_flight_guard_for_stream;
                     let _image_permit = image_permit_for_stream;
+                    let _text_permit = &text_permit_for_stream;
                     let mut inner = lifecycle_stream;
                     while let Some(item) = inner.next().await {
                         yield item;
@@ -1207,6 +1239,8 @@ pub async fn handle_generate(
         }
 
         let sticky_cfg = token_manager.get_sticky_config().await;
+        let allow_grace =
+            crate::proxy::pipeline::rotation::scheduling_allows_grace(sticky_cfg.mode, pool_size);
         let http_plan = retry_state.plan_http_retry(
             &account_id,
             status_code,
@@ -1218,7 +1252,7 @@ pub async fn handle_generate(
             sticky_cfg.mode,
             config.request_type != "image_gen",
             sticky_cfg.max_wait_seconds,
-            true,
+            allow_grace,
             &classification,
         );
 
@@ -1448,7 +1482,7 @@ pub async fn handle_get_model(
     };
 
     // [MODEL GATE] GET /v1beta/models/:model 探测端点同样接入门禁（含已下线模型族 404）
-    if let Err(rejection) = crate::proxy::handlers::common::enforce_model_gate_scoped(
+    let gated_model = match crate::proxy::handlers::common::enforce_model_gate_scoped(
         &state,
         Some(model_name.as_str()),
         "gemini",
@@ -1457,6 +1491,16 @@ pub async fn handle_get_model(
     )
     .await
     {
+        Ok(resolved) => resolved,
+        Err(rejection) => return rejection,
+    };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        model_name.as_str(),
+        Some(&gated_model),
+        "gemini",
+        None,
+    ) {
         return rejection;
     }
 
@@ -1567,6 +1611,15 @@ pub async fn handle_count_tokens(
         Ok(gated) => gated,
         Err(rejection) => return rejection,
     };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        model_name.as_str(),
+        Some(&gated.model),
+        "gemini",
+        None,
+    ) {
+        return rejection;
+    }
 
     execute_count_tokens(
         state,
@@ -1611,23 +1664,13 @@ pub async fn execute_count_tokens(
     crate::proxy::mappers::common_utils::sanitize_gemini_payload_inline_data(&mut body);
 
     // 1. 模型路由解析
-    let thinking_cfg = body
-        .get("request")
-        .unwrap_or(&body)
-        .get("generationConfig")
-        .and_then(|gc| gc.get("thinkingConfig"));
-    let client_effort = thinking_cfg
-        .and_then(|tc| tc.get("thinkingLevel").or_else(|| tc.get("effort")))
-        .and_then(crate::proxy::pipeline::extract_thinking_level_str);
-    let explicit_disable = thinking_cfg.map_or(false, |tc| {
-        tc.get("includeThoughts").and_then(|v| v.as_bool()) == Some(false)
-            || tc.get("thinkingBudget").and_then(|v| v.as_i64()) == Some(0)
-    });
+    let (_gemini_thinking_fields, thinking_intent) =
+        crate::proxy::pipeline::extract_gemini_thinking_intent(&body);
 
     let mapped_model = crate::proxy::common::model_mapping::finalize_gated_model_route(
         &gated.model,
         gated.from_custom_route,
-        crate::proxy::pipeline::routing_effort(explicit_disable, client_effort.as_deref()),
+        thinking_intent.routing_effort.as_deref(),
     );
 
     // 2. 解析请求配置并获取 Token
@@ -1689,6 +1732,10 @@ pub async fn execute_count_tokens(
     let mut inner_body = body.clone();
     if let Some(obj) = inner_body.as_object_mut() {
         obj.remove("safetySettings");
+        obj.insert(
+            "model".to_string(),
+            json!(format!("models/{}", config.final_model)),
+        );
     }
     let wrapped_body = json!({
         "request": inner_body,
@@ -1709,6 +1756,16 @@ pub async fn execute_count_tokens(
     {
         Ok(r) => r,
         Err(e) => {
+            if crate::proxy::pipeline::terminal::classify(&e)
+                == Some(crate::proxy::pipeline::terminal::UpstreamTerminal::ModelAccess)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error":
+                    crate::proxy::upstream::client::strip_internal_markers(&e)})),
+                )
+                    .into_response();
+            }
             tracing::warn!(
                 "[Gemini] Upstream call error for countTokens ({}), falling back to PipelineTokenEstimator",
                 e

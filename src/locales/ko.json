@@ -5,7 +5,8 @@
         "desc": "클라이언트 직접 제어와 사용자 지정 토큰 단계는 종료되었습니다. thinkingLevel 을 제공하는 모델은 모델 단계(low / medium / high)로 레벨이 결정되며, 나머지 모델은 공식 thinkingBudget 기본값을 따릅니다. 클라이언트가 보낸 사고 강도는 접미사 없는(베이스) 모델에서 구체적 단계 모델을 고를 때만 사용됩니다."
     },
     "hub_update": {
-        "available": "antigravity hub latest: {{version}} — 요청이 정상이라면 무시하세요"
+        "available": "antigravity hub latest: {{version}} — 요청이 정상이라면 무시하세요",
+        "dont_show_again": "다시 표시 안 함"
     },
     "common": {
         "loading": "로딩 중...",
@@ -115,7 +116,8 @@
         "mini_view": "미니 뷰"
     },
     "dashboard": {
-        "hello": "안녕하세요, 사용자님 👋",
+        "hello": "안녕하세요",
+        "hello_named": "안녕하세요, {{name}}님",
         "refresh_quota": "할당량 새로고침",
         "refreshing": "새로고침 중...",
         "total_accounts": "총 계정 수",
@@ -249,6 +251,7 @@
         "low_quota": "할당량 부족",
         "ultra": "ULTRA",
         "pro": "PRO",
+        "plus": "PLUS",
         "free": "FREE",
         "filter_abnormal": "비정상",
         "edit_label": "라벨 편집",
@@ -542,7 +545,11 @@
         "warmup_success": "계정 재검증 성공! 정상적으로 복원되었습니다.",
         "warmup_failed_warning": "잠금은 해제되었으나 검증이 완료되지 않았습니다. 프록시 노드를 확인하세요.",
         "warmup_failed_warning_with_reason": "잠금은 해제되었으나 재검증에 실패했습니다: {{reason}}",
-        "clear_forbidden_failed": "403 상태 해제 실패"
+        "clear_forbidden_failed": "403 상태 해제 실패",
+        "selected_count": "{{count}}개 선택됨",
+        "clear_selection": "선택 해제",
+        "select_all": "모든 계정 선택",
+        "select_account": "{{email}} 선택"
     },
     "settings": {
         "save": "설정 저장",
@@ -650,6 +657,16 @@
             "title": "프록시 설정"
         },
         "proxy_pool": {
+            "sponsor": {
+                "badge": "추천 프록시 파트너",
+                "title_pre": "Antigravity 계정 전용 ",
+                "title_highlight": "고정 주거용 IP",
+                "title_post": "",
+                "subtitle": "계정마다 전용 IP 1개, HTTP / SOCKS5, 트래픽 무제한, $4.90부터",
+                "discount": "20% 할인",
+                "copy": "프로모 코드 복사",
+                "copied": "프로모 코드가 복사되었습니다"
+            },
             "title": "프록시 풀",
             "strategy_priority": "우선순위",
             "strategy_round_robin": "라운드 로빈",
@@ -1296,7 +1313,42 @@
                 "clear_confirm_btn": "비우기 확인",
                 "clear_success": "생각 블록 저장소를 성공적으로 비웠습니다 (총 {{count}}개 기록 정리)",
                 "clear_error": "생각 블록 비우기 실패: {{error}}",
-                "gemini_soft_budget_note": "⚠️ 사고 예산 동작 안내: Google Gemini 업스트림은 thinkingBudget을 소프트 타깃(권장치)으로 처리합니다. 긴 프롬프트나 복잡한 코드 추론, 에이전트 작업에서는 모델이 추론을 자율적으로 확장하여 설정값을 초과할 수 있습니다. 0으로 설정하면 사고를 완전히 비활성화합니다."
+                "gemini_soft_budget_note": "⚠️ 사고 예산 동작 안내: Google Gemini 업스트림은 thinkingBudget을 소프트 타깃(권장치)으로 처리합니다. 긴 프롬프트나 복잡한 코드 추론, 에이전트 작업에서는 모델이 추론을 자율적으로 확장하여 설정값을 초과할 수 있습니다. 0으로 설정하면 사고를 완전히 비활성화합니다.",
+                "mode_mapping_title": "크로스 프로토콜 사고 모드 매핑",
+                "mode_mapping_active": "단일 패스 활성",
+                "mode_mapping_disabled": "바이패스됨",
+                "mode_mapping_desc": "Uniformly maps incoming thinking switch and effort (output_config.effort, reasoning_effort, thinkingLevel) across Claude / OpenAI / Responses / Gemini before tier routing and thinkingConfig injection (single-pass, never double-mapped).",
+                "mode_presets_label": "프리셋:",
+                "mode_preset_default": "공식 정렬 (Max→XHigh)",
+                "mode_preset_force_xhigh": "항상 최대 (Default→XHigh)",
+                "mode_preset_low_cost": "절약 (-1 단계)",
+                "mode_reset_btn": "초기화",
+                "mode_source_default": "Default / Auto",
+                "mode_source_default_hint": "omitted / default / adaptive",
+                "mode_source_off": "Off / Disabled",
+                "mode_source_off_hint": "disabled / off / none / budget=0",
+                "mode_source_minimal": "Minimal",
+                "mode_source_minimal_hint": "minimal / min / extra_low",
+                "mode_source_low": "Low",
+                "mode_source_low_hint": "low / 1",
+                "mode_source_medium": "Medium",
+                "mode_source_medium_hint": "medium / normal / 2",
+                "mode_source_high": "High",
+                "mode_source_high_hint": "high / 3 / 4",
+                "mode_source_xhigh": "XHigh",
+                "mode_source_xhigh_hint": "xhigh / x-high / 100",
+                "mode_source_max": "Max",
+                "mode_source_max_hint": "max / extreme (Claude Code Max)",
+                "mode_target_auto": "모델 기본값 따름 (Auto)",
+                "mode_target_off": "사고 끄기 (Off)",
+                "mode_target_minimal": "Minimal (MINIMAL)",
+                "mode_target_low": "Low (LOW)",
+                "mode_target_medium": "Medium (MEDIUM)",
+                "mode_target_high": "High (HIGH)",
+                "mode_target_xhigh": "XHigh (XHIGH / 100)",
+                "override_suffixed_title": "접미사 모델에 대한 매핑 강도 덮어쓰기 허용",
+                "override_suffixed_desc": "Off by default: only bare models follow effort routing while suffixed models keep their suffix tier. When enabled, explicit effort re-tiers multi-variant families (-high → -xhigh / -low) while safely protecting fixed models like gpt-oss-120b-medium and claude-opus-4-6-thinking.",
+                "mode_mapping_env_hint": "Headless/ENV: ANTIGRAVITY_THINKING_MODE_MAPPING=\"max=xhigh,low=medium\" · ANTIGRAVITY_THINKING_OVERRIDE_SUFFIXED=true"
             },
             "timeout_settings": {
                 "title": "타임아웃 설정"
@@ -2023,9 +2075,17 @@
     },
     "token_stats": {
         "title": "토큰 사용 통계",
-        "hourly": "시간",
-        "daily": "일",
-        "weekly": "주",
+        "minute": "분",
+        "minute_1h": "1시간 (1m)",
+        "minute_24h": "24시간 (5m)",
+        "minute_tip": "분 단위 통계 (최근 1시간 / 24시간)",
+        "hourly": "24시간",
+        "hourly_tip": "최근 24시간 (시간별)",
+        "daily": "오늘",
+        "daily_tip": "오늘 00:00부터 현재까지 (시간별)",
+        "weekly": "7일",
+        "weekly_tip": "최근 7일(오늘 포함, 일별)",
+        "all_time_tip": "전체 기록 (일별)",
         "total_tokens": "총 토큰",
         "input_tokens": "입력 토큰",
         "output_tokens": "출력 토큰",
@@ -2058,7 +2118,7 @@
         "metric_tokens": "토큰",
         "metric_cost": "비용",
         "mode_insights": "인사이트",
-        "empty_range_hint": "현재 범위에 요청이 없습니다. 주간 또는 전체 기록으로 전환하세요.",
+        "empty_range_hint": "현재 범위에 요청이 없습니다. 7일 또는 전체 기록으로 전환하세요.",
         "mode_classic": "클래식 대시보드",
         "activity": "활동량",
         "weeks_count": "{{count}}주",

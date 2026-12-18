@@ -1,6 +1,111 @@
 use base64::{engine::general_purpose, Engine as _};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
+
+pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gemini-3.8-flash-high";
+
+pub fn resolve_transcription_model(
+    raw_model: &str,
+    custom_mapping: &HashMap<String, String>,
+) -> Result<String, String> {
+    let trimmed = raw_model.trim();
+    let resolved = if let Some(mapped) = custom_mapping
+        .get(trimmed)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        crate::proxy::common::model_mapping::resolve_model_route_with_effort(
+            mapped,
+            custom_mapping,
+            None,
+        )
+    } else if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "whisper-1" | "gpt-4o-transcribe" | "gpt-4o-mini-transcribe" | "gemini-2.0-flash-exp"
+        )
+    {
+        DEFAULT_TRANSCRIPTION_MODEL.to_string()
+    } else {
+        crate::proxy::common::model_mapping::resolve_model_route_with_effort(
+            trimmed,
+            custom_mapping,
+            None,
+        )
+    };
+
+    let candidate = resolved.trim();
+    let lower = candidate.to_ascii_lowercase();
+    let is_audio_capable_flash = lower.starts_with("gemini-")
+        && lower.contains("flash")
+        && !lower.contains("-lite")
+        && !lower.contains("image")
+        && !lower.contains("imagen");
+
+    if is_audio_capable_flash {
+        Ok(candidate.to_string())
+    } else {
+        let requested = if trimmed.is_empty() {
+            DEFAULT_TRANSCRIPTION_MODEL
+        } else {
+            trimmed
+        };
+        Err(format!(
+            "Model '{}' (resolved to '{}') does not support audio transcription on /v1/audio/transcriptions. Supported models: whisper-1, gemini-3.8-flash, gemini-3-flash, gemini-2.5-flash.",
+            requested, candidate
+        ))
+    }
+}
+
+pub fn extract_transcription_text(inner_response: &Value) -> Result<String, String> {
+    let mut transcript = String::new();
+    if let Some(parts) = inner_response
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+    {
+        for part in parts {
+            if part
+                .get("thought")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                if !text.is_empty() {
+                    transcript.push_str(text);
+                }
+            }
+        }
+    }
+
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() {
+        return Err("Upstream returned empty transcription text".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let refusal_phrases = [
+        "please provide me with the audio",
+        "please provide the audio",
+        "please upload the audio",
+        "provide an audio file",
+        "i do not have access to external files or recordings",
+        "i cannot hear or access the audio",
+    ];
+    if trimmed.len() < 320 && refusal_phrases.iter().any(|p| lower.contains(p)) {
+        return Err(format!(
+            "Upstream model ignored audio attachment and returned a refusal prompt: {}",
+            trimmed
+        ));
+    }
+
+    Ok(trimmed.to_string())
+}
 
 pub struct AudioProcessor;
 
@@ -13,12 +118,13 @@ impl AudioProcessor {
             .ok_or("无法获取文件扩展名")?;
 
         match ext.to_lowercase().as_str() {
-            "mp3" => Ok("audio/mp3".to_string()),
+            "mp3" | "mpeg" | "mpga" => Ok("audio/mp3".to_string()),
             "wav" => Ok("audio/wav".to_string()),
-            "m4a" => Ok("audio/aac".to_string()),
-            "ogg" => Ok("audio/ogg".to_string()),
+            "m4a" | "mp4" => Ok("audio/aac".to_string()),
+            "ogg" | "oga" | "opus" => Ok("audio/ogg".to_string()),
             "flac" => Ok("audio/flac".to_string()),
             "aiff" | "aif" => Ok("audio/aiff".to_string()),
+            "webm" => Ok("audio/webm".to_string()),
             _ => Err(format!("不支持的音频格式: {}", ext)),
         }
     }
@@ -46,6 +152,7 @@ pub fn normalize_audio_mime(format: &str) -> String {
         "ogg" | "opus" | "oga" => "audio/ogg".to_string(),
         "flac" | "x-flac" => "audio/flac".to_string(),
         "aiff" | "aif" | "x-aiff" => "audio/aiff".to_string(),
+        "webm" => "audio/webm".to_string(),
         other => format!("audio/{}", other),
     }
 }
@@ -229,6 +336,105 @@ mod part_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_resolve_transcription_model_maps_aliases_and_rejects_unsupported_models() {
+        let mut custom = HashMap::new();
+        custom.insert("my-whisper".to_string(), "gemini-2.5-flash".to_string());
+        custom.insert(
+            "my-whisper-bad".to_string(),
+            "gemini-2.5-flash-lite".to_string(),
+        );
+
+        for alias in [
+            "",
+            "whisper-1",
+            "gpt-4o-transcribe",
+            "gpt-4o-mini-transcribe",
+            "gemini-2.0-flash-exp",
+        ] {
+            assert_eq!(
+                resolve_transcription_model(alias, &custom).unwrap(),
+                DEFAULT_TRANSCRIPTION_MODEL,
+                "alias `{}` should map to {}",
+                alias,
+                DEFAULT_TRANSCRIPTION_MODEL
+            );
+        }
+
+        assert_eq!(
+            resolve_transcription_model("gemini-2.5-flash", &custom).unwrap(),
+            "gemini-2.5-flash"
+        );
+        assert_eq!(
+            resolve_transcription_model("gemini-3-flash", &custom).unwrap(),
+            DEFAULT_TRANSCRIPTION_MODEL
+        );
+        assert_eq!(
+            resolve_transcription_model("my-whisper", &custom).unwrap(),
+            "gemini-2.5-flash"
+        );
+        assert!(resolve_transcription_model("my-whisper-bad", &custom).is_err());
+
+        for unsupported in [
+            "gemini-2.5-flash-lite",
+            "gemini-3.1-pro-high",
+            "gemini-3-pro-low",
+            "claude-sonnet-4-5",
+            "gemini-3-pro-image",
+        ] {
+            assert!(
+                resolve_transcription_model(unsupported, &custom).is_err(),
+                "model `{}` should be rejected for transcription",
+                unsupported
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_transcription_text_skips_thought_parts_and_rejects_refusals() {
+        let with_thought = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "Reasoning about speech..." },
+                        { "text": "Hello from real audio" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_transcription_text(&with_thought).unwrap(),
+            "Hello from real audio"
+        );
+
+        let refusal = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "Please provide me with the audio or video file of the speech. I need the actual content to generate a transcript." }
+                    ]
+                }
+            }]
+        });
+        assert!(extract_transcription_text(&refusal).is_err());
+
+        let thought_only = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "thought": true, "text": "Only thinking" }]
+                }
+            }]
+        });
+        assert!(extract_transcription_text(&thought_only).is_err());
+
+        let empty_parts = json!({
+            "candidates": [{
+                "content": { "parts": [] }
+            }]
+        });
+        assert!(extract_transcription_text(&empty_parts).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +450,10 @@ mod tests {
         assert_eq!(
             AudioProcessor::detect_mime_type("audio.wav").unwrap(),
             "audio/wav"
+        );
+        assert_eq!(
+            AudioProcessor::detect_mime_type("clip.webm").unwrap(),
+            "audio/webm"
         );
         assert!(AudioProcessor::detect_mime_type("audio.txt").is_err());
     }

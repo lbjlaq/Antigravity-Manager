@@ -53,6 +53,12 @@ import {
     type ModelTokenStats,
     type ModelTrendPoint,
 } from '../utils/modelFamily';
+import {
+    resolveTokenStatsRange,
+    formatTokenStatsAxisTick,
+    type MinuteSpan,
+    type TimeRange,
+} from '../utils/tokenStatsRange';
 
 export { getModelFamilyId, getTierLabel, getTierBadgeClass };
 export type { ModelPricingRule, ModelTokenStats, ModelFamilyTokenStats, ModelTrendPoint };
@@ -128,8 +134,6 @@ const MODEL_PERSPECTIVE_KEY = 'antigravity_token_stats_model_perspective';
 const CHART_TYPE_KEY = 'antigravity_token_stats_chart_type';
 const METRIC_TYPE_KEY = 'antigravity_token_stats_metric_type';
 
-type MinuteSpan = '1h' | '24h';
-type TimeRange = 'minute' | 'hourly' | 'daily' | 'weekly' | 'all';
 type ViewMode = 'model' | 'account';
 type ModelPerspective = 'routed' | 'requested';
 type DashboardMode = 'cockpit' | 'insights' | 'classic';
@@ -154,40 +158,9 @@ const formatCurrency = (val: number): string => {
     return '$0';
 };
 
-const getSqliteWeekBucket = (dateStr: string): string => {
-    const parts = dateStr.split('-');
-    if (parts.length < 3) return dateStr;
-    const year = parseInt(parts[0], 10);
-    const month = parseInt(parts[1], 10) - 1;
-    const day = parseInt(parts[2], 10);
-    const d = new Date(year, month, day);
-
-    const firstDayOfYear = new Date(year, 0, 1);
-    const dayOfWeek = firstDayOfYear.getDay();
-    const daysToFirstMonday = (8 - (dayOfWeek || 7)) % 7;
-    const diffDays = Math.round((d.getTime() - firstDayOfYear.getTime()) / (24 * 3600 * 1000));
-    let week = 0;
-    if (diffDays >= daysToFirstMonday) {
-        week = Math.floor((diffDays - daysToFirstMonday) / 7) + 1;
-    }
-    return `${year}-W${String(week).padStart(2, '0')}`;
-};
 
 const TokenStats: React.FC = () => {
     const { t } = useTranslation();
-
-    const formatPeriodLabel = useCallback(
-        (val: string): string => {
-            if (!val) return '';
-            const parts = String(val).split('-W');
-            if (parts.length > 1) {
-                const weekNum = parseInt(parts[1], 10);
-                return t('token_stats.year_week', 'Week {{week}}, {{year}}', { year: parts[0], week: weekNum });
-            }
-            return val;
-        },
-        [t]
-    );
 
     const [timeRange, setTimeRange] = useState<TimeRange>(() => {
         try {
@@ -204,6 +177,7 @@ const TokenStats: React.FC = () => {
         } catch (e) { }
         return '1h';
     });
+    const [rankingQuery, setRankingQuery] = useState<{ timeRange: TimeRange; startTs: number; seq: number } | null>(null);
 
     const switchTimeRange = useCallback((range: TimeRange) => {
         setTimeRange(range);
@@ -220,25 +194,8 @@ const TokenStats: React.FC = () => {
     }, []);
 
     const formatPeriodAxisTick = useCallback(
-        (val: string): string => {
-            if (timeRange === 'minute') {
-                const parts = val.split(' ');
-                return parts.length > 1 ? parts[1] : val;
-            }
-            if (timeRange === 'hourly') return val.split(' ')[1] || val;
-            if (timeRange === 'daily') return val.split('-').slice(1).join('/');
-            if (timeRange === 'weekly') {
-                const parts = val.split('-W');
-                if (parts.length > 1) {
-                    const weekNum = parseInt(parts[1], 10);
-                    return t('token_stats.week_number', 'Week {{week}}', { week: weekNum });
-                }
-                return val;
-            }
-            if (timeRange === 'all') return val.split('-').slice(1).join('/');
-            return val;
-        },
-        [timeRange, t]
+        (val: string): string => formatTokenStatsAxisTick(val, timeRange),
+        [timeRange]
     );
 
     const [viewMode, setViewMode] = useState<ViewMode>(() => {
@@ -435,72 +392,61 @@ const TokenStats: React.FC = () => {
     const fetchData = async () => {
         setLoading(true);
         try {
-            let hours = 24;
+            const range = resolveTokenStatsRange(timeRange, minuteSpan);
+            setRankingQuery(prev => ({
+                timeRange,
+                startTs: range.startTs,
+                seq: (prev?.seq ?? 0) + 1,
+            }));
             let modelTrend: ModelTrendPoint[] = [];
             let accountTrend: AccountTrendPoint[] = [];
             let classicDataPromise: Promise<TokenStatsAggregated[]>;
 
-            switch (timeRange) {
-                case 'minute':
-                    const minutes = minuteSpan === '1h' ? 60 : 1440;
-                    const stepMinutes = minuteSpan === '1h' ? 1 : 5;
-                    hours = minuteSpan === '1h' ? 1 : 24;
-                    modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_minute', { minutes, stepMinutes, viewMode: modelPerspective });
-                    accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_minute', { minutes, stepMinutes });
-                    classicDataPromise = invoke<TokenStatsAggregated[]>('get_token_stats_minute', { minutes, stepMinutes });
-                    break;
-                case 'hourly':
-                    hours = 24;
-                    modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_hourly', { hours: 24, viewMode: modelPerspective });
-                    accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_hourly', { hours: 24 });
-                    classicDataPromise = invoke<TokenStatsAggregated[]>('get_token_stats_hourly', { hours: 24 });
-                    break;
-                case 'daily':
-                    hours = 24; // 聚焦当天/近 1 日统计
-                    modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_daily', { days: 1, viewMode: modelPerspective });
-                    accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_daily', { days: 1 });
-                    classicDataPromise = invoke<TokenStatsAggregated[]>('get_token_stats_daily', { days: 1 });
-                    break;
-                case 'weekly':
-                    hours = 2016; // 12 周 (约 3 个月 = 84 天)
-                    const rawDailyModelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_daily', { days: 84, viewMode: modelPerspective });
-                    const rawDailyAccountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_daily', { days: 84 });
-                    classicDataPromise = invoke<TokenStatsAggregated[]>('get_token_stats_weekly', { weeks: 12 });
-
-                    // 按周合并聚合 modelTrend
-                    const weeklyModelMap = new Map<string, Record<string, number>>();
-                    for (const pt of rawDailyModelTrend) {
-                        const wb = getSqliteWeekBucket(pt.period);
-                        if (!weeklyModelMap.has(wb)) weeklyModelMap.set(wb, {});
-                        const acc = weeklyModelMap.get(wb)!;
-                        for (const [m, count] of Object.entries(pt.model_data)) {
-                            acc[m] = (acc[m] || 0) + count;
-                        }
-                    }
-                    modelTrend = Array.from(weeklyModelMap.entries())
-                        .sort(([a], [b]) => a.localeCompare(b))
-                        .map(([period, model_data]) => ({ period, model_data }));
-
-                    // 按周合并聚合 accountTrend
-                    const weeklyAccountMap = new Map<string, Record<string, number>>();
-                    for (const pt of rawDailyAccountTrend) {
-                        const wb = getSqliteWeekBucket(pt.period);
-                        if (!weeklyAccountMap.has(wb)) weeklyAccountMap.set(wb, {});
-                        const acc = weeklyAccountMap.get(wb)!;
-                        for (const [a, count] of Object.entries(pt.account_data)) {
-                            acc[a] = (acc[a] || 0) + count;
-                        }
-                    }
-                    accountTrend = Array.from(weeklyAccountMap.entries())
-                        .sort(([a], [b]) => a.localeCompare(b))
-                        .map(([period, account_data]) => ({ period, account_data }));
-                    break;
-                case 'all':
-                    hours = 0; // 0 表示查询全部历史
-                    modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_daily', { days: 0, viewMode: modelPerspective });
-                    accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_daily', { days: 0 });
-                    classicDataPromise = invoke<TokenStatsAggregated[]>('get_token_stats_daily', { days: 0 });
-                    break;
+            if (range.bucket === 'minute') {
+                modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_minute', {
+                    minutes: range.minutes,
+                    stepMinutes: range.stepMinutes,
+                    startTs: range.startTs,
+                    viewMode: modelPerspective,
+                });
+                accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_minute', {
+                    minutes: range.minutes,
+                    stepMinutes: range.stepMinutes,
+                    startTs: range.startTs,
+                });
+                classicDataPromise = invoke<TokenStatsAggregated[]>('get_token_stats_minute', {
+                    minutes: range.minutes,
+                    stepMinutes: range.stepMinutes,
+                    startTs: range.startTs,
+                });
+            } else if (range.bucket === 'hourly') {
+                modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_hourly', {
+                    hours: range.hours,
+                    startTs: range.startTs,
+                    viewMode: modelPerspective,
+                });
+                accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_hourly', {
+                    hours: range.hours,
+                    startTs: range.startTs,
+                });
+                classicDataPromise = invoke<TokenStatsAggregated[]>('get_token_stats_hourly', {
+                    hours: range.hours,
+                    startTs: range.startTs,
+                });
+            } else {
+                modelTrend = await invoke<ModelTrendPoint[]>('get_token_stats_model_trend_daily', {
+                    days: range.days,
+                    startTs: range.startTs,
+                    viewMode: modelPerspective,
+                });
+                accountTrend = await invoke<AccountTrendPoint[]>('get_token_stats_account_trend_daily', {
+                    days: range.days,
+                    startTs: range.startTs,
+                });
+                classicDataPromise = invoke<TokenStatsAggregated[]>('get_token_stats_daily', {
+                    days: range.days,
+                    startTs: range.startTs,
+                });
             }
 
             // 处理模型趋势数据：按模型家族聚合并提取 Top 5 家族，长尾自动归并到 Other
@@ -528,9 +474,9 @@ const TokenStats: React.FC = () => {
 
             // 并行拉取账户统计、模型统计、全局概览、经典看板堆叠数据，以及洞察看板的 91 天热力图与 24 小时柱状图
             const [accounts, models_stats, summaryData, classicData, raw91Days, raw24Hours] = await Promise.all([
-                invoke<AccountTokenStats[]>('get_token_stats_by_account', { hours }),
-                invoke<ModelTokenStats[]>('get_token_stats_by_model', { hours, viewMode: modelPerspective }),
-                invoke<TokenStatsSummary>('get_token_stats_summary', { hours }),
+                invoke<AccountTokenStats[]>('get_token_stats_by_account', { hours: range.hours, startTs: range.startTs }),
+                invoke<ModelTokenStats[]>('get_token_stats_by_model', { hours: range.hours, startTs: range.startTs, viewMode: modelPerspective }),
+                invoke<TokenStatsSummary>('get_token_stats_summary', { hours: range.hours, startTs: range.startTs }),
                 classicDataPromise,
                 invoke<TokenStatsAggregated[]>('get_token_stats_daily', { days: 91 }),
                 invoke<TokenStatsAggregated[]>('get_token_stats_hourly', { hours: 24 }),
@@ -675,7 +621,7 @@ const TokenStats: React.FC = () => {
         return (
             <div className="bg-white/95 dark:bg-base-100/95 backdrop-blur-md p-3 rounded-xl shadow-xl border border-gray-200 dark:border-base-200 text-xs z-[100] min-w-[190px] pointer-events-none text-gray-900 dark:text-base-content">
                 <p className="font-semibold text-gray-800 dark:text-base-content mb-2 border-b border-gray-200 dark:border-base-200 pb-1.5 font-mono text-[11px]">
-                    {formatPeriodLabel(label)}
+                    {label || ''}
                 </p>
                 <div className="max-h-[200px] overflow-y-auto space-y-1.5 pr-1 scrollbar-thin scrollbar-thumb-gray-200 dark:scrollbar-thumb-base-300">
                     {sortedPayload.map((entry: any, index: number) => {
@@ -709,7 +655,7 @@ const TokenStats: React.FC = () => {
         return (
             <div className="bg-white/95 dark:bg-base-100/95 backdrop-blur-md p-2.5 rounded-xl shadow-xl border border-gray-200 dark:border-base-200 text-xs z-[100] min-w-[180px] pointer-events-none text-gray-900 dark:text-base-content">
                 <p className="font-semibold text-gray-800 dark:text-base-content mb-1.5 border-b border-gray-200 dark:border-base-200 pb-1.5 font-mono">
-                    {formatPeriodLabel(label)}
+                    {label || ''}
                 </p>
                 <div className="space-y-1">
                     {payload.map((item: any, idx: number) => (
@@ -874,6 +820,7 @@ const TokenStats: React.FC = () => {
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
+                                title={t('token_stats.minute_tip', '按分钟粒度查看近 1 小时 / 24 小时')}
                             >
                                 <Zap className="w-3.5 h-3.5 text-amber-500" />
                                 <span>{t('token_stats.minute', '分钟')}</span>
@@ -908,28 +855,28 @@ const TokenStats: React.FC = () => {
                             )}
 
                             <button
-                                onClick={() => switchTimeRange('hourly')}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
-                                    timeRange === 'hourly'
-                                        ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
-                                        : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
-                                }`}
-                                title={t('token_stats.hourly_tip', '按小时汇总 (近 24 小时)')}
-                            >
-                                <Clock className="w-3.5 h-3.5 text-blue-500" />
-                                <span>{t('token_stats.hourly', '小时')}</span>
-                            </button>
-                            <button
                                 onClick={() => switchTimeRange('daily')}
                                 className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
                                     timeRange === 'daily'
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
-                                title={t('token_stats.daily_tip', '按日汇总 (近 24 小时 / 今日)')}
+                                title={t('token_stats.daily_tip', '今日 00:00 至今 (按小时聚合)')}
                             >
                                 <Calendar className="w-3.5 h-3.5 text-emerald-500" />
-                                <span>{t('token_stats.daily', '日')}</span>
+                                <span>{t('token_stats.daily', '今日')}</span>
+                            </button>
+                            <button
+                                onClick={() => switchTimeRange('hourly')}
+                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
+                                    timeRange === 'hourly'
+                                        ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
+                                        : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
+                                }`}
+                                title={t('token_stats.hourly_tip', '近 24 小时滚动统计 (按小时聚合)')}
+                            >
+                                <Clock className="w-3.5 h-3.5 text-blue-500" />
+                                <span>{t('token_stats.hourly', '24小时')}</span>
                             </button>
                             <button
                                 onClick={() => switchTimeRange('weekly')}
@@ -938,10 +885,10 @@ const TokenStats: React.FC = () => {
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
-                                title={t('token_stats.weekly_tip', '按周汇总 (近 12 周)')}
+                                title={t('token_stats.weekly_tip', '近 7 天含今日 (按日聚合)')}
                             >
                                 <CalendarDays className="w-3.5 h-3.5 text-purple-500" />
-                                <span>{t('token_stats.weekly', '周')}</span>
+                                <span>{t('token_stats.weekly', '近7天')}</span>
                             </button>
                             <button
                                 onClick={() => switchTimeRange('all')}
@@ -950,7 +897,7 @@ const TokenStats: React.FC = () => {
                                         ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
-                                title={t('token_stats.all_time_tip', '历史所有记录统计')}
+                                title={t('token_stats.all_time_tip', '全部历史记录 (按日聚合)')}
                             >
                                 <History className="w-3.5 h-3.5 text-cyan-500" />
                                 <span>{t('token_stats.all_time', '全部历史')}</span>
@@ -988,6 +935,8 @@ const TokenStats: React.FC = () => {
                             modelShareItems={modelShareItems}
                             accountData={accountData}
                             timeRange={timeRange}
+                            minuteSpan={minuteSpan}
+                            rankingQuery={rankingQuery}
                             totalEstimatedCost={totalEstimatedCost}
                             cacheMetrics={cacheMetrics}
                             formatNumber={formatNumber}
