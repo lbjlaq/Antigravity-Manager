@@ -1101,6 +1101,11 @@ impl AxumServer {
                 get(admin_get_preferred_account).post(admin_set_preferred_account),
             )
             .route("/accounts/oauth/prepare", post(admin_prepare_oauth_url))
+            .route(
+                "/accounts/reauth/prepare",
+                post(admin_prepare_account_reauth),
+            )
+            .route("/accounts/reauth/check", post(admin_check_account_reauth))
             .route("/accounts/oauth/start", post(admin_start_oauth_login))
             .route("/accounts/oauth/complete", post(admin_complete_oauth_login))
             .route("/accounts/oauth/cancel", post(admin_cancel_oauth_login))
@@ -2169,6 +2174,51 @@ struct AdminOAuthRequest {
     proxy_id: Option<String>,
     #[serde(default, alias = "strictProxy", alias = "strict_proxy")]
     strict_proxy: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReauthRequest {
+    account_id: String,
+}
+
+#[derive(Deserialize)]
+struct ReauthCheck {
+    ticket: String,
+    #[serde(default)]
+    cancel: bool,
+}
+
+async fn admin_prepare_account_reauth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReauthRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let port = state.security.read().await.port;
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get("host"))
+        .and_then(|v| v.to_str().ok());
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok());
+    let start = crate::modules::reauth::prepare(&req.account_id, |client| {
+        Some(get_oauth_redirect_uri(port, host, proto, Some(client)))
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: error.to_string(),
+            }),
+        )
+    })?;
+    Ok(([("cache-control", "no-store")], Json(start)))
+}
+
+async fn admin_check_account_reauth(Json(req): Json<ReauthCheck>) -> Json<&'static str> {
+    Json(crate::modules::reauth::check(&req.ticket, req.cancel))
 }
 
 async fn admin_prepare_oauth_url(
@@ -4925,6 +4975,17 @@ async fn handle_oauth_callback(
     Query(params): Query<OAuthParams>,
     State(state): State<AppState>,
 ) -> Result<Html<String>, StatusCode> {
+    if let Some(received) = crate::modules::reauth::web_callback(
+        params.state.as_deref(),
+        params.code.as_deref(),
+        params.error.is_some(),
+    ) {
+        return Ok(Html(if received {
+            "<p>Google authorization received. Return to Antigravity Tools to check the result.</p><script>setTimeout(() => window.close(), 800)</script>".to_string()
+        } else {
+            oauth_failure_html("Authorization did not complete. Return to Antigravity Tools.")
+        }));
+    }
     // A legitimate callback always belongs to a flow registered by the desktop or
     // the web login entry point (both store `state` in the shared flow registry).
     // Validate against it before any side effect (cancel / code exchange), which

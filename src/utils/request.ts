@@ -163,6 +163,8 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_effective_timeout_config': { url: '/api/system/timeouts/effective-upload', method: 'GET' },
 
   // OAuth
+  'prepare_account_reauth': { url: '/api/accounts/reauth/prepare', method: 'POST' },
+  'check_account_reauth': { url: '/api/accounts/reauth/check', method: 'POST' },
   'prepare_oauth_url': { url: '/api/auth/url', method: 'GET' },
   'start_oauth_login': { url: '/api/accounts/oauth/start', method: 'POST' },
   'complete_oauth_login': { url: '/api/accounts/oauth/complete', method: 'POST' },

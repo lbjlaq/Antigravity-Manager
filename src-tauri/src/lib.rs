@@ -973,6 +973,8 @@ pub fn run() {
             commands::save_config,
             // Additional commands
             commands::prepare_oauth_url,
+            commands::prepare_account_reauth,
+            commands::check_account_reauth,
             commands::start_oauth_login,
             commands::complete_oauth_login,
             commands::cancel_oauth_login,

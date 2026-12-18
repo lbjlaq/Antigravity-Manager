@@ -256,7 +256,7 @@
         "filter_abnormal": "비정상",
         "filter_reauth": "Re-auth",
         "needs_reauth": "Re-auth",
-        "needs_reauth_tooltip": "This token has no aicode permission. Antigravity 2.39+ signs such accounts out. Add the account again through Google authorization.",
+        "needs_reauth_tooltip": "Show accounts missing aicode. Use Re-auth all to sign in to them in sequence.",
         "edit_label": "라벨 편집",
         "custom_label_placeholder": "사용자 정의 라벨 입력",
         "label_updated": "라벨이 업데이트되었습니다",

@@ -21,6 +21,7 @@ import AccountDetailsDialog from "../components/accounts/AccountDetailsDialog";
 import AccountGrid from "../components/accounts/AccountGrid";
 import AccountTable from "../components/accounts/AccountTable";
 import AddAccountDialog from "../components/accounts/AddAccountDialog";
+import { AccountReauthProvider, BatchReauthButton } from "../components/accounts/AccountReauth";
 import RefreshMenuControl from "../components/accounts/RefreshMenuControl";
 import DeviceFingerprintDialog from "../components/accounts/DeviceFingerprintDialog";
 import ModalDialog from "../components/common/ModalDialog";
@@ -454,6 +455,17 @@ function Accounts() {
   const handlePageChange = (page: number) => {
     setCurrentPage(page);
   };
+
+  const totalPages = Math.ceil(filteredAccounts.length / ITEMS_PER_PAGE);
+  useEffect(() => {
+    if (filter === 'reauth' && accounts.length > 0 && !accounts.some(needsAicodeReauth)) {
+      setFilter('all');
+    }
+  }, [accounts, filter]);
+
+  useEffect(() => {
+    if (filter === 'reauth' && currentPage > Math.max(1, totalPages)) setCurrentPage(Math.max(1, totalPages));
+  }, [currentPage, filter, totalPages]);
 
   // 清空选择当过滤改变 并重置分页
   useEffect(() => {
@@ -963,6 +975,7 @@ function Accounts() {
   };
 
   return (
+    <AccountReauthProvider>
     <motion.div
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
@@ -1321,7 +1334,8 @@ function Accounts() {
         <div className="flex-1 min-w-[8px]" />
 
         {/* 操作按钮组 */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <BatchReauthButton accounts={accounts} />
           <AddAccountDialog onAdd={handleAddAccount} showText={false} />
 
           <RefreshMenuControl
@@ -1423,6 +1437,7 @@ function Accounts() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <BatchReauthButton accounts={accounts} selected={selectedIds} />
             <button
               type="button"
               onClick={() => handleBatchToggleProxy(true)}
@@ -1612,7 +1627,7 @@ function Accounts() {
         <div className="flex-none">
           <Pagination
             currentPage={currentPage}
-            totalPages={Math.ceil(filteredAccounts.length / ITEMS_PER_PAGE)}
+            totalPages={totalPages}
             onPageChange={handlePageChange}
             totalItems={filteredAccounts.length}
             itemsPerPage={ITEMS_PER_PAGE}
@@ -1772,6 +1787,7 @@ function Accounts() {
         </div>
       )}
     </motion.div>
+    </AccountReauthProvider>
   );
 }
 

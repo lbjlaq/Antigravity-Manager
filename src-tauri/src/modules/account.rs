@@ -4093,6 +4093,39 @@ fn save_granted_scope(account_id: &str, refresh_token: &str, scope: &str) -> Res
     save_account(&latest)
 }
 
+/// Replace only the OAuth fields of an existing grant. The app may share its
+/// account directory with other clients, so retain their unrecognized fields.
+/// Never recreate a deleted account or repurpose a newer grant.
+pub(super) fn replace_reauthorized_token(
+    account_id: &str,
+    expected_email: &str,
+    previous_grant: &[u8; 32],
+    new_token: &TokenData,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let _index = lock_account_file_updates()?;
+    let lock = get_account_lock(account_id);
+    let _file = lock.lock().map_err(|_| "storage")?;
+    let path = get_accounts_dir()?.join(format!("{}.json", account_id));
+    let content = fs::read(&path).map_err(|_| "changed")?;
+    let mut saved: serde_json::Value = serde_json::from_slice(&content).map_err(|_| "storage")?;
+    let old: TokenData = serde_json::from_value(saved["token"].clone()).map_err(|_| "storage")?;
+    if saved["id"].as_str() != Some(account_id)
+        || saved["email"].as_str() != Some(expected_email)
+        || !old.needs_aicode_reauth()
+        || <[u8; 32]>::from(Sha256::digest(old.refresh_token.as_bytes())) != *previous_grant
+    {
+        return Err("changed".to_string());
+    }
+    let data = saved["token"].as_object_mut().ok_or("storage")?;
+    // An ID token belongs to the previous login if Google didn't return one this time.
+    data.remove("id_token");
+    let fields = serde_json::to_value(new_token).map_err(|_| "storage")?;
+    data.extend(fields.as_object().ok_or("storage")?.clone());
+    let bytes = serde_json::to_vec_pretty(&saved).map_err(|_| "storage")?;
+    crate::utils::fs::write_atomic(&path, &bytes).map_err(|_| "storage".to_string())
+}
+
 /// Update account GCP Project ID.
 ///
 /// When project_id is provided, sets is_gcp_tos to true so the gateway

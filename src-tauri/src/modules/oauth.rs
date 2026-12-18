@@ -462,6 +462,7 @@ async fn exchange_code_once(
     redirect_uri: &str,
     client_cfg: &OAuthClientConfig,
     proxy_options: Option<&AddAccountProxyOptions>,
+    code_verifier: Option<&str>,
 ) -> Result<TokenResponse, (Option<reqwest::StatusCode>, String)> {
     let (client, strict_mode, proxy_label) = if let Some(opts) = proxy_options {
         let resolved = crate::proxy::proxy_pool::resolve_client_for_add_account(opts, false, 60)
@@ -479,13 +480,16 @@ async fn exchange_code_once(
         (crate::utils::http::get_long_standard_client(), false, None)
     };
 
-    let params = [
+    let mut params = vec![
         ("client_id", client_cfg.client_id.as_str()),
         ("client_secret", client_cfg.client_secret.as_str()),
         ("code", code),
         ("redirect_uri", redirect_uri),
         ("grant_type", "authorization_code"),
     ];
+    if let Some(verifier) = code_verifier {
+        params.push(("code_verifier", verifier));
+    }
 
     tracing::debug!(
         "[OAuth] Sending exchange_code request with User-Agent: {}",
@@ -546,9 +550,8 @@ async fn exchange_code_once(
 
             // Add detailed logs
             crate::modules::logger::log_info(&format!(
-                "Token exchange successful via [{}]! access_token: {}..., refresh_token: {}",
+                "Token exchange successful via [{}], refresh_token: {}",
                 client_cfg.key,
-                &token_res.access_token.chars().take(20).collect::<String>(),
                 if token_res.refresh_token.is_some() {
                     "✓"
                 } else {
@@ -583,6 +586,26 @@ async fn exchange_code_once(
     Err((last_status, last_err_msg))
 }
 
+/// A targeted grant is bound to its original client and PKCE verifier.
+pub(super) async fn exchange_reauth_code(
+    code: &str,
+    redirect_uri: &str,
+    client_key: &str,
+    proxy_options: &AddAccountProxyOptions,
+    verifier: &str,
+) -> Result<TokenResponse, String> {
+    let client = select_auth_client(Some(client_key))?;
+    exchange_code_once(
+        code,
+        redirect_uri,
+        &client,
+        Some(proxy_options),
+        Some(verifier),
+    )
+    .await
+    .map_err(|_| "exchange".to_string())
+}
+
 /// Exchange authorization code for token using optional preferred client and proxy options.
 pub async fn exchange_code_with_options(
     code: &str,
@@ -598,7 +621,7 @@ pub async fn exchange_code_with_options(
     let mut attempt_errors: Vec<String> = Vec::new();
 
     for (idx, client_cfg) in candidates.iter().enumerate() {
-        match exchange_code_once(code, redirect_uri, client_cfg, proxy_options).await {
+        match exchange_code_once(code, redirect_uri, client_cfg, proxy_options, None).await {
             Ok(token_res) => {
                 if idx > 0 {
                     crate::modules::logger::log_info(&format!(

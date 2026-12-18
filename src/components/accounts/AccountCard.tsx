@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Power, MoreHorizontal, BookCopy, Check, Trash2, X, Shield, KeyRound } from 'lucide-react';
+import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Power, MoreHorizontal, BookCopy, Check, Trash2, X, Shield } from 'lucide-react';
 import { Account, ActiveClientsStatus, getAccountTier, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
 import { formatAccountPriorityBadge, formatAccountPriorityTooltip } from '../../utils/modelPriority';
 import { cn } from '../../utils/cn';
@@ -17,7 +17,8 @@ import AccountSwitchMenu from './AccountSwitchMenu';
 import { QoSStatusBadge } from './QoSStatusBadge';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { getGroupQuotaSummaries, formatFlagshipBadgeLabel } from '../../utils/quotaDisplay';
-import { isValidationBlockActive, needsAicodeReauth } from '../../utils/accountStatus';
+import { isValidationBlockActive } from '../../utils/accountStatus';
+import { ReauthButton } from './AccountReauth';
 import { parseTags } from '../../utils/tagUtils';
 import { isFlagshipModel } from '../../utils/modelCategory';
 import AccountActionsModal from './AccountActionsModal';
@@ -272,15 +273,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                     {validationBlockedLabel.toUpperCase()}
                                 </span>
                             )}
-                            {needsAicodeReauth(account) && (
-                                <span
-                                    className="px-1.5 py-0.5 rounded-md bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-300 text-[9px] font-bold flex items-center gap-1 shadow-sm border border-red-200/50"
-                                    title={t('accounts.needs_reauth_tooltip')}
-                                >
-                                    <KeyRound className="w-2.5 h-2.5" />
-                                    {t('accounts.needs_reauth').toUpperCase()}
-                                </span>
-                            )}
+                            <ReauthButton account={account} />
                             <QoSStatusBadge
                                 status={account.qos_status}
                                 resetSeconds={account.qos_reset_seconds}

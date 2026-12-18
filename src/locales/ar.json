@@ -254,7 +254,7 @@
         "filter_abnormal": "غير طبيعي",
         "filter_reauth": "Re-auth",
         "needs_reauth": "Re-auth",
-        "needs_reauth_tooltip": "This token has no aicode permission. Antigravity 2.39+ signs such accounts out. Add the account again through Google authorization.",
+        "needs_reauth_tooltip": "Show accounts missing aicode. Use Re-auth all to sign in to them in sequence.",
         "edit_label": "تعديل التصنيف",
         "custom_label_placeholder": "أدخل تصنيفًا مخصصًا",
         "label_updated": "تم تحديث التصنيف",

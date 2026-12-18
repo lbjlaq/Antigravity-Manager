@@ -853,6 +853,18 @@ pub async fn save_config(
 // --- OAuth 命令 ---
 
 #[tauri::command]
+pub async fn prepare_account_reauth(
+    account_id: String,
+) -> Result<modules::reauth::Start, &'static str> {
+    modules::reauth::prepare(&account_id, |_| None).await
+}
+
+#[tauri::command]
+pub fn check_account_reauth(ticket: String, cancel: bool) -> &'static str {
+    modules::reauth::check(&ticket, cancel)
+}
+
+#[tauri::command]
 pub async fn start_oauth_login(
     app_handle: tauri::AppHandle,
     oauth_client_key: Option<String>,
