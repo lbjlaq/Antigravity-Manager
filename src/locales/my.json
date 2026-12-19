@@ -138,6 +138,7 @@
         "for_gemini": "Untuk Gemini",
         "for_claude": "Untuk Claude",
         "toast": {
+            "classic_unconfirmed": "Pertukaran diminta. Semak akaun aktif dalam tetapan Classic.",
             "switch_success": "Penukaran berjaya!",
             "switch_error": "Penukaran akaun gagal",
             "refresh_success": "Muat semula kuota berjaya",

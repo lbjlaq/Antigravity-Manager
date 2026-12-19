@@ -26,6 +26,7 @@ import DeviceFingerprintDialog from "../components/accounts/DeviceFingerprintDia
 import ModalDialog from "../components/common/ModalDialog";
 import Pagination from "../components/common/Pagination";
 import AccountErrorDialog from "../components/accounts/AccountErrorDialog";
+import { needsClassicConfirmation } from "../utils/accountSwitchFeedback";
 import { showToast } from "../components/common/ToastContainer";
 import { exportAccounts } from "../services/accountService";
 import { copyToClipboard } from "../utils/clipboard";
@@ -504,7 +505,11 @@ function Accounts() {
     console.log("[Accounts] handleSwitch called for:", accountId, "targetIde:", targetIde);
     try {
       await switchAccount(accountId, targetIde);
-      showToast(t("common.success"), "success");
+      if (needsClassicConfirmation(targetIde)) {
+        showToast(t("dashboard.toast.classic_unconfirmed"), "info", 6000);
+      } else {
+        showToast(t("common.success"), "success");
+      }
     } catch (error) {
       console.error("[Accounts] Switch failed:", error);
       showToast(`${t("common.error")}: ${error}`, "error");

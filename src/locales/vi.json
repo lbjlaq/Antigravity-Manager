@@ -139,6 +139,7 @@
         "for_gemini": "Cho Gemini",
         "for_claude": "Cho Claude",
         "toast": {
+            "classic_unconfirmed": "Đã yêu cầu chuyển tài khoản. Hãy kiểm tra tài khoản đang dùng trong cài đặt Classic.",
             "switch_success": "Chuyển tài khoản thành công!",
             "switch_error": "Chuyển tài khoản thất bại",
             "refresh_success": "Làm mới hạn mức thành công",

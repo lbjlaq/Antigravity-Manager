@@ -140,6 +140,7 @@
         "for_gemini": "Gemini 용",
         "for_claude": "Claude 용",
         "toast": {
+            "classic_unconfirmed": "전환을 요청했습니다. Classic 설정에서 현재 계정을 확인하세요.",
             "switch_success": "전환 성공!",
             "switch_error": "계정 전환 실패",
             "refresh_success": "할당량 새로고침 성공",

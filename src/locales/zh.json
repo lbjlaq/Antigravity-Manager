@@ -140,6 +140,7 @@
         "for_gemini": "用于 Gemini",
         "for_claude": "用于 Claude",
         "toast": {
+            "classic_unconfirmed": "已请求切换账号。请在 Classic 设置中核对当前账号。",
             "switch_success": "切换成功!",
             "switch_error": "切换账号失败",
             "refresh_success": "配额刷新成功",

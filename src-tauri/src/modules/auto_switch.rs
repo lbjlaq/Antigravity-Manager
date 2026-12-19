@@ -54,6 +54,15 @@ fn target_display_name(target: &str) -> &'static str {
     }
 }
 
+fn switch_notification(target: &str, threshold: i32, email: &str, windows: bool) -> String {
+    // #4283: a completed local switch does not confirm the account in the restarted host.
+    if windows && target == "classic" {
+        return format!("配额低于预设阈值 ({threshold}%)，已请求切换至 {email}。请在 Classic 设置中核对当前账号。");
+    }
+    let display = target_display_name(target);
+    format!("{display}当前账号配额低于预设阈值 ({threshold}%)，已自动为您切换至 {email}")
+}
+
 fn is_target_cooldown_active(target: &str) -> bool {
     let guard = LAST_AUTO_SWITCH_BY_TARGET
         .lock()
@@ -1157,10 +1166,8 @@ pub async fn check_and_auto_switch_all(
 
                 if app_handle.is_some() {
                     let display = target_display_name(&target);
-                    let msg = format!(
-                        "{}当前账号配额低于预设阈值 ({}%)，已自动为您切换至 {}",
-                        display, threshold, candidate.email
-                    );
+                    let msg =
+                        switch_notification(&target, threshold, &candidate.email, cfg!(windows));
                     integration
                         .show_notification(&format!("Antigravity {}自动切换", display), &msg);
                 }
@@ -1273,6 +1280,22 @@ mod tests {
         acc.quota = Some(q);
         acc.last_used = 1000;
         acc
+    }
+
+    #[test]
+    fn windows_classic_notification_does_not_claim_host_confirmation() {
+        let message = switch_notification("classic", 10, "b@example.test", true);
+        assert!(message.contains("10%") && message.contains("b@example.test"));
+        assert!(message.contains("核对") && !message.contains("已自动为您切换至"));
+        for (target, windows) in [
+            ("classic", false),
+            ("ide", true),
+            ("agy", true),
+            ("acp", true),
+        ] {
+            assert!(switch_notification(target, 10, "b@example.test", windows)
+                .contains("已自动为您切换至 b@example.test"));
+        }
     }
 
     #[test]

@@ -140,6 +140,7 @@
         "for_gemini": "Gemini用",
         "for_claude": "Claude用",
         "toast": {
+            "classic_unconfirmed": "切り替えをリクエストしました。Classic の設定で現在のアカウントを確認してください。",
             "switch_success": "切り替えに成功しました！",
             "switch_error": "アカウントの切り替えに失敗しました",
             "refresh_success": "クォータの更新に成功しました",

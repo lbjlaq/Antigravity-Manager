@@ -140,6 +140,7 @@
         "for_gemini": "Для Gemini",
         "for_claude": "Для Claude",
         "toast": {
+            "classic_unconfirmed": "Запрос на переключение отправлен. Проверьте активный аккаунт в настройках Classic.",
             "switch_success": "Успешное переключение!",
             "switch_error": "Не удалось переключить аккаунт",
             "refresh_success": "Квота успешно обновлена",
