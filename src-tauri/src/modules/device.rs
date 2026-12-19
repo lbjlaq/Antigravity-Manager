@@ -549,39 +549,38 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_preserves_invalid_files_and_updates_other_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = tmp.path().join("truncated.json");
+        let array = tmp.path().join("array.json");
+        let valid = tmp.path().join("valid.json");
+        let truncated = r#"{"preferences":{"theme":"dark""#;
+        std::fs::write(&broken, truncated).unwrap();
+        std::fs::write(&array, "[1,2]").unwrap();
+        std::fs::write(&valid, r#"{"preferences":{"theme":"dark"}}"#).unwrap();
+
+        super::sync_onboarding_files(
+            vec![broken.clone(), array.clone(), valid.clone()],
+            "test@example.com",
+            true,
+        );
+
+        assert_eq!(std::fs::read_to_string(broken).unwrap(), truncated);
+        assert_eq!(std::fs::read_to_string(array).unwrap(), "[1,2]");
+        let updated: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(valid).unwrap()).unwrap();
+        assert_eq!(updated["preferences"]["theme"], "dark");
+        assert_eq!(updated["jetski.onboarding.lastLoginIsGcpTos"], "true");
+    }
+
+    #[test]
     fn test_sync_classic_app_storage_onboarding() {
         let tmp = tempfile::tempdir().unwrap();
         let app_storage = tmp.path().join("app_storage.json");
         std::fs::write(&app_storage, r#"{"existing_key": "val"}"#).unwrap();
 
         let email = "test_onboarding@example.com";
-        let is_gcp_tos = false;
-        let tos_str = if is_gcp_tos { "true" } else { "false" };
-
-        let mut data: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(&std::fs::read_to_string(&app_storage).unwrap()).unwrap();
-        data.insert(
-            "agy.onboarding.lastLoginUsername".to_string(),
-            serde_json::json!(email),
-        );
-        data.insert(
-            "agy.onboarding.lastLoginIsGcpTos".to_string(),
-            serde_json::json!(tos_str),
-        );
-        data.insert(
-            "jetski.onboarding.lastLoginUsername".to_string(),
-            serde_json::json!(email),
-        );
-        data.insert(
-            "jetski.onboarding.lastLoginIsGcpTos".to_string(),
-            serde_json::json!(tos_str),
-        );
-        data.insert(
-            "ide-install-wizard-shown".to_string(),
-            serde_json::json!("true"),
-        );
-
-        std::fs::write(&app_storage, serde_json::to_string_pretty(&data).unwrap()).unwrap();
+        super::sync_onboarding_files(vec![app_storage.clone()], email, false);
 
         let read_back: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&std::fs::read_to_string(&app_storage).unwrap()).unwrap();
@@ -738,7 +737,14 @@ pub fn sync_classic_app_storage_onboarding(
     email: &str,
     is_gcp_tos: bool,
 ) {
-    let candidate_paths = get_app_storage_candidate_paths(target_ide);
+    sync_onboarding_files(
+        get_app_storage_candidate_paths(target_ide),
+        email,
+        is_gcp_tos,
+    );
+}
+
+fn sync_onboarding_files(candidate_paths: Vec<PathBuf>, email: &str, is_gcp_tos: bool) {
     let tos_str = if is_gcp_tos { "true" } else { "false" };
 
     for path in candidate_paths {
@@ -746,11 +752,27 @@ pub fn sync_classic_app_storage_onboarding(
             continue;
         }
 
-        let mut data: serde_json::Map<String, serde_json::Value> =
-            match std::fs::read_to_string(&path) {
-                Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-                Err(_) => continue,
-            };
+        let mut data: serde_json::Map<String, serde_json::Value> = match std::fs::read_to_string(
+            &path,
+        ) {
+            // A partially written or unfamiliar host file must never be replaced
+            // with just our onboarding fields (#4283).
+            Ok(content) => match serde_json::from_str(&content) {
+                Ok(data) => data,
+                Err(_) => {
+                    crate::modules::logger::log_warn(
+                            "[Desktop] Skipped onboarding sync: expected a JSON object; existing file preserved.",
+                        );
+                    continue;
+                }
+            },
+            Err(_) => {
+                crate::modules::logger::log_warn(
+                    "[Desktop] Could not read onboarding state; skipping file.",
+                );
+                continue;
+            }
+        };
 
         data.insert(
             "agy.onboarding.lastLoginUsername".to_string(),
@@ -774,11 +796,15 @@ pub fn sync_classic_app_storage_onboarding(
         );
 
         if let Ok(new_content) = serde_json::to_string_pretty(&data) {
-            let _ = std::fs::write(&path, new_content);
-            crate::modules::logger::log_info(&format!(
-                "[Desktop] Synchronized onboarding state in {:?} for {}",
-                path, email
-            ));
+            match std::fs::write(&path, new_content) {
+                Ok(()) => {
+                    crate::modules::logger::log_info("[Desktop] Synchronized onboarding state.")
+                }
+                Err(err) => crate::modules::logger::log_warn(&format!(
+                    "[Desktop] Failed to write onboarding state: {:?}",
+                    err.kind()
+                )),
+            }
         }
     }
 }
