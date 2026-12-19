@@ -3,6 +3,14 @@ use serde_json::{json, Value};
 pub const MAX_CLEAN_RECURSION_DEPTH: usize = 64;
 pub const MAX_REF_RECURSION_DEPTH: usize = 64;
 pub const MAX_DESCRIPTION_LENGTH: usize = 8192;
+/// 单次转换内允许由 $ref 展开复制的 JSON 节点总数上限 (Fixes #4332)。
+///
+/// active_refs 只能挡住祖先链上的循环引用，挡不住菱形引用：同一个定义被
+/// 两个兄弟节点引用时会被完整展开两次，层数稍深就是指数级膨胀。预算按
+/// 每次展开实际复制的节点数计费并在复制前检查，所以展开后的总量被
+/// 输入大小加这个上限 bound 住，与引用层数无关。10000 个节点远高于
+/// 正常工具 schema 的展开规模（通常几百到几千节点），只会截断病态输入。
+pub const MAX_REF_EXPANSION_NODES: usize = 10_000;
 
 /// 规范化工具或参数的描述文本：
 /// 1. 保持客户端原始换行与排版格式不变，避免折叠导致指令可读性下降；
@@ -33,6 +41,10 @@ pub fn clean_response_schema(value: &mut Value) {
 }
 
 pub fn clean_json_schema(value: &mut Value) {
+    clean_json_schema_with_ref_budget(value, MAX_REF_EXPANSION_NODES);
+}
+
+fn clean_json_schema_with_ref_budget(value: &mut Value, ref_expansion_budget: usize) {
     // 0. 预处理：展开 $ref (Schema Flattening)
     // [FIX #952] 递归收集所有层级的 $defs/definitions，而非仅从根层级提取
     let mut all_defs = serde_json::Map::new();
@@ -48,7 +60,9 @@ pub fn clean_json_schema(value: &mut Value) {
     // 这样可以捕获并处理无法解析的 $ref (降级为 string 类型)
     if let Value::Object(map) = value {
         let mut active_refs = std::collections::HashSet::new();
-        flatten_refs(map, &all_defs, 0, &mut active_refs);
+        // 预算状态只活在本次转换内，下一次请求重新计数，不受本次耗尽影响。
+        let mut budget = RefExpansionBudget::new(ref_expansion_budget);
+        flatten_refs(map, &all_defs, 0, &mut active_refs, &mut budget);
     }
 
     // 递归清理
@@ -95,30 +109,92 @@ fn collect_all_defs(value: &Value, defs: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// 递归展开 $ref，带有活跃祖先集合跟踪，防止循环/自引用导致指数级内存爆炸 (Fixes #3690)
+/// 单次转换内的 $ref 展开预算 (Fixes #4332)。
+///
+/// 按复制的 JSON 节点数计费而不是按展开次数：一个很大的定义被引用
+/// 两次和一个小定义被引用很多次，内存代价由复制总量决定。每个定义的
+/// 节点数只统计一次并缓存，避免每次引用都重数一遍大定义。
+struct RefExpansionBudget {
+    limit: usize,
+    remaining: usize,
+    def_node_counts: std::collections::HashMap<String, usize>,
+}
+
+impl RefExpansionBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            remaining: limit,
+            def_node_counts: std::collections::HashMap::new(),
+        }
+    }
+
+    /// 复制或展开前检查：预算够才扣费并放行，不够则不扣费，
+    /// 这样后面更小的引用仍有机会展开，总量依然有界。
+    fn try_charge(&mut self, ref_name: &str, def_schema: &Value) -> bool {
+        let cap = self.limit.saturating_add(1);
+        let cost = *self
+            .def_node_counts
+            .entry(ref_name.to_string())
+            .or_insert_with(|| count_json_nodes_capped(def_schema, cap));
+        if cost > self.remaining {
+            return false;
+        }
+        self.remaining -= cost;
+        true
+    }
+}
+
+/// 迭代统计 JSON 节点数，超过 cap 就提前返回，避免为病态大定义做无用功。
+fn count_json_nodes_capped(value: &Value, cap: usize) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        count += 1;
+        if count > cap {
+            return count;
+        }
+        match current {
+            Value::Object(map) => stack.extend(map.values()),
+            Value::Array(arr) => stack.extend(arr.iter()),
+            _ => {}
+        }
+    }
+    count
+}
+
+/// 把无法展开的 $ref 降级为安全终结节点，沿用现有的 unresolved/cyclic 方式：
+/// 保留节点上已有的 description 并追加原因提示。
+fn degrade_ref(map: &mut serde_json::Map<String, Value>, terminal_type: &str, hint: String) {
+    map.insert("type".to_string(), serde_json::json!(terminal_type));
+    let desc_val = map
+        .entry("description".to_string())
+        .or_insert_with(|| Value::String(String::new()));
+    if let Value::String(s) = desc_val {
+        if !s.contains(&hint) {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            s.push_str(&hint);
+        }
+    }
+}
+
+/// 递归展开 $ref，带有活跃祖先集合跟踪，防止循环/自引用导致指数级内存爆炸 (Fixes #3690)，
+/// 并受单次转换的展开预算约束，防止菱形引用指数膨胀 (Fixes #4332)
 fn flatten_refs(
     map: &mut serde_json::Map<String, Value>,
     defs: &serde_json::Map<String, Value>,
     depth: usize,
     active_refs: &mut std::collections::HashSet<String>,
+    budget: &mut RefExpansionBudget,
 ) {
     if depth > MAX_REF_RECURSION_DEPTH {
         if map.contains_key("$ref") {
             tracing::warn!("[Schema-Flatten] Max recursion depth reached with unexpanded $ref, stopping ref expansion.");
             if let Some(Value::String(ref_path)) = map.remove("$ref") {
-                map.insert("type".to_string(), serde_json::json!("string"));
                 let hint = format!("(Unresolved $ref: {})", ref_path);
-                let desc_val = map
-                    .entry("description".to_string())
-                    .or_insert_with(|| Value::String(String::new()));
-                if let Value::String(s) = desc_val {
-                    if !s.contains(&hint) {
-                        if !s.is_empty() {
-                            s.push(' ');
-                        }
-                        s.push_str(&hint);
-                    }
-                }
+                degrade_ref(map, "string", hint);
             }
         }
         return;
@@ -137,25 +213,27 @@ fn flatten_refs(
                 depth,
                 "[Schema-Flatten] Cyclic $ref detected, degrading to safe terminal object."
             );
-            map.insert("type".to_string(), serde_json::json!("object"));
             let hint = format!("(Cyclic $ref: {})", ref_path);
-            let desc_val = map
-                .entry("description".to_string())
-                .or_insert_with(|| Value::String(String::new()));
-            if let Value::String(s) = desc_val {
-                if !s.contains(&hint) {
-                    if !s.is_empty() {
-                        s.push(' ');
-                    }
-                    s.push_str(&hint);
-                }
-            }
+            degrade_ref(map, "object", hint);
             return;
         }
 
         if let Some(def_schema) = defs.get(ref_name) {
             // 将定义的内容合并到当前 map
             if let Value::Object(def_map) = def_schema {
+                // [FIX #4332] 复制或展开前先按复制节点数扣预算，超限沿用
+                // 现有安全降级：终结为 string 并在 description 里留原因。
+                // 被截断的参数失去原结构，但请求仍可进行，且总量有界。
+                if !budget.try_charge(ref_name, def_schema) {
+                    tracing::warn!(
+                        ref_name,
+                        depth,
+                        "[Schema-Flatten] $ref expansion budget exceeded, degrading to safe terminal string."
+                    );
+                    let hint = format!("(Ref expansion budget exceeded: {})", ref_path);
+                    degrade_ref(map, "string", hint);
+                    return;
+                }
                 for (k, v) in def_map {
                     // 仅当当前 map 没有该 key 时才插入 (避免覆盖)
                     // 但通常 $ref 节点不应该有其他属性
@@ -165,15 +243,15 @@ fn flatten_refs(
                 // 递归处理刚刚合并进来的内容：将当前类型压入活跃祖先集合
                 active_refs.insert(ref_name.to_string());
                 if map.contains_key("$ref") {
-                    flatten_refs(map, defs, depth + 1, active_refs);
+                    flatten_refs(map, defs, depth + 1, active_refs, budget);
                 } else {
                     for (_, v) in map.iter_mut() {
                         if let Value::Object(child_map) = v {
-                            flatten_refs(child_map, defs, depth + 1, active_refs);
+                            flatten_refs(child_map, defs, depth + 1, active_refs, budget);
                         } else if let Value::Array(arr) = v {
                             for item in arr {
                                 if let Value::Object(item_map) = item {
-                                    flatten_refs(item_map, defs, depth + 1, active_refs);
+                                    flatten_refs(item_map, defs, depth + 1, active_refs, budget);
                                 }
                             }
                         }
@@ -185,19 +263,8 @@ fn flatten_refs(
         } else {
             // [FIX #952] 无法解析的 $ref: 转换为宽松的 string 类型，避免 API 400 错误
             // 这比让请求失败要好，至少工具调用仍可进行
-            map.insert("type".to_string(), serde_json::json!("string"));
             let hint = format!("(Unresolved $ref: {})", ref_path);
-            let desc_val = map
-                .entry("description".to_string())
-                .or_insert_with(|| Value::String(String::new()));
-            if let Value::String(s) = desc_val {
-                if !s.contains(&hint) {
-                    if !s.is_empty() {
-                        s.push(' ');
-                    }
-                    s.push_str(&hint);
-                }
-            }
+            degrade_ref(map, "string", hint);
             return;
         }
     }
@@ -205,11 +272,11 @@ fn flatten_refs(
     // 遍历子节点 (仅当当前 map 原生未持有顶层 $ref 时执行，避免双重重复遍历)
     for (_, v) in map.iter_mut() {
         if let Value::Object(child_map) = v {
-            flatten_refs(child_map, defs, depth + 1, active_refs);
+            flatten_refs(child_map, defs, depth + 1, active_refs, budget);
         } else if let Value::Array(arr) = v {
             for item in arr {
                 if let Value::Object(item_map) = item {
-                    flatten_refs(item_map, defs, depth + 1, active_refs);
+                    flatten_refs(item_map, defs, depth + 1, active_refs, budget);
                 }
             }
         }
@@ -2354,6 +2421,199 @@ mod tests {
                 .contains("Cyclic $ref"),
             "Right child should contain Cyclic $ref hint in description"
         );
+    }
+
+    fn count_nodes(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => 1 + map.values().map(count_nodes).sum::<usize>(),
+            Value::Array(arr) => 1 + arr.iter().map(count_nodes).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    fn diamond_schema(levels: usize) -> Value {
+        let mut defs = serde_json::Map::new();
+        for i in 0..levels {
+            defs.insert(
+                format!("D{}", i),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "a": { "$ref": format!("#/$defs/D{}", i + 1) },
+                        "b": { "$ref": format!("#/$defs/D{}", i + 1) }
+                    }
+                }),
+            );
+        }
+        defs.insert(format!("D{}", levels), json!({ "type": "string" }));
+        json!({
+            "$defs": Value::Object(defs),
+            "$ref": "#/$defs/D0"
+        })
+    }
+
+    #[test]
+    fn test_issue_4332_shared_definition_expands_fully() {
+        // 普通共享定义被多个兄弟节点引用时应完整展开，不受预算影响。
+        let mut schema = json!({
+            "$defs": {
+                "Address": {
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string" },
+                        "zip": { "type": "string" }
+                    },
+                    "required": ["city"]
+                }
+            },
+            "type": "object",
+            "properties": {
+                "home": { "$ref": "#/$defs/Address" },
+                "work": { "$ref": "#/$defs/Address" },
+                "billing": { "$ref": "#/$defs/Address" },
+                "shipping": { "$ref": "#/$defs/Address" }
+            }
+        });
+        clean_json_schema(&mut schema);
+        for key in ["home", "work", "billing", "shipping"] {
+            let node = &schema["properties"][key];
+            assert_eq!(node["type"], "object", "{} should expand", key);
+            assert_eq!(node["properties"]["city"]["type"], "string");
+            assert_eq!(node["properties"]["zip"]["type"], "string");
+            assert!(
+                !node["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("budget"),
+                "{} must not be degraded",
+                key
+            );
+        }
+    }
+
+    #[test]
+    fn test_issue_4332_diamond_refs_bounded_by_budget() {
+        // 小规模固定上限：12 层菱形引用无预算时展开约 2^12 个叶子，
+        // 预算 64 个节点时输出必须有界并出现降级提示。
+        let mut schema = diamond_schema(12);
+        clean_json_schema_with_ref_budget(&mut schema, 64);
+        assert!(
+            count_nodes(&schema) <= 256,
+            "expanded schema must stay bounded, got {} nodes",
+            count_nodes(&schema)
+        );
+        assert!(
+            schema.to_string().contains("Ref expansion budget exceeded"),
+            "budget degradation hint should be present"
+        );
+        assert!(!schema.to_string().contains("$ref"));
+    }
+
+    #[test]
+    fn test_issue_4332_diamond_refs_bounded_at_default_budget() {
+        // issue 原始构造：31 层菱形引用，默认预算下也不能指数膨胀。
+        let mut schema = diamond_schema(30);
+        clean_json_schema(&mut schema);
+        assert!(
+            count_nodes(&schema) <= MAX_REF_EXPANSION_NODES + 1024,
+            "expanded schema must stay near the budget, got {} nodes",
+            count_nodes(&schema)
+        );
+        assert!(schema.to_string().contains("Ref expansion budget exceeded"));
+    }
+
+    #[test]
+    fn test_issue_4332_budget_charges_copied_size_not_expansion_count() {
+        // 大定义引用两次：预算只够复制一次时，第二次必须在复制前被拦下。
+        let mut props = serde_json::Map::new();
+        for i in 0..40 {
+            props.insert(format!("f{}", i), json!({ "type": "string" }));
+        }
+        let mut schema = json!({
+            "$defs": {
+                "Big": { "type": "object", "properties": Value::Object(props) }
+            },
+            "type": "object",
+            "properties": {
+                "first": { "$ref": "#/$defs/Big" },
+                "second": { "$ref": "#/$defs/Big" }
+            }
+        });
+        // Big 约 83 个节点，预算 100 只够一次完整复制。
+        clean_json_schema_with_ref_budget(&mut schema, 100);
+        assert_eq!(schema["properties"]["first"]["type"], "object");
+        assert_eq!(
+            schema["properties"]["first"]["properties"]
+                .as_object()
+                .unwrap()
+                .len(),
+            40
+        );
+        let second = &schema["properties"]["second"];
+        assert_eq!(second["type"], "string");
+        assert!(second["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Ref expansion budget exceeded"));
+    }
+
+    #[test]
+    fn test_issue_4332_budget_is_per_conversion() {
+        // 预算耗尽只影响本次转换，下一次请求重新计数。
+        let mut hostile = diamond_schema(12);
+        clean_json_schema_with_ref_budget(&mut hostile, 64);
+        assert!(hostile
+            .to_string()
+            .contains("Ref expansion budget exceeded"));
+
+        let mut normal = json!({
+            "$defs": {
+                "Address": {
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } }
+                }
+            },
+            "type": "object",
+            "properties": {
+                "home": { "$ref": "#/$defs/Address" },
+                "work": { "$ref": "#/$defs/Address" }
+            }
+        });
+        clean_json_schema_with_ref_budget(&mut normal, 64);
+        assert_eq!(normal["properties"]["home"]["type"], "object");
+        assert_eq!(
+            normal["properties"]["work"]["properties"]["city"]["type"],
+            "string"
+        );
+        assert!(!normal.to_string().contains("budget"));
+    }
+
+    #[test]
+    fn test_issue_4332_cyclic_ref_still_terminates() {
+        // 循环引用仍由 active_refs 终结，预算不改变既有降级。
+        let mut schema = json!({
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "value": { "type": "string" },
+                        "next": { "$ref": "#/$defs/Node" }
+                    }
+                }
+            },
+            "type": "object",
+            "properties": { "root": { "$ref": "#/$defs/Node" } }
+        });
+        clean_json_schema(&mut schema);
+        let root = &schema["properties"]["root"];
+        assert_eq!(root["type"], "object");
+        assert_eq!(root["properties"]["value"]["type"], "string");
+        let next = &root["properties"]["next"];
+        assert_eq!(next["type"], "object");
+        assert!(next["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Cyclic $ref"));
     }
 
     #[test]
