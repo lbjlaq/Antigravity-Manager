@@ -3,6 +3,18 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.8-beta.1 (2026-12-19)**:
+        -   **[账号切换] 修复 Windows 2.40+ 统一凭据同步 (Ref #4312, #4283, #4346; PR #4315, Thanks to @lbjlaq, @cubelikeplayDaniel)**:
+            -   **Windows 统一凭据槽位同步**: 在 Windows 平台启用 `sync_unified_app_keyring`，通过 `advapi32` 写入 `gemini:antigravity-unified` 统一凭据槽位（保留 `< 2.40.0` 旧版本回退保护），已在 Windows 实机验证 Classic 切号正常生效。
+        -   **[模型与配额] 支持 Gemini Helium 动态发现与档位保留 (Ref #4343; PR #4344, Thanks to @cubelikeplayDaniel)**:
+            -   **无版本号档位识别**: 放行上游实时返回的 `gemini-helium-{low|medium|high|xhigh|tiered-high|tiered-xhigh}` 档位，配额分组归入 `helium` 并归一化为 `gemini-helium`。
+        -   **[代理与认证] 代理 URL 凭据百分号解码 (Fixes #4333; PR #4347, Thanks to @koeria, @cubelikeplayDaniel)**:
+            -   **特殊字符密码兼容**: 在 `parse_and_clean_proxy_url` 返回 Basic auth 凭据前对 username / password 执行百分号解码，修复密码包含 `@`、`:`、`/`、`#` 等编码字符时的 HTTP 407 认证失败问题。
+        -   **[安全与稳定性] 为 JSON Schema `$ref` 菱形展开增加节点预算上限 (Fixes #4332; PR #4338, Thanks to @amazon-yu)**:
+            -   **防止指数级膨胀**: 在单次 `clean_json_schema` 转换内增加 `MAX_REF_EXPANSION_NODES = 10_000` 展开预算并缓存定义节点数，超限时安全降级为带提示的 `string` 节点，避免病态菱形引用打爆内存。
+        -   **[性能与重构] 代理日志保留索引与统计行解码复用 (Ref #2142, #4147; PR #4339, #4342)**:
+            -   减少空闲时的日志重建 I/O 并仅扫描保留索引；抽取统计时间桶共用的聚合行解码逻辑。
+
     *   **v5.0.6-beta.11 (2026-12-17)**:
         -   **调试日志**：在统一的调试面板查看磁盘占用、设置保留上限和清理受管理的日志。清理前核对目录和文件记录，修正网页端目录确认、空路径解析、并发写入重名和清单写入中断后的记录问题。（#4303，PR #4311、#4313、#4314、#4316、#4317，感谢 @lbjlaq、@cubelikeplayDaniel）
         -   **代理启动**：启动失败后保留自动启动偏好，下次启动仍按用户设置尝试。（#3105，PR #4318、#4229，感谢 @cubelikeplayDaniel）

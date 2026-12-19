@@ -3,6 +3,18 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.8-beta.1 (2026-12-19)**:
+        -   **[Account Switching] Sync Windows Antigravity 2.40+ Unified Credentials (Ref #4312, #4283, #4346; PR #4315, Thanks to @lbjlaq, @cubelikeplayDaniel)**:
+            -   **Windows Unified Credential Slot**: Enable `sync_unified_app_keyring` on Windows via `advapi32` targeting `gemini:antigravity-unified` (preserving `< 2.40.0` legacy fallback guards). Verified on real Windows host for Classic account switching.
+        -   **[Models & Quota] Retain Versionless Gemini Helium Live Tiers (Ref #4343; PR #4344, Thanks to @cubelikeplayDaniel)**:
+            -   **Versionless Tier Discovery**: Allow live upstream `gemini-helium-{low|medium|high|xhigh|tiered-high|tiered-xhigh}` tiers through baseline filtering, grouping quota under `helium` and normalizing to `gemini-helium`.
+        -   **[Proxy & Auth] Percent-Decode Proxy URL Credentials for Basic Auth (Fixes #4333; PR #4347, Thanks to @koeria, @cubelikeplayDaniel)**:
+            -   **Special Character Passwords**: Percent-decode username and password in `parse_and_clean_proxy_url` before constructing Basic auth credentials, fixing HTTP 407 failures when credentials contain encoded `@`, `:`, `/`, or `#` characters.
+        -   **[Security & Stability] Bound Diamond `$ref` Expansion in JSON Schema (Fixes #4332; PR #4338, Thanks to @amazon-yu)**:
+            -   **Prevent Exponential Blowup**: Add a per-conversion `MAX_REF_EXPANSION_NODES = 10_000` node budget with cached definition sizes in `clean_json_schema`, degrading oversized expansions safely to annotated `string` nodes.
+        -   **[Performance & Refactor] Proxy Log Retention I/O and Stats Row Decoding (Ref #2142, #4147; PR #4339, #4342)**:
+            -   Avoid idle log rebuilds and scan only the retention index; share aggregate row decoding across token stats time buckets.
+
     *   **v5.0.6-beta.11 (2026-12-17)**:
         -   **Debug logs**: View disk usage, set retention limits and clean up managed logs in one tab. Cleanup verifies the confirmed directory and file records. Fixed web confirmation, empty output paths, concurrent filename collisions and recovery after interrupted manifest writes. (#4303, PR #4311, #4313, #4314, #4316, #4317; thanks to @lbjlaq and @cubelikeplayDaniel)
         -   **Proxy startup**: Preserve the auto-start preference after startup fails so the next launch can retry. (#3105, PR #4318, #4229; thanks to @cubelikeplayDaniel)
