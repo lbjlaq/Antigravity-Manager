@@ -3,6 +3,13 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.8-beta.2 (2026-12-19)**:
+        -   **[模型路由] 补齐 Gemini Helium 裸名路由、显式档位覆盖与 tiered 回退 (Ref #4343; PR #4348, #4352, Thanks to @cubelikeplayDaniel)**:
+            -   **裸名派生与档位覆盖**: 放行裸名 `gemini-helium` 参与派生，并在模型目录尚未同步时提供 `low`、`medium`、`high`、`xhigh` 四档回退；开启 `override_suffixed_models` 后可将显式档位请求按 `effort` 正确切换。
+            -   **账号级同档 tiered 回退**: 当账号仅列出 `gemini-helium-tiered-high` 或 `gemini-helium-tiered-xhigh` 且普通档缺失时，优先匹配该账号实际列出的同档 `tiered` 模型，不提升 `low` 或 `medium`。
+        -   **[代理日志] 支持按需无损压缩大日志正文 (Ref #2142; PR #4349, Thanks to @cubelikeplayDaniel)**:
+            -   **可选压缩降低 WAL 写入**: 新增环境变量开关 `ABV_LOG_BODY_COMPRESSION=1`（默认关闭）；在写锁外对 8 KiB–16 MiB 正文执行有界 gzip 压缩，节省至少 12.5% 才以 BLOB 存储，保留旧文本格式混读、损坏校验和解压大小限制。注意降级至旧版前请先导出日志，旧版无法显示压缩正文。
+
     *   **v5.0.8-beta.1 (2026-12-19)**:
         -   **[账号切换] 修复 Windows 2.40+ 统一凭据同步 (Ref #4312, #4283, #4346; PR #4315, Thanks to @lbjlaq, @cubelikeplayDaniel)**:
             -   **Windows 统一凭据槽位同步**: 在 Windows 平台启用 `sync_unified_app_keyring`，通过 `advapi32` 写入 `gemini:antigravity-unified` 统一凭据槽位（保留 `< 2.40.0` 旧版本回退保护），已在 Windows 实机验证 Classic 切号正常生效。

@@ -3,6 +3,13 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.8-beta.2 (2026-12-19)**:
+        -   **[Model Routing] Support Bare Gemini Helium Routing, Effort Overrides, and Tiered Fallback (Ref #4343; PR #4348, #4352, Thanks to @cubelikeplayDaniel)**:
+            -   **Bare Alias & Effort Override**: Allow bare `gemini-helium` in alias derivation with a `low`/`medium`/`high`/`xhigh` fallback when the catalog has not yet synced, so `override_suffixed_models` switches explicit-tier requests to the requested effort.
+            -   **Per-Account Same-Effort Tiered Fallback**: When an account only exposes `gemini-helium-tiered-high` or `gemini-helium-tiered-xhigh` without the plain tier ID, fall back strictly to that account's matching `tiered` ID without promoting `low` or `medium`.
+        -   **[Proxy Logs] Opt-in Bounded Lossless Compression for Large Log Bodies (Ref #2142; PR #4349, Thanks to @cubelikeplayDaniel)**:
+            -   **Lower WAL Writes When Enabled**: Added `ABV_LOG_BODY_COMPRESSION=1` (disabled by default) to gzip-compress 8 KiB–16 MiB bodies outside the write lock when saving at least 12.5%, preserving mixed reads of legacy text rows, corruption checks, and bounded decompression. Export logs before downgrading to older builds that cannot render compressed blobs.
+
     *   **v5.0.8-beta.1 (2026-12-19)**:
         -   **[Account Switching] Sync Windows Antigravity 2.40+ Unified Credentials (Ref #4312, #4283, #4346; PR #4315, Thanks to @lbjlaq, @cubelikeplayDaniel)**:
             -   **Windows Unified Credential Slot**: Enable `sync_unified_app_keyring` on Windows via `advapi32` targeting `gemini:antigravity-unified` (preserving `< 2.40.0` legacy fallback guards). Verified on real Windows host for Classic account switching.
