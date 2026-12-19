@@ -1434,8 +1434,8 @@ fn apply_account_credentials(
             account.token.is_gcp_tos,
         );
 
-        // 1.2.2 同步 macOS Antigravity 2.40.0+ 统一 Keychain 凭据 (Ref #4269, PR #4280)
-        #[cfg(target_os = "macos")]
+        // 1.2.2 同步 macOS / Windows Antigravity 2.40.0+ 统一凭据 (Ref #4269, #4283, #4312; PR #4280)
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         sync_unified_app_keyring(account, active_exe_path)?;
 
         // 1.3 同步写入系统 Keyring (针对 IDE 2.6.0+ agy 后台语言服务鉴权真理源)
@@ -1519,8 +1519,8 @@ fn apply_account_credentials(
         account.token.is_gcp_tos,
     );
 
-    // 2.1.2 同步 macOS Antigravity 2.40.0+ 统一 Keychain 凭据 (Ref #4269, PR #4280)
-    #[cfg(target_os = "macos")]
+    // 2.1.2 同步 macOS / Windows Antigravity 2.40.0+ 统一凭据 (Ref #4269, #4283, #4312; PR #4280)
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     sync_unified_app_keyring(account, active_exe_path)?;
 
     // 2.2 双写同步：若经典版存储路径下存在 SQLite state.vscdb，执行数据库 Token 注入
@@ -1682,7 +1682,7 @@ fn execute_desktop_account_switch(
     ));
 
     if target_ide == Some("agy") {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         sync_unified_app_keyring(account, None)?;
         write_to_system_keyring(account)?;
         let _ = write_to_file_credentials(account, FileCredentialTarget::AgyCli);
@@ -2003,12 +2003,12 @@ impl SystemIntegration for DesktopIntegration {
 }
 
 /// 辅助方法：向宿主操作系统的 Keychain/Credentials Manager 写入 Token
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn uses_unified_app_keyring(version: &str) -> bool {
     version::compare_version(version, "2.40.0") != std::cmp::Ordering::Less
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn requires_unified_app_keyring(
     version: Option<&str>,
     marker_exists: bool,
@@ -2023,7 +2023,7 @@ fn requires_unified_app_keyring(
     version.map(uses_unified_app_keyring).unwrap_or(true)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn unified_app_payload(raw: &str, account: &crate::models::Account) -> Result<String, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let raw = raw.trim();
@@ -2126,7 +2126,7 @@ fn security_output_with_timeout(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn sync_unified_with<F, W>(
     account: &crate::models::Account,
     marker_exists: bool,
@@ -2159,7 +2159,7 @@ where
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn sync_unified_app_keyring(
     account: &crate::models::Account,
     active_exe_path: Option<&std::path::Path>,
@@ -2182,9 +2182,132 @@ fn sync_unified_app_keyring(
         None
     };
     let requires_unified = requires_unified_app_keyring(detected_version.as_deref(), marker, false);
-    let res = sync_unified_app_keyring_in(account, requires_unified, false, None);
-    invalidate_system_keychain_cache("gemini", "antigravity-unified");
-    res
+    #[cfg(target_os = "macos")]
+    {
+        let res = sync_unified_app_keyring_in(account, requires_unified, false, None);
+        invalidate_system_keychain_cache("gemini", "antigravity-unified");
+        res
+    }
+    #[cfg(target_os = "windows")]
+    {
+        sync_unified_app_keyring_windows(account, requires_unified)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sync_unified_app_keyring_windows(
+    account: &crate::models::Account,
+    marker: bool,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+    const ERROR_NOT_FOUND: i32 = 1168;
+
+    #[repr(C)]
+    struct FILETIME {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct CREDENTIALW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *const u16,
+        comment: *const u16,
+        last_written: FILETIME,
+        credential_blob_size: u32,
+        credential_blob: *const u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *const std::ffi::c_void,
+        target_alias: *const u16,
+        user_name: *const u16,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredReadW(
+            target_name: *const u16,
+            type_: u32,
+            flags: u32,
+            credential: *mut *mut CREDENTIALW,
+        ) -> i32;
+        fn CredWriteW(credential: *const CREDENTIALW, flags: u32) -> i32;
+        fn CredFree(buffer: *mut std::ffi::c_void);
+    }
+
+    let target = "gemini:antigravity-unified";
+    let user = "antigravity-unified";
+    let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let user_wide: Vec<u16> = std::ffi::OsStr::new(user)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let read = || -> Result<Option<String>, String> {
+        let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
+        let ok = unsafe { CredReadW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
+                return Ok(None);
+            }
+            return Err(format!("Cannot read unified Windows credential: {}", err));
+        }
+        if cred_ptr.is_null() {
+            return Ok(None);
+        }
+        let result = unsafe {
+            let cred = &*cred_ptr;
+            let bytes = if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize)
+            };
+            String::from_utf8(bytes.to_vec())
+                .map_err(|e| format!("Unified Windows credential is not valid UTF-8: {}", e))
+        };
+        unsafe {
+            CredFree(cred_ptr as *mut std::ffi::c_void);
+        }
+        result.map(Some)
+    };
+
+    let write = |value: &str| -> Result<(), String> {
+        let secret = value.as_bytes();
+        let cred = CREDENTIALW {
+            flags: 0,
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: target_wide.as_ptr(),
+            comment: ptr::null(),
+            last_written: FILETIME {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            },
+            credential_blob_size: secret.len() as u32,
+            credential_blob: secret.as_ptr(),
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            attribute_count: 0,
+            attributes: ptr::null(),
+            target_alias: ptr::null(),
+            user_name: user_wide.as_ptr(),
+        };
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("Cannot update unified Windows credential: {}", err));
+        }
+        Ok(())
+    };
+
+    sync_unified_with(account, marker, false, read, write)
 }
 
 #[cfg(target_os = "macos")]
@@ -3491,7 +3614,7 @@ impl SystemIntegration for CliIntegration {
         target_ide: Option<&str>,
     ) -> Result<(), String> {
         if target_ide == Some("agy") {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             sync_unified_app_keyring(account, None)?;
             write_to_system_keyring(account)?;
             let _ = write_to_file_credentials(account, FileCredentialTarget::AgyCli);
@@ -3525,7 +3648,7 @@ impl SystemIntegration for CliIntegration {
             ide_exe_str.as_deref(),
         );
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         sync_unified_app_keyring(account, None)?;
         let _ = write_to_system_keyring(account);
         if let Ok(db_path) = db::get_db_path(effective_target) {
