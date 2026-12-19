@@ -3058,6 +3058,12 @@ impl TokenManager {
             return None;
         }
 
+        // #4343: only fall back within the requested effort on the selected account.
+        // The caller has already checked the exact ID. Never promote low/medium.
+        if let Some(tier @ ("high" | "xhigh")) = model.strip_prefix("gemini-helium-") {
+            return Some(vec![format!("gemini-helium-tiered-{tier}")]);
+        }
+
         // Image models: drift ONLY across versions within the SAME tier
         // (pro-image ↔ pro-image, flash-image ↔ flash-image). Never silently downgrade
         // pro→flash. If the account has no model in the requested tier, the name is left
@@ -10076,6 +10082,41 @@ mod tests {
             assert!(!manager
                 .rate_limit_tracker
                 .is_rate_limited("expired", Some("gemini-3-pro-high")));
+        }
+    }
+
+    #[tokio::test]
+    async fn helium_account_tiered_fallback_4343() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir_all(&accounts).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let account = serde_json::json!({
+            "id":"fixture", "email":"fixture@example.invalid", "proxy_disabled":false,
+            "token":{"access_token":"a","refresh_token":"r","expires_in":3600,"expiry_timestamp":now+3600},
+            "quota":{"last_updated":now,"models":[
+                {"name":"gemini-helium-tiered-high","percentage":100,"reset_time":"2030-01-01T00:00:00Z"},
+                {"name":"gemini-helium-tiered-xhigh","percentage":100,"reset_time":"2030-01-01T00:00:00Z"},
+                {"name":"gemini-helium-high","percentage":100,"reset_time":"2030-01-01T00:00:00Z"}
+            ]}
+        });
+        std::fs::write(accounts.join("fixture.json"), account.to_string()).unwrap();
+        std::fs::write(dir.path().join("accounts.json"),r#"{"accounts":[{"id":"fixture","email":"fixture@example.invalid","disabled":false,"proxy_disabled":false}]}"#).unwrap();
+        let manager = TokenManager::new(dir.path().to_path_buf());
+        manager.load_accounts().await.unwrap();
+        for (input, expected) in [
+            ("gemini-helium-high", "gemini-helium-high"),
+            ("gemini-helium-xhigh", "gemini-helium-tiered-xhigh"),
+            ("gemini-helium-low", "gemini-helium-low"),
+            ("gemini-helium-tiered-high", "gemini-helium-tiered-high"),
+            ("gemini-4-hydrogen-high", "gemini-4-hydrogen-high"),
+        ] {
+            assert_eq!(
+                manager
+                    .resolve_dynamic_model_for_account("fixture", input)
+                    .await,
+                expected
+            );
         }
     }
 
