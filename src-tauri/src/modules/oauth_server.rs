@@ -37,8 +37,8 @@ fn oauth_success_html() -> &'static str {
     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
     <html>\
     <body style='font-family: sans-serif; text-align: center; padding: 50px;'>\
-    <h1 style='color: green;'>✅ Authorization Successful!</h1>\
-    <p>You can close this window and return to the application.</p>\
+    <h1 style='color: green;'>Google authorization received</h1>\
+    <p>Return to Antigravity Tools to check the result. You can close this tab.</p>\
     <script>setTimeout(function() { window.close(); }, 2000);</script>\
     </body>\
     </html>"
@@ -54,10 +54,11 @@ fn oauth_fail_html() -> &'static str {
     </html>"
 }
 
-const OAUTH_LISTENER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+pub(super) const OAUTH_LISTENER_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
 const OAUTH_STREAM_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-async fn serve_oauth_callback_listener(
+pub(super) async fn serve_oauth_callback_listener(
     listener: TcpListener,
     expected_state: String,
     tx: mpsc::Sender<Result<String, String>>,
@@ -224,9 +225,8 @@ async fn serve_oauth_callback_listener_with_timeout(
             }
             (None, _) => {
                 crate::modules::logger::log_error(&format!(
-                    "OAuth callback failed to parse code ({}). Raw request (first 512 bytes): {}",
-                    stack_label,
-                    &request.chars().take(512).collect::<String>()
+                    "OAuth callback missing authorization code ({})",
+                    stack_label
                 ));
                 let _ = stream.write_all(oauth_fail_html().as_bytes()).await;
                 let _ = stream.flush().await;

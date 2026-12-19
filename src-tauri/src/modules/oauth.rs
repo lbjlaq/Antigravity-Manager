@@ -17,6 +17,10 @@ pub const BUILTIN_GCP_CLIENT_KEY: &str = "antigravity_gcp";
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
+const TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
+/// tokeninfo only fills in optional metadata. The bound is set on the request, so it
+/// holds whichever client (proxy pool or default) sends it.
+const TOKENINFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const TOKEN_REFRESH_SKEW_SECONDS: i64 = 900;
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -31,8 +35,17 @@ pub struct TokenResponse {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub id_token: Option<String>,
+    /// Space-separated scopes granted to this token, as Google reports them.
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(skip)]
     pub oauth_client_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenInfoResponse {
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -449,6 +462,7 @@ async fn exchange_code_once(
     redirect_uri: &str,
     client_cfg: &OAuthClientConfig,
     proxy_options: Option<&AddAccountProxyOptions>,
+    code_verifier: Option<&str>,
 ) -> Result<TokenResponse, (Option<reqwest::StatusCode>, String)> {
     let (client, strict_mode, proxy_label) = if let Some(opts) = proxy_options {
         let resolved = crate::proxy::proxy_pool::resolve_client_for_add_account(opts, false, 60)
@@ -466,13 +480,16 @@ async fn exchange_code_once(
         (crate::utils::http::get_long_standard_client(), false, None)
     };
 
-    let params = [
+    let mut params = vec![
         ("client_id", client_cfg.client_id.as_str()),
         ("client_secret", client_cfg.client_secret.as_str()),
         ("code", code),
         ("redirect_uri", redirect_uri),
         ("grant_type", "authorization_code"),
     ];
+    if let Some(verifier) = code_verifier {
+        params.push(("code_verifier", verifier));
+    }
 
     tracing::debug!(
         "[OAuth] Sending exchange_code request with User-Agent: {}",
@@ -533,9 +550,8 @@ async fn exchange_code_once(
 
             // Add detailed logs
             crate::modules::logger::log_info(&format!(
-                "Token exchange successful via [{}]! access_token: {}..., refresh_token: {}",
+                "Token exchange successful via [{}], refresh_token: {}",
                 client_cfg.key,
-                &token_res.access_token.chars().take(20).collect::<String>(),
                 if token_res.refresh_token.is_some() {
                     "✓"
                 } else {
@@ -570,6 +586,26 @@ async fn exchange_code_once(
     Err((last_status, last_err_msg))
 }
 
+/// A targeted grant is bound to its original client and PKCE verifier.
+pub(super) async fn exchange_reauth_code(
+    code: &str,
+    redirect_uri: &str,
+    client_key: &str,
+    proxy_options: &AddAccountProxyOptions,
+    verifier: &str,
+) -> Result<TokenResponse, String> {
+    let client = select_auth_client(Some(client_key))?;
+    exchange_code_once(
+        code,
+        redirect_uri,
+        &client,
+        Some(proxy_options),
+        Some(verifier),
+    )
+    .await
+    .map_err(|_| "exchange".to_string())
+}
+
 /// Exchange authorization code for token using optional preferred client and proxy options.
 pub async fn exchange_code_with_options(
     code: &str,
@@ -585,7 +621,7 @@ pub async fn exchange_code_with_options(
     let mut attempt_errors: Vec<String> = Vec::new();
 
     for (idx, client_cfg) in candidates.iter().enumerate() {
-        match exchange_code_once(code, redirect_uri, client_cfg, proxy_options).await {
+        match exchange_code_once(code, redirect_uri, client_cfg, proxy_options, None).await {
             Ok(token_res) => {
                 if idx > 0 {
                     crate::modules::logger::log_info(&format!(
@@ -875,6 +911,47 @@ pub async fn get_user_info_with_options(
     }
 }
 
+/// Ask Google which scopes an access token carries (used once for tokens saved
+/// before `granted_scope` was recorded).
+pub async fn fetch_token_scope(
+    access_token: &str,
+    account_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let client = if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
+        pool.try_get_effective_client(account_id, 15).await?
+    } else {
+        crate::utils::http::get_client()
+    };
+    request_token_scope(&client, TOKENINFO_URL, access_token, TOKENINFO_TIMEOUT).await
+}
+
+/// One tokeninfo request. A timeout or any other failure is returned as an error;
+/// callers then leave the scope unknown, so the account is not flagged.
+pub(crate) async fn request_token_scope(
+    client: &rquest::Client,
+    url: &str,
+    access_token: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, String> {
+    let response = client
+        .post(url)
+        .timeout(timeout)
+        .form(&[("access_token", access_token)])
+        .send()
+        .await
+        .map_err(|e| format!("Token info request failed: {}", e))?;
+
+    if response.status().is_success() {
+        response
+            .json::<TokenInfoResponse>()
+            .await
+            .map(|info| info.scope)
+            .map_err(|e| format!("Token info parsing failed: {}", e))
+    } else {
+        Err(format!("Token info returned HTTP {}", response.status()))
+    }
+}
+
 /// Get user info
 pub async fn get_user_info(
     access_token: &str,
@@ -922,12 +999,98 @@ pub async fn ensure_fresh_token(
         current_token.is_gcp_tos,
         response.id_token.or(current_token.id_token.clone()), // Use new id_token or keep old one
     )
-    .with_oauth_client_key(oauth_client_key))
+    .with_oauth_client_key(oauth_client_key)
+    .with_granted_scope(current_token.scope_after_refresh(response.scope)))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Minimal local tokeninfo endpoint: answers with `body`, or never answers when `None`.
+    pub(crate) async fn local_tokeninfo(body: Option<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            match body {
+                Some(body) => {
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+                None => tokio::time::sleep(std::time::Duration::from_secs(30)).await,
+            }
+        });
+        format!("http://{addr}/tokeninfo")
+    }
+
+    pub(crate) fn local_client() -> rquest::Client {
+        rquest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn tokeninfo_timeout_is_an_error_and_returns_promptly() {
+        let url = local_tokeninfo(None).await;
+        let started = std::time::Instant::now();
+        let result = request_token_scope(
+            &local_client(),
+            &url,
+            "access",
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a hanging tokeninfo must not yield a scope"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn tokeninfo_reads_scope() {
+        let url = local_tokeninfo(Some(
+            r#"{"scope":"openid https://www.googleapis.com/auth/aicode"}"#,
+        ))
+        .await;
+        let scope = request_token_scope(
+            &local_client(),
+            &url,
+            "access",
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scope.as_deref(),
+            Some("openid https://www.googleapis.com/auth/aicode")
+        );
+    }
+
+    #[test]
+    fn tokeninfo_timeout_is_bounded() {
+        assert!(TOKENINFO_TIMEOUT <= std::time::Duration::from_secs(15));
+    }
+
+    #[test]
+    fn test_token_response_reads_scope() {
+        let json = r#"{"access_token":"a","expires_in":3599,"token_type":"Bearer","scope":"openid https://www.googleapis.com/auth/aicode"}"#;
+        let res: TokenResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            res.scope.as_deref(),
+            Some("openid https://www.googleapis.com/auth/aicode")
+        );
+
+        let without = r#"{"access_token":"a","expires_in":3599}"#;
+        let res: TokenResponse = serde_json::from_str(without).unwrap();
+        assert_eq!(res.scope, None);
+    }
 
     #[test]
     fn test_get_auth_url_contains_state() {

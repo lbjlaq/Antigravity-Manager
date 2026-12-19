@@ -23,6 +23,7 @@ pub mod probe;
 pub mod process;
 pub mod proxy_db;
 pub mod quota;
+pub mod reauth;
 pub mod scheduler;
 pub mod security_db;
 pub mod startup_quiet;

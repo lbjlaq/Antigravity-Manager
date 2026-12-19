@@ -122,6 +122,19 @@ export async function refreshAllQuotas(): Promise<RefreshStats> {
 }
 
 // OAuth
+export interface ReauthStart {
+    ticket: string;
+    url: string;
+}
+
+export function prepareAccountReauth(accountId: string): Promise<ReauthStart> {
+    return invoke('prepare_account_reauth', { accountId });
+}
+
+export function checkAccountReauth(ticket: string, cancel = false): Promise<string> {
+    return invoke('check_account_reauth', { ticket, cancel });
+}
+
 export async function startOAuthLogin(
     oauthClientKey?: string,
     proxyOptions?: AddAccountProxyOptions

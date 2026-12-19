@@ -4033,6 +4033,117 @@ pub fn update_account_priority_with_models(
     Ok(account.model_priorities)
 }
 
+/// Record the OAuth scopes of a token that was saved before `granted_scope` existed.
+///
+/// Contract: runs at most one scope lookup per call and only while the scope is
+/// unknown; the lookup runs without any lock held, then only `token.granted_scope`
+/// of the latest saved account is written under the account-file lock, so a
+/// concurrent token refresh is never overwritten. A failed or empty lookup leaves
+/// the scope unknown (the account is then never flagged) and does not fail the
+/// caller's quota refresh.
+pub(crate) async fn backfill_granted_scope<F, Fut>(account: &mut Account, fetch_scope: F)
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    if !account.token.supports_aicode_reauth() || account.token.has_aicode_scope().is_some() {
+        return;
+    }
+
+    let scope = match fetch_scope(account.token.access_token.clone(), account.id.clone()).await {
+        Ok(Some(scope)) if !scope.trim().is_empty() => scope,
+        Ok(_) => return,
+        Err(_) => {
+            modules::logger::log_warn("Could not read optional OAuth scope, leaving it unknown");
+            return;
+        }
+    };
+
+    let id = account.id.clone();
+    let grant = account.token.refresh_token.clone();
+    let access = account.token.access_token.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        save_granted_scope(&id, &grant, &access, &scope).map(|saved| saved.then_some(scope))
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(scope))) => account.token.granted_scope = Some(scope),
+        Ok(Ok(None)) => {} // Another writer has already refreshed this token.
+        _ => modules::logger::log_warn("Could not save optional OAuth scope"),
+    }
+}
+
+/// Serialize with account updates and per-file writes in the existing order.
+/// Resolve paths and the lock handle before the transaction. Only patch the
+/// latest JSON in place so we preserve other clients' fields. Call on a blocking
+/// thread, with no OAuth state held. The patch itself must be pure.
+fn patch_saved_token(
+    account_id: &str,
+    patch: impl FnOnce(&mut serde_json::Value, &TokenData) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let path = get_accounts_dir()?.join(format!("{}.json", account_id));
+    let lock = get_account_lock(account_id);
+    let _index = lock_account_file_updates()?;
+    let _file = lock.lock().map_err(|_| "storage")?;
+    let content = fs::read(&path).map_err(|_| "changed")?;
+    let mut saved: serde_json::Value = serde_json::from_slice(&content).map_err(|_| "storage")?;
+    if saved["id"].as_str() != Some(account_id) {
+        return Err("changed".into());
+    }
+    let old: TokenData = serde_json::from_value(saved["token"].clone()).map_err(|_| "storage")?;
+    if !patch(&mut saved, &old)? {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec_pretty(&saved).map_err(|_| "storage")?;
+    crate::utils::fs::write_atomic(&path, &bytes).map_err(|_| "storage")?;
+    Ok(true)
+}
+
+fn save_granted_scope(
+    account_id: &str,
+    refresh_token: &str,
+    access_token: &str,
+    scope: &str,
+) -> Result<bool, String> {
+    patch_saved_token(account_id, |saved, old| {
+        if old.refresh_token != refresh_token
+            || old.access_token != access_token
+            || old.has_aicode_scope().is_some()
+        {
+            return Ok(false);
+        }
+        saved["token"]["granted_scope"] = serde_json::Value::String(scope.into());
+        Ok(true)
+    })
+}
+
+/// Replace only the OAuth fields of an existing grant. The app may share its
+/// account directory with other clients, so retain their unrecognized fields.
+/// Never recreate a deleted account or repurpose a newer grant.
+pub(super) fn replace_reauthorized_token(
+    account_id: &str,
+    expected_email: &str,
+    previous_grant: &[u8; 32],
+    new_token: &TokenData,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let fields = serde_json::to_value(new_token).map_err(|_| "storage")?;
+    patch_saved_token(account_id, |saved, old| {
+        if saved["email"].as_str() != Some(expected_email)
+            || !old.can_offer_aicode_reauth()
+            || <[u8; 32]>::from(Sha256::digest(old.refresh_token.as_bytes())) != *previous_grant
+        {
+            return Err("changed".into());
+        }
+        let data = saved["token"].as_object_mut().ok_or("storage")?;
+        // An ID token belongs to the previous login if Google didn't return one this time.
+        data.remove("id_token");
+        data.extend(fields.as_object().ok_or("storage")?.clone());
+        Ok(true)
+    })?;
+    Ok(())
+}
+
 /// Update account GCP Project ID.
 ///
 /// When project_id is provided, sets is_gcp_tos to true so the gateway
@@ -5579,6 +5690,7 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
                 is_gcp_tos,
                 refreshed.id_token,
             )
+            .with_granted_scope(account.token.scope_after_refresh(refreshed.scope))
             .with_oauth_client_key(
                 refreshed
                     .oauth_client_key
@@ -7469,6 +7581,13 @@ where
         }
     }
 
+    // Record scopes for older grants so the UI can offer optional consent.
+    // A missing permission alone tells us nothing about session health.
+    backfill_granted_scope(account, |access_token, account_id| async move {
+        oauth::fetch_token_scope(&access_token, Some(&account_id)).await
+    })
+    .await;
+
     // 1.4 为数据面探针补齐 project 上下文。
     // 控制面 loadCodeAssist 对被封禁账号同样返回 200，因此它只用于提供 project，
     // 绝不能作为封禁判据。
@@ -7633,6 +7752,7 @@ where
                     is_gcp_tos,
                     token_res.id_token.clone(),
                 )
+                .with_granted_scope(account.token.scope_after_refresh(token_res.scope.clone()))
                 .with_oauth_client_key(
                     token_res
                         .oauth_client_key
@@ -8273,6 +8393,7 @@ pub async fn batch_import_accounts_logic(
                             is_gcp_tos,
                             token_res.id_token,
                         )
+                        .with_granted_scope(token_res.scope)
                         .with_oauth_client_key(token_res.oauth_client_key);
                         existing_acc.name = user_info.get_display_name();
                         existing_acc.email = real_email.clone();
@@ -8289,6 +8410,7 @@ pub async fn batch_import_accounts_logic(
                             is_gcp_tos,
                             token_res.id_token,
                         )
+                        .with_granted_scope(token_res.scope)
                         .with_oauth_client_key(token_res.oauth_client_key);
                         let mut new_acc = crate::models::Account::new(
                             account_id.clone(),
@@ -8437,4 +8559,253 @@ pub async fn batch_import_accounts_logic(
         failed: failed_count,
         errors: all_errors,
     })
+}
+
+#[cfg(test)]
+mod granted_scope_backfill_tests {
+    use super::*;
+
+    const NO_AICODE: &str = "openid https://www.googleapis.com/auth/cloud-platform";
+
+    fn saved_account(id: &str) -> Account {
+        let token = TokenData::new(
+            "access".into(),
+            format!("refresh-{id}"),
+            3600,
+            Some(format!("{id}@test.invalid")),
+            None,
+            None,
+            false,
+            None,
+        );
+        let account = Account::new(id.into(), format!("{id}@test.invalid"), token);
+        save_account(&account).expect("save fixture account");
+        account
+    }
+
+    fn unique_id(tag: &str) -> String {
+        format!(
+            "scope-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    #[tokio::test]
+    async fn backfill_records_scope_in_memory_and_on_disk() {
+        let _sandbox = crate::modules::config::TestDataDirGuard::new("scope_record");
+        let id = unique_id("record");
+        let mut account = saved_account(&id);
+
+        backfill_granted_scope(&mut account, |access, account_id| async move {
+            assert_eq!(access, "access");
+            assert!(account_id.starts_with("scope-record-"));
+            Ok(Some(NO_AICODE.to_string()))
+        })
+        .await;
+
+        assert_eq!(account.token.granted_scope.as_deref(), Some(NO_AICODE));
+        assert!(account.token.can_offer_aicode_reauth());
+        let on_disk = load_account(&id).unwrap();
+        assert_eq!(on_disk.token.granted_scope.as_deref(), Some(NO_AICODE));
+        let _ = delete_account(&id);
+    }
+
+    #[tokio::test]
+    async fn backfill_skips_lookup_when_scope_is_known() {
+        let _sandbox = crate::modules::config::TestDataDirGuard::new("scope_known");
+        let id = unique_id("known");
+        let mut account = saved_account(&id);
+        account.token.granted_scope = Some(crate::models::token::AICODE_SCOPE.to_string());
+
+        backfill_granted_scope(&mut account, |_, _| async move {
+            panic!("tokeninfo must not be called when the scope is already known")
+        })
+        .await;
+
+        assert!(!account.token.can_offer_aicode_reauth());
+        let _ = delete_account(&id);
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_contact_tokeninfo_for_gcp() {
+        let _sandbox = crate::modules::config::TestDataDirGuard::new("scope_gcp");
+        let mut account = saved_account(&unique_id("gcp"));
+        account.token.is_gcp_tos = true;
+        backfill_granted_scope(&mut account, |_, _| async {
+            panic!("GCP accounts do not use the optional personal flow")
+        })
+        .await;
+        account.token.is_gcp_tos = false;
+        account.token.oauth_client_key = Some("antigravity_gcp".into());
+        backfill_granted_scope(&mut account, |_, _| async {
+            panic!("GCP clients do not use the optional personal flow")
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn legacy_account_tokeninfo_timeout_then_reauthorization_clears_flag() {
+        let _sandbox = crate::modules::config::TestDataDirGuard::new("aicode_reauth");
+        let email = "legacy@test.invalid";
+        let legacy_token = TokenData::new(
+            "old-access".into(),
+            "old-refresh".into(),
+            3600,
+            Some(email.into()),
+            None,
+            None,
+            false,
+            None,
+        );
+        let legacy = upsert_account(email.into(), None, legacy_token).unwrap();
+        let mut account = load_account(&legacy.id).unwrap();
+        assert_eq!(
+            account.token.granted_scope, None,
+            "saved before scopes were recorded"
+        );
+
+        // tokeninfo times out: the scope stays unknown, nothing is flagged or written.
+        let url = crate::modules::oauth::tests::local_tokeninfo(None).await;
+        backfill_granted_scope(&mut account, |access, _| async move {
+            crate::modules::oauth::request_token_scope(
+                &crate::modules::oauth::tests::local_client(),
+                &url,
+                &access,
+                std::time::Duration::from_millis(300),
+            )
+            .await
+        })
+        .await;
+        assert_eq!(account.token.granted_scope, None);
+        assert!(!account.token.can_offer_aicode_reauth());
+        assert_eq!(load_account(&legacy.id).unwrap().token.granted_scope, None);
+
+        // A later lookup succeeds and finds no aicode: the account is flagged.
+        backfill_granted_scope(&mut account, |_, _| async move {
+            Ok(Some(NO_AICODE.to_string()))
+        })
+        .await;
+        assert!(load_account(&legacy.id)
+            .unwrap()
+            .token
+            .can_offer_aicode_reauth());
+
+        // Re-authorization through Google OAuth: the token response grants aicode.
+        let token_res: crate::modules::oauth::TokenResponse = serde_json::from_str(
+            r#"{"access_token":"new-access","expires_in":3599,"refresh_token":"new-refresh","scope":"openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/aicode"}"#,
+        )
+        .unwrap();
+        let token = crate::modules::account_service::oauth_token_data(
+            &token_res,
+            "new-refresh".into(),
+            email.into(),
+            None,
+        );
+        let reauthorized = upsert_account(email.into(), None, token).unwrap();
+        assert_eq!(
+            reauthorized.id, legacy.id,
+            "re-authorization updates the same account"
+        );
+
+        // Reload: the flag is gone, also in the account list the UI reads.
+        let mut reloaded = load_account(&legacy.id).unwrap();
+        assert_eq!(
+            reloaded.token.has_aicode_scope(),
+            Some(true),
+            "new grant is saved"
+        );
+        assert!(!reloaded.token.can_offer_aicode_reauth());
+        let listed = list_accounts().unwrap();
+        let listed = listed.iter().find(|a| a.id == legacy.id).unwrap();
+        assert!(!listed.token.can_offer_aicode_reauth());
+
+        // A lookup still in flight for the old token cannot bring the flag back,
+        // and the new token is not looked up again.
+        assert!(!save_granted_scope(&legacy.id, "old-refresh", "old-access", NO_AICODE).unwrap());
+        assert!(!load_account(&legacy.id)
+            .unwrap()
+            .token
+            .can_offer_aicode_reauth());
+        backfill_granted_scope(&mut reloaded, |_, _| async move {
+            panic!("a known scope must not be looked up again")
+        })
+        .await;
+        assert!(!reloaded.token.can_offer_aicode_reauth());
+    }
+
+    #[tokio::test]
+    async fn backfill_preserves_extensions_and_skips_superseded_access_tokens() {
+        use crate::models::token::AICODE_SCOPE;
+        let _sandbox = crate::modules::config::TestDataDirGuard::new("scope_race");
+        let id = unique_id("race");
+        let mut stale = saved_account(&id);
+        let path = get_accounts_dir().unwrap().join(format!("{id}.json"));
+        let mut saved = serde_json::to_value(&stale).unwrap();
+        saved["other_client"] = serde_json::json!(17);
+        saved["token"]["custom"] = serde_json::json!("keep");
+        saved["token"]["access_token"] = serde_json::json!("new-access");
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        // A new access token can share the same refresh token.
+        backfill_granted_scope(&mut stale, |_, _| async { Ok(Some(NO_AICODE.into())) }).await;
+        assert!(stale.token.granted_scope.is_none());
+        let mut latest = load_account(&id).unwrap();
+        assert!(latest.token.granted_scope.is_none());
+
+        // Once another lookup has filled the field, a late result must lose.
+        let mut late = latest.clone();
+        backfill_granted_scope(&mut latest, |_, _| async { Ok(Some(AICODE_SCOPE.into())) }).await;
+        backfill_granted_scope(&mut late, |_, _| async { Ok(Some(NO_AICODE.into())) }).await;
+        assert!(!late.token.can_offer_aicode_reauth());
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        saved["token"]["granted_scope"] = serde_json::json!(AICODE_SCOPE);
+        assert_eq!(after, saved);
+    }
+
+    #[tokio::test]
+    async fn backfill_failure_leaves_scope_unknown() {
+        let _sandbox = crate::modules::config::TestDataDirGuard::new("scope_fail");
+        let id = unique_id("fail");
+        let mut account = saved_account(&id);
+
+        backfill_granted_scope(&mut account, |_, _| async move {
+            Err("network down".to_string())
+        })
+        .await;
+        assert_eq!(account.token.granted_scope, None);
+        assert!(!account.token.can_offer_aicode_reauth());
+
+        backfill_granted_scope(&mut account, |_, _| async move { Ok(None) }).await;
+        assert_eq!(account.token.granted_scope, None);
+        assert_eq!(load_account(&id).unwrap().token.granted_scope, None);
+        let _ = delete_account(&id);
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_overwrite_a_reauthorized_account() {
+        let _sandbox = crate::modules::config::TestDataDirGuard::new("scope_reauth");
+        let id = unique_id("reauth");
+        let mut stale = saved_account(&id);
+
+        // The account is authorized again (new refresh token) while the lookup runs.
+        let mut latest = load_account(&id).unwrap();
+        latest.token.refresh_token = "refresh-new-grant".into();
+        save_account(&latest).unwrap();
+
+        backfill_granted_scope(
+            &mut stale,
+            |_, _| async move { Ok(Some(NO_AICODE.to_string())) },
+        )
+        .await;
+
+        assert_eq!(stale.token.granted_scope, None);
+        let on_disk = load_account(&id).unwrap();
+        assert_eq!(on_disk.token.refresh_token, "refresh-new-grant");
+        assert_eq!(on_disk.token.granted_scope, None);
+        let _ = delete_account(&id);
+    }
 }

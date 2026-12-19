@@ -1015,6 +1015,7 @@ mod tests {
             session_id: None,
             is_gcp_tos: false,
             id_token: None,
+            granted_scope: None,
         };
         let account = crate::models::Account::new(
             "denied_test".to_string(),

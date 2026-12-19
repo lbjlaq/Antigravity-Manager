@@ -1,5 +1,30 @@
 import type { Account } from '../types/account';
 
+/** Additional grant requested during optional account reauthorization. */
+export const AICODE_SCOPE = 'https://www.googleapis.com/auth/aicode';
+/** Unified Google sessions use a different authorization flow. */
+export const UNIFIED_SESSION_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
+
+/**
+ * Offer manual consent when a personal grant is known to lack aicode.
+ * The desktop client can still use CCPA. Keep eligibility independent.
+ */
+export function canOfferAicodeReauth(account: Pick<Account, 'token' | 'aicode_reauth_available' | 'needs_aicode_reauth'>): boolean {
+    // Web/headless mode: the API computes the flag because it does not return tokens.
+    if (typeof account.aicode_reauth_available === 'boolean') return account.aicode_reauth_available;
+    if (typeof account.needs_aicode_reauth === 'boolean') return account.needs_aicode_reauth;
+    const token = account.token;
+    const scopes = token?.granted_scope?.trim();
+    if (!scopes) return false;
+    if (token.is_gcp_tos) return false;
+    const clientKey = token.oauth_client_key?.trim().toLowerCase();
+    if (clientKey && (clientKey === 'antigravity_gcp' || clientKey.includes('gcp') || clientKey.includes('vertex'))) {
+        return false;
+    }
+    const granted = scopes.split(/\s+/);
+    return !granted.includes(AICODE_SCOPE) && !granted.includes(UNIFIED_SESSION_SCOPE);
+}
+
 export function isValidationBlockActive(
     account: Account,
     _nowSeconds: number = Math.floor(Date.now() / 1000)

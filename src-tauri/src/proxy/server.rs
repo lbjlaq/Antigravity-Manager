@@ -315,6 +315,9 @@ struct AccountResponse {
     qos_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     qos_reset_seconds: Option<u64>,
+    /// Personal token known to lack the aicode scope (see `TokenData::can_offer_aicode_reauth`).
+    /// Offer optional consent without exposing grants or declaring an account unusable.
+    aicode_reauth_available: bool,
 }
 
 #[derive(Serialize)]
@@ -436,6 +439,7 @@ fn to_account_response(
         ban_appeal_url: account.ban_appeal_url.clone(),
         qos_status: account.qos_status.clone(),
         qos_reset_seconds: account.qos_reset_seconds,
+        aicode_reauth_available: account.token.can_offer_aicode_reauth(),
     }
 }
 
@@ -1097,6 +1101,11 @@ impl AxumServer {
                 get(admin_get_preferred_account).post(admin_set_preferred_account),
             )
             .route("/accounts/oauth/prepare", post(admin_prepare_oauth_url))
+            .route(
+                "/accounts/reauth/prepare",
+                post(admin_prepare_account_reauth),
+            )
+            .route("/accounts/reauth/check", post(admin_check_account_reauth))
             .route("/accounts/oauth/start", post(admin_start_oauth_login))
             .route("/accounts/oauth/complete", post(admin_complete_oauth_login))
             .route("/accounts/oauth/cancel", post(admin_cancel_oauth_login))
@@ -1818,7 +1827,9 @@ async fn admin_list_accounts(
                 .qos_guardian
                 .get_jailed_remaining_seconds(&acc.id);
 
+            let aicode_reauth_available = acc.token.can_offer_aicode_reauth();
             AccountResponse {
+                aicode_reauth_available,
                 id: acc.id,
                 email: acc.email,
                 name: acc.name,
@@ -1933,7 +1944,9 @@ async fn admin_get_current_account(
                 .qos_guardian
                 .get_jailed_remaining_seconds(&acc.id);
 
+            let aicode_reauth_available = acc.token.can_offer_aicode_reauth();
             AccountResponse {
+                aicode_reauth_available,
                 id: acc.id,
                 email: acc.email,
                 name: acc.name,
@@ -2161,6 +2174,51 @@ struct AdminOAuthRequest {
     proxy_id: Option<String>,
     #[serde(default, alias = "strictProxy", alias = "strict_proxy")]
     strict_proxy: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReauthRequest {
+    account_id: String,
+}
+
+#[derive(Deserialize)]
+struct ReauthCheck {
+    ticket: String,
+    #[serde(default)]
+    cancel: bool,
+}
+
+async fn admin_prepare_account_reauth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReauthRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let port = state.security.read().await.port;
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get("host"))
+        .and_then(|v| v.to_str().ok());
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok());
+    let start = crate::modules::reauth::prepare(&req.account_id, |client| {
+        Some(get_oauth_redirect_uri(port, host, proto, Some(client)))
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: error.to_string(),
+            }),
+        )
+    })?;
+    Ok(([("cache-control", "no-store")], Json(start)))
+}
+
+async fn admin_check_account_reauth(Json(req): Json<ReauthCheck>) -> Json<&'static str> {
+    Json(crate::modules::reauth::check(&req.ticket, req.cancel))
 }
 
 async fn admin_prepare_oauth_url(
@@ -4917,6 +4975,17 @@ async fn handle_oauth_callback(
     Query(params): Query<OAuthParams>,
     State(state): State<AppState>,
 ) -> Result<Html<String>, StatusCode> {
+    if let Some(received) = crate::modules::reauth::web_callback(
+        params.state.as_deref(),
+        params.code.as_deref(),
+        params.error.is_some(),
+    ) {
+        return Ok(Html(if received {
+            "<p>Google authorization received. Return to Antigravity Tools to check the result.</p><script>setTimeout(() => window.close(), 800)</script>".to_string()
+        } else {
+            oauth_failure_html("Authorization did not complete. Return to Antigravity Tools.")
+        }));
+    }
     // A legitimate callback always belongs to a flow registered by the desktop or
     // the web login entry point (both store `state` in the shared flow registry).
     // Validate against it before any side effect (cancel / code exchange), which
@@ -6632,6 +6701,40 @@ pub(crate) mod admin_parity_tests {
         DroidSyncRequest, DroidSyncStatusRequest, LogsFilterQuery, SetPreferredAccountRequest,
         StatsPeriodQuery,
     };
+
+    #[test]
+    fn account_web_response_reports_optional_aicode_action() {
+        let token = crate::models::TokenData::new(
+            "test".into(),
+            "test".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let mut account = crate::models::Account::new(
+            "test-reauth".into(),
+            "test-reauth@test.invalid".into(),
+            token,
+        );
+        let flag = |account: &crate::models::Account| {
+            let payload = serde_json::to_value(super::to_account_response(account, &None)).unwrap();
+            assert!(payload.get("granted_scope").is_none());
+            assert!(payload.get("token").is_none());
+            assert!(payload.get("needs_aicode_reauth").is_none());
+            payload.get("aicode_reauth_available").cloned()
+        };
+
+        // Unknown scopes are not flagged.
+        assert_eq!(flag(&account), Some(serde_json::json!(false)));
+        account.token.granted_scope =
+            Some("openid https://www.googleapis.com/auth/cloud-platform".into());
+        assert_eq!(flag(&account), Some(serde_json::json!(true)));
+        account.token.granted_scope = Some(crate::models::token::AICODE_SCOPE.into());
+        assert_eq!(flag(&account), Some(serde_json::json!(false)));
+    }
 
     #[tokio::test]
     async fn debug_usage_matches_desktop_and_reflects_live_directory_changes() {

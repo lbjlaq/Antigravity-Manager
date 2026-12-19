@@ -5788,8 +5788,13 @@ impl TokenManager {
         let id_token = token_response.id_token.clone();
         let refresh_token = token_response.refresh_token.clone();
         let oauth_client_key = token_response.oauth_client_key.clone();
+        let granted_scope = token_response.scope.clone();
         let expiry_timestamp = now + expires_in;
         update_account_json(&path, move |content| {
+            if let Some(scope) = granted_scope.filter(|s| !s.trim().is_empty()) {
+                content["token"]["granted_scope"] = serde_json::Value::String(scope);
+            }
+
             content["token"]["access_token"] = serde_json::Value::String(access_token);
             content["token"]["expires_in"] = serde_json::Value::Number(expires_in.into());
             content["token"]["expiry_timestamp"] =
@@ -16712,6 +16717,81 @@ mod tests {
             failover_1, failover_2,
             "Failover anchor must also be deterministic across restarts"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+}
+
+#[cfg(test)]
+mod granted_scope_persistence_tests {
+    use super::*;
+
+    fn token_response(scope: Option<&str>) -> crate::modules::oauth::TokenResponse {
+        crate::modules::oauth::TokenResponse {
+            access_token: "atk-new".to_string(),
+            expires_in: 3599,
+            token_type: "Bearer".to_string(),
+            refresh_token: None,
+            id_token: None,
+            scope: scope.map(str::to_string),
+            oauth_client_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_refresh_persists_granted_scope_and_keeps_it_when_absent() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-token-manager-test-granted-scope-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let acc_json = serde_json::json!({
+            "id": "acc-scope",
+            "email": "scope@test.com",
+            "token": {
+                "token_type": "Bearer",
+                "access_token": "atk",
+                "refresh_token": "rtk",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        let path = accounts_dir.join("acc-scope.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&acc_json).unwrap()).unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        manager.load_accounts().await.unwrap();
+        assert_eq!(manager.tokens.len(), 1);
+
+        let read_token = || -> serde_json::Value {
+            let saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            saved["token"].clone()
+        };
+
+        let no_aicode = "openid https://www.googleapis.com/auth/cloud-platform";
+        manager
+            .save_refreshed_token("acc-scope", &token_response(Some(no_aicode)))
+            .await
+            .unwrap();
+        let token = read_token();
+        assert_eq!(token["access_token"], "atk-new");
+        assert_eq!(token["granted_scope"], no_aicode);
+        let parsed: crate::models::TokenData = serde_json::from_value(token).unwrap();
+        assert!(parsed.can_offer_aicode_reauth());
+
+        // A refresh response without `scope` must not erase the recorded scope.
+        manager
+            .save_refreshed_token("acc-scope", &token_response(None))
+            .await
+            .unwrap();
+        assert_eq!(read_token()["granted_scope"], no_aicode);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

@@ -22,6 +22,10 @@ export interface ModelAccessRule {
 export interface Account {
     id: string;
     email: string;
+    /** Set by the web/headless API, which does not return tokens. */
+    aicode_reauth_available?: boolean;
+    /** Legacy PR build. Only used as an optional consent hint. */
+    needs_aicode_reauth?: boolean;
     name?: string;
     priority?: number;
     model_priorities?: ModelPriorities;
@@ -90,6 +94,8 @@ export interface TokenData {
     project_id?: string;
     is_gcp_tos?: boolean;
     oauth_client_key?: string;
+    /** Space-separated OAuth scopes Google reports for the token; absent until checked. */
+    granted_scope?: string;
 }
 
 export type AccountTier = 'ultra' | 'pro' | 'plus' | 'enterprise' | 'free';

@@ -65,6 +65,7 @@ import AccountSwitchMenu from './AccountSwitchMenu';
 import { QoSStatusBadge } from './QoSStatusBadge';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { isValidationBlockActive } from '../../utils/accountStatus';
+import { ReauthButton } from './AccountReauth';
 import { parseTags } from '../../utils/tagUtils';
 import { isFlagshipModel } from '../../utils/modelCategory';
 import {
@@ -519,6 +520,7 @@ function AccountRowContent({
                                 <span>{validationBlockedLabel}</span>
                             </span>
                         )}
+                        <ReauthButton account={account} />
                         {account.forbidden_models && account.forbidden_models.length > 0 && (
                             account.forbidden_models.map((fm) => (
                                 <button
