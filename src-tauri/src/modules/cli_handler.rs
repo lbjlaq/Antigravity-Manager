@@ -3432,6 +3432,16 @@ mod tests {
 
         acc.validation_blocked = false;
         acc.validation_blocked_until = None;
+        acc.token.granted_scope =
+            Some("openid https://www.googleapis.com/auth/cloud-platform".to_string());
+        assert_eq!(describe_cli_account_ineligibility(&acc, now), None);
+        assert_eq!(
+            format_cli_account_status_badge(&summary, Some(&acc), now),
+            badge_normal
+        );
+        acc.token.granted_scope = None;
+        assert_eq!(describe_cli_account_ineligibility(&acc, now), None);
+
         let mut q_forb = crate::models::QuotaData::new();
         q_forb.is_forbidden = true;
         acc.quota = Some(q_forb);

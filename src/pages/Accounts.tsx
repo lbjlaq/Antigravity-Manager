@@ -21,6 +21,7 @@ import AccountDetailsDialog from "../components/accounts/AccountDetailsDialog";
 import AccountGrid from "../components/accounts/AccountGrid";
 import AccountTable from "../components/accounts/AccountTable";
 import AddAccountDialog from "../components/accounts/AddAccountDialog";
+import { AccountReauthProvider, BatchReauthButton } from "../components/accounts/AccountReauth";
 import RefreshMenuControl from "../components/accounts/RefreshMenuControl";
 import DeviceFingerprintDialog from "../components/accounts/DeviceFingerprintDialog";
 import ModalDialog from "../components/common/ModalDialog";
@@ -42,7 +43,7 @@ import {
   type AccountSortState,
   type QuotaSortMetric,
 } from "../utils/accountSort";
-import { isAccountAbnormal } from "../utils/accountStatus";
+import { isAccountAbnormal, canOfferAicodeReauth } from "../utils/accountStatus";
 import { cn } from "../utils/cn";
 import { isTauri } from "../utils/env";
 import { request as invoke } from "../utils/request";
@@ -50,7 +51,7 @@ import { useTranslation } from "react-i18next";
 import { motion } from "framer-motion";
 import { useLocation } from "react-router-dom";
 
-type FilterType = "all" | "pro" | "plus" | "ultra" | "enterprise" | "free" | "abnormal";
+type FilterType = "all" | "pro" | "plus" | "ultra" | "enterprise" | "free" | "abnormal" | "reauth";
 type ViewMode = "list" | "grid";
 
 
@@ -413,6 +414,7 @@ function Accounts() {
       enterprise: searchedAccounts.filter((a) => getAccountTier(a) === "enterprise").length,
       free: searchedAccounts.filter((a) => getAccountTier(a) === "free").length,
       abnormal: searchedAccounts.filter(isAccountAbnormal).length,
+      reauth: searchedAccounts.filter(canOfferAicodeReauth).length,
     };
   }, [searchedAccounts]);
 
@@ -430,6 +432,7 @@ function Accounts() {
   const filteredAccounts = useMemo(() => {
     if (filter === "all") return searchedAccounts;
     if (filter === "abnormal") return searchedAccounts.filter(isAccountAbnormal);
+    if (filter === "reauth") return searchedAccounts.filter(canOfferAicodeReauth);
     return searchedAccounts.filter((a) => getAccountTier(a) === filter);
   }, [searchedAccounts, filter]);
 
@@ -452,6 +455,17 @@ function Accounts() {
   const handlePageChange = (page: number) => {
     setCurrentPage(page);
   };
+
+  const totalPages = Math.ceil(filteredAccounts.length / ITEMS_PER_PAGE);
+  useEffect(() => {
+    if (filter === 'reauth' && accounts.length > 0 && !accounts.some(canOfferAicodeReauth)) {
+      setFilter('all');
+    }
+  }, [accounts, filter]);
+
+  useEffect(() => {
+    if (filter === 'reauth' && currentPage > Math.max(1, totalPages)) setCurrentPage(Math.max(1, totalPages));
+  }, [currentPage, filter, totalPages]);
 
   // 清空选择当过滤改变 并重置分页
   useEffect(() => {
@@ -961,6 +975,7 @@ function Accounts() {
   };
 
   return (
+    <AccountReauthProvider>
     <motion.div
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
@@ -1290,12 +1305,37 @@ function Accounts() {
               {filterCounts.abnormal}
             </span>
           </button>
+
+          {/* Optional consent for personal accounts with a known scope gap. */}
+          {(filterCounts.reauth > 0 || filter === 'reauth') && (
+          <button
+            className={cn(
+              "flex px-2 md:px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all items-center gap-1 whitespace-nowrap shrink-0",
+              filter === 'reauth'
+                ? "bg-white dark:bg-base-100 text-slate-600 dark:text-slate-400 shadow-sm ring-1 ring-slate-500/20"
+                : "text-slate-600 dark:text-slate-400 hover:text-slate-700 hover:bg-slate-50/50 dark:hover:bg-slate-950/20"
+            )}
+            onClick={() => setFilter('reauth')}
+            title={`${t('accounts.needs_reauth_tooltip')} (${filterCounts.reauth})`}
+          >
+            <span className="hidden md:inline">{t('accounts.filter_reauth')}</span>
+            <span className={cn(
+              "px-1.5 py-0.5 rounded-md text-[10px] font-bold transition-colors",
+              filter === 'reauth'
+                ? "bg-slate-100 dark:bg-slate-500/20 text-slate-600 dark:text-slate-400"
+                : "bg-slate-100/80 dark:bg-slate-900/40 text-slate-600 dark:text-slate-400 font-extrabold"
+            )}>
+              {filterCounts.reauth}
+            </span>
+          </button>
+          )}
         </div>
 
         <div className="flex-1 min-w-[8px]" />
 
         {/* 操作按钮组 */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <BatchReauthButton accounts={accounts} />
           <AddAccountDialog onAdd={handleAddAccount} showText={false} />
 
           <RefreshMenuControl
@@ -1397,6 +1437,7 @@ function Accounts() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <BatchReauthButton accounts={accounts} selected={selectedIds} />
             <button
               type="button"
               onClick={() => handleBatchToggleProxy(true)}
@@ -1586,7 +1627,7 @@ function Accounts() {
         <div className="flex-none">
           <Pagination
             currentPage={currentPage}
-            totalPages={Math.ceil(filteredAccounts.length / ITEMS_PER_PAGE)}
+            totalPages={totalPages}
             onPageChange={handlePageChange}
             totalItems={filteredAccounts.length}
             itemsPerPage={ITEMS_PER_PAGE}
@@ -1746,6 +1787,7 @@ function Accounts() {
         </div>
       )}
     </motion.div>
+    </AccountReauthProvider>
   );
 }
 

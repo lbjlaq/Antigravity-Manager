@@ -18,6 +18,7 @@ import { QoSStatusBadge } from './QoSStatusBadge';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { getGroupQuotaSummaries, formatFlagshipBadgeLabel } from '../../utils/quotaDisplay';
 import { isValidationBlockActive } from '../../utils/accountStatus';
+import { ReauthButton } from './AccountReauth';
 import { parseTags } from '../../utils/tagUtils';
 import { isFlagshipModel } from '../../utils/modelCategory';
 import AccountActionsModal from './AccountActionsModal';
@@ -272,6 +273,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                     {validationBlockedLabel.toUpperCase()}
                                 </span>
                             )}
+                            <ReauthButton account={account} />
                             <QoSStatusBadge
                                 status={account.qos_status}
                                 resetSeconds={account.qos_reset_seconds}

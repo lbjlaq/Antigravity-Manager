@@ -1338,6 +1338,39 @@ mod tests {
     }
 
     #[test]
+    fn test_find_best_candidate_keeps_accounts_missing_aicode_scope() {
+        let current = make_test_account("current", "cur@test.com", 5, 5, None);
+        let mut no_aicode = make_test_account("no_aicode", "n@test.com", 90, 90, Some("ULTRA"));
+        no_aicode.token = no_aicode.token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/cloud-platform".to_string(),
+        ));
+        let mut ok = make_test_account("ok", "ok@test.com", 60, 60, Some("FREE"));
+        ok.token = ok.token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/aicode".to_string(),
+        ));
+        let unknown = make_test_account("unknown", "u@test.com", 50, 50, Some("FREE"));
+
+        let monitored = vec!["claude".to_string()];
+        let mut accounts = vec![current, no_aicode, ok, unknown];
+
+        let best = find_best_candidate("current", &accounts, 10, &monitored).unwrap();
+        assert_eq!(best.id, "no_aicode");
+
+        // A real verification block still takes precedence over quota and tier.
+        accounts[1].validation_blocked = true;
+        let best = find_best_candidate("current", &accounts, 10, &monitored).unwrap();
+        assert_eq!(best.id, "ok");
+
+        // Accounts whose scopes are not known yet stay eligible.
+        let only_unknown = vec![
+            make_test_account("current", "cur@test.com", 5, 5, None),
+            make_test_account("unknown", "u@test.com", 50, 50, Some("FREE")),
+        ];
+        let best = find_best_candidate("current", &only_unknown, 10, &monitored).unwrap();
+        assert_eq!(best.id, "unknown");
+    }
+
+    #[test]
     fn test_calculate_candidate_score_tier_hierarchy() {
         let monitored = vec!["claude".to_string()];
         let ultra = make_test_account("u", "u@test.com", 50, 50, Some("ULTRA"));
@@ -1638,6 +1671,33 @@ mod tests {
         assert_eq!(picked_no_desktop.id, "pool_hi");
     }
 
+    #[test]
+    fn test_select_candidate_aligns_with_running_desktop_regardless_of_aicode() {
+        let monitored = vec!["gemini".to_string()];
+        let agy_cur = make_test_account("agy_cur", "agy@test.com", 0, 0, Some("PRO"));
+        let mut desk = make_test_account("desk", "desk@test.com", 40, 100, Some("PRO"));
+        desk.token = desk.token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/cloud-platform".to_string(),
+        ));
+        let pool = make_test_account("pool", "pool@test.com", 30, 100, Some("PRO"));
+        let mut accounts = vec![agy_cur, desk, pool];
+
+        // A working desktop session can be using the CCPA fallback.
+        let picked =
+            select_candidate_for_target("agy", "agy_cur", &accounts, 10, &monitored, &["desk"])
+                .unwrap();
+        assert_eq!(picked.id, "desk");
+
+        // Granting aicode does not change the choice.
+        accounts[1].token = accounts[1].token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/aicode".to_string(),
+        ));
+        let picked =
+            select_candidate_for_target("agy", "agy_cur", &accounts, 10, &monitored, &["desk"])
+                .unwrap();
+        assert_eq!(picked.id, "desk");
+    }
+
     static TEST_SCHEDULER_LOCK: Lazy<tokio::sync::Mutex<()>> =
         Lazy::new(|| tokio::sync::Mutex::new(()));
 
@@ -1902,6 +1962,80 @@ mod tests {
                 ("agy".to_string(), "cand_best".to_string()),
                 ("acp".to_string(), "cand_best".to_string()),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_and_auto_switch_all_keeps_candidate_before_and_after_optional_reauth() {
+        let _scheduler_guard = TEST_SCHEDULER_LOCK.lock().await;
+        let mut cfg = crate::models::AppConfig::new();
+        cfg.classic_auto_switch.enabled = true;
+        cfg.classic_auto_switch.threshold_percentage = 10;
+        cfg.classic_auto_switch.monitored_models = vec!["gemini".to_string()];
+        cfg.classic_auto_switch.targets = vec!["classic".to_string()];
+
+        let status = ActiveClientsStatus {
+            classic_account_id: Some("classic_cur".to_string()),
+            classic_email: Some("classic@test.com".to_string()),
+            ..Default::default()
+        };
+        let mut legacy = make_test_account("legacy", "legacy@test.com", 90, 100, Some("PRO"));
+        legacy.token = legacy.token.clone().with_granted_scope(Some(
+            "openid https://www.googleapis.com/auth/cloud-platform".to_string(),
+        ));
+        let accounts = vec![
+            make_test_account("classic_cur", "classic@test.com", 5, 100, Some("PRO")),
+            legacy,
+        ];
+
+        let mock = std::sync::Arc::new(MockSchedulerEnv::new(
+            cfg, true, false, false, status, accounts,
+        ));
+        let _seam_guard = install_test_seam(mock.clone());
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+
+        // Missing scope alone must never remove the only eligible candidate.
+        let switched = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("run before re-authorization timed out")
+        .unwrap();
+        assert_eq!(
+            switched,
+            vec![("classic".to_string(), "legacy@test.com".to_string())]
+        );
+        assert_eq!(
+            *mock.recorded_switches.lock().unwrap(),
+            vec![("classic".to_string(), "legacy".to_string())]
+        );
+        mock.recorded_switches.lock().unwrap().clear();
+        clear_target_cooldowns_for_test();
+
+        // Re-authorization replaces the token; the new grant includes aicode.
+        {
+            let mut accounts = mock.accounts.lock().unwrap();
+            let legacy = accounts.iter_mut().find(|a| a.id == "legacy").unwrap();
+            legacy.token = legacy.token.clone().with_granted_scope(Some(
+                "openid https://www.googleapis.com/auth/aicode".to_string(),
+            ));
+        }
+
+        let switched = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            check_and_auto_switch_all(&proxy_state, None),
+        )
+        .await
+        .expect("run after re-authorization timed out")
+        .unwrap();
+        assert_eq!(
+            switched,
+            vec![("classic".to_string(), "legacy@test.com".to_string())]
+        );
+        assert_eq!(
+            *mock.recorded_switches.lock().unwrap(),
+            vec![("classic".to_string(), "legacy".to_string())]
         );
     }
 

@@ -14,6 +14,7 @@ import {
     isLocationUnsupportedReason,
     isValidationBlockActive,
     shouldOfferFallbackBanAppeal,
+    canOfferAicodeReauth,
 } from '../accountStatus';
 
 let passed = 0;
@@ -426,6 +427,90 @@ test('validation lock stays active after re-probe cooldown expires', () => {
     acc.validation_blocked = false;
     acc.validation_blocked_until = undefined;
     assertEqual(isValidationBlockActive(acc, nowSeconds), false);
+});
+
+test('Optional consent is independent of health and real verification gates', () => {
+    const account = makeAccount();
+    const legacy = { ...account, token: { ...account.token, granted_scope: 'openid' } };
+    assertEqual(canOfferAicodeReauth(legacy), true);
+    assertEqual(isAccountAbnormal(legacy), false);
+    assertEqual(isAccountHealthy(legacy), true);
+    assertEqual(isAccountRestricted(legacy), false);
+    const blocked = { ...legacy, validation_blocked: true };
+    assertEqual(isAccountHealthy(blocked), false);
+    assertEqual(isAccountRestricted(blocked), true);
+    assertEqual(canOfferAicodeReauth({ needs_aicode_reauth: true } as Account), true);
+    assertEqual(canOfferAicodeReauth({ aicode_reauth_available: false, needs_aicode_reauth: true } as Account), false);
+});
+
+test('canOfferAicodeReauth flags only personal tokens known to lack the aicode scope', () => {
+    const withScope = (granted_scope?: string, extra: Partial<Account['token']> = {}) =>
+        makeAccount({ token: { ...makeAccount().token, granted_scope, ...extra } });
+
+    assertEqual(canOfferAicodeReauth(withScope(undefined)), false, 'unknown scope is not flagged');
+    assertEqual(canOfferAicodeReauth(withScope('  ')), false, 'blank scope is not flagged');
+    assertEqual(
+        canOfferAicodeReauth(withScope('openid https://www.googleapis.com/auth/cloud-platform')),
+        true,
+        'missing aicode is flagged'
+    );
+    assertEqual(
+        canOfferAicodeReauth(withScope('openid https://www.googleapis.com/auth/aicode')),
+        false,
+        'aicode present is not flagged'
+    );
+    assertEqual(
+        canOfferAicodeReauth(withScope('https://www.googleapis.com/auth/aicode.readonly')),
+        true,
+        'a longer scope name does not count as aicode'
+    );
+    assertEqual(
+        canOfferAicodeReauth(withScope('openid', { is_gcp_tos: true })),
+        false,
+        'GCP ToS tokens are not flagged'
+    );
+    assertEqual(
+        canOfferAicodeReauth(withScope('openid', { oauth_client_key: 'antigravity_gcp' })),
+        false,
+        'enterprise client tokens are not flagged'
+    );
+    assertEqual(
+        canOfferAicodeReauth(withScope('openid https://www.googleapis.com/auth/flexible-api')),
+        false,
+        'Unified Google Session tokens are not flagged'
+    );
+    assertEqual(
+        canOfferAicodeReauth(makeAccount({ aicode_reauth_available: true, token: undefined as any })),
+        true,
+        'web/headless flag is used when the token is not returned'
+    );
+    assertEqual(
+        canOfferAicodeReauth(makeAccount({ aicode_reauth_available: false })),
+        false,
+        'web/headless flag false wins'
+    );
+});
+
+test('re-auth consent action clears once the reloaded account carries aicode', () => {
+    const NO_AICODE = 'openid https://www.googleapis.com/auth/cloud-platform';
+    const WITH_AICODE = `${NO_AICODE} https://www.googleapis.com/auth/aicode`;
+    const before = [
+        makeAccount({ id: 'legacy', token: { ...makeAccount().token, granted_scope: NO_AICODE } }),
+        makeAccount({ id: 'other', token: { ...makeAccount().token, granted_scope: WITH_AICODE } }),
+    ];
+    assertEqual(before.filter(canOfferAicodeReauth).length, 1, 'one account offers re-auth before');
+
+    // Desktop: fetchAccounts() after OAuth returns the token with the new grant.
+    const desktopAfter = before.map(a =>
+        a.id === 'legacy' ? { ...a, token: { ...a.token, granted_scope: WITH_AICODE } } : a
+    );
+    assertEqual(desktopAfter.filter(canOfferAicodeReauth).length, 0, 'desktop consent action clears');
+
+    // Web / headless: the reloaded API account carries the server flag instead.
+    const webBefore = makeAccount({ aicode_reauth_available: true, token: undefined as any });
+    const webAfter = makeAccount({ aicode_reauth_available: false, token: undefined as any });
+    assertEqual(canOfferAicodeReauth(webBefore), true, 'web flag before');
+    assertEqual(canOfferAicodeReauth(webAfter), false, 'web consent action clears');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
