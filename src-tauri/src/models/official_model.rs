@@ -364,6 +364,14 @@ impl OfficialModelCatalog {
             }
         }
 
+        // #4343: cold starts can precede catalog sync. Tiered IDs remain explicit only.
+        if base_lower == "gemini-helium" && found.is_empty() {
+            found.extend(
+                crate::proxy::common::model_mapping::HELIUM_TIERS
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+        }
         found
     }
 

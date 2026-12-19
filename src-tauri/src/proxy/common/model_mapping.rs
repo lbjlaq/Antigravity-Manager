@@ -180,11 +180,13 @@ pub fn parse_version_tuple(s: &str) -> Option<(u32, u32)> {
 }
 
 // Live Helium IDs omit the generation. Never synthesize a gemini-4- prefix.
+pub(crate) const HELIUM_TIERS: &[&str] = &["low", "medium", "high", "xhigh"];
 fn is_helium_model(id: &str) -> bool {
-    matches!(
-        id.strip_prefix("gemini-helium-"),
-        Some("low" | "medium" | "high" | "xhigh" | "tiered-high" | "tiered-xhigh")
-    )
+    id == "gemini-helium"
+        || matches!(
+            id.strip_prefix("gemini-helium-"),
+            Some(tier) if HELIUM_TIERS.contains(&tier) || matches!(tier,"tiered-high" | "tiered-xhigh")
+        )
 }
 
 /// 核心基准线过滤器：严格遵循官方客户端当前展示的旗舰模型基准线，全面下线非模型列表展示的过时/内部模型
@@ -2464,6 +2466,19 @@ mod tests {
         crate::proxy::config::update_thinking_budget_config(cfg);
 
         let empty = HashMap::new();
+        for level in ["low", "medium", "high", "xhigh"] {
+            for id in ["gemini-helium", "gemini-helium-medium"] {
+                assert_eq!(
+                    resolve_model_route_with_effort(id, &empty, Some(level)),
+                    format!("gemini-helium-{level}")
+                );
+            }
+        }
+        assert_eq!(
+            resolve_model_route_with_effort("gemini-helium-medium", &empty, None),
+            "gemini-helium-medium"
+        );
+
         assert_eq!(
             resolve_model_route_with_effort("gemini-4-hydrogen-high", &empty, Some("xhigh")),
             "gemini-4-hydrogen-xhigh"
