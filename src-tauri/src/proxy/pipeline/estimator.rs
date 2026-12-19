@@ -182,6 +182,7 @@ impl PipelineTokenEstimator {
                                                 Some("tool_use")
                                                     | Some("tool_result")
                                                     | Some("thinking")
+                                                    | Some("image")
                                                     | Some("document")
                                             )
                                         })
@@ -651,6 +652,19 @@ pub fn estimate_tokens(body: &Value) -> u32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn image_without_system_counts_inline_data() {
+        let body = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": [{
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+            }]}]
+        });
+        assert!(estimate_tokens(&body) >= estimate_inline_data_tokens("image/png", 12));
+    }
 
     #[test]
     fn test_pipeline_estimator_claude_format() {
