@@ -1,0 +1,25 @@
+[package]
+name = "am-local-usage"
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+description = "Read-only local usage reports for Antigravity and Gemini CLI"
+publish = false
+
+[dependencies]
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "3"
+
+[dev-dependencies]
+chrono-tz = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+dirs = "6"

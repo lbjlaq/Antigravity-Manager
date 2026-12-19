@@ -1109,6 +1109,7 @@ export default function MiniView() {
                         onClick={handleQuitApp}
                         className="p-1.5 rounded-lg text-gray-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
                         title={t('tray.quit', '退出应用')}
+                        aria-label={t('tray.quit', 'Quit Application')}
                     >
                         <Power size={13} />
                     </button>

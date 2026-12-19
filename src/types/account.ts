@@ -45,10 +45,12 @@ export interface Account {
     qos_status?: 'suspicious' | 'jailed' | 'probing' | 'half_open' | null; // 运行时 QoS 状态
     qos_reset_seconds?: number | null; // 运行时 QoS 冷却剩余秒数
     validation_blocked?: boolean;
+    /** 验证锁的重探冷却截止时间；到期不会自动恢复，只有权威探针成功或用户显式解除才清除 */
     validation_blocked_until?: number;
     validation_blocked_reason?: string;
     validation_url?: string;
-    /** 上游已确认的账号封禁（如 TOS_VIOLATION），只有生产端点探测恢复后才会清除 */
+    /** 最近一次数据面推理探针结论；缺失表示未知 */
+    probe_state?: 'healthy' | 'validation_required' | 'banned' | 'unknown';
     banned?: boolean;
     banned_code?: string;
     banned_reason?: string;
@@ -150,51 +152,54 @@ export interface DeviceProfileVersion {
     is_current?: boolean;
 }
 
+function classifyTierString(value?: string | null): AccountTier | null {
+    const lower = value?.trim().toLowerCase();
+    if (!lower) return null;
+
+    // 1) Ultra 档（"helium" 是 Ultra 的内部代号：GDP_HELIUM / GOOGLE_ONE_HELIUM）
+    if (lower.includes('ultra') || lower.includes('helium')) return 'ultra';
+    // 2) 免费档：free-tier / "Antigravity Starter Quota"
+    if (lower.includes('free') || lower.includes('starter')) return 'free';
+    // 3) 付费档：g1-pro-tier / "Google AI Pro" / premium / advanced
+    if (lower.includes('pro') || lower.includes('premium') || lower.includes('advanced')) return 'pro';
+    // 4) Google AI Plus：g1-plus-tier / "Google AI Plus"
+    if (lower.includes('plus')) return 'plus';
+    // 5) 企业 / GCP 档：standard-tier / GCP_* / business / vertex
+    if (
+        lower.includes('enterprise') ||
+        lower.includes('standard') ||
+        lower.includes('business') ||
+        lower.startsWith('gcp_') ||
+        lower.includes('vertex')
+    ) {
+        return 'enterprise';
+    }
+
+    return null;
+}
+
 /**
  * 解析账号的订阅等级 ('ultra' | 'pro' | 'plus' | 'enterprise' | 'free')
  *
- * 只依据 `quota.subscription_tier` —— 即后端 `loadCodeAssist` 回填的权威值。
+ * 只依据 `quota.subscription_tier` / `quota.raw_tier`, 即后端 `loadCodeAssist` 回填的权威值。
+ * OAuth client key (`antigravity_gcp` 等) 仅决定认证通道，不等价于企业订阅。
  * 关键词表与 Rust 侧 `normalize_subscription_tier` 保持严格一致，避免前后端判定分叉。
  *
  * ⚠️ 不要恢复「模型列表兜底」：实测 `fetchAvailableModels` 对免费号与 Pro 号返回
  * **完全相同的全量目录**（都含 claude-* / gpt-*，且 remainingFraction 恒为 1），
- * 用它推断会把所有免费号判成 Pro —— 这正是「free 账号被标记成 pro」的根因。
+ * 用它推断会把所有免费号判成 Pro (这正是「free 账号被标记成 pro」的根因)。
  */
 export function getAccountTier(account: { quota?: QuotaData | null; token?: { is_gcp_tos?: boolean; oauth_client_key?: string } }): AccountTier {
-    const rawTier = account.quota?.subscription_tier?.trim().toLowerCase();
-    const fallbackRawTier = account.quota?.raw_tier?.trim().toLowerCase();
-    const clientKey = account.token?.oauth_client_key?.trim().toLowerCase();
-    const isEnterpriseClient = Boolean(clientKey && (clientKey === 'antigravity_gcp' || clientKey.includes('gcp') || clientKey.includes('vertex')));
+    const primary = classifyTierString(account.quota?.subscription_tier);
+    const fallback = classifyTierString(account.quota?.raw_tier);
 
-    if (rawTier?.includes('enterprise') || rawTier?.startsWith('gcp_') || isEnterpriseClient) {
-        return 'enterprise';
+    // 兼容旧缓存 FREE + raw_tier=g1-plus-tier
+    if (primary === 'free' && fallback === 'plus') {
+        return 'plus';
     }
 
-    if (!rawTier) {
-        if (fallbackRawTier?.includes('plus')) return 'plus';
-        return 'free';
-    }
-
-    // Ultra 档（"helium" 是 Ultra 的内部代号：GDP_HELIUM / GOOGLE_ONE_HELIUM）
-    if (rawTier.includes('ultra') || rawTier.includes('helium')) return 'ultra';
-    // Google AI Plus：g1-plus-tier / "Google AI Plus"（兼容旧缓存 FREE + raw_tier=g1-plus-tier）
-    if (rawTier.includes('plus')) return 'plus';
-    // 免费档：free-tier / "Antigravity Starter Quota"
-    if (rawTier.includes('free') || rawTier.includes('starter')) {
-        if (fallbackRawTier?.includes('plus')) return 'plus';
-        return 'free';
-    }
-    // 付费档：g1-pro-tier / "Google AI Pro" / premium / advanced
-    if (
-        rawTier.includes('pro') ||
-        rawTier.includes('premium') ||
-        rawTier.includes('advanced')
-    ) {
-        return 'pro';
-    }
-
-    // 未识别：按最低档处理，等待后端回填权威值（绝不猜成 pro）
-    return 'free';
+    // 未识别：按最低档处理，等待后端回填权威值（绝不猜成 pro 或 enterprise）
+    return primary ?? fallback ?? 'free';
 }
 
 /**

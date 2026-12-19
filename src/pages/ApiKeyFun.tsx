@@ -57,6 +57,11 @@ interface UsageSummary {
     isValid: boolean;
 }
 
+// [TEMPORARY_EVENT: DOUBLE11_2026] (Expires: 2026-11-11 23:59:59 +08:00)
+// 双11活动专属标签。活动到期后由 bump-version 脚本自动提示在下一次发版时物理移除此标记块及关联代码。
+const DOUBLE11_2026_END_TIME = new Date('2026-11-11T23:59:59+08:00').getTime();
+const isDouble11Active = () => Date.now() <= DOUBLE11_2026_END_TIME;
+
 const STORAGE_KEY = 'apikey_fun_managed_keys_local';
 const DEFAULT_ENDPOINT = 'https://api.apikey.fan/v1';
 
@@ -499,6 +504,13 @@ export const ApiKeyFun: React.FC = () => {
                                 <span className="bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300 border border-blue-200 dark:border-blue-800/40 px-2.5 py-0.5 rounded-full text-[10px] font-semibold tracking-wide uppercase">
                                     {t('apiKeyFun.eyebrow', { defaultValue: '中转站' })}
                                 </span>
+                                {/* [TEMPORARY_EVENT: DOUBLE11_2026] 仅展示标签，不改变点击与跳转链接 */}
+                                {isDouble11Active() && (
+                                    <span className="inline-flex items-center gap-1 bg-gradient-to-r from-rose-500/15 via-orange-500/15 to-amber-500/15 text-rose-600 dark:text-rose-400 border border-rose-300/60 dark:border-rose-700/60 px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wide select-none animate-in fade-in duration-300 shadow-sm shadow-rose-500/5">
+                                        <Flame size={11} className="text-rose-500 fill-rose-500 animate-pulse" />
+                                        <span>{t('apiKeyFun.double11Badge', { defaultValue: '双 11 特惠中' })}</span>
+                                    </span>
+                                )}
                             </div>
                         </div>
                         <p className="text-xs md:text-sm text-gray-600 dark:text-gray-300/90 leading-relaxed font-normal mt-1">
@@ -519,7 +531,7 @@ export const ApiKeyFun: React.FC = () => {
             </div>
 
             {/* Stats Grid - Full Width Dashboard Metrics */}
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 w-full">
+            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4 w-full">
                 {/* Remaining */}
                 <motion.div
                     whileHover={{ y: -2 }}
@@ -697,28 +709,34 @@ export const ApiKeyFun: React.FC = () => {
                                             </span>
                                         </div>
                                         
-                                        {/* Hover Actions */}
-                                        <div className="flex flex-row items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                                        {/* Card Actions (visible at reduced opacity at rest for touch/keyboard discoverability) */}
+                                        <div className="flex flex-row items-center gap-0.5 opacity-70 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
                                             <button
+                                                type="button"
                                                 onClick={e => { e.stopPropagation(); handleCopy(item.key); }}
-                                                className="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-white/10 rounded-lg transition-colors"
-                                                title="Copy Key"
+                                                className="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-white/10 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                                title={t('common.copy', { defaultValue: 'Copy Key' })}
+                                                aria-label={t('common.copy', { defaultValue: 'Copy Key' })}
                                             >
                                                 <Copy size={15} />
                                             </button>
                                             {!isEditing && (
                                                 <button
+                                                    type="button"
                                                     onClick={e => startRename(item, e)}
-                                                    className="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-white/10 rounded-lg transition-colors"
-                                                    title="Edit Name"
+                                                    className="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-white/10 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                                    title={t('common.edit', { defaultValue: 'Edit Name' })}
+                                                    aria-label={t('common.edit', { defaultValue: 'Edit Name' })}
                                                 >
                                                     <Pencil size={14} />
                                                 </button>
                                             )}
                                             <button
+                                                type="button"
                                                 onClick={e => handleDeleteKey(item.id, e)}
-                                                className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors"
-                                                title="Delete"
+                                                className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+                                                title={t('common.delete', { defaultValue: 'Delete' })}
+                                                aria-label={t('common.delete', { defaultValue: 'Delete' })}
                                             >
                                                 <Trash2 size={15} />
                                             </button>

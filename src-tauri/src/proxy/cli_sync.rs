@@ -42,10 +42,32 @@ fn sanitize_cmd_value(value: &str) -> String {
     value.replace(['\0', '\r', '\n', '"', '%'], "")
 }
 
+// A desktop launch may inherit npm's prefix but not the terminal's PATH (#3159).
+fn npm_prefix() -> Option<PathBuf> {
+    ["npm_config_prefix", "NPM_CONFIG_PREFIX"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute())
+}
+
 /// Windows 常见 CLI 安装路径扫描
 #[cfg(target_os = "windows")]
 fn scan_windows_cli_paths(cmd: &str) -> Option<PathBuf> {
     let mut common_paths: Vec<PathBuf> = Vec::new();
+
+    for dir in [
+        npm_prefix(),
+        std::env::var_os("NVM_SYMLINK").map(PathBuf::from),
+        std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("nodejs")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|dir| dir.is_absolute())
+    {
+        common_paths.push(dir.join(format!("{cmd}.cmd")));
+        common_paths.push(dir.join(format!("{cmd}.exe")));
+    }
 
     // 常见 Windows 安装路径，按优先级排序（仅加入可推导出的绝对路径，避免空/相对路径误判）
     if let Some(app_data) = std::env::var_os("APPDATA") {
@@ -521,6 +543,21 @@ pub fn check_cli_installed(app: &CliApp) -> (bool, Option<String>) {
                 }
             }
 
+            if let Some(prefix) = npm_prefix() {
+                let candidate = prefix.join("bin").join(cmd);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if candidate
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    {
+                        installed = true;
+                        executable_path = candidate;
+                        break;
+                    }
+                }
+            }
             let mut found_explicit = false;
             for path in common_paths {
                 let full_path = path.join(cmd);
@@ -2506,6 +2543,52 @@ fn sync_dsh_cordis_patch_content(content: &str, proxy_url: &str, selected_model:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn detects_codex_in_npm_prefix_outside_path() {
+        // Exercise the same command as the desktop card without changing the test runner's PATH.
+        const CHILD: &str = "AM_TEST_CLI_PREFIX_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            #[cfg(windows)]
+            assert_eq!(
+                scan_windows_cli_paths("codex"),
+                Some(npm_prefix().unwrap().join("codex.cmd"))
+            );
+            let status = get_cli_sync_status(CliApp::Codex, "http://127.0.0.1:8045".into())
+                .await
+                .unwrap();
+            assert!(status.installed, "npm Codex missing from CLI status");
+            #[cfg(unix)]
+            assert_eq!(status.version.as_deref(), Some("1.2.3"));
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let prefix = home.path().join("custom node");
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cli = prefix.join("bin/codex");
+            fs::write(&cli, "#!/bin/sh\necho codex-cli 1.2.3\n").unwrap();
+            fs::set_permissions(cli, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        fs::write(prefix.join("codex.cmd"), "@echo codex-cli 1.2.3\r\n").unwrap();
+
+        let result = Command::new(std::env::current_exe().unwrap())
+            .arg("detects_codex_in_npm_prefix_outside_path")
+            .current_dir(home.path())
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("PATH", home.path())
+            .env_remove("npm_config_prefix")
+            .env("NPM_CONFIG_PREFIX", prefix)
+            .status()
+            .unwrap();
+        assert!(result.success());
+    }
 
     #[test]
     fn test_sync_jeikcode_toml_content() {

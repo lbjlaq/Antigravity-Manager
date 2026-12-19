@@ -179,6 +179,14 @@ pub fn parse_version_tuple(s: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+// Live Helium IDs omit the generation. Never synthesize a gemini-4- prefix.
+fn is_helium_model(id: &str) -> bool {
+    matches!(
+        id.strip_prefix("gemini-helium-"),
+        Some("low" | "medium" | "high" | "xhigh" | "tiered-high" | "tiered-xhigh")
+    )
+}
+
 /// 核心基准线过滤器：严格遵循官方客户端当前展示的旗舰模型基准线，全面下线非模型列表展示的过时/内部模型
 /// 1. Gemini 4+ 系列：如 gemini-4-argon 及 high/medium/low 变体保留。
 /// 2. Gemini Flash 系列：基准线 3.8（>= 3.8 保留，淘汰 2.5 / 3.0 / 3.5 / 3.6 / 3.7 等历史过渡版本）；保留官方专用轻量级 3.1-flash-lite 与 3.5-flash-lite。
@@ -303,6 +311,10 @@ pub fn is_model_compliant_with_baseline(model: &str) -> bool {
         }
 
         return false;
+    }
+
+    if is_helium_model(m) {
+        return true;
     }
 
     // 6. Gemini 4+ 新一代代号模型（如 gemini-4-argon 及 high/medium/low）
@@ -1300,6 +1312,9 @@ fn extract_gemini_codename_with_version(model_name: &str) -> Option<(String, Str
 
 /// 从模型名中提取 Gemini 4+ 专属代号（如 `argon`、`hydrogen`、`carbon` 及未来同类代号）。
 pub fn extract_gemini4_codename(model_name: &str) -> Option<String> {
+    if is_helium_model(&model_name.trim().to_ascii_lowercase()) {
+        return Some("helium".to_string());
+    }
     extract_gemini_codename_with_version(model_name).map(|(_, code)| code)
 }
 
@@ -1373,6 +1388,10 @@ pub fn normalize_to_standard_id(model_name: &str) -> Option<String> {
         return None;
     }
 
+    if is_helium_model(lower.trim()) {
+        return Some("gemini-helium".to_string());
+    }
+
     // 0. Gemini 4+ 系列代号（如 carbon / argon / hydrogen 及未来新代号，所有档位变体均归一化为基底 ID）
     if let Some((ver, code)) = extract_gemini_codename_with_version(&lower) {
         return Some(format!("gemini-{}-{}", ver, code));
@@ -1431,6 +1450,32 @@ pub fn normalize_to_standard_id(model_name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn helium_live_ids_pass_public_model_baseline_issue_4343() {
+        for tier in [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "tiered-high",
+            "tiered-xhigh",
+        ] {
+            let id = format!("gemini-helium-{tier}");
+            assert!(is_model_compliant_with_baseline(&id), "{id}");
+            assert_eq!(extract_gemini4_codename(&id).as_deref(), Some("helium"));
+            assert_eq!(
+                normalize_to_standard_id(&id).as_deref(),
+                Some("gemini-helium")
+            );
+        }
+        for id in [
+            "gemini-helium-disabled",
+            "gemini-flash-worker-agy",
+            "gemini-helium-internal",
+        ] {
+            assert!(!is_model_compliant_with_baseline(id), "{id}");
+        }
+    }
     #[test]
     fn test_model_mapping() {
         assert_eq!(

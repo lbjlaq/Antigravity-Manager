@@ -87,7 +87,7 @@ function Layout() {
             <div
                 className="fixed top-0 left-0 right-0 h-9"
                 style={{
-                    zIndex: 9999,
+                    zIndex: 20,
                     backgroundColor: 'rgba(0,0,0,0.001)',
                     cursor: 'default',
                     userSelect: 'none',

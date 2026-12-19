@@ -25,10 +25,12 @@ pub struct GeminiStreamHandler {
     thinking_acc: Option<TurnAccumulator>,
     saw_image_data: bool,
     saw_finish_reason: bool,
+    saw_max_tokens_finish: bool,
     saw_function_call: bool,
     has_content: bool,
     has_thinking: bool,
     is_thinking_active: bool,
+    safety_rejection: Option<crate::proxy::pipeline::GeminiSafetyRejection>,
 }
 
 impl GeminiStreamHandler {
@@ -56,10 +58,12 @@ impl GeminiStreamHandler {
             thinking_acc: Some(TurnAccumulator::with_anchor(causal_anchor)),
             saw_image_data: false,
             saw_finish_reason: false,
+            saw_max_tokens_finish: false,
             saw_function_call: false,
             has_content: false,
             has_thinking: false,
             is_thinking_active: false,
+            safety_rejection: None,
         }
     }
 }
@@ -121,9 +125,19 @@ impl ProtocolStreamHandler for GeminiStreamHandler {
         }
 
         // v1internal 响应可能包一层 "response"
-        let parts_snapshot = json
-            .get("response")
-            .unwrap_or(&json)
+        let inner_ref = json.get("response").unwrap_or(&json);
+        if let Some(rejection) =
+            crate::proxy::pipeline::GeminiSafetyRejection::extract_from_gemini_payload(inner_ref)
+        {
+            if let Some(existing) = self.safety_rejection.as_mut() {
+                existing.merge_from(rejection);
+            } else {
+                self.safety_rejection = Some(rejection);
+            }
+            self.is_thinking_active = false;
+        }
+
+        let parts_snapshot = inner_ref
             .get("candidates")
             .and_then(|c| c.as_array())
             .cloned()
@@ -131,11 +145,16 @@ impl ProtocolStreamHandler for GeminiStreamHandler {
 
         let mut chunk_has_finish_reason = false;
         for cand in &parts_snapshot {
-            if cand.get("finishReason").and_then(|v| v.as_str()).is_some()
-                || cand.get("finish_reason").and_then(|v| v.as_str()).is_some()
+            if let Some(fr) = cand
+                .get("finishReason")
+                .or_else(|| cand.get("finish_reason"))
+                .and_then(|v| v.as_str())
             {
                 self.saw_finish_reason = true;
                 chunk_has_finish_reason = true;
+                if fr.eq_ignore_ascii_case("MAX_TOKENS") {
+                    self.saw_max_tokens_finish = true;
+                }
             }
             if let Some(parts) = cand
                 .get("content")
@@ -215,6 +234,14 @@ impl ProtocolStreamHandler for GeminiStreamHandler {
         self.is_thinking_active
     }
 
+    fn saw_max_tokens_finish(&self) -> bool {
+        self.saw_max_tokens_finish
+    }
+
+    fn safety_rejection(&self) -> Option<&crate::proxy::pipeline::GeminiSafetyRejection> {
+        self.safety_rejection.as_ref()
+    }
+
     fn emit_finalize(&mut self) -> Vec<Bytes> {
         // 图片生成成功统计仅在优雅结束时提交（错误路径不会走到这里）
         if self.track_image_success && self.saw_image_data {
@@ -229,7 +256,7 @@ impl ProtocolStreamHandler for GeminiStreamHandler {
 
         // [Fixes #3813] 情形 B 异常收尾：上游输出了正文但未下发任何 finishReason 即遭遇未预期 EOF
         // 必须提供明确的合成终态与 finishMessage 诊断，标明流在正常完成前被提前截断，杜绝下游误判为正常结束
-        if self.has_content && !self.saw_finish_reason {
+        if self.has_content && !self.saw_finish_reason && self.safety_rejection.is_none() {
             self.saw_finish_reason = true;
             let finish_reason = if self.saw_function_call {
                 "STOP"
@@ -259,8 +286,8 @@ impl ProtocolStreamHandler for GeminiStreamHandler {
     fn emit_abnormal_finalize(&mut self, error_report: &StreamErrorReport) -> Vec<Bytes> {
         let mut chunks = Vec::new();
 
-        // 终态与内容防护：若上游已下发 finishReason 或从未产生任何正文/工具调用，绝不可伪造收尾
-        if !self.has_content || self.saw_finish_reason {
+        // 终态与内容防护：若上游已下发 finishReason / 安全拒绝或从未产生任何正文/工具调用，绝不可伪造收尾
+        if !self.has_content || self.saw_finish_reason || self.safety_rejection.is_some() {
             return chunks;
         }
         self.saw_finish_reason = true;

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Lock, Key, Globe, AlertCircle, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { isTauri } from '../../utils/env';
+import { Checkbox } from './Checkbox';
 
 /**
  * AdminAuthGuard
@@ -187,11 +188,11 @@ export const AdminAuthGuard: React.FC<{ children: React.ReactNode }> = ({ childr
                         )}
                         <div className="flex items-center justify-between px-1">
                             <label className="flex items-center gap-2.5 cursor-pointer select-none text-sm text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors">
-                                <input
-                                    type="checkbox"
+                                <Checkbox
                                     checked={rememberMe}
-                                    onChange={(e) => setRememberMe(e.target.checked)}
-                                    className="checkbox checkbox-sm rounded-lg border-slate-300 dark:border-slate-600 checked:border-blue-500 checked:bg-blue-500 [--chkbg:theme(colors.blue.500)] [--chkfg:white] transition-all cursor-pointer"
+                                    onChange={setRememberMe}
+                                    size="sm"
+                                    tone="primary"
                                 />
                                 <span>{t('login.remember_me')}</span>
                             </label>

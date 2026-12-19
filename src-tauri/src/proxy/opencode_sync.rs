@@ -1038,7 +1038,7 @@ fn ensure_provider_object(provider: &mut serde_json::Map<String, Value>, name: &
 }
 
 fn merge_provider_options(provider: &mut Value, base_url: &str, api_key: &str) {
-    if provider.get("options").is_none() {
+    if provider["options"].is_null() {
         provider["options"] = serde_json::json!({});
     }
 
@@ -1403,7 +1403,7 @@ fn migrate_gemini_alias_models(provider: &mut Value) {
 /// Each entry carries an optional display name from the frontend so fallback entries
 /// for non-catalog models get a recognizable name.
 fn merge_catalog_models(provider: &mut Value, model_inputs: Option<&[ModelInput]>) {
-    if provider.get("models").is_none() {
+    if provider["models"].is_null() {
         provider["models"] = serde_json::json!({});
     }
 
@@ -1489,7 +1489,22 @@ pub fn sync_opencode_config(
         return Err("Failed to get OpenCode config directory".to_string());
     };
 
-    let mut config = match fs::read_to_string(&config_path) {
+    sync_manager_provider_to_path(&config_path, proxy_url, api_key, models_to_sync.as_deref())?;
+
+    if sync_accounts {
+        sync_accounts_file(&ag_accounts_path)?;
+    }
+
+    Ok(())
+}
+
+fn sync_manager_provider_to_path(
+    config_path: &PathBuf,
+    proxy_url: &str,
+    api_key: &str,
+    models_to_sync: Option<&[ModelInput]>,
+) -> Result<(), String> {
+    let mut config = match fs::read_to_string(config_path) {
         Ok(content) => parse_jsonc(&content)
             .filter(Value::is_object)
             .ok_or_else(|| {
@@ -1503,17 +1518,9 @@ pub fn sync_opencode_config(
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {}", e))?;
     }
 
-    create_backup(&config_path)?;
-
-    config = apply_sync_to_config(config, proxy_url, api_key, models_to_sync.as_deref());
-
-    atomically_write_config(&config_path, &config)?;
-
-    if sync_accounts {
-        sync_accounts_file(&ag_accounts_path)?;
-    }
-
-    Ok(())
+    create_backup(config_path)?;
+    config = apply_sync_to_config(config, proxy_url, api_key, models_to_sync);
+    atomically_write_config(config_path, &config)
 }
 
 /// Provider ids become JSON keys in opencode.json and are accepted over the admin
@@ -2614,6 +2621,34 @@ mod tests {
         assert_eq!(claude_model.get("name").unwrap(), "Claude Sonnet 4.6");
         assert!(claude_model.get("limit").is_some());
         assert!(claude_model.get("modalities").is_some());
+    }
+
+    #[test]
+    fn test_sync_dynamic_model_with_null_provider_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OPENCODE_CONFIG_FILE_JSONC);
+        fs::write(
+            &path,
+            r#"{ // Existing OpenCode file with uninitialized maps
+                "provider": {
+                    "antigravity-manager": {"models": null, "options": null, "name": "Local"},
+                    "other": {"models": {"custom": {}}},
+                }
+            }"#,
+        )
+        .unwrap();
+        let selected = [minput_named("gemini-4-example-dynamic", "Dynamic Example")];
+        sync_manager_provider_to_path(&path, "http://localhost:3000", "test-key", Some(&selected))
+            .unwrap();
+        let saved = parse_config_file(&path).unwrap();
+        let provider = &saved["provider"][ANTIGRAVITY_PROVIDER_ID];
+        assert_eq!(
+            provider["models"]["gemini-4-example-dynamic"]["name"],
+            "Dynamic Example"
+        );
+        assert_eq!(provider["options"]["apiKey"], "test-key");
+        assert_eq!(provider["name"], "Antigravity Manager");
+        assert!(saved["provider"]["other"]["models"]["custom"].is_object());
     }
 
     #[test]

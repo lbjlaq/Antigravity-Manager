@@ -5,6 +5,7 @@ import { ModelAccountBinding, ModelBindingPolicy } from '../../../types/config';
 import { useAccountStore } from '../../../stores/useAccountStore';
 import { getAccountTier } from '../../../types/account';
 import { showToast } from '../../common/ToastContainer';
+import { Checkbox } from '../../common/Checkbox';
 
 interface ModelAccountBindingManagerProps {
     bindings?: ModelAccountBinding[];
@@ -182,6 +183,7 @@ export default function ModelAccountBindingManager({
                         <button
                             type="button"
                             onClick={cancelEdit}
+                            aria-label={t('common.close', 'Close')}
                             className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded"
                         >
                             <X size={14} />
@@ -227,10 +229,13 @@ export default function ModelAccountBindingManager({
                         <label className="text-xs font-medium text-gray-700 dark:text-gray-300">
                             {t('proxy.model_bindings.policy_label', '调度策略')}
                         </label>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            <div
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label={t('proxy.model_bindings.policy_label', '调度策略')}>
+                            <button
+                                type="button"
+                                role="radio"
+                                aria-checked={policy === 'exclusive'}
                                 onClick={() => setPolicy('exclusive')}
-                                className={`p-2.5 rounded-lg border cursor-pointer transition-all ${
+                                className={`p-2.5 rounded-lg border cursor-pointer transition-all text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 ${
                                     policy === 'exclusive'
                                         ? 'bg-purple-50/70 border-purple-400 dark:bg-purple-950/30 dark:border-purple-600 ring-1 ring-purple-400/40'
                                         : 'bg-gray-50 dark:bg-base-200 border-gray-200 dark:border-base-300 hover:bg-gray-100 dark:hover:bg-base-300'
@@ -243,11 +248,14 @@ export default function ModelAccountBindingManager({
                                 <p className="text-[10px] text-gray-500 dark:text-gray-400 mt-1 leading-relaxed">
                                     {t('proxy.model_bindings.policy_exclusive_desc', '仅由指定账号处理；全部满额或故障时直接失败，绝不外溢至其他账号')}
                                 </p>
-                            </div>
+                            </button>
 
-                            <div
+                            <button
+                                type="button"
+                                role="radio"
+                                aria-checked={policy === 'priority'}
                                 onClick={() => setPolicy('priority')}
-                                className={`p-2.5 rounded-lg border cursor-pointer transition-all ${
+                                className={`p-2.5 rounded-lg border cursor-pointer transition-all text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                                     policy === 'priority'
                                         ? 'bg-indigo-50/70 border-indigo-400 dark:bg-indigo-950/30 dark:border-indigo-600 ring-1 ring-indigo-400/40'
                                         : 'bg-gray-50 dark:bg-base-200 border-gray-200 dark:border-base-300 hover:bg-gray-100 dark:hover:bg-base-300'
@@ -260,7 +268,7 @@ export default function ModelAccountBindingManager({
                                 <p className="text-[10px] text-gray-500 dark:text-gray-400 mt-1 leading-relaxed">
                                     {t('proxy.model_bindings.policy_priority_desc', '优先调度指定账号；当指定账号满额或冷却时，优雅降级回退到常规账号池')}
                                 </p>
-                            </div>
+                            </button>
                         </div>
                     </div>
 
@@ -316,19 +324,29 @@ export default function ModelAccountBindingManager({
                                     return (
                                         <div
                                             key={acc.id}
+                                            role="button"
+                                            tabIndex={0}
+                                            aria-pressed={isSelected}
                                             onClick={() => toggleAccountSelection(acc.id)}
-                                            className={`flex items-center justify-between px-2.5 py-1.5 rounded-md cursor-pointer transition-colors text-xs ${
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter' || e.key === ' ') {
+                                                    e.preventDefault();
+                                                    toggleAccountSelection(acc.id);
+                                                }
+                                            }}
+                                            className={`flex items-center justify-between px-2.5 py-1.5 rounded-md cursor-pointer transition-colors text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                                                 isSelected
                                                     ? 'bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/50'
                                                     : 'hover:bg-gray-100 dark:hover:bg-base-100 border border-transparent'
                                             }`}
                                         >
                                             <div className="flex items-center gap-2 min-w-0">
-                                                <input
-                                                    type="checkbox"
+                                                <Checkbox
                                                     checked={isSelected}
-                                                    onChange={() => {}}
-                                                    className="checkbox checkbox-xs checkbox-primary"
+                                                    onChange={() => toggleAccountSelection(acc.id)}
+                                                    size="xs"
+                                                    tone="primary"
+                                                    ariaLabel={acc.email}
                                                 />
                                                 <span className="font-mono truncate text-gray-800 dark:text-gray-200" title={acc.email}>
                                                     {acc.email}
@@ -436,6 +454,7 @@ export default function ModelAccountBindingManager({
                                         onClick={() => openEdit(binding)}
                                         className="p-1 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 rounded transition-colors"
                                         title={t('common.edit', '编辑')}
+                                        aria-label={t('common.edit', 'Edit')}
                                     >
                                         <Edit2 size={13} />
                                     </button>
@@ -444,6 +463,7 @@ export default function ModelAccountBindingManager({
                                         onClick={() => handleDeleteBinding(binding.id)}
                                         className="p-1 text-gray-400 hover:text-rose-600 dark:hover:text-rose-400 rounded transition-colors"
                                         title={t('common.delete', '删除')}
+                                        aria-label={t('common.delete', 'Delete')}
                                     >
                                         <Trash2 size={13} />
                                     </button>

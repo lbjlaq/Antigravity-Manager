@@ -46,6 +46,23 @@ const QUOTA_SUMMARY_ENDPOINTS: [&str; 2] = [
 const NEAR_READY_THRESHOLD: i32 = 95;
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY_SECS: u64 = 30;
+const DEFAULT_PROJECT_ID: &str = "bamboo-precept-lgxtn";
+
+fn active_persisted_model_limit<'a>(
+    limits: &'a std::collections::HashMap<String, crate::models::account::LiveLimitStatus>,
+    model: &str,
+    now: i64,
+) -> Option<&'a crate::models::account::LiveLimitStatus> {
+    let standard_name = crate::proxy::common::model_mapping::normalize_to_standard_id(model);
+    limits.iter().find_map(|(key, status)| {
+        (crate::proxy::rate_limit::is_active_persisted_long_limit(key, status, now)
+            && (key.eq_ignore_ascii_case(model)
+                || standard_name
+                    .as_ref()
+                    .is_some_and(|standard| key == standard)))
+        .then_some(status)
+    })
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct QuotaResponse {
@@ -149,8 +166,10 @@ struct Tier {
 pub enum BanProbeOutcome {
     /// 数据面推理端点明确返回封禁证据。
     Banned(AccountBanInfo),
-    /// 数据面推理端点返回 2xx：账号当前未被 TOS 封禁。
-    NotBanned,
+    /// 数据面推理端点明确返回账号验证挑战，保留原始响应以提取验证链接。
+    ValidationRequired(String),
+    /// 数据面推理端点返回 2xx：账号当前可正常推理。
+    Healthy,
     /// 网络错误 / 429 / 5xx / 非封禁类 403 等，无法判断（绝不能据此解封）。
     Unknown,
 }
@@ -168,26 +187,19 @@ const BAN_PROBE_ENDPOINTS: [&str; 2] = [
     "https://cloudcode-pa.googleapis.com/v1internal:generateContent",
 ];
 
-/// 兜底探针模型：仅在在线目录不可用时使用。
-const BAN_PROBE_MODEL: &str = "gemini-3.8-flash-low";
-
-/// 运行时解析探针模型：优先使用在线目录推导的当前活跃后台轻量模型，
-/// 避免硬编码模型进入 "Leaving Soon" / 下线状态后探针持续 404/429。
-fn resolved_ban_probe_model() -> String {
-    crate::models::OfficialModelCatalog::resolved_background_model()
-        .filter(|id| !crate::proxy::common::model_gate::is_retired_model_id(id))
-        .unwrap_or_else(|| BAN_PROBE_MODEL.to_string())
-}
-
 /// 纯函数：把一次探针响应归类为封禁 / 未封禁 / 未知。
 ///
-/// 只有「403 + 高置信账号级封禁证据」才算封禁；
 /// 2xx 必须包含真实的 Google 模型响应结构（`candidates`），避免代理拦截页或假 200 误解封；
-/// 验证挑战、区域限制、模型级 403、429、5xx 等一律保持 `Unknown`，避免误伤正常账号。
+/// 验证挑战是独立于封禁的账号级阻断证据，必须落验证锁，不能被压缩成 `Unknown`
+/// 后交给控制面配额接口决定；地区限制、模型级 403、429、5xx 等仍保持 `Unknown`。
 pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOutcome {
+    if crate::models::account::is_html_error_page(body) {
+        return BanProbeOutcome::Unknown;
+    }
+
     if (200..300).contains(&status) {
         if body.contains("\"candidates\"") {
-            return BanProbeOutcome::NotBanned;
+            return BanProbeOutcome::Healthy;
         }
         return BanProbeOutcome::Unknown;
     }
@@ -195,28 +207,23 @@ pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOu
         return BanProbeOutcome::Unknown;
     }
 
-    let text_lower = body.to_lowercase();
-    // 验证挑战不是账号封禁，交给配额/代理层的验证锁路径处理。
-    // 否则同一份 403 在“配额刷新”和“代理请求”两条路径上会得到不同结论。
-    if text_lower.contains("validation_required")
-        || text_lower.contains("validation_url")
-        || text_lower.contains("verify your account")
-        || text_lower.contains("further action is required")
-    {
-        return BanProbeOutcome::Unknown;
+    // 验证挑战与 TOS 封禁是不同状态：前者需要用户完成验证，后者需要申诉。
+    // 二者都优先于控制面配额 200，不能降级为无法判断。
+    if let Some(info) = AccountBanInfo::classify_upstream(403, body) {
+        return BanProbeOutcome::Banned(info);
     }
-    // 区域限制 / 模型级权限拒绝不是 TOS 封禁；`classify_upstream` 只认高置信封禁词，
-    // 这里不需要额外硬编码关键词。
-    match AccountBanInfo::classify_upstream(403, body) {
-        Some(info) => BanProbeOutcome::Banned(info),
-        None => BanProbeOutcome::Unknown,
+    if is_validation_challenge_body(body) {
+        return BanProbeOutcome::ValidationRequired(body.to_string());
     }
+    // 区域限制 / 模型级权限拒绝不是账号级封禁或验证。
+    BanProbeOutcome::Unknown
 }
 
 /// 探测账号是否被上游封禁。
 ///
-/// 发送一个 `maxOutputTokens = 1` 的最小 `generateContent` 请求：
-/// - 2xx ⇒ `NotBanned`（可作为解封权威依据）；
+/// 使用官方目录选出的后台模型发送简短的 `generateContent` 请求：
+/// - 2xx ⇒ `Healthy`（可作为解封权威依据）；
+/// - 403 + 验证证据 ⇒ `ValidationRequired`；
 /// - 403 + TOS 证据 ⇒ `Banned`；
 /// - 其余 ⇒ `Unknown`，必须保持现有封禁状态，绝不能据此解封。
 ///
@@ -228,7 +235,6 @@ pub async fn probe_account_ban(
     account_id: Option<&str>,
     _account_email: Option<&str>,
 ) -> BanProbeOutcome {
-    let client = create_standard_client(account_id).await;
     // 使用官方 wrap_request 生成 100% 完整的 Antigravity 正式出站报文（含 sessionId,
     // systemInstruction, generationConfig.thinkingConfig, 官方 requestId 与 userAgent），
     // 彻底解决报文结构不完整被 Google WAF 判定为异常流量导致 429 RESOURCE_EXHAUSTED 的缺陷。
@@ -238,32 +244,12 @@ pub async fn probe_account_ban(
         &uuid::Uuid::new_v4().to_string()[..8]
     );
 
-    let probe_model = resolved_ban_probe_model();
-    let base_request = json!({
-        "model": &probe_model,
-        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
-        "systemInstruction": {
-            "role": "user",
-            "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
-        },
-        "generationConfig": {
-            "maxOutputTokens": 32000,
-            "thinkingConfig": {
-                "includeThoughts": true,
-                "thinkingLevel": "LOW"
-            }
-        },
-        "session_id": session_id
-    });
-
-    let payload = crate::proxy::mappers::gemini::wrapper::wrap_request(
-        &base_request,
-        project_id.unwrap_or(""),
-        &probe_model,
-        account_id,
-        Some(&session_id),
-        None,
-    );
+    let Some(payload) = build_ban_probe_payload(project_id, account_id, &session_id) else {
+        tracing::debug!("No active catalog model available for ban probe");
+        return BanProbeOutcome::Unknown;
+    };
+    // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
+    let client = create_chrome_client(account_id).await;
 
     let mut last_outcome = BanProbeOutcome::Unknown;
 
@@ -297,7 +283,9 @@ pub async fn probe_account_ban(
                 );
                 // 封禁探针为纯后台健康诊断，绝不写入流量日志，保持监控面板清爽纯净
                 match outcome {
-                    BanProbeOutcome::Banned(_) | BanProbeOutcome::NotBanned => return outcome,
+                    BanProbeOutcome::Banned(_)
+                    | BanProbeOutcome::ValidationRequired(_)
+                    | BanProbeOutcome::Healthy => return outcome,
                     BanProbeOutcome::Unknown => {
                         last_outcome = outcome;
                         continue;
@@ -317,6 +305,62 @@ pub async fn probe_account_ban(
     }
 
     last_outcome
+}
+
+fn build_ban_probe_payload(
+    project_id: Option<&str>,
+    account_id: Option<&str>,
+    session_id: &str,
+) -> Option<serde_json::Value> {
+    use crate::models::OfficialModelCatalog;
+
+    // 目录可能返回标记为 Leaving Soon 的候选，其中包括原来的 3.8 Flash Medium。
+    let probe_model = OfficialModelCatalog::background_model_candidates()
+        .into_iter()
+        .find(|id| {
+            !crate::proxy::common::model_gate::is_retired_model_id(id)
+                && OfficialModelCatalog::get(id).is_none_or(|info| {
+                    !info.is_disabled()
+                        && info.is_internal != Some(true)
+                        && !info
+                            .tag_title
+                            .is_some_and(|tag| tag.eq_ignore_ascii_case("Leaving Soon"))
+                })
+        })?;
+    let base_request = json!({
+        "model": &probe_model,
+        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "systemInstruction": {
+            "role": "user",
+            "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
+        },
+        "generationConfig": {
+            "maxOutputTokens": 32000,
+            "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "LOW"
+            }
+        },
+        "session_id": session_id
+    });
+
+    Some(crate::proxy::mappers::gemini::wrapper::wrap_request(
+        &base_request,
+        project_id.unwrap_or(""),
+        &probe_model,
+        account_id,
+        Some(session_id),
+        None,
+    ))
+}
+
+/// Get shared HTTP Client (15s timeout) with Chrome TLS/JA3 emulation for inference probes
+async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
+    if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
+        pool.get_effective_client(account_id, 15).await
+    } else {
+        crate::utils::http::get_client()
+    }
 }
 
 /// Get shared HTTP Client (15s timeout) for pure info fetching (No JA3)
@@ -492,19 +536,13 @@ pub async fn fetch_quota_with_cache(
     cached_project_id: Option<&str>,
     account_id: Option<&str>,
 ) -> crate::error::AppResult<(QuotaData, Option<String>)> {
-    use crate::error::AppError;
-
     // `loadCodeAssist` 是订阅等级的唯一权威来源，必须每次都调用。
     //
     // 历史实现为了「省一次 API 调用」，在 project_id 已缓存且账号已有 tier 时直接跳过
     // loadCodeAssist。后果是：一个账号一旦被写入错误的 tier，就再也不可能被纠正
     // —— 这正是「免费账号被标记成 Pro 后永远是 Pro」无法自愈的原因。
     //
-    // 而实测三个接口（fetchAvailableModels / retrieveUserQuotaSummary / loadCodeAssist）
-    // 都完全忽略 project 字段，缓存 project_id 本身不带来任何收益，
-    // 这个「优化」只剩副作用，因此移除。
-    //
-    // 现在：始终调用；仅在上游返回空值时用缓存/已存值兜底，避免网络抖动把数据抹掉。
+    // 始终调用 loadCodeAssist；仅在上游返回空值时用缓存/已存值兜底，避免网络抖动把数据抹掉。
     let (fresh_project_id, fresh_tier, fresh_raw_tier) =
         fetch_project_id(access_token, email, account_id).await;
 
@@ -522,18 +560,44 @@ pub async fn fetch_quota_with_cache(
     let subscription_tier = fresh_tier.or(existing_tier);
     let raw_tier = fresh_raw_tier.or(existing_raw_tier);
 
-    // We keep project_id to store in the DB, but we NO LONGER force inject it into payload if it's absent
-
     let client = create_standard_client(account_id).await;
-    let payload = if let Some(ref pid) = project_id {
-        json!({ "project": pid })
-    } else {
-        json!({}) // Empty payload fallback
-    };
+    fetch_quota_from_endpoints(
+        &client,
+        get_quota_endpoint_health(),
+        &QUOTA_API_ENDPOINTS,
+        &QUOTA_SUMMARY_ENDPOINTS,
+        access_token,
+        email,
+        account_id,
+        project_id,
+        subscription_tier,
+        raw_tier,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_quota_from_endpoints(
+    client: &rquest::Client,
+    health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
+    quota_endpoints: &[&str],
+    summary_endpoints: &[&str],
+    access_token: &str,
+    email: &str,
+    account_id: Option<&str>,
+    project_id: Option<String>,
+    subscription_tier: Option<String>,
+    raw_tier: Option<String>,
+) -> crate::error::AppResult<(QuotaData, Option<String>)> {
+    use crate::error::AppError;
+
+    // The quota APIs can return a misleading full quota (and the summary endpoint can deny
+    // the request) when `project` is omitted for FREE accounts. Keep the fallback aligned
+    // with the inference gateway while retaining `None` as the account's stored project ID.
+    let payload = json!({ "project": project_id.as_deref().unwrap_or(DEFAULT_PROJECT_ID) });
 
     let mut last_error: Option<AppError> = None;
-    let health_tracker = get_quota_endpoint_health();
-    let candidate_endpoints = health_tracker.get_ordered_endpoints(&QUOTA_API_ENDPOINTS);
+    let candidate_endpoints = health_tracker.get_ordered_endpoints(quota_endpoints);
 
     for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
         let has_next = ep_idx + 1 < candidate_endpoints.len();
@@ -561,17 +625,33 @@ pub async fn fetch_quota_with_cache(
                         health_tracker.mark_failure(ep_url);
                     }
 
-                    // 403 说明该账号本身不可用（未验证 / 被限制）。
+                    // 403 说明该账号本身不可用（未验证 / 被限制），但需排除 HTML 网关错误页与端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）。
                     if status == rquest::StatusCode::FORBIDDEN {
                         let text = response.text().await.unwrap_or_default();
+                        if crate::models::account::is_html_error_page(&text)
+                            || crate::models::account::is_non_account_endpoint_forbidden(&text)
+                        {
+                            health_tracker.mark_failure(ep_url);
+                            crate::modules::logger::log_warn(&format!(
+                                "Quota API {} returned non-account endpoint/HTML 403, skipping forbidden snapshot",
+                                ep_url
+                            ));
+                            last_error = Some(AppError::Network(
+                                format!(
+                                    "Quota API {ep_url} returned a non-account endpoint/HTML 403"
+                                ),
+                                None,
+                            ));
+                            continue;
+                        }
                         crate::modules::logger::log_warn(&format!(
                             "Account unauthorized (403 Forbidden): {}",
                             text
                         ));
-                        // 封禁优先于验证锁，且地区不支持 403 不应走临时验证锁定 (#3995)
+                        // 封禁优先于验证锁，且地区不支持/端点级 403 不应走临时验证锁定 (#3995)
                         let is_validation =
                             crate::models::AccountBanInfo::classify_upstream(403, &text).is_none()
-                                && !crate::models::account::is_location_unsupported_error(&text)
+                                && !crate::models::account::is_non_account_403_error(&text)
                                 && is_validation_challenge_body(&text);
                         let q = record_quota_403_forbidden(
                             account_id,
@@ -690,15 +770,20 @@ pub async fn fetch_quota_with_cache(
                 // Best-effort: 先行获取分组配额摘要 (weekly + 5h windows)。
                 // 若 retrieveUserQuotaSummary 返回明确的人机验证或封禁 403，直接中止配额构建并标记账号受限，
                 // 防止静态目录 fetchAvailableModels 200 OK 被误判为 100% 健康账号。
-                let mut quota_groups = match fetch_quota_summary(
+                let (mut quota_groups, summary_denied) = match fetch_quota_summary(
+                    client,
+                    health_tracker,
+                    summary_endpoints,
                     access_token,
                     email,
-                    project_id.as_deref(),
-                    account_id,
+                    &payload,
                 )
                 .await
                 {
-                    QuotaSummaryOutcome::Groups(groups) => Some(groups),
+                    QuotaSummaryOutcome::Groups {
+                        groups,
+                        prior_denial,
+                    } => (Some(groups), prior_denial),
                     QuotaSummaryOutcome::AccountBlocked {
                         body,
                         is_validation,
@@ -712,8 +797,21 @@ pub async fn fetch_quota_with_cache(
                         );
                         return Ok((q, project_id.clone()));
                     }
-                    QuotaSummaryOutcome::Unavailable => None,
+                    QuotaSummaryOutcome::Denied => (None, true),
+                    QuotaSummaryOutcome::Unavailable => (None, false),
                 };
+
+                // A denied summary cannot invalidate a recent, explicit model-level
+                // QUOTA_EXHAUSTED response persisted from the inference path.
+                let persisted_live_limits = if summary_denied {
+                    account_id
+                        .and_then(|id| crate::modules::load_account(id).ok())
+                        .map(|account| account.live_limited_models)
+                        .unwrap_or_default()
+                } else {
+                    std::collections::HashMap::new()
+                };
+                let now = chrono::Utc::now().timestamp();
 
                 // Pre-collect any active Gemini 4+ codenames returned by fetchAvailableModels
                 // so future dedicated groups (even with short names like "Helium") are isolated
@@ -765,11 +863,13 @@ pub async fn fetch_quota_with_cache(
 
                     // 1. 提取模型级额度（若上游依然携带 quotaInfo）
                     let model_pct: Option<i32> = model_quota_percentage(info.quota_info.as_ref());
-                    let model_reset: Option<String> = info
+                    let raw_reset = info
                         .quota_info
                         .as_ref()
-                        .and_then(|qi| qi.reset_time.clone())
-                        .filter(|s| !s.is_empty());
+                        .and_then(|qi| qi.reset_time.as_deref());
+                    let model_reset = raw_reset
+                        .filter(|s| usable_model_reset(s))
+                        .map(str::to_owned);
 
                     // 2. 提取分组配额（来自 retrieveUserQuotaSummary 的 5h 与 weekly 双窗口）
                     let mut group_pct: Option<i32> = None;
@@ -876,8 +976,9 @@ pub async fn fetch_quota_with_cache(
                     // 3. 综合模型级与分组级额度：
                     // - 若上游不再下发模型级 quotaInfo（如当前 Gemini 系）：自动回退使用分组额度
                     // - 若两者皆存在：取两者更严格的额度，但模型级显式为 0% 时绝不被正数分组覆盖
-                    // - 若两者皆缺失：保留模型记录（100% 缺省，但不虚构耗尽重置时间），允许调度并由上游做最终鉴权
-                    let (final_percentage, final_reset) = match (model_pct, group_pct) {
+                    // - 分组接口拒绝访问且没有模型读数时，保留旧快照，不把未知写成 100%
+                    // - 其余缺省情况保留模型记录，由上游做最终鉴权
+                    let (mut final_percentage, mut final_reset) = match (model_pct, group_pct) {
                         (Some(m_p), Some(g_p)) => {
                             if m_p <= 0 {
                                 (0, model_reset.or(group_reset).unwrap_or_default())
@@ -893,8 +994,35 @@ pub async fn fetch_quota_with_cache(
                         }
                         (Some(m_p), None) => (m_p, model_reset.unwrap_or_default()),
                         (None, Some(g_p)) => (g_p, group_reset.unwrap_or_default()),
+                        // #3091: don't replace the last snapshot with 0% or the 100% fallback
+                        // when an epoch placeholder is the only model signal.
+                        (None, None) if raw_reset.is_some_and(|s| !s.is_empty()) => {
+                            return Err(AppError::Network(
+                                format!("No usable quota for {name}: placeholder reset time"),
+                                None,
+                            ));
+                        }
+                        (None, None) if summary_denied => {
+                            return Err(AppError::Network(
+                                format!(
+                                    "Quota summary denied and no model quota reported for {name}"
+                                ),
+                                None,
+                            ));
+                        }
                         (None, None) => (100, String::new()),
                     };
+
+                    if summary_denied {
+                        if let Some(status) =
+                            active_persisted_model_limit(&persisted_live_limits, &name, now)
+                        {
+                            final_percentage = 0;
+                            if let Some(reset) = chrono::DateTime::from_timestamp(status.until, 0) {
+                                final_reset = reset.to_rfc3339();
+                            }
+                        }
+                    }
 
                     let model_quota = crate::models::quota::ModelQuota {
                         name,
@@ -1135,8 +1263,15 @@ pub async fn fetch_quota_with_cache(
 
 #[derive(Debug)]
 enum QuotaSummaryOutcome {
-    Groups(Vec<crate::models::quota::QuotaGroup>),
-    AccountBlocked { body: String, is_validation: bool },
+    Groups {
+        groups: Vec<crate::models::quota::QuotaGroup>,
+        prior_denial: bool,
+    },
+    AccountBlocked {
+        body: String,
+        is_validation: bool,
+    },
+    Denied,
     Unavailable,
 }
 
@@ -1163,7 +1298,7 @@ fn is_account_ineligible_body(body: &str) -> bool {
 /// 4. Account-level ineligibility (`Some(false)` -> `mark_account_forbidden`);
 /// 5. Generic permission error (`None` for GCP/Vertex fallback).
 pub(crate) fn classify_quota_summary_403(body: &str) -> Option<bool> {
-    if crate::models::account::is_location_unsupported_error(body) {
+    if crate::models::account::is_non_account_403_error(body) {
         None
     } else if crate::models::AccountBanInfo::classify_upstream(403, body).is_some() {
         Some(false)
@@ -1208,25 +1343,19 @@ fn record_quota_403_forbidden(
 
 /// Fetch grouped quota summary (weekly + 5h windows) via retrieveUserQuotaSummary.
 ///
-/// Best-effort on transient or unsupported endpoint errors (`Unavailable`), while
-/// explicitly propagating `VALIDATION_REQUIRED` and high-confidence ban `403`s so
-/// inaccessible accounts are not treated as 100% healthy.
+/// Try the fallback endpoint before treating a generic 403 as a denied quota read.
+/// Explicit account restrictions remain distinct from quota read failures.
 async fn fetch_quota_summary(
+    client: &rquest::Client,
+    health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
+    endpoints: &[&str],
     access_token: &str,
     email: &str,
-    project_id: Option<&str>,
-    account_id: Option<&str>,
+    payload: &serde_json::Value,
 ) -> QuotaSummaryOutcome {
-    let client = create_standard_client(account_id).await;
-    let payload = if let Some(pid) = project_id {
-        json!({ "project": pid })
-    } else {
-        json!({})
-    };
+    let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
 
-    let health_tracker = get_quota_endpoint_health();
-    let candidate_endpoints = health_tracker.get_ordered_endpoints(&QUOTA_SUMMARY_ENDPOINTS);
-
+    let mut denied = false;
     for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
         let res = client
             .post(*ep_url)
@@ -1236,7 +1365,7 @@ async fn fetch_quota_summary(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
             )
-            .json(&payload)
+            .json(payload)
             .send()
             .await;
 
@@ -1256,6 +1385,7 @@ async fn fetch_quota_summary(
                                 is_validation,
                             };
                         }
+                        denied = true;
                     }
 
                     if crate::proxy::upstream::client::should_try_next_endpoint_for_url(
@@ -1286,7 +1416,7 @@ async fn fetch_quota_summary(
                             "QuotaSummary JSON parse failed for {}: {}",
                             email, e
                         ));
-                        return QuotaSummaryOutcome::Unavailable;
+                        continue;
                     }
                 };
 
@@ -1306,7 +1436,11 @@ async fn fetch_quota_summary(
                     .collect();
 
                 tracing::debug!("[{}] QuotaSummary fetched {} groups", email, groups.len());
-                return QuotaSummaryOutcome::Groups(groups);
+                // The fallback can omit quota for some models, even when its HTTP request succeeds.
+                return QuotaSummaryOutcome::Groups {
+                    groups,
+                    prior_denial: denied,
+                };
             }
             Err(e) => {
                 health_tracker.mark_failure(ep_url);
@@ -1319,6 +1453,9 @@ async fn fetch_quota_summary(
         }
     }
 
+    if denied {
+        return QuotaSummaryOutcome::Denied;
+    }
     QuotaSummaryOutcome::Unavailable
 }
 
@@ -2091,13 +2228,20 @@ fn parse_quota_summary_bucket(
     })
 }
 
+fn usable_model_reset(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && !chrono::DateTime::parse_from_rfc3339(value)
+            .is_ok_and(|time| time.timestamp() == 0 && time.timestamp_subsec_nanos() == 0)
+}
+
 fn model_quota_percentage(
     quota_info: Option<&crate::models::official_model::OfficialQuotaInfo>,
 ) -> Option<i32> {
     let qi = quota_info?;
     match qi.remaining_fraction {
         Some(fraction) => Some((fraction * 100.0).round() as i32),
-        None if qi.reset_time.as_deref().is_some_and(|s| !s.is_empty()) => Some(0),
+        None if qi.reset_time.as_deref().is_some_and(usable_model_reset) => Some(0),
         None => None,
     }
 }
@@ -2105,6 +2249,18 @@ fn model_quota_percentage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RestoreDataDir(Option<std::ffi::OsString>);
+
+    impl Drop for RestoreDataDir {
+        fn drop(&mut self) {
+            if let Some(value) = self.0.take() {
+                std::env::set_var("ABV_DATA_DIR", value);
+            } else {
+                std::env::remove_var("ABV_DATA_DIR");
+            }
+        }
+    }
 
     fn parse_model_info(json: &str) -> crate::models::OfficialModelInfo {
         serde_json::from_str(json).expect("test fixture must parse as OfficialModelInfo")
@@ -2148,6 +2304,257 @@ mod tests {
                 json
             );
         }
+    }
+
+    #[test]
+    fn summary_denial_preserves_only_active_persisted_model_limits() {
+        let now = chrono::Utc::now().timestamp();
+        let limits = std::collections::HashMap::from([
+            (
+                "gemini-3-pro-high".to_string(),
+                crate::models::account::LiveLimitStatus {
+                    model: "gemini-3-pro-high".to_string(),
+                    status: 429,
+                    reason: "QuotaExhausted".to_string(),
+                    until: now + 7200,
+                    detected_at: now,
+                    message: Some(
+                        r#"QUOTA_EXHAUSTED; retry after 7200000ms; {"quotaResetDelay":"2h"}"#
+                            .to_string(),
+                    ),
+                },
+            ),
+            (
+                "gemini-3-flash".to_string(),
+                crate::models::account::LiveLimitStatus {
+                    model: "gemini-3-flash".to_string(),
+                    status: 429,
+                    reason: "QuotaExhausted".to_string(),
+                    until: now - 1,
+                    detected_at: now - 7201,
+                    message: Some(
+                        r#"QUOTA_EXHAUSTED; retry after 7200000ms; {"quotaResetDelay":"2h"}"#
+                            .to_string(),
+                    ),
+                },
+            ),
+        ]);
+
+        assert!(active_persisted_model_limit(&limits, "gemini-3-pro", now).is_some());
+        assert!(active_persisted_model_limit(&limits, "gemini-3-flash", now).is_none());
+        assert!(active_persisted_model_limit(&limits, "gemini-3.1-pro-high", now).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_quota_refresh_does_not_publish_full_quota_when_summary_is_denied() {
+        use axum::{
+            extract::{Json, Path},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::post,
+            Router,
+        };
+        use std::time::Duration;
+
+        let _guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let data_dir = tempfile::tempdir().unwrap();
+        let _restore_data_dir = RestoreDataDir(std::env::var_os("ABV_DATA_DIR"));
+        std::env::set_var("ABV_DATA_DIR", data_dir.path());
+
+        let account_id = "quota-summary-denied-live-limit";
+        let now = chrono::Utc::now().timestamp();
+        let mut account = crate::models::account::Account::new(
+            account_id.to_string(),
+            "quota-test@example.invalid".to_string(),
+            crate::models::token::TokenData::new(
+                "fixture-access-token".to_string(),
+                "fixture-refresh-token".to_string(),
+                3600,
+                Some("quota-test@example.invalid".to_string()),
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        account.live_limited_models.insert(
+            "gemini-3.8-flash".to_string(),
+            crate::models::account::LiveLimitStatus {
+                model: "gemini-3.8-flash".to_string(),
+                status: 429,
+                reason: "QuotaExhausted".to_string(),
+                until: now + 7200,
+                detected_at: now,
+                message: Some(
+                    r#"QUOTA_EXHAUSTED; retry after 7200000ms; {"quotaResetDelay":"2h"}"#
+                        .to_string(),
+                ),
+            },
+        );
+        crate::modules::account::save_account(&account).unwrap();
+
+        let app = Router::new()
+            .route(
+                "/models-html",
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "<!doctype html><html>Forbidden</html>",
+                    )
+                }),
+            )
+            .route(
+                "/summary",
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "<!doctype html><html>Verify your account</html>",
+                    )
+                }),
+            )
+            .route(
+                "/summary-empty",
+                post(|| async { axum::Json(json!({"groups": []})) }),
+            )
+            .route(
+                "/models/:quota",
+                post(
+                    |Path(case): Path<String>, Json(payload): Json<serde_json::Value>| async move {
+                        assert_eq!(payload["project"], DEFAULT_PROJECT_ID);
+                        let model = match case.as_str() {
+                            "unknown" => json!({}),
+                            "epoch" => json!({"quotaInfo":{"resetTime":"1970-01-01T00:00:00Z"}}),
+                            "epoch-zero" => json!({"quotaInfo":{"resetTime":"1970-01-01T08:00:00+08:00", "remainingFraction":0}}),
+                            "exhausted" => {
+                                json!({"quotaInfo": {"resetTime": "2026-12-11T00:00:00Z"}})
+                            }
+                            "full" => json!({"quotaInfo": {"remainingFraction": 1.0}}),
+                            _ => unreachable!(),
+                        };
+                        axum::Json(json!({"models": {"gemini-3.8-flash": model}})).into_response()
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+        let summary = format!("http://{address}/summary");
+        let empty_summary = format!("http://{address}/summary-empty");
+
+        for (case, expected, summaries) in [
+            ("exhausted", Some(0), vec![summary.as_str()]),
+            ("full", Some(100), vec![summary.as_str()]),
+            ("unknown", None, vec![summary.as_str()]),
+            ("epoch", None, vec![empty_summary.as_str()]),
+            ("epoch-zero", Some(0), vec![empty_summary.as_str()]),
+            (
+                "unknown",
+                None,
+                vec![summary.as_str(), empty_summary.as_str()],
+            ),
+        ] {
+            let models = format!("http://{address}/models/{case}");
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                fetch_quota_from_endpoints(
+                    &client,
+                    &health,
+                    &[&models],
+                    &summaries,
+                    "fixture-token",
+                    "quota-test@example.invalid",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("loopback quota refresh timed out");
+
+            if let Some(percentage) = expected {
+                let (quota, _) = result.unwrap();
+                assert_eq!(quota.models.len(), 1);
+                assert_eq!(quota.models[0].percentage, percentage);
+                if case == "epoch-zero" {
+                    assert!(quota.models[0].reset_time.is_empty());
+                }
+                assert!(!quota.is_forbidden);
+                continue;
+            }
+            assert!(
+                matches!(result, Err(crate::error::AppError::Network(_, None))),
+                "no usable quota for {case} must fail the refresh, got {result:?}",
+            );
+        }
+
+        let full_models = format!("http://{address}/models/full");
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_quota_from_endpoints(
+                &client,
+                &health,
+                &[&full_models],
+                &[&summary],
+                "fixture-token",
+                "quota-test@example.invalid",
+                Some(account_id),
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("persisted live-limit refresh timed out")
+        .unwrap();
+        assert_eq!(recovered.0.models[0].percentage, 0);
+        assert!(!recovered.0.models[0].reset_time.is_empty());
+
+        let html_models = format!("http://{address}/models-html");
+        let valid_models = format!("http://{address}/models/full");
+        for (endpoints, has_fallback) in [
+            (vec![html_models.as_str(), valid_models.as_str()], true),
+            (vec![html_models.as_str()], false),
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                fetch_quota_from_endpoints(
+                    &client,
+                    &health,
+                    &endpoints,
+                    &[&summary],
+                    "fixture-token",
+                    "quota-test@example.invalid",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("loopback quota refresh timed out");
+
+            if has_fallback {
+                let (quota, _) = result.unwrap();
+                assert!(
+                    !quota.is_forbidden,
+                    "HTML 403 is not an account restriction"
+                );
+                assert_eq!(quota.models[0].percentage, 100);
+                continue;
+            }
+            assert!(
+                matches!(result, Err(crate::error::AppError::Network(_, None))),
+                "an HTML 403 with no fallback must fail the refresh, got {result:?}",
+            );
+        }
+
+        server.abort();
     }
 
     #[test]
@@ -2235,6 +2642,25 @@ mod tests {
     }
 
     #[test]
+    fn test_ban_probe_payload_uses_the_catalog_background_model() {
+        let _guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let payload = build_ban_probe_payload(
+            Some("fixture-project"),
+            Some("fixture-account"),
+            "fixture-session",
+        )
+        .expect("embedded catalog should provide a probe model");
+        assert_eq!(payload["model"], "gemini-3.5-flash-lite");
+        assert_eq!(payload["request"]["model"], payload["model"]);
+        assert_eq!(payload["project"], "fixture-project");
+        assert!(payload["request"]["systemInstruction"].is_object());
+        assert!(payload["request"]["generationConfig"]["thinkingConfig"].is_object());
+        assert!(payload["request"]["sessionId"].is_string());
+    }
+
+    #[test]
     fn test_ban_probe_classifies_only_high_confidence_tos_403_as_banned() {
         let tos = r#"{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com"}]}}"#;
         match classify_ban_probe_response(403, tos) {
@@ -2245,13 +2671,13 @@ mod tests {
             other => panic!("expected Banned, got {:?}", other),
         }
 
-        // 数据面 2xx 且包含 candidates：账号未被 TOS 封禁，可作为解封权威依据。
+        // 数据面 2xx 且包含 candidates：账号可正常推理，可作为解封权威依据。
         assert_eq!(
             classify_ban_probe_response(
                 200,
                 r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#
             ),
-            BanProbeOutcome::NotBanned
+            BanProbeOutcome::Healthy
         );
 
         // 假 200（如代理报错页、空白页等）绝不作为解封依据，必须保持 Unknown。
@@ -2264,9 +2690,13 @@ mod tests {
             BanProbeOutcome::Unknown
         );
 
-        // 验证挑战 / 区域限制 / 模型级权限拒绝一律 Unknown，绝不能据此封号或解封。
+        // 验证挑战必须独立归类；区域限制、模型级权限拒绝仍为 Unknown。
+        let validation = r#"{"error":{"code":403,"message":"validation_required","details":[{"metadata":{"validation_url":"https://accounts.google.com/challenge"}}]}}"#;
+        assert_eq!(
+            classify_ban_probe_response(403, validation),
+            BanProbeOutcome::ValidationRequired(validation.to_string())
+        );
         for body in [
-            r#"{"error":{"code":403,"message":"validation_required"}}"#,
             r#"{"error":{"code":403,"message":"User location is not supported for the API use."}}"#,
             r#"{"error":{"code":403,"message":"Model not found or not available for this account"}}"#,
             r#"{"error":{"code":403,"message":"Permission denied for model gemini-3-pro"}}"#,
@@ -2289,6 +2719,26 @@ mod tests {
             classify_ban_probe_response(400, "{}"),
             BanProbeOutcome::Unknown
         );
+    }
+
+    #[test]
+    fn test_ban_probe_ignores_html_responses() {
+        for (status, body) in [
+            (
+                200,
+                r#"<!doctype html><html>Unexpected response: "candidates"</html>"#,
+            ),
+            (403, "<!doctype html><html>Verify your account</html>"),
+            (
+                403,
+                "<!doctype html><html>Account has been suspended</html>",
+            ),
+        ] {
+            assert_eq!(
+                classify_ban_probe_response(status, body),
+                BanProbeOutcome::Unknown
+            );
+        }
     }
 
     #[test]
@@ -2534,7 +2984,7 @@ mod tests {
         acc.validation_blocked = true;
         acc.validation_blocked_until = Some(1_700_000_600);
         assert!(!is_account_eligible_for_warmup(&acc, 1_700_000_100));
-        assert!(is_account_eligible_for_warmup(&acc, 1_700_000_700));
+        assert!(!is_account_eligible_for_warmup(&acc, 1_700_000_700));
         acc.validation_blocked = false;
 
         let mut forbidden_quota = QuotaData::new();

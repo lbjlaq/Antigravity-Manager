@@ -22,6 +22,14 @@ pub use patch::*;
 
 /// 列出所有账号
 #[tauri::command]
+pub async fn list_unreadable_accounts() -> Result<Vec<modules::account::UnreadableAccount>, String>
+{
+    tokio::task::spawn_blocking(modules::account::list_unreadable_accounts)
+        .await
+        .map_err(|e| format!("Account status task failed: {}", e))?
+}
+
+#[tauri::command]
 pub async fn list_accounts(
     proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
 ) -> Result<Vec<Account>, String> {
@@ -420,14 +428,112 @@ pub async fn refresh_all_quotas_internal(
         crate::modules::tray::update_tray_menus(handle);
     }
 
-    // 经典款配额耗尽自动热切换检查与执行
-    let _ = crate::modules::auto_switch::check_and_auto_switch_classic(
-        proxy_state,
-        app_handle.as_ref(),
-    )
-    .await;
+    // 多端配额耗尽自动热切换检查与执行
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
+    {
+        modules::logger::log_error(&format!("[AutoSwitch] Post-refresh check failed: {}", e));
+    }
 
     Ok(stats)
+}
+
+/// 仅刷新当前/活跃账号配额（桌面端当前激活账号 + 近期活跃代理账号，Ref #4206）
+pub async fn refresh_active_quotas_internal(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    active_window_secs: i64,
+) -> Result<RefreshStats, String> {
+    let now = chrono::Utc::now().timestamp();
+    let mut active_client_ids = std::collections::HashSet::new();
+    if let Some(id) = modules::account::get_current_account_id().ok().flatten() {
+        active_client_ids.insert(id);
+    }
+    if let Ok(status) = modules::account::detect_active_clients_status() {
+        for id in [
+            status.classic_account_id,
+            status.ide_account_id,
+            status.acp_account_id,
+            status.agy_account_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            active_client_ids.insert(id);
+        }
+    }
+    let accounts = modules::account::list_accounts()?;
+
+    let mut active_accounts = Vec::new();
+    for acc in accounts {
+        let is_current = active_client_ids.contains(&acc.id);
+        let is_recently_used = !acc.disabled
+            && !acc.proxy_disabled
+            && !acc.banned
+            && acc.last_used > 0
+            && now.saturating_sub(acc.last_used) <= active_window_secs.max(60);
+        if is_current || is_recently_used {
+            active_accounts.push(acc);
+        }
+    }
+
+    let total = active_accounts.len();
+    if total == 0 {
+        return Ok(RefreshStats {
+            total: 0,
+            success: 0,
+            failed: 0,
+            details: Vec::new(),
+        });
+    }
+
+    let mut success = 0usize;
+    let mut failed = 0usize;
+    let mut details = Vec::new();
+
+    for mut acc in active_accounts {
+        match modules::account::fetch_quota_with_retry_ext(&mut acc, false).await {
+            Ok(quota) => {
+                if let Err(e) =
+                    modules::account::update_account_quota_internal(&acc.id, quota, true)
+                {
+                    failed += 1;
+                    details.push(format!("{}: save failed ({})", acc.email, e));
+                } else {
+                    success += 1;
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                details.push(format!("{}: {}", acc.email, e));
+            }
+        }
+    }
+
+    for tm in proxy_state.active_token_managers().await {
+        let _ = tm.reload_all_accounts().await;
+    }
+
+    if let Some(handle) = app_handle.as_ref() {
+        use tauri::Emitter;
+        let _ = handle.emit("accounts://refreshed", ());
+        crate::modules::tray::update_tray_menus(handle);
+    }
+
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
+    {
+        modules::logger::log_error(&format!("[AutoSwitch] Active-refresh check failed: {}", e));
+    }
+
+    Ok(RefreshStats {
+        total,
+        success,
+        failed,
+        details,
+    })
 }
 
 /// 刷新所有账号配额 (Tauri Command)
@@ -605,6 +711,9 @@ pub async fn save_config(
         Some(config.proxy.experimental.enable_global_compaction_strip),
     );
     crate::proxy::config::set_request_type_mode(&config.proxy.experimental.request_type_mode);
+    crate::proxy::config::set_auto_ban_probe_on_quota(
+        config.proxy.experimental.auto_ban_probe_on_quota,
+    );
 
     // 同步监控开关与健康检查日志捕获开关
     let monitor_lock = proxy_state.monitor.read().await;
@@ -663,6 +772,9 @@ pub async fn save_config(
             Some(config.proxy.experimental.enable_global_compaction_strip),
         );
         crate::proxy::config::set_request_type_mode(&config.proxy.experimental.request_type_mode);
+        crate::proxy::config::set_auto_ban_probe_on_quota(
+            config.proxy.experimental.auto_ban_probe_on_quota,
+        );
         // 更新代理池配置
         instance
             .axum_server
@@ -1164,6 +1276,28 @@ pub async fn get_internal_error_log_path() -> Result<String, String> {
     Ok(modules::account::format_data_dir_path(&path))
 }
 
+#[tauri::command]
+pub async fn get_debug_file_usage() -> Result<crate::proxy::debug_logger::DebugFileUsage, String> {
+    tokio::task::spawn_blocking(|| {
+        let cfg = modules::load_app_config()?.proxy.debug_logging;
+        crate::proxy::debug_logger::debug_file_usage(&cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn clear_debug_files(
+    expected_dir: String,
+) -> Result<crate::proxy::debug_logger::DebugCleanupResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let cfg = modules::load_app_config()?.proxy.debug_logging;
+        crate::proxy::debug_logger::clear_debug_files(&cfg, &expected_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 内部失败日志当前占用字节数（error.log*）
 #[tauri::command]
 pub async fn get_internal_error_log_disk_size() -> Result<u64, String> {
@@ -1440,50 +1574,38 @@ pub async fn check_for_updates(
     }
 }
 
-/// 基于动态通道和端点进行原生更新检查，支持预发布版 (Beta) 与正式版自动更新分离
-#[tauri::command]
-pub async fn check_native_update<R: tauri::Runtime>(
-    webview: tauri::Webview<R>,
-    endpoint: Option<String>,
-    proxy: Option<String>,
-) -> Result<Option<NativeUpdateMetadata>, String> {
+async fn run_native_updater_check<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    target_endpoint: &str,
+    proxy_url: Option<&str>,
+    channel: crate::modules::update_checker::UpdateChannel,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
     use tauri_plugin_updater::UpdaterExt;
     use url::Url;
 
-    let target_endpoint = if let Some(ep) = endpoint.filter(|s| !s.trim().is_empty()) {
-        ep
-    } else {
-        let settings = crate::modules::update_checker::load_update_settings().unwrap_or_default();
-        match settings.update_channel {
-            crate::modules::update_checker::UpdateChannel::Beta => {
-                crate::modules::update_checker::PREVIEW_UPDATER_JSON_URL.to_string()
-            }
-            crate::modules::update_checker::UpdateChannel::Stable => {
-                crate::modules::update_checker::STABLE_UPDATER_JSON_URL.to_string()
-            }
-        }
-    };
-
-    crate::modules::logger::log_info(&format!("原生更新器准备检查目标地址: {}", target_endpoint));
+    crate::modules::logger::log_info(&format!(
+        "原生更新器准备检查目标地址 ({:?} channel): {}",
+        channel, target_endpoint
+    ));
 
     let mut builder = webview.updater_builder();
 
-    let url = Url::parse(&target_endpoint)
+    let url = Url::parse(target_endpoint)
         .map_err(|e| format!("无效的更新地址 '{}': {}", target_endpoint, e))?;
     builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
 
-    let proxy_url = proxy.or_else(crate::modules::update_checker::get_upstream_proxy_url);
     if let Some(proxy_str) = proxy_url {
-        if let Ok(proxy_parsed) = Url::parse(&proxy_str) {
+        if let Ok(proxy_parsed) = Url::parse(proxy_str) {
             crate::modules::logger::log_info(&format!("原生更新器应用代理配置: {}", proxy_str));
             builder = builder.proxy(proxy_parsed);
         }
     }
 
-    builder = builder.version_comparator(|current, release| {
-        crate::modules::update_checker::compare_versions(
+    builder = builder.version_comparator(move |current, release| {
+        crate::modules::update_checker::compare_versions_for_channel(
             &release.version.to_string(),
             &current.to_string(),
+            channel,
         )
     });
 
@@ -1493,16 +1615,76 @@ pub async fn check_native_update<R: tauri::Runtime>(
         msg
     })?;
 
-    let update = updater.check().await.map_err(|e| {
+    updater.check().await.map_err(|e| {
         let msg = format!("原生更新器检查失败: {}", e);
         crate::modules::logger::log_error(&msg);
         msg
-    })?;
+    })
+}
+
+/// 基于动态通道和端点进行原生更新检查，支持预发布版 (Beta) 与正式版自动更新分离
+#[tauri::command]
+pub async fn check_native_update<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    endpoint: Option<String>,
+    proxy: Option<String>,
+    channel: Option<crate::modules::update_checker::UpdateChannel>,
+) -> Result<Option<NativeUpdateMetadata>, String> {
+    let settings = crate::modules::update_checker::load_update_settings().unwrap_or_default();
+    let (effective_channel, target_endpoint) =
+        crate::modules::update_checker::resolve_native_update_target(
+            channel,
+            endpoint.as_deref(),
+            settings.update_channel,
+        );
+
+    let proxy_url = proxy
+        .filter(|s| !s.trim().is_empty())
+        .or_else(crate::modules::update_checker::get_upstream_proxy_url);
+
+    let update = match run_native_updater_check(
+        &webview,
+        &target_endpoint,
+        proxy_url.as_deref(),
+        effective_channel,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(primary_err) => {
+            if effective_channel == crate::modules::update_checker::UpdateChannel::Beta {
+                if let Ok(fallback_endpoint) =
+                    crate::modules::update_checker::resolve_fallback_prerelease_updater_json_url()
+                        .await
+                {
+                    if fallback_endpoint != target_endpoint {
+                        crate::modules::logger::log_warn(&format!(
+                            "Beta 原生更新端点失败 ({})，尝试同通道版本化预发布端点: {}",
+                            primary_err, fallback_endpoint
+                        ));
+                        run_native_updater_check(
+                            &webview,
+                            &fallback_endpoint,
+                            proxy_url.as_deref(),
+                            effective_channel,
+                        )
+                        .await?
+                    } else {
+                        return Err(primary_err);
+                    }
+                } else {
+                    return Err(primary_err);
+                }
+            } else {
+                return Err(primary_err);
+            }
+        }
+    };
 
     if let Some(update) = update {
         crate::modules::logger::log_info(&format!(
-            "原生更新器发现可用更新: {} (当前版本: {})",
-            update.version, update.current_version
+            "原生更新器发现可用更新 ({:?} channel): {} (当前版本: {})",
+            effective_channel, update.version, update.current_version
         ));
         let current_version = update.current_version.clone();
         let version = update.version.clone();
@@ -1523,7 +1705,10 @@ pub async fn check_native_update<R: tauri::Runtime>(
         };
         Ok(Some(metadata))
     } else {
-        crate::modules::logger::log_info("原生更新器未检测到更新");
+        crate::modules::logger::log_info(&format!(
+            "原生更新器未检测到更新 ({:?} channel)",
+            effective_channel
+        ));
         Ok(None)
     }
 }
@@ -1765,6 +1950,7 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
         normalized.as_deref().unwrap_or("无")
     ));
 
+    let _account_write = modules::account::lock_account_file_updates()?;
     // 1. 读取账号文件
     let data_dir = modules::account::get_data_dir()?;
     let account_path = data_dir
@@ -1794,7 +1980,8 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
     // 3. 保存到磁盘
     let json_str = serde_json::to_string_pretty(&account_json)
         .map_err(|e| format!("序列化账号数据失败: {}", e))?;
-    std::fs::write(&account_path, json_str).map_err(|e| format!("写入账号文件失败: {}", e))?;
+    crate::utils::fs::write_atomic(&account_path, json_str.as_bytes())
+        .map_err(|e| format!("写入账号文件失败: {}", e))?;
 
     modules::logger::log_info(&format!(
         "账号标签已更新: {} ({})",
@@ -1812,42 +1999,54 @@ pub async fn update_account_model_access(
     model_access: Option<crate::models::account::ModelAccessRule>,
     proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
 ) -> Result<(), String> {
+    update_account_model_access_inner(account_id, model_access, &proxy_state).await
+}
+
+async fn update_account_model_access_inner(
+    account_id: String,
+    model_access: Option<crate::models::account::ModelAccessRule>,
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+) -> Result<(), String> {
     modules::logger::log_info(&format!(
         "更新账号模型访问规则: {} -> {:?}",
         account_id, model_access
     ));
 
-    // 1. 读取账号文件
-    let data_dir = modules::account::get_data_dir()?;
-    let account_path = data_dir
-        .join("accounts")
-        .join(format!("{}.json", account_id));
+    {
+        let _account_write = modules::account::lock_account_file_updates()?;
+        // 1. 读取账号文件
+        let data_dir = modules::account::get_data_dir()?;
+        let account_path = data_dir
+            .join("accounts")
+            .join(format!("{}.json", account_id));
 
-    if !account_path.exists() {
-        return Err(format!("账号文件不存在: {}", account_id));
-    }
-
-    let content =
-        std::fs::read_to_string(&account_path).map_err(|e| format!("读取账号文件失败: {}", e))?;
-
-    let mut account_json: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| format!("解析账号文件失败: {}", e))?;
-
-    // 2. 更新 model_access 字段
-    match &model_access {
-        Some(rule) => {
-            account_json["model_access"] =
-                serde_json::to_value(rule).map_err(|e| format!("序列化模型访问规则失败: {}", e))?;
+        if !account_path.exists() {
+            return Err(format!("账号文件不存在: {}", account_id));
         }
-        None => {
-            account_json["model_access"] = serde_json::Value::Null;
-        }
-    }
 
-    // 3. 保存到磁盘
-    let json_str = serde_json::to_string_pretty(&account_json)
-        .map_err(|e| format!("序列化账号数据失败: {}", e))?;
-    std::fs::write(&account_path, json_str).map_err(|e| format!("写入账号文件失败: {}", e))?;
+        let content = std::fs::read_to_string(&account_path)
+            .map_err(|e| format!("读取账号文件失败: {}", e))?;
+
+        let mut account_json: serde_json::Value =
+            serde_json::from_str(&content).map_err(|e| format!("解析账号文件失败: {}", e))?;
+
+        // 2. 更新 model_access 字段
+        match &model_access {
+            Some(rule) => {
+                account_json["model_access"] = serde_json::to_value(rule)
+                    .map_err(|e| format!("序列化模型访问规则失败: {}", e))?;
+            }
+            None => {
+                account_json["model_access"] = serde_json::Value::Null;
+            }
+        }
+
+        // 3. 保存到磁盘
+        let json_str = serde_json::to_string_pretty(&account_json)
+            .map_err(|e| format!("序列化账号数据失败: {}", e))?;
+        crate::utils::fs::write_atomic(&account_path, json_str.as_bytes())
+            .map_err(|e| format!("写入账号文件失败: {}", e))?;
+    }
 
     // 4. 通知 TokenManager 重新加载该账号
     crate::proxy::server::trigger_account_reload(&account_id);
@@ -1863,6 +2062,23 @@ pub async fn update_account_model_access(
 // ============================================================================
 
 pub use crate::modules::token_stats::{AccountTokenStats, TokenStatsAggregated, TokenStatsSummary};
+
+#[tauri::command]
+pub async fn get_local_recorded_usage(
+    start_ts_ms: Option<i64>,
+    end_ts_ms: Option<i64>,
+) -> Result<am_local_usage::LocalUsageReport, String> {
+    use crate::modules::local_usage::{get_report_async, LocalUsageAccess};
+    get_report_async(
+        LocalUsageAccess::Desktop,
+        am_local_usage::UsageRange {
+            start_ts_ms,
+            end_ts_ms,
+        },
+    )
+    .await
+    .map_err(|err| err.to_string())
+}
 
 #[tauri::command]
 pub async fn get_token_stats_minute(
@@ -2167,5 +2383,162 @@ mod label_validation_tests {
     fn rejects_single_tag_over_15_chars_and_over_8_tags() {
         assert!(normalize_and_validate_account_label("1234567890123456").is_err());
         assert!(normalize_and_validate_account_label("t1,t2,t3,t4,t5,t6,t7,t8,t9").is_err());
+    }
+}
+
+#[cfg(test)]
+mod account_update_lock_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn label_update_waits_for_account_writer_and_preserves_new_token() {
+        let _env = modules::account::SHARED_TEST_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ABV_DATA_DIR");
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let account = Account::new(
+            "lock-test".into(),
+            "lock-test@example.test".into(),
+            crate::models::TokenData::new(
+                "old".into(),
+                "refresh".into(),
+                3600,
+                None,
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        modules::account::save_account(&account).unwrap();
+        let guard = modules::account::lock_account_file_updates().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            started_tx.send(()).unwrap();
+            let result = runtime.block_on(update_account_label("lock-test".into(), "work".into()));
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = done_rx.recv_timeout(Duration::from_millis(250));
+        let waited = matches!(&early, Err(mpsc::RecvTimeoutError::Timeout));
+        let mut latest = modules::account::load_account("lock-test").unwrap();
+        latest.token.access_token = "new".into();
+        modules::account::save_account(&latest).unwrap();
+        drop(guard);
+        let result = match early {
+            Ok(result) => result,
+            Err(_) => done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("label update deadlocked"),
+        };
+        worker.join().unwrap();
+        let saved = modules::account::load_account("lock-test").unwrap();
+        match previous {
+            Some(value) => std::env::set_var("ABV_DATA_DIR", value),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+        result.unwrap();
+        assert!(waited, "update bypassed account lock");
+        assert_eq!(saved.token.access_token, "new");
+        assert_eq!(saved.custom_label.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn model_access_update_waits_for_writer_and_releases_lock_before_reload() {
+        let _env = modules::account::SHARED_TEST_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ABV_DATA_DIR");
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let account = Account::new(
+            "model-lock-test".into(),
+            "model-lock@example.test".into(),
+            crate::models::TokenData::new(
+                "old".into(),
+                "refresh".into(),
+                3600,
+                None,
+                None,
+                None,
+                false,
+                None,
+            ),
+        );
+        modules::account::save_account(&account).unwrap();
+        let state = proxy::ProxyServiceState::new();
+        let instance_guard = state.instance.blocking_write();
+        let account_guard = modules::account::lock_account_file_updates().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            started_tx.send(()).unwrap();
+            let rule = crate::models::account::ModelAccessRule {
+                mode: crate::models::account::ModelAccessMode::Allow,
+                patterns: vec!["example-*".into()],
+            };
+            let result = runtime.block_on(update_account_model_access_inner(
+                "model-lock-test".into(),
+                Some(rule),
+                &worker_state,
+            ));
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        let before = modules::account::load_account("model-lock-test").unwrap();
+        let mut latest = before.clone();
+        latest.token.access_token = "new".into();
+        modules::account::save_account(&latest).unwrap();
+        drop(account_guard);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if modules::account::load_account("model-lock-test")
+                .unwrap()
+                .model_access
+                .is_some()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "model update did not reach reload"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (lock_tx, lock_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _guard = modules::account::lock_account_file_updates().unwrap();
+            lock_tx.send(()).unwrap();
+        });
+        let lock_released = lock_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        drop(instance_guard);
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("model update deadlocked");
+        worker.join().unwrap();
+        let saved = modules::account::load_account("model-lock-test").unwrap();
+        match previous {
+            Some(value) => std::env::set_var("ABV_DATA_DIR", value),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+        result.unwrap();
+        assert!(
+            before.model_access.is_none(),
+            "update bypassed account lock"
+        );
+        assert!(lock_released, "account lock held during async reload");
+        assert_eq!(saved.token.access_token, "new");
+        assert_eq!(saved.model_access.unwrap().patterns, vec!["example-*"]);
     }
 }

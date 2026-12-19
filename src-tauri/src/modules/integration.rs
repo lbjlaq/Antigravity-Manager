@@ -1282,6 +1282,16 @@ pub trait SystemIntegration: Send + Sync {
         target_ide: Option<&str>,
     ) -> Result<(), String>;
 
+    /// 带显式已核准 WSL 同步作用域的系统层切换（默认透传给 `on_account_switch`）
+    async fn on_account_switch_with_wsl_scope(
+        &self,
+        account: &crate::models::Account,
+        target_ide: Option<&str>,
+        _verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+    ) -> Result<(), String> {
+        self.on_account_switch(account, target_ide).await
+    }
+
     /// 更新系统托盘（如果适用）
     fn update_tray(&self);
 
@@ -1424,6 +1434,10 @@ fn apply_account_credentials(
             account.token.is_gcp_tos,
         );
 
+        // 1.2.2 同步 macOS / Windows Antigravity 2.40.0+ 统一凭据 (Ref #4269, #4283, #4312; PR #4280)
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        sync_unified_app_keyring(account, active_exe_path)?;
+
         // 1.3 同步写入系统 Keyring (针对 IDE 2.6.0+ agy 后台语言服务鉴权真理源)
         if let Err(keyring_err) = write_to_system_keyring(account) {
             crate::modules::logger::log_warn(&format!(
@@ -1433,7 +1447,7 @@ fn apply_account_credentials(
         }
 
         // 1.4 同步写入本地文件凭据回退 (~/.gemini/jetski-standalone-oauth-token 与 oauth_creds.json)
-        if let Err(file_err) = write_to_file_credentials(account, false) {
+        if let Err(file_err) = write_to_file_credentials(account, FileCredentialTarget::Shared) {
             crate::modules::logger::log_warn(&format!(
                 "[Desktop] Warning: Failed to write file credentials for IDE: {}",
                 file_err
@@ -1505,6 +1519,10 @@ fn apply_account_credentials(
         account.token.is_gcp_tos,
     );
 
+    // 2.1.2 同步 macOS / Windows Antigravity 2.40.0+ 统一凭据 (Ref #4269, #4283, #4312; PR #4280)
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    sync_unified_app_keyring(account, active_exe_path)?;
+
     // 2.2 双写同步：若经典版存储路径下存在 SQLite state.vscdb，执行数据库 Token 注入
     // 确保原生桌面端与扩展会话状态在所有 Antigravity 变体中保持严格一致 (Fixes #3829)
     let mut sqlite_injected = false;
@@ -1574,7 +1592,7 @@ fn apply_account_credentials(
 
     // 2.4 同步写入 Standalone / 语言服务原生降级凭据: ~/.gemini/jetski-standalone-oauth-token 与 oauth_creds.json
     // 消除经典款切号后客户端弹出“还需要登录认证”的问题 (Fixes #3829)
-    if let Err(file_err) = write_to_file_credentials(account, false) {
+    if let Err(file_err) = write_to_file_credentials(account, FileCredentialTarget::HubDesktop) {
         crate::modules::logger::log_warn(&format!(
             "[Desktop] Warning: Failed to write file credentials for classic: {}",
             file_err
@@ -1605,27 +1623,69 @@ fn apply_account_credentials(
     Ok(())
 }
 
+fn unified_classic_session_markers_exist() -> (bool, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let scope_exists = dirs::data_dir()
+            .is_some_and(|path| path.join("Antigravity/credential-user-scope").exists());
+        let marker_exists = dirs::home_dir()
+            .is_some_and(|home| home.join(".gemini/antigravity-unified-session").exists());
+        return (marker_exists, scope_exists);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let scope_exists = dirs::data_dir()
+            .is_some_and(|path| path.join("Antigravity/credential-user-scope").exists());
+        return (false, scope_exists);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        (false, false)
+    }
+}
+
+fn requires_unified_classic_full_restart(
+    effective_target: Option<&str>,
+    is_ide: bool,
+    version: Option<&str>,
+    marker_exists: bool,
+    scope_exists: bool,
+) -> bool {
+    if is_ide
+        || matches!(
+            effective_target,
+            Some("ide" | "agy" | "acp" | "plugin" | "ide-plugin")
+        )
+        || (!marker_exists && !scope_exists)
+    {
+        return false;
+    }
+
+    version
+        .map(|v| version::compare_version(v, "2.40.0") != std::cmp::Ordering::Less)
+        .unwrap_or(true)
+}
+
 fn execute_desktop_account_switch(
     app_handle: &tauri::AppHandle,
     account: &crate::models::Account,
     target_ide: Option<&str>,
+    verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
 ) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = &verified_wsl_scope;
     crate::modules::logger::log_info(&format!(
         "[Desktop] Executing system switch for: {} (target_ide: {:?})",
         account.email, target_ide
     ));
 
     if target_ide == Some("agy") {
-        // [FIX #4240] 反向隔离：agy 切号仅写系统凭据库 + agy 专属文件凭据，
-        // 不再覆盖经典版 / Hub 桌面端会读取的 jetski-standalone-oauth-token、
-        // antigravity/antigravity-oauth-token、oauth_creds.json 与 google_accounts.json，
-        // 避免经典版在重连 / 刷新凭据时误读到 agy-cli 的账号并发生意外切号。
-        // Keyring 仍需写入：agy CLI 自身在 Windows 上从系统凭据库读取登录态。
-        write_to_system_keyring_with_shared_file(
-            account,
-            agy_switch_syncs_shared_file(target_ide),
-        )?;
-        let _ = write_agy_cli_credentials(account);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        sync_unified_app_keyring(account, None)?;
+        write_to_system_keyring(account)?;
+        let _ = write_to_file_credentials(account, FileCredentialTarget::AgyCli);
         // A successful write (or a file fallback) is not proof that the CLI
         // will read this account from the system credential store.
         let stored = read_from_system_keyring_only()?;
@@ -1707,6 +1767,22 @@ fn execute_desktop_account_switch(
     let active_exe_path = process::get_antigravity_executable_path(effective_target);
     let active_args = process::get_args_from_running_process(effective_target);
 
+    // Antigravity 2.40+ keeps the classic App session behind a unified credential scope.
+    // Restart the host process on macOS and Windows so the new process re-reads the account
+    // state. The marker is only a process-mode signal; this does not attempt to decode or
+    // overwrite client-owned safeStorage data.
+    let (unified_marker_exists, credential_scope_exists) = unified_classic_session_markers_exist();
+    let unified_classic_session = requires_unified_classic_full_restart(
+        effective_target,
+        is_ide,
+        version::get_antigravity_version_with_path(effective_target, active_exe_path.as_deref())
+            .ok()
+            .map(|v| v.short_version)
+            .as_deref(),
+        unified_marker_exists,
+        credential_scope_exists,
+    );
+
     // 2. 决定切换模式（热切号 / 完整重启）并处理进程与凭据
     //
     //    · 热切号（原生经典版与 Antigravity IDE 统一支持，issue #3503 / issue #3637）：
@@ -1723,7 +1799,7 @@ fn execute_desktop_account_switch(
     let mut killed_subprocesses = Vec::new();
 
     // 只要目标客户端正在运行，统一优先尝试无感热切号
-    if running {
+    if running && !unified_classic_session {
         apply_account_credentials(
             account,
             effective_target,
@@ -1782,7 +1858,7 @@ fn execute_desktop_account_switch(
         }
     }
 
-    if !hot_switch && running {
+    if (unified_classic_session || !hot_switch) && running {
         process::close_antigravity(20, effective_target)?;
         // 完整重启路径必须在彻底终止主进程之后重新断言写入凭据，
         // 消除外部客户端退出钩子在关机瞬间回写陈旧 Session Token 的竞态
@@ -1821,10 +1897,10 @@ fn execute_desktop_account_switch(
             &killed_subprocesses,
         ) {
             #[cfg(target_os = "windows")]
-            crate::modules::wsl_sync::sync_account_to_wsl_blocking(
+            crate::modules::wsl_sync::sync_account_to_wsl_blocking_with_scope(
                 account,
                 std::time::Duration::from_secs(5),
-                target_ide,
+                verified_wsl_scope.clone(),
             );
             crate::modules::logger::log_info(&format!(
                 "[Desktop] Hot switch completed for {}: language_server respawned with the new credentials.",
@@ -1851,10 +1927,10 @@ fn execute_desktop_account_switch(
     // 在 Windows 宿主机重新拉起 IDE 之前先有界同步 WSL 凭据（Ref #4032），
     // 避免 Remote-WSL 窗口启动瞬间抢先连接并使用旧凭据。
     #[cfg(target_os = "windows")]
-    crate::modules::wsl_sync::sync_account_to_wsl_blocking(
+    crate::modules::wsl_sync::sync_account_to_wsl_blocking_with_scope(
         account,
         std::time::Duration::from_secs(5),
-        target_ide,
+        verified_wsl_scope,
     );
 
     if let Err(e) = process::start_antigravity_with_fallback_path(
@@ -1886,12 +1962,27 @@ impl SystemIntegration for DesktopIntegration {
         account: &crate::models::Account,
         target_ide: Option<&str>,
     ) -> Result<(), String> {
+        self.on_account_switch_with_wsl_scope(account, target_ide, None)
+            .await
+    }
+
+    async fn on_account_switch_with_wsl_scope(
+        &self,
+        account: &crate::models::Account,
+        target_ide: Option<&str>,
+        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+    ) -> Result<(), String> {
         let app_handle = self.app_handle.clone();
         let account_owned = account.clone();
         let target_owned = target_ide.map(str::to_string);
 
         tokio::task::spawn_blocking(move || {
-            execute_desktop_account_switch(&app_handle, &account_owned, target_owned.as_deref())
+            execute_desktop_account_switch(
+                &app_handle,
+                &account_owned,
+                target_owned.as_deref(),
+                verified_wsl_scope,
+            )
         })
         .await
         .map_err(|e| format!("Account switch blocking task failed: {}", e))?
@@ -1912,20 +2003,382 @@ impl SystemIntegration for DesktopIntegration {
 }
 
 /// 辅助方法：向宿主操作系统的 Keychain/Credentials Manager 写入 Token
-pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), String> {
-    write_to_system_keyring_with_shared_file(account, true)
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn uses_unified_app_keyring(version: &str) -> bool {
+    version::compare_version(version, "2.40.0") != std::cmp::Ordering::Less
 }
 
-/// agy 切号路径是否允许同步经典版 / Hub 共享凭据文件（桌面端与 CLI 入口共用的判定）。
-/// [FIX #4240] 仅 agy 目标禁用共享文件同步；经典版 / IDE / Hub 切号保持原有落盘行为。
-fn agy_switch_syncs_shared_file(target_ide: Option<&str>) -> bool {
-    target_ide != Some("agy")
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn requires_unified_app_keyring(
+    version: Option<&str>,
+    marker_exists: bool,
+    _scope_exists: bool,
+) -> bool {
+    // Only ~/.gemini/antigravity-unified-session indicates an active unified session.
+    // credential-user-scope is a language_server session cache present since 2.34+ and on
+    // unmigrated 2.40.0 installs that still use legacy gemini/antigravity credentials.
+    if !marker_exists {
+        return false;
+    }
+    version.map(uses_unified_app_keyring).unwrap_or(true)
 }
 
-fn write_to_system_keyring_with_shared_file(
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn unified_app_payload(raw: &str, account: &crate::models::Account) -> Result<String, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let raw = raw.trim();
+    let encoded = raw.starts_with("go-keyring-base64:");
+    let decoded = if let Some(value) = raw.strip_prefix("go-keyring-base64:") {
+        let bytes = STANDARD
+            .decode(value.trim())
+            .map_err(|e| format!("Failed to decode unified credential base64: {}", e))?;
+        String::from_utf8(bytes)
+            .map_err(|e| format!("Unified credential is not valid UTF-8: {}", e))?
+    } else {
+        raw.to_owned()
+    };
+    let mut value: serde_json::Value = serde_json::from_str(&decoded)
+        .map_err(|e| format!("Unified credential is not valid JSON: {}", e))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "Unified credential is not an object".to_string())?;
+    let token = object
+        .get_mut("token")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| "Unified credential has no token object".to_string())?;
+    let raw_expiry = account.token.expiry_timestamp;
+    let expiry = if raw_expiry > 10_000_000_000 {
+        raw_expiry / 1000
+    } else {
+        raw_expiry
+    };
+    let expiry = chrono::DateTime::from_timestamp(expiry, 0)
+        .ok_or_else(|| "Invalid token expiry".to_string())?
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    token.insert(
+        "access_token".into(),
+        account.token.access_token.clone().into(),
+    );
+    token.insert(
+        "refresh_token".into(),
+        account.token.refresh_token.clone().into(),
+    );
+    token.insert("token_type".into(), "Bearer".into());
+    token.insert("expiry".into(), expiry.into());
+    token.insert("expires_in".into(), 3599.into());
+    object.insert("id_token_email".into(), account.email.clone().into());
+    object.insert(
+        "id_token".into(),
+        serde_json::to_value(&account.token.id_token)
+            .map_err(|e| format!("Failed to serialize id_token: {}", e))?,
+    );
+    let json = serde_json::to_string(&value)
+        .map_err(|e| format!("Failed to serialize unified credential: {}", e))?;
+    Ok(if encoded {
+        format!("go-keyring-base64:{}", STANDARD.encode(json))
+    } else {
+        json
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn security_output_with_timeout(
+    mut command: std::process::Command,
+    input: Option<&[u8]>,
+) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Failed to start security: {}", e))?;
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| "Missing security stdin".to_string())?
+            .write_all(input)
+            .map_err(|e| format!("Failed to write security stdin: {}", e))?;
+    }
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(result) => result.map_err(|e| format!("Failed waiting for security: {}", e)),
+        Err(_) => {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+            Err("macOS Keychain operation timed out".to_string())
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn sync_unified_with<F, W>(
     account: &crate::models::Account,
-    sync_shared_file: bool,
+    marker_exists: bool,
+    _credential_user_scope_exists: bool,
+    read: F,
+    write: W,
+) -> Result<(), String>
+where
+    F: Fn() -> Result<Option<String>, String>,
+    W: Fn(&str) -> Result<(), String>,
+{
+    // Preserve client-owned metadata; never replace an unknown unified format or create one by guesswork.
+    let Some(old) = read()? else {
+        if marker_exists {
+            return Err(
+                "Antigravity antigravity-unified-session marker is present but its unified Keychain credential is unavailable; please sign in once in Antigravity App to rebuild unified credentials"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    };
+    let updated = unified_app_payload(&old, account)
+        .map_err(|e| format!("Unsupported unified credential format: {}", e))?;
+    write(&updated)?;
+    let actual = read()?
+        .ok_or_else(|| "Unified Keychain credential disappeared after writing".to_string())?;
+    if actual.trim() != updated {
+        return Err("Unified Keychain credential verification failed".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn sync_unified_app_keyring(
+    account: &crate::models::Account,
+    active_exe_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
+    let marker = dirs::home_dir()
+        .map(|home| home.join(".gemini/antigravity-unified-session").exists())
+        .unwrap_or(false);
+    let detected_version = if marker {
+        match version::get_antigravity_version_with_path(Some("classic"), active_exe_path) {
+            Ok(ver) => Some(ver.short_version),
+            Err(error) => {
+                crate::modules::logger::log_warn(&format!(
+                    "Cannot determine Antigravity version while antigravity-unified-session marker exists; refusing an unverified legacy fallback: {}",
+                    error
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let requires_unified = requires_unified_app_keyring(detected_version.as_deref(), marker, false);
+    #[cfg(target_os = "macos")]
+    {
+        let res = sync_unified_app_keyring_in(account, requires_unified, false, None);
+        invalidate_system_keychain_cache("gemini", "antigravity-unified");
+        res
+    }
+    #[cfg(target_os = "windows")]
+    {
+        sync_unified_app_keyring_windows(account, requires_unified)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sync_unified_app_keyring_windows(
+    account: &crate::models::Account,
+    marker: bool,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+    const ERROR_NOT_FOUND: i32 = 1168;
+
+    #[repr(C)]
+    struct FILETIME {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct CREDENTIALW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *const u16,
+        comment: *const u16,
+        last_written: FILETIME,
+        credential_blob_size: u32,
+        credential_blob: *const u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *const std::ffi::c_void,
+        target_alias: *const u16,
+        user_name: *const u16,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredReadW(
+            target_name: *const u16,
+            type_: u32,
+            flags: u32,
+            credential: *mut *mut CREDENTIALW,
+        ) -> i32;
+        fn CredWriteW(credential: *const CREDENTIALW, flags: u32) -> i32;
+        fn CredFree(buffer: *mut std::ffi::c_void);
+    }
+
+    let target = "gemini:antigravity-unified";
+    let user = "antigravity-unified";
+    let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let user_wide: Vec<u16> = std::ffi::OsStr::new(user)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let read = || -> Result<Option<String>, String> {
+        let mut cred_ptr: *mut CREDENTIALW = ptr::null_mut();
+        let ok = unsafe { CredReadW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
+                return Ok(None);
+            }
+            return Err(format!("Cannot read unified Windows credential: {}", err));
+        }
+        if cred_ptr.is_null() {
+            return Ok(None);
+        }
+        let result = unsafe {
+            let cred = &*cred_ptr;
+            let bytes = if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize)
+            };
+            String::from_utf8(bytes.to_vec())
+                .map_err(|e| format!("Unified Windows credential is not valid UTF-8: {}", e))
+        };
+        unsafe {
+            CredFree(cred_ptr as *mut std::ffi::c_void);
+        }
+        result.map(Some)
+    };
+
+    let write = |value: &str| -> Result<(), String> {
+        let secret = value.as_bytes();
+        let cred = CREDENTIALW {
+            flags: 0,
+            cred_type: CRED_TYPE_GENERIC,
+            target_name: target_wide.as_ptr(),
+            comment: ptr::null(),
+            last_written: FILETIME {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            },
+            credential_blob_size: secret.len() as u32,
+            credential_blob: secret.as_ptr(),
+            persist: CRED_PERSIST_LOCAL_MACHINE,
+            attribute_count: 0,
+            attributes: ptr::null(),
+            target_alias: ptr::null(),
+            user_name: user_wide.as_ptr(),
+        };
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("Cannot update unified Windows credential: {}", err));
+        }
+        Ok(())
+    };
+
+    sync_unified_with(account, marker, false, read, write)
+}
+
+#[cfg(target_os = "macos")]
+fn sync_unified_app_keyring_in(
+    account: &crate::models::Account,
+    marker: bool,
+    credential_user_scope: bool,
+    keychain: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let read = || -> Result<Option<String>, String> {
+        let mut cmd = std::process::Command::new("security");
+        cmd.args([
+            "find-generic-password",
+            "-s",
+            "gemini",
+            "-a",
+            "antigravity-unified",
+            "-w",
+        ]);
+        if let Some(path) = keychain {
+            cmd.arg(path);
+        }
+        let output = security_output_with_timeout(cmd, None)?;
+        if output.status.success() {
+            return String::from_utf8(output.stdout)
+                .map(Some)
+                .map_err(|e| format!("Unified Keychain credential is not UTF-8: {}", e));
+        }
+        if output.status.code() == Some(44) {
+            return Ok(None);
+        }
+        Err(format!(
+            "Cannot read unified Keychain credential (status {:?})",
+            output.status.code()
+        ))
+    };
+    let write = |value: &str| -> Result<(), String> {
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\r', "")
+            .replace('\n', "");
+        let path = keychain
+            .map(|p| {
+                format!(
+                    " \"{}\"",
+                    p.to_string_lossy()
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                )
+            })
+            .unwrap_or_default();
+        let input = format!(
+            "add-generic-password -U -s \"gemini\" -a \"antigravity-unified\" -w \"{}\"{}\n",
+            escaped, path
+        );
+        let mut cmd = std::process::Command::new("security");
+        cmd.arg("-i");
+        let output = security_output_with_timeout(cmd, Some(input.as_bytes()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Cannot update unified Keychain credential (status {:?})",
+                output.status.code()
+            ));
+        }
+        Ok(())
+    };
+    sync_unified_with(account, marker, credential_user_scope, read, write)
+}
+
+pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), String> {
     // 1. 构建 Token 的 JSON Payload，并将过期时间戳格式化为符合 RFC3339 的带微秒格式
     let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
         account.token.expiry_timestamp / 1000
@@ -2155,10 +2608,7 @@ fn write_to_system_keyring_with_shared_file(
         let default_res = store_to_collection(None, payload_json.as_bytes());
 
         // 尝试优先同步写入本地文件凭据 (~/.gemini/oauth_creds.json)
-        // [FIX #4240] agy 切号时跳过共享凭据文件同步，避免反向污染经典版 / Hub 登录态
-        if sync_shared_file {
-            let _ = write_to_file_credentials(account, false);
-        }
+        let _ = write_to_file_credentials(account, FileCredentialTarget::Shared);
 
         // Regardless of write outcome, clear any cached lookup so subsequent reads re-probe Secret Service.
         invalidate_system_keychain_cache("gemini", "antigravity");
@@ -2183,21 +2633,37 @@ fn write_to_system_keyring_with_shared_file(
     );
 
     // 同步写入 ~/.gemini/ 目录下的文件凭据，兼容 SSH 会话、容器环境和无 Keyring/D-Bus 场景
-    // [FIX #4240] agy 切号时跳过共享凭据文件同步
-    if sync_shared_file {
-        if let Err(e) = write_to_file_credentials(account, false) {
-            crate::modules::logger::log_warn(&format!(
-                "[Desktop] File credential sync warning: {}",
-                e
-            ));
-        }
+    if let Err(e) = write_to_file_credentials(account, FileCredentialTarget::Shared) {
+        crate::modules::logger::log_warn(&format!("[Desktop] File credential sync warning: {}", e));
     }
 
     Ok(())
 }
 
-/// 构造 agy Token JSON 文件内容（antigravity-cli / jetski-standalone / Hub 回退共用）
-fn build_agy_oauth_token_file(account: &crate::models::Account) -> Result<String, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileCredentialTarget {
+    // System keyring fallback and WSL sync also run for other switch targets.
+    Shared,
+    HubDesktop,
+    AgyCli,
+}
+
+/// 辅助方法：向指定目录同步写入本地文件凭据
+pub(crate) fn write_to_file_credentials_to_dir(
+    gemini_dir: &std::path::Path,
+    account: &crate::models::Account,
+    target: FileCredentialTarget,
+) -> Result<(), String> {
+    if !gemini_dir.exists() {
+        if let Err(e) = std::fs::create_dir_all(gemini_dir) {
+            crate::modules::logger::log_warn(&format!(
+                "[Desktop] Failed to create .gemini directory: {}",
+                e
+            ));
+            return Err(format!("Failed to create .gemini directory: {}", e));
+        }
+    }
+
     let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
         account.token.expiry_timestamp / 1000
     } else {
@@ -2240,85 +2706,11 @@ fn build_agy_oauth_token_file(account: &crate::models::Account) -> Result<String
         id_token: account.token.id_token.clone(),
     };
 
-    serde_json::to_string_pretty(&agy_token)
-        .map_err(|e| format!("Failed to serialize agy token file: {}", e))
-}
-
-/// 仅写入 Antigravity CLI (agy) 专属文件凭据: ~/.gemini/antigravity-cli/antigravity-oauth-token
-/// [FIX #4240] 切换 agy CLI 时的隔离写入入口：不触碰经典版 / Hub 桌面端会读取的
-/// jetski-standalone-oauth-token、antigravity/antigravity-oauth-token、oauth_creds.json
-/// 与 google_accounts.json，避免反向污染导致经典版登录账户被意外变更。
-pub(crate) fn write_agy_cli_token_to_dir(
-    gemini_dir: &std::path::Path,
-    account: &crate::models::Account,
-) -> Result<(), String> {
-    if !gemini_dir.exists() {
-        if let Err(e) = std::fs::create_dir_all(gemini_dir) {
-            crate::modules::logger::log_warn(&format!(
-                "[Desktop] Failed to create .gemini directory: {}",
-                e
-            ));
-            return Err(format!("Failed to create .gemini directory: {}", e));
-        }
-    }
-
-    let agy_json_str = build_agy_oauth_token_file(account)?;
-
-    let agy_cli_dir = gemini_dir.join("antigravity-cli");
-    if !agy_cli_dir.exists() {
-        if let Err(e) = std::fs::create_dir_all(&agy_cli_dir) {
-            crate::modules::logger::log_warn(&format!(
-                "[Desktop] Failed to create antigravity-cli directory: {}",
-                e
-            ));
-        }
-    }
-
-    let agy_token_path = agy_cli_dir.join("antigravity-oauth-token");
-    if let Err(e) = std::fs::write(&agy_token_path, &agy_json_str) {
-        crate::modules::logger::log_warn(&format!(
-            "[Desktop] Failed to write antigravity-oauth-token: {}",
-            e
-        ));
-        return Err(format!("Failed to write antigravity-oauth-token: {}", e));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&agy_token_path, std::fs::Permissions::from_mode(0o600));
-    }
-
-    crate::modules::logger::log_info(&format!(
-        "[Desktop] Successfully synced file-based credentials to ~/.gemini/antigravity-cli/antigravity-oauth-token for: {}",
-        account.email
-    ));
-
-    Ok(())
-}
-
-pub(crate) fn write_to_file_credentials_to_dir(
-    gemini_dir: &std::path::Path,
-    account: &crate::models::Account,
-    sync_agy_cli: bool,
-) -> Result<(), String> {
-    if !gemini_dir.exists() {
-        if let Err(e) = std::fs::create_dir_all(gemini_dir) {
-            crate::modules::logger::log_warn(&format!(
-                "[Desktop] Failed to create .gemini directory: {}",
-                e
-            ));
-            return Err(format!("Failed to create .gemini directory: {}", e));
-        }
-    }
-
-    let agy_json_str = build_agy_oauth_token_file(account)?;
-
     // 1. 同步写入 Standalone / IDE 语言服务原生降级凭据: ~/.gemini/jetski-standalone-oauth-token
     // 当系统 Keyring 不可用或超时时，agy 语言服务以此文件作为首要回退
     let standalone_token_path = gemini_dir.join("jetski-standalone-oauth-token");
-    {
-        if let Err(e) = std::fs::write(&standalone_token_path, &agy_json_str) {
+    if let Ok(standalone_json_str) = serde_json::to_string_pretty(&agy_token) {
+        if let Err(e) = std::fs::write(&standalone_token_path, &standalone_json_str) {
             crate::modules::logger::log_warn(&format!(
                 "[Desktop] Failed to write jetski-standalone-oauth-token: {}",
                 e
@@ -2339,21 +2731,41 @@ pub(crate) fn write_to_file_credentials_to_dir(
         }
     }
 
-    // 1.5 同步写入 Hub 桌面端（Antigravity App 2.x）自身数据目录内的文件回退凭据:
-    //     ~/.gemini/antigravity/antigravity-oauth-token
-    // Hub 桌面端的 language_server 在系统 Keyring 不可用或读取失败时，会回退到其自身数据目录
-    // (~/.gemini/antigravity/) 下的 antigravity-oauth-token 文件。此前切号流程仅写
-    // ~/.gemini/jetski-standalone-oauth-token，未覆盖该路径，Windows 上 Keyring 读取失败时
-    // 客户端会在切号后仍停留在欢迎页 /onboarding（issue #4149）。
-    // 仅当该数据目录已存在（即用户已安装/运行过 Hub 桌面端）时才同步，避免凭空创建目录；
-    // 内容与 jetski-standalone-oauth-token 一致，均为当前账号凭据，保证两处不产生账号分叉。
-    let hub_app_dir = gemini_dir.join("antigravity");
-    if hub_app_dir.is_dir() {
-        {
-            let hub_token_path = hub_app_dir.join("antigravity-oauth-token");
-            if let Err(e) = std::fs::write(&hub_token_path, &agy_json_str) {
+    // Hub Desktop falls back to this file when the system keyring is unavailable
+    // (#4149). Only an explicit classic desktop switch selects this fallback.
+    // The shared keyring/WSL writer must not update a separate Hub profile.
+    let hub_dir = gemini_dir.join("antigravity");
+    if target == FileCredentialTarget::HubDesktop && hub_dir.is_dir() {
+        let payload = serde_json::to_vec_pretty(&agy_token).map_err(|e| e.to_string());
+        if let Err(error) = payload.and_then(|payload| {
+            crate::utils::fs::write_atomic(hub_dir.join("antigravity-oauth-token"), &payload)
+        }) {
+            crate::modules::logger::log_warn(&format!(
+                "[Desktop] Failed to sync Hub fallback credentials: {}",
+                error
+            ));
+        }
+    }
+
+    // 2. 同步写入 Antigravity CLI (agy) 原生文件凭据: ~/.gemini/antigravity-cli/antigravity-oauth-token
+    // 兼容 SSH 会话、tmux、Docker 容器以及无 D-Bus 桌面环境
+    // [FIX #3728] 仅在切换 agy CLI 时同步写入该专属凭证，严禁经典款切号盲目覆盖破坏多端账号隔离
+    if target == FileCredentialTarget::AgyCli {
+        let agy_cli_dir = gemini_dir.join("antigravity-cli");
+        if !agy_cli_dir.exists() {
+            if let Err(e) = std::fs::create_dir_all(&agy_cli_dir) {
                 crate::modules::logger::log_warn(&format!(
-                    "[Desktop] Failed to write ~/.gemini/antigravity/antigravity-oauth-token: {}",
+                    "[Desktop] Failed to create antigravity-cli directory: {}",
+                    e
+                ));
+            }
+        }
+
+        let agy_token_path = agy_cli_dir.join("antigravity-oauth-token");
+        if let Ok(agy_json_str) = serde_json::to_string_pretty(&agy_token) {
+            if let Err(e) = std::fs::write(&agy_token_path, agy_json_str) {
+                crate::modules::logger::log_warn(&format!(
+                    "[Desktop] Failed to write antigravity-oauth-token: {}",
                     e
                 ));
             } else {
@@ -2361,24 +2773,16 @@ pub(crate) fn write_to_file_credentials_to_dir(
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(
-                        &hub_token_path,
+                        &agy_token_path,
                         std::fs::Permissions::from_mode(0o600),
                     );
                 }
                 crate::modules::logger::log_info(&format!(
-                    "[Desktop] Successfully synced fallback credentials to ~/.gemini/antigravity/antigravity-oauth-token for: {}",
+                    "[Desktop] Successfully synced file-based credentials to ~/.gemini/antigravity-cli/antigravity-oauth-token for: {}",
                     account.email
                 ));
             }
         }
-    }
-
-    // 2. 同步写入 Antigravity CLI (agy) 原生文件凭据: ~/.gemini/antigravity-cli/antigravity-oauth-token
-    // 兼容 SSH 会话、tmux、Docker 容器以及无 D-Bus 桌面环境
-    // [FIX #3728] 仅在切换 agy CLI 时同步写入该专属凭证，严禁经典款切号盲目覆盖破坏多端账号隔离
-    // [FIX #4240] 实现提取至 write_agy_cli_token_to_dir，供 WSL 同步与宿主 agy 隔离切换复用
-    if sync_agy_cli {
-        let _ = write_agy_cli_token_to_dir(gemini_dir, account);
     }
 
     // 2. 同步写入 Gemini CLI 凭据 (~/.gemini/oauth_creds.json 以及 ~/.gemini/google_accounts.json)
@@ -2486,7 +2890,7 @@ fn ensure_file_credentials_flushed(account: &crate::models::Account) {
         crate::modules::logger::log_warn(
             "[Desktop] Hot switch: jetski-standalone-oauth-token not yet flushed; retrying write before kill.",
         );
-        if let Err(e) = write_to_file_credentials(account, false) {
+        if let Err(e) = write_to_file_credentials(account, FileCredentialTarget::Shared) {
             crate::modules::logger::log_warn(&format!(
                 "[Desktop] Hot switch: file credential retry write failed ({}); \
                  Keyring/SQLite paths will serve as fallback.",
@@ -2524,23 +2928,13 @@ fn ensure_file_credentials_flushed(account: &crate::models::Account) {
 /// 用于在 SSH 会话、容器环境或无系统 Keyring / D-Bus 的场景下保障 CLI/工具的凭据兼容性
 fn write_to_file_credentials(
     account: &crate::models::Account,
-    sync_agy_cli: bool,
+    target: FileCredentialTarget,
 ) -> Result<(), String> {
     let home = match dirs::home_dir() {
         Some(h) => h,
         None => return Err("Failed to resolve user home directory".to_string()),
     };
-    write_to_file_credentials_to_dir(&home.join(".gemini"), account, sync_agy_cli)
-}
-
-/// 辅助方法：仅在宿主机写入 agy CLI 专属文件凭据（不触碰经典版 / 桌面端共享凭据文件）
-/// [FIX #4240] 切换 agy CLI 时的隔离写入入口，替代原先的 write_to_file_credentials(account, true)
-fn write_agy_cli_credentials(account: &crate::models::Account) -> Result<(), String> {
-    let home = match dirs::home_dir() {
-        Some(h) => h,
-        None => return Err("Failed to resolve user home directory".to_string()),
-    };
-    write_agy_cli_token_to_dir(&home.join(".gemini"), account)
+    write_to_file_credentials_to_dir(&home.join(".gemini"), account, target)
 }
 
 /// 辅助方法：从指定目录的本地文件凭据读取 Token 作为跨平台回退
@@ -3220,13 +3614,10 @@ impl SystemIntegration for CliIntegration {
         target_ide: Option<&str>,
     ) -> Result<(), String> {
         if target_ide == Some("agy") {
-            // [FIX #4240] CLI 入口的 agy 切号同样走隔离路径：
-            // 系统凭据库不回写共享凭据文件，文件凭据仅写 agy 专属 token。
-            write_to_system_keyring_with_shared_file(
-                account,
-                agy_switch_syncs_shared_file(target_ide),
-            )?;
-            let _ = write_agy_cli_credentials(account);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            sync_unified_app_keyring(account, None)?;
+            write_to_system_keyring(account)?;
+            let _ = write_to_file_credentials(account, FileCredentialTarget::AgyCli);
             let stored = read_from_system_keyring_only()?;
             verify_agy_credentials(&account.token.refresh_token, &stored.refresh_token)?;
 
@@ -3249,7 +3640,7 @@ impl SystemIntegration for CliIntegration {
         let ide_exe = process::get_antigravity_executable_path(Some("ide"));
         let ide_exe_str = ide_exe.as_ref().map(|p| p.to_string_lossy().to_string());
 
-        let (_is_ide, effective_target) = resolve_effective_target(
+        let (is_ide, effective_target) = resolve_effective_target(
             target_ide,
             classic_running,
             ide_running,
@@ -3257,6 +3648,8 @@ impl SystemIntegration for CliIntegration {
             ide_exe_str.as_deref(),
         );
 
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        sync_unified_app_keyring(account, None)?;
         let _ = write_to_system_keyring(account);
         if let Ok(db_path) = db::get_db_path(effective_target) {
             if db_path.exists() {
@@ -3274,7 +3667,12 @@ impl SystemIntegration for CliIntegration {
                 );
             }
         }
-        let _ = write_to_file_credentials(account, false);
+        let credential_target = if is_ide {
+            FileCredentialTarget::Shared
+        } else {
+            FileCredentialTarget::HubDesktop
+        };
+        let _ = write_to_file_credentials(account, credential_target);
         Ok(())
     }
 
@@ -3298,20 +3696,36 @@ impl SystemManager {
         account: &Account,
         target_ide: Option<&str>,
     ) -> Result<(), String> {
+        self.on_account_switch_with_wsl_scope(account, target_ide, None)
+            .await
+    }
+
+    pub async fn on_account_switch_with_wsl_scope(
+        &self,
+        account: &Account,
+        target_ide: Option<&str>,
+        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+    ) -> Result<(), String> {
         match self {
             SystemManager::Desktop(handle) => {
                 let integration = DesktopIntegration {
                     app_handle: handle.clone(),
                 };
-                integration.on_account_switch(account, target_ide).await
+                integration
+                    .on_account_switch_with_wsl_scope(account, target_ide, verified_wsl_scope)
+                    .await
             }
             SystemManager::Headless => {
                 let integration = HeadlessIntegration;
-                integration.on_account_switch(account, target_ide).await
+                integration
+                    .on_account_switch_with_wsl_scope(account, target_ide, verified_wsl_scope)
+                    .await
             }
             SystemManager::Cli => {
                 let integration = CliIntegration;
-                integration.on_account_switch(account, target_ide).await
+                integration
+                    .on_account_switch_with_wsl_scope(account, target_ide, verified_wsl_scope)
+                    .await
             }
         }
     }
@@ -3361,6 +3775,16 @@ impl SystemIntegration for SystemManager {
         self.on_account_switch(account, target_ide).await
     }
 
+    async fn on_account_switch_with_wsl_scope(
+        &self,
+        account: &crate::models::Account,
+        target_ide: Option<&str>,
+        verified_wsl_scope: Option<crate::modules::wsl_sync::VerifiedWslSyncScope>,
+    ) -> Result<(), String> {
+        self.on_account_switch_with_wsl_scope(account, target_ide, verified_wsl_scope)
+            .await
+    }
+
     fn update_tray(&self) {
         self.update_tray();
     }
@@ -3377,6 +3801,52 @@ impl SystemIntegration for SystemManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_classic_session_requires_full_restart_for_supported_hosts() {
+        assert!(requires_unified_classic_full_restart(
+            Some("classic"),
+            false,
+            Some("2.40.0"),
+            false,
+            true,
+        ));
+        assert!(requires_unified_classic_full_restart(
+            Some("classic"),
+            false,
+            Some("2.41.0"),
+            true,
+            false,
+        ));
+        assert!(!requires_unified_classic_full_restart(
+            Some("classic"),
+            false,
+            Some("2.39.0"),
+            false,
+            true,
+        ));
+        assert!(!requires_unified_classic_full_restart(
+            Some("ide"),
+            true,
+            Some("2.40.0"),
+            true,
+            true,
+        ));
+        assert!(!requires_unified_classic_full_restart(
+            Some("agy"),
+            false,
+            Some("2.40.0"),
+            true,
+            true,
+        ));
+        assert!(requires_unified_classic_full_restart(
+            Some("classic"),
+            false,
+            None,
+            true,
+            false,
+        ));
+    }
 
     #[test]
     fn agy_credentials_require_an_exact_nonempty_readback() {
@@ -3547,6 +4017,8 @@ mod tests {
     fn test_classic_credential_file_sync_writes_jetski_and_oauth_creds() {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
         let gemini_dir = temp_dir.path().join(".gemini");
+        let hub_dir = gemini_dir.join("antigravity");
+        let hub_token_path = hub_dir.join("antigravity-oauth-token");
 
         let token = crate::models::TokenData::new(
             "ya29.classic_access_token".to_string(),
@@ -3564,9 +4036,37 @@ mod tests {
             token,
         );
 
-        // 模拟经典款切号写入凭据 (sync_agy_cli = false)
-        let res = write_to_file_credentials_to_dir(&gemini_dir, &account, false);
+        // 模拟经典款切号写入凭据
+        let res = write_to_file_credentials_to_dir(
+            &gemini_dir,
+            &account,
+            FileCredentialTarget::HubDesktop,
+        );
         assert!(res.is_ok());
+
+        assert!(!hub_dir.exists(), "A switch must not create a Hub profile");
+
+        std::fs::create_dir(&hub_dir).unwrap();
+        std::fs::write(&hub_token_path, "{}").unwrap();
+        write_to_file_credentials_to_dir(&gemini_dir, &account, FileCredentialTarget::HubDesktop)
+            .unwrap();
+
+        let hub_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&hub_token_path).unwrap()).unwrap();
+        assert_eq!(
+            hub_json["token"]["refresh_token"],
+            "1//classic_refresh_token"
+        );
+        assert_eq!(hub_json["id_token_email"], "classic-user@example.com");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&hub_token_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // 1. 验证 jetski-standalone-oauth-token 写入成功且内容正确 (Fixes #3829)
         let standalone_path = gemini_dir.join("jetski-standalone-oauth-token");
@@ -3606,7 +4106,7 @@ mod tests {
         let accounts_json: serde_json::Value = serde_json::from_str(&accounts_content).unwrap();
         assert_eq!(accounts_json["active"], "classic-user@example.com");
 
-        // 4. 验证严格隔离：sync_agy_cli = false 时不得向 antigravity-cli 目录写入凭据
+        // 4. 验证严格隔离：经典款切号不得写入 antigravity-cli 凭据
         let agy_cli_token_path = gemini_dir
             .join("antigravity-cli")
             .join("antigravity-oauth-token");
@@ -3637,9 +4137,21 @@ mod tests {
             token,
         );
 
-        // 切换 agy CLI 时同步写入 (sync_agy_cli = true)
-        let res = write_to_file_credentials_to_dir(&gemini_dir, &account, true);
-        assert!(res.is_ok());
+        let hub_dir = gemini_dir.join("antigravity");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let hub_path = hub_dir.join("antigravity-oauth-token");
+        std::fs::write(&hub_path, "existing Hub credentials").unwrap();
+
+        // An agy switch can run the shared file writer as part of the keyring
+        // write before it writes the dedicated CLI token. WSL uses Shared too.
+        write_to_file_credentials_to_dir(&gemini_dir, &account, FileCredentialTarget::Shared)
+            .unwrap();
+        write_to_file_credentials_to_dir(&gemini_dir, &account, FileCredentialTarget::AgyCli)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(hub_path).unwrap(),
+            "existing Hub credentials"
+        );
 
         let agy_cli_token_path = gemini_dir
             .join("antigravity-cli")
@@ -3803,9 +4315,17 @@ mod tests {
         );
 
         // 1. 同时写入 CLI 凭据与 Standalone 凭据，验证 CLI 凭据优先级最高
-        let _ = write_to_file_credentials_to_dir(&gemini_dir, &agy_account, true);
+        let _ = write_to_file_credentials_to_dir(
+            &gemini_dir,
+            &agy_account,
+            FileCredentialTarget::AgyCli,
+        );
         // 覆盖 standalone 凭据为不同值
-        let _ = write_to_file_credentials_to_dir(&gemini_dir, &standalone_account, false);
+        let _ = write_to_file_credentials_to_dir(
+            &gemini_dir,
+            &standalone_account,
+            FileCredentialTarget::Shared,
+        );
         // 此时 antigravity-cli/antigravity-oauth-token 为 agy_refresh，jetski-standalone-oauth-token 为 standalone_refresh
         let cred = read_from_file_credentials_from_dir(&gemini_dir).unwrap();
         assert_eq!(
@@ -4504,72 +5024,221 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn test_agy_switch_shared_file_sync_decision() {
-        // [FIX #4240] 桌面端与 CLI 入口共用该判定：仅 agy 目标禁用共享凭据文件同步
-        assert!(!agy_switch_syncs_shared_file(Some("agy")));
-        assert!(agy_switch_syncs_shared_file(None));
-        assert!(agy_switch_syncs_shared_file(Some("classic")));
-        assert!(agy_switch_syncs_shared_file(Some("ide")));
-    }
+    fn test_unified_app_keyring_sync_preserves_metadata_and_rejects_failed_writes() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use std::cell::RefCell;
 
-    #[test]
-    fn test_agy_isolated_write_leaves_shared_credentials_untouched() {
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let gemini_dir = temp_dir.path().join(".gemini");
-        std::fs::create_dir_all(gemini_dir.join("antigravity")).unwrap();
-
-        // 预置经典版 / Hub 共享凭据文件（旧账号内容），agy 隔离写入后必须保持原样
-        let shared_files = [
-            "jetski-standalone-oauth-token",
-            "antigravity/antigravity-oauth-token",
-            "oauth_creds.json",
-            "google_accounts.json",
-        ];
-        for rel in shared_files {
-            std::fs::write(gemini_dir.join(rel), b"old-classic-account").unwrap();
-        }
-
-        let agy_account = crate::models::Account::new(
-            "agy-iso-1".to_string(),
-            "agy-iso@example.com".to_string(),
-            crate::models::TokenData::new(
-                "ya29.agy_iso_acc".to_string(),
-                "1//agy_iso_refresh".to_string(),
-                3600,
-                Some("agy-iso@example.com".to_string()),
-                None,
-                None,
-                true,
-                None,
-            ),
+        let token = crate::models::TokenData::new(
+            "ya29.test-access".to_string(),
+            "1//test-refresh".to_string(),
+            3600,
+            Some("new@example.com".to_string()),
+            None,
+            None,
+            false,
+            None,
         );
+        let account =
+            crate::models::Account::new("acc-1".to_string(), "new@example.com".to_string(), token);
 
-        let res = write_agy_cli_token_to_dir(&gemini_dir, &agy_account);
-        assert!(
-            res.is_ok(),
-            "agy isolated write must succeed: {:?}",
-            res.err()
+        let original = serde_json::json!({
+            "token": {"access_token": "old", "refresh_token": "old", "extra": "keep"},
+            "id_token_email": "old@example.com",
+            "unified": true,
+            "writer_id": "client"
+        });
+        let initial = format!(
+            "go-keyring-base64:{}",
+            STANDARD.encode(original.to_string())
         );
+        let state = RefCell::new(Some(initial));
 
-        for rel in shared_files {
-            let content = std::fs::read(gemini_dir.join(rel)).unwrap();
-            assert_eq!(
-                content, b"old-classic-account",
-                "agy isolated write must not modify shared credential file {}",
-                rel
-            );
-        }
+        sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(state.borrow().clone()),
+            |val| {
+                *state.borrow_mut() = Some(val.to_string());
+                Ok(())
+            },
+        )
+        .expect("unified sync should succeed");
 
-        let agy_token = std::fs::read_to_string(
-            gemini_dir
-                .join("antigravity-cli")
-                .join("antigravity-oauth-token"),
+        let written = state.borrow().clone().unwrap();
+        let decoded = String::from_utf8(
+            STANDARD
+                .decode(written.strip_prefix("go-keyring-base64:").unwrap())
+                .unwrap(),
         )
         .unwrap();
-        assert!(
-            agy_token.contains("1//agy_iso_refresh"),
-            "agy dedicated token file must be updated with the new account"
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed["token"]["access_token"], "ya29.test-access");
+        assert_eq!(parsed["token"]["refresh_token"], "1//test-refresh");
+        assert_eq!(parsed["token"]["extra"], "keep");
+        assert_eq!(parsed["id_token_email"], "new@example.com");
+        assert_eq!(parsed["unified"], true);
+        assert_eq!(parsed["writer_id"], "client");
+
+        let marker_error = sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(None),
+            |_| panic!("must not write unified entry when absent"),
+        )
+        .unwrap_err();
+        assert!(marker_error.contains("antigravity-unified-session"));
+
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(Some("invalid".into())),
+            |_| panic!("must not write"),
+        )
+        .is_err());
+
+        assert!(!uses_unified_app_keyring("2.37.0"));
+        assert!(uses_unified_app_keyring("2.40.0"));
+        assert!(uses_unified_app_keyring("2.41.1"));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), true, false));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), false, true));
+        assert!(requires_unified_app_keyring(Some("2.40.0"), true, false));
+        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, true));
+        assert!(requires_unified_app_keyring(None, true, false));
+        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, false));
+
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(state.borrow().clone()),
+            |_| Err("denied".to_string()),
+        )
+        .is_err());
+
+        assert!(sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(Some("{\"token\":{}}".into())),
+            |_| Ok(()),
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_unified_app_keyring_sync_uses_isolated_macos_keychain() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use std::process::Command;
+
+        struct TestKeychain(std::path::PathBuf);
+        impl Drop for TestKeychain {
+            fn drop(&mut self) {
+                let _ = Command::new("security")
+                    .arg("delete-keychain")
+                    .arg(&self.0)
+                    .output();
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("ats-4269-{}.keychain-db", uuid::Uuid::new_v4()));
+        let guard = TestKeychain(path);
+        assert!(Command::new("security")
+            .args(["create-keychain", "-p", "test-only-password"])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("security")
+            .args(["unlock-keychain", "-p", "test-only-password"])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+
+        let token = crate::models::TokenData::new(
+            "ya29.test-access".to_string(),
+            "1//test-refresh".to_string(),
+            3600,
+            Some("new@example.com".to_string()),
+            None,
+            None,
+            false,
+            None,
         );
+        let account =
+            crate::models::Account::new("acc-2".to_string(), "new@example.com".to_string(), token);
+
+        let unsupported =
+            sync_unified_app_keyring_in(&account, true, false, Some(&guard.0)).unwrap_err();
+        assert!(unsupported.contains("antigravity-unified-session"));
+
+        let absent = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ])
+            .arg(&guard.0)
+            .output()
+            .unwrap();
+        assert_eq!(absent.status.code(), Some(44));
+
+        let fixture = STANDARD.encode(
+            r#"{"token":{"access_token":"old","refresh_token":"old"},"unified":true,"writer_id":"client"}"#,
+        );
+        assert!(Command::new("security")
+            .args([
+                "add-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+                &format!("go-keyring-base64:{}", fixture),
+                "-A",
+            ])
+            .arg(&guard.0)
+            .status()
+            .unwrap()
+            .success());
+
+        sync_unified_app_keyring_in(&account, true, false, Some(&guard.0))
+            .expect("isolated keychain unified sync should succeed");
+
+        let output = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ])
+            .arg(&guard.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let raw = String::from_utf8(output.stdout).unwrap();
+        let decoded = String::from_utf8(
+            STANDARD
+                .decode(raw.trim().strip_prefix("go-keyring-base64:").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed["token"]["refresh_token"], "1//test-refresh");
+        assert_eq!(parsed["id_token_email"], "new@example.com");
+        assert_eq!(parsed["unified"], true);
+        assert_eq!(parsed["writer_id"], "client");
     }
 }

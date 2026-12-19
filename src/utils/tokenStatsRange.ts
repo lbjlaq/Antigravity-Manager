@@ -102,3 +102,32 @@ export function formatTokenStatsAxisTick(
             return str;
     }
 }
+
+export interface LatestRequestGuard {
+    next: () => number;
+    invalidate: () => void;
+    isCurrent: (token: number) => boolean;
+}
+
+/**
+ * Tracks the latest async request token so out-of-order responses or
+ * post-unmount completions cannot commit stale UI state.
+ */
+export function createLatestRequestGuard(): LatestRequestGuard {
+    let activeToken = 0;
+    let invalidated = false;
+    return {
+        next() {
+            invalidated = false;
+            activeToken += 1;
+            return activeToken;
+        },
+        invalidate() {
+            invalidated = true;
+            activeToken += 1;
+        },
+        isCurrent(token: number) {
+            return !invalidated && token === activeToken;
+        },
+    };
+}

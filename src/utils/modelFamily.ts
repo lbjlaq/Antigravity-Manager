@@ -85,7 +85,7 @@ export function getTierLabel(modelId: string, familyId?: string): string {
     const id = modelId.toLowerCase().trim();
     const fam = familyId ? familyId.toLowerCase().trim() : getModelFamilyId(id);
 
-    if (id === fam) return 'Default (无后缀)';
+    if (id === fam) return 'Default';
     if (id.endsWith('-tiered-xhigh')) return 'Tiered X-High';
     if (id.endsWith('-tiered-high')) return 'Tiered High';
     if (id.endsWith('-tiered-medium')) return 'Tiered Medium';

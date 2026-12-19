@@ -941,6 +941,7 @@ pub fn run() {
             greet,
             // Account management commands
             commands::list_accounts,
+            commands::list_unreadable_accounts,
             commands::add_account,
             commands::batch_import_accounts,
             commands::delete_account,
@@ -991,6 +992,8 @@ pub fn run() {
             commands::open_data_folder,
             commands::get_data_dir_path,
             commands::get_internal_error_log_path,
+            commands::get_debug_file_usage,
+            commands::clear_debug_files,
             commands::get_internal_error_log_disk_size,
             commands::set_data_dir,
             commands::migrate_data_dir,
@@ -1074,6 +1077,7 @@ pub fn run() {
             commands::update_account_project_id,
             commands::auto_fetch_account_project_id,
             // Token 统计命令
+            commands::get_local_recorded_usage,
             commands::get_token_stats_minute,
             commands::get_token_stats_hourly,
             commands::get_token_stats_daily,

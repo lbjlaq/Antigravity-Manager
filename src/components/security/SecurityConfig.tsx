@@ -4,6 +4,7 @@ import { request as invoke } from '../../utils/request';
 import { Save, AlertTriangle, Shield, ShieldCheck } from 'lucide-react';
 import { showToast } from '../common/ToastContainer';
 import { useConfigStore } from '../../stores/useConfigStore';
+import { Checkbox } from '../common/Checkbox';
 
 interface IpBlacklistConfig {
     enabled: boolean;
@@ -47,8 +48,7 @@ export const SecurityConfig: React.FC = () => {
         if (!config) return;
         setSaving(true);
         try {
-            await invoke('update_security_config', { config });
-            await useConfigStore.getState().loadConfig();
+            await useConfigStore.getState().mutateConfig(() => invoke('update_security_config', { config }));
             showToast(t('security.config.save_success'), 'success');
         } catch (e) {
             console.error('Failed to save security config', e);
@@ -72,10 +72,10 @@ export const SecurityConfig: React.FC = () => {
                 <h2 className="text-xl font-bold">{t('security.config.title')}</h2>
                 <button
                     onClick={handleSave}
-                    className="btn btn-primary gap-2"
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg shadow-sm transition-colors inline-flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
                     disabled={saving}
                 >
-                    {saving ? <span className="loading loading-spinner loading-xs"></span> : <Save size={18} />}
+                    {saving ? <span className="loading loading-spinner loading-xs"></span> : <Save size={16} />}
                     {saving ? t('security.config.saving') : t('security.config.save')}
                 </button>
             </div>
@@ -153,15 +153,15 @@ export const SecurityConfig: React.FC = () => {
                     </div>
 
                     <div className="form-control mt-4">
-                        <label className="label cursor-pointer justify-start gap-4">
-                            <input
-                                type="checkbox"
-                                className="checkbox checkbox-success"
+                        <label className="label cursor-pointer justify-start gap-3">
+                            <Checkbox
+                                size="sm"
+                                tone="success"
                                 checked={config.whitelist.whitelist_priority}
                                 disabled={!config.whitelist.enabled}
-                                onChange={(e) => setConfig({
+                                onChange={(checked) => setConfig({
                                     ...config,
-                                    whitelist: { ...config.whitelist, whitelist_priority: e.target.checked }
+                                    whitelist: { ...config.whitelist, whitelist_priority: checked }
                                 })}
                             />
                             <span className="label-text font-medium">{t('security.config.whitelist_priority')}</span>

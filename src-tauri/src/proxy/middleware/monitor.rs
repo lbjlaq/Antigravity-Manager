@@ -1769,9 +1769,10 @@ pub async fn monitor_middleware(
                             }
                             Some("response.output_item.added") => {
                                 if let Some(item) = json.get("item") {
-                                    if item.get("type").and_then(|t| t.as_str())
-                                        == Some("function_call")
-                                    {
+                                    if matches!(
+                                        item.get("type").and_then(Value::as_str),
+                                        Some("function_call" | "custom_tool_call")
+                                    ) {
                                         let name =
                                             item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                                         let id = item
@@ -1783,6 +1784,21 @@ pub async fn monitor_middleware(
                                             "type": "function",
                                             "function": { "name": name, "arguments": "" }
                                         }));
+                                    }
+                                }
+                            }
+                            Some("response.custom_tool_call_input.delta") => {
+                                if let (Some(call_id), Some(delta)) = (
+                                    json.get("call_id").and_then(Value::as_str),
+                                    json.get("delta").and_then(Value::as_str),
+                                ) {
+                                    if let Some(call) = tool_calls.iter_mut().find(|call| {
+                                        call.get("id").and_then(Value::as_str) == Some(call_id)
+                                    }) {
+                                        let old_args =
+                                            call["function"]["arguments"].as_str().unwrap_or("");
+                                        call["function"]["arguments"] =
+                                            Value::String(format!("{}{}", old_args, delta));
                                     }
                                 }
                             }
@@ -2266,6 +2282,143 @@ mod tests {
         Arc,
     };
     use std::task::Poll;
+
+    #[tokio::test]
+    async fn responses_custom_tool_call_is_recorded_in_stream_log() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+            middleware,
+            routing::post,
+            Router,
+        };
+        use tower::ServiceExt;
+        let guard = crate::modules::config::TestDataDirGuard::new("monitor_custom_tool");
+        let state =
+            crate::proxy::server::admin_parity_tests::build_test_app_state(guard.dir.clone());
+        state.monitor.set_enabled(true);
+        let monitor = state.monitor.clone();
+        let app = Router::new().route("/v1/responses", post(|| async {
+            ([ ("content-type", "text/event-stream") ], concat!(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call-0\",\"name\":\"lookup\"}}\n\n",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{}\"}\n\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"item-1\",\"call_id\":\"call-1\",\"name\":\"exec\",\"input\":\"\"}}\n\n",
+                "data: {\"type\":\"response.custom_tool_call_input.delta\",\"output_index\":1,\"item_id\":\"item-1\",\"call_id\":\"call-1\",\"delta\":\"ls -la\"}\n\n"
+            ))
+        })).layer(middleware::from_fn_with_state(state, super::monitor_middleware));
+        let response = app
+            .oneshot(Request::post("/v1/responses").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(summary) = monitor.logs.read().await.front() {
+                    if let Ok(log) = crate::modules::proxy_db::get_log_detail(&summary.id) {
+                        if let Some(body) = log.response_body {
+                            break body;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("response log was not persisted");
+        let logged: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(logged["tool_calls"][0]["id"], "call-0");
+        assert_eq!(logged["tool_calls"][0]["function"]["arguments"], "{}");
+        assert_eq!(logged["tool_calls"][1]["id"], "call-1");
+        assert_eq!(logged["tool_calls"][1]["function"]["name"], "exec");
+        assert_eq!(logged["tool_calls"][1]["function"]["arguments"], "ls -la");
+    }
+
+    #[tokio::test]
+    async fn claude_generated_tool_events_are_persisted_by_monitor() {
+        use crate::proxy::mappers::claude::models::{FunctionCall, GeminiPart};
+        use crate::proxy::mappers::claude::streaming::{BlockType, PartProcessor, StreamingState};
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+            middleware,
+            routing::post,
+            Router,
+        };
+        use tower::ServiceExt;
+
+        let guard = crate::modules::config::TestDataDirGuard::new("monitor_claude_tool");
+        let state =
+            crate::proxy::server::admin_parity_tests::build_test_app_state(guard.dir.clone());
+        state.monitor.set_enabled(true);
+        let monitor = state.monitor.clone();
+        let mut stream_state = StreamingState::new();
+        let part = GeminiPart {
+            text: None,
+            thought: None,
+            thought_signature: None,
+            inline_data: None,
+            function_response: None,
+            function_call: Some(FunctionCall {
+                name: "WebFetch".into(),
+                id: Some("tool_123".into()),
+                args: Some(serde_json::json!({"url":"https://example.test"})),
+            }),
+        };
+        let mut chunks = stream_state.start_block(
+            BlockType::Thinking,
+            serde_json::json!({"type":"thinking", "thinking":""}),
+        );
+        chunks.push(stream_state.emit_delta(
+            "thinking_delta",
+            serde_json::json!({"thinking":"Need to fetch"}),
+        ));
+        chunks.extend(stream_state.end_block());
+        chunks.extend(PartProcessor::new(&mut stream_state).process(&part));
+        let events = chunks
+            .iter()
+            .map(|chunk| String::from_utf8_lossy(chunk))
+            .collect::<String>();
+        assert!(events.contains("input_json_delta"));
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(move || async move { ([("content-type", "text/event-stream")], events) }),
+            )
+            .layer(middleware::from_fn_with_state(
+                state,
+                super::monitor_middleware,
+            ));
+        let response = app
+            .oneshot(Request::post("/v1/messages").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(summary) = monitor.logs.read().await.front() {
+                    if let Ok(log) = crate::modules::proxy_db::get_log_detail(&summary.id) {
+                        if let Some(body) = log.response_body {
+                            break body;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("response log was not persisted");
+        let logged: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(logged["thinking"], "Need to fetch");
+        assert_eq!(logged["tool_calls"][0]["id"], "tool_123");
+        assert_eq!(logged["tool_calls"][0]["function"]["name"], "WebFetch");
+        let args: serde_json::Value = serde_json::from_str(
+            logged["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args, serde_json::json!({"url":"https://example.test"}));
+    }
 
     struct DropFlag(Arc<AtomicBool>);
 

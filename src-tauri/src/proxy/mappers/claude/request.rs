@@ -765,8 +765,8 @@ pub fn transform_claude_request_in_timed(
 
     if config.request_type == "image_gen" {
         body["requestType"] = json!("image_gen");
-    } else if is_agent_request {
-        body["requestType"] = json!("agent");
+    } else if is_agent_request && config.request_type != "none" {
+        body["requestType"] = json!(&config.request_type);
     }
 
     if let Some(tok) = token {

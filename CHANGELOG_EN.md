@@ -3,26 +3,101 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
-    *   **v5.0.7 (2026-12-17)**:
-        -   On Windows, switching agy CLI accounts now syncs credentials to enabled WSL environments while preserving shared Classic credentials. (Fixes #4240, PR #4251, Thanks to @koeria)
+    *   **v5.0.6-beta.11 (2026-12-17)**:
+        -   **Debug logs**: View disk usage, set retention limits and clean up managed logs in one tab. Cleanup verifies the confirmed directory and file records. Fixed web confirmation, empty output paths, concurrent filename collisions and recovery after interrupted manifest writes. (#4303, PR #4311, #4313, #4314, #4316, #4317; thanks to @lbjlaq and @cubelikeplayDaniel)
+        -   **Proxy startup**: Preserve the auto-start preference after startup fails so the next launch can retry. (#3105, PR #4318, #4229; thanks to @cubelikeplayDaniel)
+        -   **Regression tests**: Cover conversion of Codex namespace tool declarations to Gemini. (#3157, PR #4320, #4128; thanks to @cubelikeplayDaniel)
 
-    *   **v5.0.6 (2026-12-06)**:
-        > v5.0.6 improves account ban-probe reliability, OAuth and account-switching flows, and Accounts-page accessibility; it also corrects partner pricing and English documentation navigation.
+    *   **v5.0.6-beta.10 (2026-12-16)**:
+        -   **Debug logs and settings (Ref #4303, PR #4304, #4307, #4308, #4309, #4310, Thanks to @cubelikeplayDaniel)**: Full payloads are written only when debug logging is enabled. Opening the live console alone no longer creates these files. New files use compact JSON. Settings → Advanced shows the file count and total size for the saved folder even when logging is off. Saving a new folder refreshes usage and preserves untouched settings. Existing files are not deleted automatically.
+        -   **Account selection and quotas (Ref #3055, #2333, #3091, #4048, PR #4300, #4298, #4296, Thanks to @cubelikeplayDaniel)**: Preserve account selection when index prefixes differ. The dashboard shows the limiting quota for each window, and refresh ignores reset signals that contain only the Unix epoch.
+        -   **Chat responses and statistics (Ref #3257, #4147, PR #4290, #4158, #4306, Thanks to @cubelikeplayDaniel)**: Accept SSE events without a space after `data:` and reject empty Chat streams instead of returning a successful empty response. Eight statistics endpoints now share the same blocking JSON handler.
+        -   **CLI integrations (Ref #3159, #3234, PR #4295, #4292, Thanks to @cubelikeplayDaniel)**: The desktop app can find npm CLI launchers outside its PATH. OpenCode sync initializes null model and option maps.
+        -   **Regression tests and issue tracking (Ref #3944, #3284, #3274, #3550, PR #4288, #4289, #4291, #4299, #4294, Thanks to @cubelikeplayDaniel)**: Run ThinkingStore regressions on all three desktop platforms and cover Codex anchor recovery and cache hits reported after Chat stream stop. Inactive issues still receive reminders, but are no longer closed solely by age.
 
-        -   **Account Ban-Probe Persistence and Model Resolution**: Persist the probe cooldown only after an authoritative `NotBanned` result; allow immediate retries after `Unknown` outcomes and resolve an available background probe model dynamically (Fixes #4201, Ref #4200, PR #4218, #4221, Thanks to @koeria).
-        -   **Hub Desktop Credential Fallback on Account Switch**: Sync the credential file in the Hub desktop data directory during account switching, so users are not left at the welcome page when the system keychain is unavailable (Fixes #4149, PR #4169, Thanks to @koeria).
-        -   **Configurable Request Types for Non-Network Calls**: Add experimental `request_type_mode` options `agent`, `standard`, and `none`; keep the existing behavior as the default (Fixes #4160, PR #4170, Thanks to @koeria).
-        -   **OAuth Code Resubmission State**: Report success when the OAuth callback has already saved the account before a later manual code submission (Fixes #4193, PR #4196, Thanks to @koeria).
-        -   **Accounts-Page Accessibility**: Give the page-size selector an accessible name and expose the selected state of list/grid view buttons (PR #4182, #4183, Thanks to @chenxiaokeng666-prog).
-        -   **Partner Details and Documentation**: Correct the displayed ProxyLane price to `$4.90` and fix English README section links (PR #4197, Thanks to @SwiftAdviser; PR #4179, Thanks to @chenxiaokeng666-prog).
+    *   **v5.0.6-beta.9 (2026-12-14)**:
+        -   **[Account Switching & 2.40+ Unified Session] Sync macOS Unified Keychain Credentials and Restart Unified Classic Sessions (Fixes #4283, Ref #4269, PR #4280, PR #4285, Thanks to @cubelikeplayDaniel)**:
+            -   **macOS 2.40+ Unified Keychain Sync**: Synchronize the `gemini/antigravity-unified` Keychain entry (preserving client-owned metadata with readback verification) when switching App, IDE, or agy CLI on macOS, preventing stale sessions on unified 2.40+ installs. (Ref #4269, PR #4280)
+            -   **2.40+ Unified Classic Restart Policy**: Skip hot-switch and perform a full host restart for Antigravity 2.40+ Classic App when unified session markers are present on macOS or Windows, while keeping hot-switch intact for IDE, CLI, Plugin, and pre-2.40/non-unified installs. (Fixes #4283, PR #4285, Thanks to @cubelikeplayDaniel)
+        -   **[Proxy Scheduling] Deterministic Rendezvous Hashing Anchor for ApiKey Affinity (Ref #4279)**:
+            -   **Restart-Stable Anchoring**: Use FNV-1a 64-bit Rendezvous Hashing (HRW) for initial account selection under `AffinityScope::ApiKey` so healthy anchors remain stable across restarts and fall back deterministically on hard failures without adding new configuration knobs. (Ref #4279)
+        -   **[Updater] Channel-Aware Beta Version Comparison (PR #4284, Thanks to @miunasu)**:
+            -   **Prevent Cross-Channel Fallback**: Make beta channel version comparison channel-aware and prevent unintended cross-channel fallback. (PR #4284, Thanks to @miunasu)
 
-    *   **v5.0.5 (2026-12-03)**:
-        > Evolving from v5.0.4 through 11 preview releases, v5.0.5 delivers proactive per-account concurrency & sliding-window RPM limiting for text requests, token-level model ACLs & model-account bindings, CLI/Headless hardening, and comprehensive UI polish:
+    *   **v5.0.6-beta.8 (2026-12-13)**:
+        -   **[Gateway Error Handling] Distinguish Gemini Safety Rejections and Preserve Proxy Error Causes (PR #4266, #4268, Thanks to @miunasu)**:
+            -   **Safety Rejections vs. Stream Errors**: Explicit Gemini safety rejections are no longer misclassified as stream EOF or probe errors; the correct result is preserved across Gemini, Claude, OpenAI Chat, and Responses paths. (PR #4266, Thanks to @miunasu)
+            -   **Proxy Error Pages**: Sandbox UberProxy HTML 403 responses no longer falsely mark accounts or models as forbidden, and the original `stage_trace` error cause is retained. (PR #4268, Thanks to @miunasu)
+        -   **[Multi-Client Auto-Switching] Safer Scheduling and WSL Credential Writes (PR #4212, #4275, Thanks to @cmyfqwq)**:
+            -   **Multi-Target Scheduling and Quota Selection**: Optional Classic, IDE, ACP, and agy targets are supported, with dual-window quota selection, serialized automatic switching, cooldowns, and checks for running clients. (PR #4212, #4275, Thanks to @cmyfqwq)
+            -   **WSL Write Safety**: Switching is conservatively blocked for active agy, failed WSL probes, target drift, and state changes during preparation; credential writes stay within the verified scope. Specific IDE/ACP client combinations still need community target-environment verification. (PR #4212, #4275, Thanks to @cmyfqwq)
+        -   **[Quota State and Maintenance] Preserve Free Quotas, Show Weekly Reset Countdown, and Back Off Failed Warmups (Fixes #4270, #4271; PR #4267, #4274, #4278)**:
+            -   **Free Account Quota State**: Preserve FREE account quota refresh and text-exhaustion state so quota information is not lost. (Fixes #4271, PR #4274)
+            -   **Reset Countdown and Warmup Backoff**: Show a countdown when weekly quota resets within 24 hours, and back off failed weekly warmups to reduce repeated failing requests. (Fixes #4270, PR #4267, #4278)
+        -   **[Settings] Simplify Startup and Quiet Startup Controls (PR #4277, Thanks to @UnnamedPeople-Chin)**:
+            -   **Startup Toggle**: Replace the launch-at-startup dropdown with a direct toggle and nest Quiet Startup under the related setting. (PR #4277, Thanks to @UnnamedPeople-Chin)
+        -   **[Documentation] Refresh Bilingual READMEs and Screenshots (PR #4273)**:
+            -   **Project Overview and UI Images**: Rewrite the English and Chinese project introductions and refresh the current interface screenshots. (PR #4273)
 
-        -   **Scheduler & Rate Limiting**: Added process-level `TextScheduler` with per-account concurrency caps and strict 60s sliding-window RPM limiting (hot-reloadable with `ABV_TEXT_*` env overrides), preserving `CacheFirst` bindings on saturation while spilling over under `Balance`; added model-account bindings (Exclusive/Priority), Google AI Plus tier recognition, and `GET /v1/quota` (Ref #4174, Fixes #4004, #470, PR #4161).
-        -   **Token ACLs & Stats Governance**: Added per-token model allowlist/blocklist with wildcards, alias search, and multi-tag management; unified Token Stats monotonic time-range semantics and `token_stats_hourly` boundary splits with real today request counts (Fixes #1817, #3039, #4147, PR #4145, #4146, #4148, #4152, #4158, Thanks to @Lin-xun1113, @UnnamedPeople-Chin).
-        -   **CLI & Platform Hardening**: Eliminated macOS passive Keychain UI prompts and `changeAcl` deadlocks with isolated ACP credentials; hardened CLI `switch -c` workspace resolution and `Ctrl+Z` / `SIGTTOU` lock cleanup; added standalone Headless artifacts and installers (Fixes #4043, PR #4062, #4091, #4097, #4114, #4167, Thanks to @zainulhasan, @r4p0).
-        -   **UI & Accessibility Polish**: Added persistent `Claude/GPT` quota visibility toggle, adaptive progress fills, single-row toolbar alignment, persistent Hub update dismissal, accessible `SelectionCheckbox`, and 12-locale updates (Fixes #4166, #4171, PR #4100, #4101, #4172, Thanks to @UnnamedPeople-Chin).
+    *   **v5.0.6-beta.7 (2026-12-12)**:
+        -   **[Account Validation & Quota Handling] Prevent false account locks and preserve explicit validation state (Fixes #4257, #4261; PR #4259, #4262)**:
+            -   **Distinguish Error Types**: HTML error pages and indeterminate quota probe results are no longer treated as model bans or account validation outcomes, reducing false account locks and quota overreporting.
+            -   **Preserve Upstream Validation Requirements**: Explicit account validation challenges persist across request fallback so subsequent requests do not keep using an account that requires verification.
+        -   **[Automatic Account Switching] Respect Claude weekly quota state (PR #4260)**:
+            -   **Weekly Quota Filtering**: Automatic account selection now excludes candidates whose weekly quota is exhausted.
+
+    *   **v5.0.6-beta.6 (2026-12-10)**:
+        -   **[Account State & List Reliability] Probe-First State, Validation Lock Fixes & Selection Scroll Regression (Ref #3630, Fixes #4252, Thanks to @jeikl)**:
+            -   **Probe Results Take Precedence Over Quota Persistence**: Data-plane inference probes are now authoritative for account state. A quota HTTP 200 cannot clear validation locks, re-probe cooldown expiry does not mean recovery, and stale or concurrent probe outcomes cannot overwrite newly observed validation or ban locks. (Ref #3630, Thanks to @jeikl)
+            -   **Accounts List No Longer Scrolls or Appears Collapsed After Selection**: Capture scroll position before checkbox focus and restore it after selection-driven toolbar insertion and dynamic pagination changes; expanded the checkbox hit area while retaining the existing toolbar layout and keyboard accessibility. (Fixes #4252, Ref #4171, Thanks to @jeikl)
+        -   **[Responses Logs] Complete Non-Streaming Tool Calls & Namespaces (Ref #1643, PR #4249, Thanks to @cubelikeplayDaniel)**:
+            -   **Non-Streaming Responses Tool Calls**: The structured response viewer now renders messages, reasoning summaries, function calls, and custom tool calls in order while preserving IDs and inputs; historical tool `namespace` values are no longer collapsed. This only affects log presentation, not gateway responses or storage. (PR #4249, Thanks to @cubelikeplayDaniel)
+        -   **[Probe Reliability & Desktop Credentials] Beta Probe Cooldown, Model Selection & Hub Fallback Restored (PR #4253, PR #4254, Ref #4201, #4218, #4221, #4149, #4169, Thanks to @cubelikeplayDaniel, @koeria)**:
+            -   **Ban-Probe Cooldown & Model Selection**: Inconclusive probes retain the previous conclusive timestamp to avoid premature retries; the background probe model is selected from the official available-model catalog while preserving validation/ban lock precedence and concurrency protection. (PR #4253, Ref #4201, #4218, #4221, Thanks to @cubelikeplayDaniel)
+            -   **Hub Credential Fallback Sync**: Hub account switching now synchronizes the shared fallback credential for existing profiles using the Beta atomic-write path, while keeping agy, WSL, and Keyring write paths isolated. Native Windows Hub verification remains open for community feedback. (PR #4254, Ref #4149, #4169, Thanks to @cubelikeplayDaniel, @koeria)
+
+    *   **v5.0.6-beta.5 (2026-12-08)**:
+        -   **[Accounts & Tag Management] Customizable Preset Quick Tags & Account Persistence Hardening (Fixes #4242, PR #4246, PR #4228, PR #4233)**:
+            -   **Preset Quick Tag Management**: Added an inline "Manage / Done" mode with `localStorage` persistence to add, remove, and reset preset quick tags in the account tag editor, complete with 12-language i18n translations. (Fixes #4242, PR #4246)
+            -   **Tier Derivation & Atomic Saves**: Derived subscription tier from quota instead of OAuth client and separated 403 from ban appeals (PR #4228); serialized account settings updates and preserved credentials on failed writes (PR #4233).
+        -   **[Linux & Proxy Pool Fixes] Electron ASAR Index Parsing, Self-Signed HTTPS Proxy & Tool Call Logs (Fixes #4234, PR #4244, PR #4235, PR #4243, Thanks to @ThermalEng)**:
+            -   **Linux Hub Fingerprint Detection**: Implemented Electron ASAR (Chromium Pickle) header & index parsing to locate root `package.json`/`product.json` and added symlink fallback for `language_server` CL extraction. (PR #4244, Thanks to @ThermalEng)
+            -   **Proxy Pool & Monitor Logs**: Added self-signed HTTPS proxy connection support and partial request read handling (Fixes #4234, PR #4235); surfaced tool calls in response logs (PR #4243).
+        -   **[CLI, Config & Frontend Stability] Proxy-Aware Switching, Config Serialization & Accessibility (PR #4232, PR #4229, PR #4227, PR #4230, PR #4222, PR #4219, PR #4220)**:
+            -   **CLI & Config Persistence**: Added proxy-aware switching and reuse strategy for `agy` (PR #4232); serialized proxy config mutations while preserving queued edits (PR #4229); preserved update channel state across config saves (PR #4227).
+            -   **Frontend & Accessibility**: Discarded stale async responses in Token Stats (PR #4230); added Traditional Chinese local usage translations (PR #4222); associated General settings selects with labels and exposed selected Token Stats views (PR #4219, PR #4220).
+
+    *   **v5.0.6-beta.4 (2026-12-05)**:
+        -   **[Token Stats] Local Token Usage Report (shared collector with Antigravity Manager) (PR #4217)**:
+            -   **New "Gateway / Local" Source Switch**: Token Stats gains a data-source switch (defaults to Gateway). Local mode reads on-device usage history from `antigravity`, `agy` (Antigravity Tools) and `gemini_cli` clients and aggregates totals, sources and per-model breakdowns for the selected range; missing breakdowns render as "—" rather than 0, and local totals do not represent billing, quotas, or gateway account attribution.
+            -   **Read-Only Collection & Privacy Hardening**: The collector is a byte-for-byte snapshot of the canonical Manager implementation (per-file inventory and SHA-256 verification) and only scans source history read-only; SQLite is read from a private temporary copy (`0700` directory, `0600` files, current-user LocalAppData on Windows) with continuous fingerprint checks that reject concurrent changes.
+            -   **Desktop and Web/Headless Entry Points**: The desktop app reads the system HOME over Tauri IPC (optional `GEMINI_CLI_HOME`); Web/Headless is served by the admin-authenticated `GET /api/stats/token/local`, enabled only when an absolute `ABV_LOCAL_USAGE_HOME` (and optional `ABV_LOCAL_USAGE_GEMINI_HOME`) is explicitly configured — unconfigured roots return an empty unconfigured report and never fall back to the ambient HOME. Docker docs, `.env.example` and a compose example are included.
+        -   **[Accessibility] Selected-State Semantics for Settings Sections & Dashboard Views (PR #4208, PR #4209)**:
+            -   **Settings Side Navigation**: Added current-section semantics (`aria-current` / selected state) to the Settings sidebar for keyboard and screen-reader users. (PR #4208)
+            -   **Dashboard Display Views**: Added `aria-pressed` to the Dashboard display-view switch so the active view is exposed to assistive technology. (PR #4209)
+
+    *   **v5.0.6-beta.3 (2026-12-05)**:
+        -   **[Quota Billing & Risk-Control Hardening] End-to-End `requestType` Mode, Persistent 6h Ban-Probe Cooldown & Split Auto-Refresh Intervals (Fixes #4160, Fixes #4201, Fixes #4206, PR #4170, PR #4202, Thanks to @koeria)**:
+            -   **End-to-End Configurable `requestType`**: Added `experimental.request_type_mode` (`agent` | `standard` | `none`, default `agent`) and fixed hardcoded `"agent"` overrides in OpenAI / Claude / Gemini envelope builders, `inbound.rs` fallback, and Headless/Docker startup so tool-bearing requests properly honor `standard` / `none` (1× billing). (Fixes #4160, PR #4170, Thanks to @koeria)
+            -   **Persistent Ban-Probe Cooldown, Model Update & Chrome TLS Alignment**: Persisted `last_ban_probed_at` after `NotBanned` so the 6-hour probe cooldown works across quota refreshes, moved `BAN_PROBE_MODEL` from leaving-soon `gemini-3.8-flash-low` to `gemini-3.8-flash-medium`, switched `probe_account_ban` to Chrome TLS emulation, and added `experimental.auto_ban_probe_on_quota` (default `true`; when off, normal accounts skip auto-probing on quota refresh). (Fixes #4201, PR #4202, Thanks to @koeria)
+            -   **Split Auto-Refresh Intervals**: Added `idle_refresh_interval` so active/current accounts and idle accounts can refresh on independent intervals (blank follows the primary interval; `0` refreshes active accounts only). (Fixes #4206)
+        -   **[Accounts Accessibility] Filter Semantics & Refresh Control Labels (PR #4198, PR #4199, Thanks to @chenxiaokeng666-prog)**:
+            -   **Filter & Refresh Menu Accessibility**: Added localized `aria-label` and `aria-pressed` states to Accounts filter buttons (PR #4198) and associated native `<label>` / `aria-labelledby` with all four refresh settings controls (PR #4199). (Thanks to @chenxiaokeng666-prog)
+
+    *   **v5.0.6-beta.2 (2026-12-04)**:
+        -   **[UI/UX & Accessibility Polish, i18n Backfill] Responsive Layout, Control Consistency, In-App Dialogs & Lightweight Theme Switch (Ref #4186, PR #4187, PR #4188, PR #4190, Thanks to @UnnamedPeople-Chin)**:
+            -   **Responsive Layout & Navbar Fit**: Fixed navbar overflow at `1280px` / `1440px`, Tauri drag-region modal stacking, `1024px` layout & quota pill readability across Dashboard, Accounts, ProxyMonitor, and Token Stats, and expanded `prefers-reduced-motion` support. (PR #4187)
+            -   **Controls & Accessibility**: Replaced remaining DaisyUI `.checkbox` inputs with unified `<Checkbox />`, revealed hover-only row/card actions, fixed `UserToken` table overflow/modal clipping, and added `aria-label` on icon-only buttons. (PR #4188)
+            -   **i18n & Web Runtime**: Backfilled missing `zh.json` keys, localized visible CJK leaks, replaced native `alert()`/`confirm()` with in-app toasts / `ModalDialog`, and handled Web mode gracefully. (PR #4190)
+            -   **Lightweight Theme Switch**: Removed full-screen View Transitions clip-path animation in favor of zero-overhead instant switching while freezing child transitions during the switch frame. (Ref #4186)
+        -   **[Accounts Accessibility & OAuth Fallback] Page-Size Label, View-Mode Pressed State & Docker/Web OAuth Recovery (Fixes #4193, PR #4182, PR #4183, PR #4196)**:
+            -   **Accounts Accessibility**: Associated native `<label>` with the pagination page-size selector (PR #4182) and added `aria-pressed` to list/grid view-mode buttons (PR #4183). (Thanks to @chenxiaokeng666-prog)
+            -   **Docker/Web OAuth Callback Fallback**: When the backend callback already saved the account but the dialog missed `oauth-success`, late manual code submission encountering `No active OAuth flow` now refreshes accounts and finishes as success if a new account landed. (Fixes #4193, PR #4196, Thanks to @koeria)
+            -   **Token Stats Cost Trend Fix**: Fixed `AppleBentoView` cost sparkline reusing raw `inputSeries` by computing weighted `costSeries` from effective per-token cost. (Ref #4184, Thanks to @cubelikeplayDaniel)
+
+    *   **v5.0.6-beta.1 (2026-12-03)**:
+        -   **[Upstream Connection Pool] Least-In-Flight HTTP/2 Sharding for `UpstreamClient` (PR #4176)**:
+            -   **`ShardedClientPool` & RAII `ClientLease`**: Upgraded `default_client` and `client_cache` from a single `Client` to a least-in-flight sharded pool (default 4 shards, configurable via `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` clamped to `1..=16`); keeps sequential traffic pinned to shard `0` via lock-free `compare_exchange(0, 1)` to preserve warm connection reuse while spilling concurrent bursts across independent TCP/HTTP2 sockets.
 
     *   **v5.0.5-beta.11 (2026-12-03)**:
         -   **[Scheduler & Rate Limiting] Proactive Per-Account Concurrency & Sliding-Window RPM Limiting for Text Requests (Ref #4174)**:

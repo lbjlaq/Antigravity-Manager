@@ -509,6 +509,18 @@ fn merge_aggregated_row(
     }
 }
 
+fn read_aggregated_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TokenStatsAggregated> {
+    Ok(TokenStatsAggregated {
+        period: row.get(0)?,
+        total_input_tokens: row.get(1)?,
+        total_output_tokens: row.get(2)?,
+        total_cached_tokens: row.get(3)?,
+        total_reasoning_tokens: row.get(4)?,
+        total_tokens: row.get(5)?,
+        request_count: row.get(6)?,
+    })
+}
+
 fn query_aggregated_hybrid(
     conn: &Connection,
     split: &HourlyWindowSplit,
@@ -533,17 +545,7 @@ fn query_aggregated_hybrid(
         );
         let mut stmt = conn.prepare(&raw_sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![head_start, head_end], |row| {
-                Ok(TokenStatsAggregated {
-                    period: row.get(0)?,
-                    total_input_tokens: row.get(1)?,
-                    total_output_tokens: row.get(2)?,
-                    total_cached_tokens: row.get(3)?,
-                    total_reasoning_tokens: row.get(4)?,
-                    total_tokens: row.get(5)?,
-                    request_count: row.get(6)?,
-                })
-            })
+            .query_map(params![head_start, head_end], read_aggregated_row)
             .map_err(|e| e.to_string())?;
         for row in rows {
             merge_aggregated_row(&mut map, row.map_err(|e| e.to_string())?);
@@ -872,17 +874,7 @@ pub(crate) fn get_minute_stats_with_conn(
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map(params![cutoff, step_secs], |row| {
-            Ok(TokenStatsAggregated {
-                period: row.get(0)?,
-                total_input_tokens: row.get(1)?,
-                total_output_tokens: row.get(2)?,
-                total_cached_tokens: row.get(3)?,
-                total_reasoning_tokens: row.get(4)?,
-                total_tokens: row.get(5)?,
-                request_count: row.get(6)?,
-            })
-        })
+        .query_map(params![cutoff, step_secs], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
     let mut result = Vec::new();
@@ -936,17 +928,7 @@ pub(crate) fn get_hourly_stats_with_conn(
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map([cutoff], |row| {
-            Ok(TokenStatsAggregated {
-                period: row.get(0)?,
-                total_input_tokens: row.get(1)?,
-                total_output_tokens: row.get(2)?,
-                total_cached_tokens: row.get(3)?,
-                total_reasoning_tokens: row.get(4)?,
-                total_tokens: row.get(5)?,
-                request_count: row.get(6)?,
-            })
-        })
+        .query_map([cutoff], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
     let mut result = Vec::new();
@@ -1000,17 +982,7 @@ pub(crate) fn get_daily_stats_with_conn(
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map([cutoff], |row| {
-            Ok(TokenStatsAggregated {
-                period: row.get(0)?,
-                total_input_tokens: row.get(1)?,
-                total_output_tokens: row.get(2)?,
-                total_cached_tokens: row.get(3)?,
-                total_reasoning_tokens: row.get(4)?,
-                total_tokens: row.get(5)?,
-                request_count: row.get(6)?,
-            })
-        })
+        .query_map([cutoff], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
     let mut result = Vec::new();
@@ -1064,17 +1036,7 @@ pub(crate) fn get_weekly_stats_with_conn(
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map([cutoff_timestamp], |row| {
-            Ok(TokenStatsAggregated {
-                period: row.get(0)?,
-                total_input_tokens: row.get(1)?,
-                total_output_tokens: row.get(2)?,
-                total_cached_tokens: row.get(3)?,
-                total_reasoning_tokens: row.get(4)?,
-                total_tokens: row.get(5)?,
-                request_count: row.get(6)?,
-            })
-        })
+        .query_map([cutoff_timestamp], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
     let mut result = Vec::new();

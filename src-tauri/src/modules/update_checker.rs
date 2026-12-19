@@ -119,19 +119,21 @@ impl UpdateSettings {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
     html_url: String,
     body: Option<String>,
     published_at: Option<String>,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
     prerelease: bool,
     #[serde(default)]
     assets: Vec<GitHubReleaseAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GitHubReleaseAsset {
     name: String,
     browser_download_url: String,
@@ -294,6 +296,12 @@ async fn check_updater_json_channel(channel: UpdateChannel) -> Result<UpdateInfo
                         .send()
                         .await
                         .map_err(|e| format!("Request failed: {}", e))?;
+                    if !res.status().is_success() {
+                        return Err(format!(
+                            "fallback prerelease updater.json returned status {}",
+                            res.status()
+                        ));
+                    }
                     (res, asset_url)
                 } else {
                     let err_msg = match other {
@@ -317,9 +325,9 @@ async fn check_updater_json_channel(channel: UpdateChannel) -> Result<UpdateInfo
         .await
         .map_err(|e| format!("Failed to parse updater.json: {}", e))?;
 
-    let latest_version = updater_info.version.trim_start_matches('v').to_string();
+    let latest_version = normalize_version_str(&updater_info.version).to_string();
     let current_version = CURRENT_VERSION.to_string();
-    let has_update = compare_versions(&latest_version, &current_version);
+    let has_update = compare_versions_for_channel(&latest_version, &current_version, channel);
 
     if has_update {
         logger::log_info(&format!(
@@ -356,6 +364,72 @@ async fn check_updater_json_channel(channel: UpdateChannel) -> Result<UpdateInfo
     })
 }
 
+fn find_updater_json_asset_url(release: &GitHubRelease) -> Option<String> {
+    release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("updater.json"))
+        .map(|a| a.browser_download_url.clone())
+}
+
+fn is_selectable_prerelease(release: &GitHubRelease) -> bool {
+    if release.draft || !release.prerelease {
+        return false;
+    }
+    let tag = release.tag_name.trim();
+    if tag.eq_ignore_ascii_case("preview") {
+        return false;
+    }
+    parse_semver(tag).is_some()
+}
+
+fn select_latest_prerelease(releases: Vec<GitHubRelease>) -> Option<GitHubRelease> {
+    let mut best: Option<(ParsedSemver, GitHubRelease)> = None;
+    for release in releases {
+        if !is_selectable_prerelease(&release) {
+            continue;
+        }
+        let Some(parsed) = parse_semver(&release.tag_name) else {
+            continue;
+        };
+        let is_newer = match &best {
+            None => true,
+            Some((best_ver, _)) => {
+                compare_parsed_semver_for_channel(&parsed, best_ver, UpdateChannel::Beta)
+            }
+        };
+        if is_newer {
+            best = Some((parsed, release));
+        }
+    }
+    best.map(|(_, release)| release)
+}
+
+fn select_prerelease_updater_json_url(releases: &[GitHubRelease]) -> Option<String> {
+    let mut best: Option<(ParsedSemver, String)> = None;
+    for release in releases {
+        if !is_selectable_prerelease(release) {
+            continue;
+        }
+        let Some(asset_url) = find_updater_json_asset_url(release) else {
+            continue;
+        };
+        let Some(parsed) = parse_semver(&release.tag_name) else {
+            continue;
+        };
+        let is_newer = match &best {
+            None => true,
+            Some((best_ver, _)) => {
+                compare_parsed_semver_for_channel(&parsed, best_ver, UpdateChannel::Beta)
+            }
+        };
+        if is_newer {
+            best = Some((parsed, asset_url));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
 async fn fetch_prerelease_updater_json_url(client: &reqwest::Client) -> Result<String, String> {
     let response = client
         .get(GITHUB_RELEASES_API_URL)
@@ -375,19 +449,15 @@ async fn fetch_prerelease_updater_json_url(client: &reqwest::Client) -> Result<S
         .await
         .map_err(|e| format!("Failed to parse releases: {}", e))?;
 
-    for release in releases {
-        if release.prerelease {
-            if let Some(asset) = release
-                .assets
-                .into_iter()
-                .find(|a| a.name.eq_ignore_ascii_case("updater.json"))
-            {
-                return Ok(asset.browser_download_url);
-            }
-        }
-    }
+    select_prerelease_updater_json_url(&releases)
+        .ok_or_else(|| "No updater.json found in latest pre-releases".to_string())
+}
 
-    Err("No updater.json found in latest pre-releases".to_string())
+/// Resolve a versioned pre-release `updater.json` asset URL for Beta native updates
+/// when the rolling `preview` endpoint is unavailable.
+pub async fn resolve_fallback_prerelease_updater_json_url() -> Result<String, String> {
+    let client = create_client().await?;
+    fetch_prerelease_updater_json_url(&client).await
 }
 
 async fn check_github_api_channel(channel: UpdateChannel) -> Result<UpdateInfo, String> {
@@ -430,19 +500,15 @@ async fn check_github_api_channel(channel: UpdateChannel) -> Result<UpdateInfo, 
                 .await
                 .map_err(|e| format!("Failed to parse releases: {}", e))?;
 
-            // 优先查找最新的 pre-release
-            let latest_pre = releases
-                .into_iter()
-                .find(|r| r.prerelease)
-                .ok_or_else(|| "No pre-release found on GitHub".to_string())?;
-
-            latest_pre
+            // 跳过 rolling `preview` 镜像标签与非语义化标签，选择最高版本的有效 pre-release
+            select_latest_prerelease(releases)
+                .ok_or_else(|| "No valid pre-release found on GitHub".to_string())?
         }
     };
 
-    let latest_version = release.tag_name.trim_start_matches('v').to_string();
+    let latest_version = normalize_version_str(&release.tag_name).to_string();
     let current_version = CURRENT_VERSION.to_string();
-    let has_update = compare_versions(&latest_version, &current_version);
+    let has_update = compare_versions_for_channel(&latest_version, &current_version, channel);
 
     if has_update {
         logger::log_info(&format!(
@@ -456,6 +522,11 @@ async fn check_github_api_channel(channel: UpdateChannel) -> Result<UpdateInfo, 
         ));
     }
 
+    let updater_json_url = find_updater_json_asset_url(&release).or_else(|| match channel {
+        UpdateChannel::Beta => Some(PREVIEW_UPDATER_JSON_URL.to_string()),
+        UpdateChannel::Stable => Some(STABLE_UPDATER_JSON_URL.to_string()),
+    });
+
     Ok(UpdateInfo {
         current_version,
         latest_version,
@@ -468,10 +539,7 @@ async fn check_github_api_channel(channel: UpdateChannel) -> Result<UpdateInfo, 
         source: Some(format!("GitHub API ({:?})", channel)),
         proxy_url: None,
         channel: Some(channel),
-        updater_json_url: match channel {
-            UpdateChannel::Beta => Some(PREVIEW_UPDATER_JSON_URL.to_string()),
-            UpdateChannel::Stable => Some(STABLE_UPDATER_JSON_URL.to_string()),
-        },
+        updater_json_url,
     })
 }
 
@@ -504,9 +572,10 @@ async fn check_static_url(url: &str, source_name: &str) -> Result<UpdateInfo, St
         .await
         .map_err(|e| format!("Failed to parse package.json: {}", e))?;
 
-    let latest_version = package_json.version;
+    let latest_version = normalize_version_str(&package_json.version).to_string();
     let current_version = CURRENT_VERSION.to_string();
-    let has_update = compare_versions(&latest_version, &current_version);
+    let has_update =
+        compare_versions_for_channel(&latest_version, &current_version, UpdateChannel::Stable);
 
     if has_update {
         logger::log_info(&format!(
@@ -541,58 +610,217 @@ async fn check_static_url(url: &str, source_name: &str) -> Result<UpdateInfo, St
     })
 }
 
-/// Compare two semantic versions (supports pre-release tags like "4.8.1-beta.2" vs "4.8.1-beta.1")
-pub fn compare_versions(latest: &str, current: &str) -> bool {
-    let parse_semver = |v: &str| -> (Vec<u32>, Option<(String, u32)>) {
-        let clean = v.trim().trim_start_matches('v');
-        if let Some((main_part, pre_part)) = clean.split_once('-') {
-            let nums: Vec<u32> = main_part
-                .split('.')
-                .filter_map(|s| s.parse::<u32>().ok())
-                .collect();
-            // 解析预发布段，如 beta.2 -> ("beta", 2)
-            let pre_info = if let Some((tag, num_str)) = pre_part.split_once('.') {
-                Some((tag.to_lowercase(), num_str.parse::<u32>().unwrap_or(0)))
-            } else {
-                Some((pre_part.to_lowercase(), 0))
-            };
-            (nums, pre_info)
-        } else {
-            let nums: Vec<u32> = clean
-                .split('.')
-                .filter_map(|s| s.parse::<u32>().ok())
-                .collect();
-            (nums, None)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseId {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreReleaseId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+            // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    core: Vec<u32>,
+    pre: Option<Vec<PreReleaseId>>,
+}
+
+fn normalize_version_str(v: &str) -> &str {
+    let trimmed = v.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+fn parse_semver(v: &str) -> Option<ParsedSemver> {
+    let clean = normalize_version_str(v);
+    if clean.is_empty() {
+        return None;
+    }
+    // Strip optional build metadata (+...) per SemVer 2.0.0
+    let without_build = clean.split_once('+').map(|(s, _)| s).unwrap_or(clean);
+    let (main_part, pre_part) = match without_build.split_once('-') {
+        Some((m, p)) => (m, Some(p)),
+        None => (without_build, None),
+    };
+
+    if main_part.is_empty() {
+        return None;
+    }
+
+    let mut core = Vec::new();
+    for seg in main_part.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        core.push(seg.parse::<u32>().ok()?);
+    }
+
+    let pre = match pre_part {
+        None => None,
+        Some(p) => {
+            if p.is_empty() {
+                return None;
+            }
+            let mut ids = Vec::new();
+            for seg in p.split('.') {
+                if seg.is_empty() {
+                    return None;
+                }
+                if seg.bytes().all(|b| b.is_ascii_digit()) {
+                    ids.push(PreReleaseId::Numeric(seg.parse::<u64>().ok()?));
+                } else {
+                    ids.push(PreReleaseId::AlphaNumeric(seg.to_ascii_lowercase()));
+                }
+            }
+            Some(ids)
         }
     };
 
-    let (latest_nums, latest_pre) = parse_semver(latest);
-    let (current_nums, current_pre) = parse_semver(current);
+    Some(ParsedSemver { core, pre })
+}
 
-    // 1. 先比较主版本号 [major, minor, patch]
-    for i in 0..latest_nums.len().max(current_nums.len()) {
-        let l = latest_nums.get(i).copied().unwrap_or(0);
-        let c = current_nums.get(i).copied().unwrap_or(0);
-        if l > c {
-            return true;
-        } else if l < c {
-            return false;
+fn compare_core_versions(latest: &[u32], current: &[u32]) -> std::cmp::Ordering {
+    for i in 0..latest.len().max(current.len()) {
+        let l = latest.get(i).copied().unwrap_or(0);
+        let c = current.get(i).copied().unwrap_or(0);
+        match l.cmp(&c) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
         }
     }
+    std::cmp::Ordering::Equal
+}
 
-    // 2. 主版本号完全相同时，检查 pre-release (标准 SemVer 规则：无 pre-release > 有 pre-release)
-    match (latest_pre, current_pre) {
+fn compare_prerelease(latest: &[PreReleaseId], current: &[PreReleaseId]) -> std::cmp::Ordering {
+    for (l, c) in latest.iter().zip(current.iter()) {
+        match l.cmp(c) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    latest.len().cmp(&current.len())
+}
+
+fn compare_parsed_semver_standard(latest: &ParsedSemver, current: &ParsedSemver) -> bool {
+    match compare_core_versions(&latest.core, &current.core) {
+        std::cmp::Ordering::Greater => return true,
+        std::cmp::Ordering::Less => return false,
+        std::cmp::Ordering::Equal => {}
+    }
+
+    match (&latest.pre, &current.pre) {
         (None, Some(_)) => true,  // e.g. latest 4.8.1 正式版 > current 4.8.1-beta.2
         (Some(_), None) => false, // e.g. latest 4.8.1-beta.2 < current 4.8.1 正式版
-        (Some((l_tag, l_num)), Some((c_tag, c_num))) => {
-            if l_tag != c_tag {
-                l_tag > c_tag
-            } else {
-                l_num > c_num // e.g. beta.2 > beta.1
+        (Some(l_pre), Some(c_pre)) => {
+            compare_prerelease(l_pre, c_pre) == std::cmp::Ordering::Greater
+        }
+        (None, None) => false,
+    }
+}
+
+fn compare_parsed_semver_for_channel(
+    latest: &ParsedSemver,
+    current: &ParsedSemver,
+    channel: UpdateChannel,
+) -> bool {
+    // Channel version ordering invariants (strict partial order per channel => cycle-free):
+    // - Stable channel:
+    //   * Never offers any pre-release build (`latest.pre.is_some()` => false).
+    //   * Accepts higher core stable builds and same-core stable builds when currently on a
+    //     pre-release (allowing beta users who switch back to Stable to settle onto X.Y.Z).
+    // - Beta channel:
+    //   * This project continues shipping same-core beta builds after a stable tag (e.g.
+    //     `5.0.6` -> `5.0.6-beta.5`..`5.0.6-beta.8`).
+    //   * Higher core version (`latest.core > current.core`) is always an update (both
+    //     `5.0.7-beta.1` and `5.0.7`).
+    //   * Lower core version (`latest.core < current.core`) is never an update (no downgrade).
+    //   * Equal core version defines strict total order: `X.Y.Z < X.Y.Z-alpha.* < X.Y.Z-beta.*`
+    //     so `5.0.6` -> `5.0.6-beta.8` is allowed, `5.0.6-beta.8` -> `5.0.6-beta.8` is false,
+    //     `5.0.6-beta.8` -> `5.0.6-beta.9` is allowed, and `5.0.6-beta.8` -> `5.0.6` is false
+    //     to guarantee anti-symmetry and prevent update loops within Beta channel.
+    match channel {
+        UpdateChannel::Stable => {
+            if latest.pre.is_some() {
+                return false;
+            }
+            compare_parsed_semver_standard(latest, current)
+        }
+        UpdateChannel::Beta => {
+            match compare_core_versions(&latest.core, &current.core) {
+                std::cmp::Ordering::Greater => return true,
+                std::cmp::Ordering::Less => return false,
+                std::cmp::Ordering::Equal => {}
+            }
+
+            match (&latest.pre, &current.pre) {
+                (Some(_), None) => true,  // e.g. Beta channel: 5.0.6 -> 5.0.6-beta.8
+                (None, Some(_)) => false, // Prevent 5.0.6 <-> 5.0.6-beta.N loop in Beta channel
+                (Some(l_pre), Some(c_pre)) => {
+                    compare_prerelease(l_pre, c_pre) == std::cmp::Ordering::Greater
+                }
+                (None, None) => false,
             }
         }
-        (None, None) => false, // 完全相同版本
     }
+}
+
+/// Compare two semantic versions using standard SemVer precedence
+/// (supports pre-release tags like "4.8.1-beta.2" vs "4.8.1-beta.1").
+pub fn compare_versions(latest: &str, current: &str) -> bool {
+    let (Some(latest_parsed), Some(current_parsed)) = (parse_semver(latest), parse_semver(current))
+    else {
+        return false;
+    };
+    compare_parsed_semver_standard(&latest_parsed, &current_parsed)
+}
+
+/// Channel-aware version comparison shared by update detection and Tauri native updater.
+pub fn compare_versions_for_channel(latest: &str, current: &str, channel: UpdateChannel) -> bool {
+    let (Some(latest_parsed), Some(current_parsed)) = (parse_semver(latest), parse_semver(current))
+    else {
+        return false;
+    };
+    compare_parsed_semver_for_channel(&latest_parsed, &current_parsed, channel)
+}
+
+/// Return the default `updater.json` endpoint URL for the given update channel.
+pub fn default_updater_json_url(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Beta => PREVIEW_UPDATER_JSON_URL,
+        UpdateChannel::Stable => STABLE_UPDATER_JSON_URL,
+    }
+}
+
+/// Resolve the effective update channel and target `updater.json` endpoint for native checks.
+pub fn resolve_native_update_target(
+    explicit_channel: Option<UpdateChannel>,
+    explicit_endpoint: Option<&str>,
+    persisted_channel: UpdateChannel,
+) -> (UpdateChannel, String) {
+    let effective_channel = explicit_channel.unwrap_or(persisted_channel);
+    let target_endpoint = explicit_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| default_updater_json_url(effective_channel).to_string());
+    (effective_channel, target_endpoint)
 }
 
 /// Check if enough time has passed since last check
@@ -874,5 +1102,311 @@ mod tests {
     fn test_can_use_brew_upgrade_rejects_beta() {
         assert!(can_use_brew_upgrade(UpdateChannel::Stable));
         assert!(!can_use_brew_upgrade(UpdateChannel::Beta));
+    }
+
+    #[test]
+    fn test_compare_versions_for_channel_beta_matrix() {
+        // Stable build switching to Beta channel must detect same-core beta builds
+        assert!(compare_versions_for_channel(
+            "5.0.6-beta.8",
+            "5.0.6",
+            UpdateChannel::Beta
+        ));
+        assert!(compare_versions_for_channel(
+            "v5.0.6-beta.8",
+            "5.0.6",
+            UpdateChannel::Beta
+        ));
+        assert!(compare_versions_for_channel(
+            "5.0.6-beta.1",
+            "5.0.6",
+            UpdateChannel::Beta
+        ));
+
+        // Already on 5.0.6-beta.8 must not re-prompt or downgrade
+        assert!(!compare_versions_for_channel(
+            "5.0.6-beta.8",
+            "5.0.6-beta.8",
+            UpdateChannel::Beta
+        ));
+        assert!(!compare_versions_for_channel(
+            "5.0.6-beta.7",
+            "5.0.6-beta.8",
+            UpdateChannel::Beta
+        ));
+        assert!(!compare_versions_for_channel(
+            "5.0.6",
+            "5.0.6-beta.8",
+            UpdateChannel::Beta
+        ));
+        assert!(!compare_versions_for_channel(
+            "5.0.5-beta.11",
+            "5.0.6",
+            UpdateChannel::Beta
+        ));
+        assert!(!compare_versions_for_channel(
+            "5.0.6-beta.8",
+            "5.0.7",
+            UpdateChannel::Beta
+        ));
+
+        // Forward progression on Beta channel: higher beta number, higher core beta, higher core stable
+        assert!(compare_versions_for_channel(
+            "5.0.6-beta.9",
+            "5.0.6-beta.8",
+            UpdateChannel::Beta
+        ));
+        assert!(compare_versions_for_channel(
+            "5.0.6-beta.10",
+            "5.0.6-beta.9",
+            UpdateChannel::Beta
+        ));
+        assert!(compare_versions_for_channel(
+            "5.0.7-beta.1",
+            "5.0.6-beta.8",
+            UpdateChannel::Beta
+        ));
+        assert!(compare_versions_for_channel(
+            "5.0.7",
+            "5.0.6-beta.8",
+            UpdateChannel::Beta
+        ));
+        assert!(compare_versions_for_channel(
+            "5.0.7-beta.1",
+            "5.0.6",
+            UpdateChannel::Beta
+        ));
+        assert!(compare_versions_for_channel(
+            "5.0.7",
+            "5.0.6",
+            UpdateChannel::Beta
+        ));
+        assert!(!compare_versions_for_channel(
+            "5.0.6",
+            "5.0.6",
+            UpdateChannel::Beta
+        ));
+    }
+
+    #[test]
+    fn test_compare_versions_for_channel_stable_matrix() {
+        // Stable channel must NEVER suggest pre-release builds
+        assert!(!compare_versions_for_channel(
+            "5.0.6-beta.8",
+            "5.0.6",
+            UpdateChannel::Stable
+        ));
+        assert!(!compare_versions_for_channel(
+            "5.0.7-beta.1",
+            "5.0.6",
+            UpdateChannel::Stable
+        ));
+        assert!(!compare_versions_for_channel(
+            "5.0.6-beta.9",
+            "5.0.6-beta.8",
+            UpdateChannel::Stable
+        ));
+
+        // Stable channel upgrades to newer stable, and lets beta builds settle back to same-core stable
+        assert!(compare_versions_for_channel(
+            "5.0.7",
+            "5.0.6",
+            UpdateChannel::Stable
+        ));
+        assert!(compare_versions_for_channel(
+            "5.0.6",
+            "5.0.6-beta.8",
+            UpdateChannel::Stable
+        ));
+        assert!(compare_versions_for_channel(
+            "5.0.7",
+            "5.0.6-beta.8",
+            UpdateChannel::Stable
+        ));
+
+        // Equal or older stable must not prompt
+        assert!(!compare_versions_for_channel(
+            "5.0.6",
+            "5.0.6",
+            UpdateChannel::Stable
+        ));
+        assert!(!compare_versions_for_channel(
+            "5.0.5",
+            "5.0.6",
+            UpdateChannel::Stable
+        ));
+    }
+
+    #[test]
+    fn test_compare_versions_for_channel_is_antisymmetric_and_rejects_invalid_tags() {
+        let versions = [
+            "5.0.5",
+            "5.0.5-beta.11",
+            "5.0.6",
+            "5.0.6-alpha.1",
+            "5.0.6-beta.1",
+            "5.0.6-beta.8",
+            "5.0.6-beta.9",
+            "5.0.6-beta.10",
+            "5.0.6-rc.1",
+            "5.0.7-beta.1",
+            "5.0.7",
+        ];
+
+        for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+            for a in versions {
+                assert!(
+                    !compare_versions_for_channel(a, a, channel),
+                    "irreflexivity violated for {} on {:?}",
+                    a,
+                    channel
+                );
+                for b in versions {
+                    assert!(
+                        !(compare_versions_for_channel(a, b, channel)
+                            && compare_versions_for_channel(b, a, channel)),
+                        "update loop detected between {} and {} on {:?}",
+                        a,
+                        b,
+                        channel
+                    );
+                }
+            }
+        }
+
+        // Non-semver tags such as rolling `preview` or sub-crate tags must never trigger updates
+        for bad in ["preview", "", "am-v0.0.14", "v5.0.x", "5.0.6-"] {
+            assert!(!compare_versions(bad, "5.0.6"));
+            assert!(!compare_versions("5.0.6", bad));
+            assert!(!compare_versions_for_channel(
+                bad,
+                "5.0.6",
+                UpdateChannel::Beta
+            ));
+            assert!(!compare_versions_for_channel(
+                bad,
+                "5.0.6",
+                UpdateChannel::Stable
+            ));
+        }
+    }
+
+    #[test]
+    fn test_select_latest_prerelease_skips_preview_and_non_semver_tags() {
+        let releases = vec![
+            GitHubRelease {
+                tag_name: "preview".to_string(),
+                html_url: "https://example.com/releases/tag/preview".to_string(),
+                body: Some("rolling mirror".to_string()),
+                published_at: None,
+                draft: false,
+                prerelease: true,
+                assets: vec![GitHubReleaseAsset {
+                    name: "updater.json".to_string(),
+                    browser_download_url: "https://example.com/preview/updater.json".to_string(),
+                }],
+            },
+            GitHubRelease {
+                tag_name: "am-v0.0.14".to_string(),
+                html_url: "https://example.com/releases/tag/am-v0.0.14".to_string(),
+                body: None,
+                published_at: None,
+                draft: false,
+                prerelease: true,
+                assets: vec![GitHubReleaseAsset {
+                    name: "updater.json".to_string(),
+                    browser_download_url: "https://example.com/am/updater.json".to_string(),
+                }],
+            },
+            GitHubRelease {
+                tag_name: "v5.0.6-beta.7".to_string(),
+                html_url: "https://example.com/releases/tag/v5.0.6-beta.7".to_string(),
+                body: None,
+                published_at: None,
+                draft: false,
+                prerelease: true,
+                assets: vec![GitHubReleaseAsset {
+                    name: "updater.json".to_string(),
+                    browser_download_url: "https://example.com/v5.0.6-beta.7/updater.json"
+                        .to_string(),
+                }],
+            },
+            GitHubRelease {
+                tag_name: "v5.0.6-beta.9".to_string(),
+                html_url: "https://example.com/releases/tag/v5.0.6-beta.9".to_string(),
+                body: None,
+                published_at: None,
+                draft: true,
+                prerelease: true,
+                assets: vec![GitHubReleaseAsset {
+                    name: "updater.json".to_string(),
+                    browser_download_url: "https://example.com/v5.0.6-beta.9/updater.json"
+                        .to_string(),
+                }],
+            },
+            GitHubRelease {
+                tag_name: "v5.0.6-beta.8".to_string(),
+                html_url: "https://example.com/releases/tag/v5.0.6-beta.8".to_string(),
+                body: None,
+                published_at: None,
+                draft: false,
+                prerelease: true,
+                assets: vec![GitHubReleaseAsset {
+                    name: "updater.json".to_string(),
+                    browser_download_url: "https://example.com/v5.0.6-beta.8/updater.json"
+                        .to_string(),
+                }],
+            },
+            GitHubRelease {
+                tag_name: "v5.0.7".to_string(),
+                html_url: "https://example.com/releases/tag/v5.0.7".to_string(),
+                body: None,
+                published_at: None,
+                draft: false,
+                prerelease: false,
+                assets: vec![GitHubReleaseAsset {
+                    name: "updater.json".to_string(),
+                    browser_download_url: "https://example.com/v5.0.7/updater.json".to_string(),
+                }],
+            },
+        ];
+
+        let selected_url = select_prerelease_updater_json_url(&releases)
+            .expect("should select versioned prerelease updater.json");
+        assert_eq!(
+            selected_url,
+            "https://example.com/v5.0.6-beta.8/updater.json"
+        );
+
+        let selected_release =
+            select_latest_prerelease(releases).expect("should select highest valid prerelease");
+        assert_eq!(selected_release.tag_name, "v5.0.6-beta.8");
+    }
+
+    #[test]
+    fn test_resolve_native_update_target_honors_channel_and_endpoint() {
+        assert_eq!(
+            resolve_native_update_target(Some(UpdateChannel::Beta), None, UpdateChannel::Stable),
+            (UpdateChannel::Beta, PREVIEW_UPDATER_JSON_URL.to_string())
+        );
+        assert_eq!(
+            resolve_native_update_target(
+                Some(UpdateChannel::Beta),
+                Some(" https://example.com/v5.0.6-beta.8/updater.json "),
+                UpdateChannel::Stable
+            ),
+            (
+                UpdateChannel::Beta,
+                "https://example.com/v5.0.6-beta.8/updater.json".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_native_update_target(None, Some("   "), UpdateChannel::Beta),
+            (UpdateChannel::Beta, PREVIEW_UPDATER_JSON_URL.to_string())
+        );
+        assert_eq!(
+            resolve_native_update_target(None, None, UpdateChannel::Stable),
+            (UpdateChannel::Stable, STABLE_UPDATER_JSON_URL.to_string())
+        );
     }
 }

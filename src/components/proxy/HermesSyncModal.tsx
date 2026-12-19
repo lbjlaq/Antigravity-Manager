@@ -6,6 +6,7 @@ import { cn } from '../../utils/cn';
 import { request as invoke } from '../../utils/request';
 import { showToast } from '../common/ToastContainer';
 import { useProxyModels } from '../../hooks/useProxyModels';
+import { Checkbox } from '../common/Checkbox';
 
 interface HermesSyncModalProps {
     apiKey: string;
@@ -175,7 +176,7 @@ export function HermesSyncModal({ apiKey, getFormattedProxyUrl, onClose, onSyncD
                                 <p className="text-[10px] text-gray-400 mt-0.5">$HERMES_HOME/config.yaml → providers.antigravity-manager</p>
                             </div>
                         </div>
-                        <button type="button" onClick={onClose} className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-base-300 transition-colors">
+                        <button type="button" onClick={onClose} aria-label={t('common.close', { defaultValue: 'Close' })} className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-base-300 transition-colors">
                             <X size={16} className="text-gray-400" />
                         </button>
                     </div>
@@ -280,7 +281,7 @@ export function HermesSyncModal({ apiKey, getFormattedProxyUrl, onClose, onSyncD
 
                             <section className="space-y-2">
                                 <label className={cn("flex items-start gap-2 p-3 rounded-xl border cursor-pointer transition-all", activateProvider ? "border-purple-400 bg-purple-50/50 dark:bg-purple-900/10" : "border-gray-200 dark:border-base-300")}>
-                                    <input type="checkbox" checked={activateProvider} onChange={event => setActivateProvider(event.target.checked)} className="checkbox checkbox-xs checkbox-primary mt-0.5" />
+                                    <Checkbox checked={activateProvider} onChange={setActivateProvider} size="xs" tone="primary" className="mt-0.5" />
                                     <span>
                                         <span className="block text-xs font-bold">{t('proxy.hermes_sync.activate_provider', { defaultValue: 'Make Antigravity Manager the default Hermes provider' })}</span>
                                         <span className="block text-[10px] text-gray-400 mt-0.5">{t('proxy.hermes_sync.activate_provider_desc', { defaultValue: 'Off by default so your current Hermes provider is not changed.' })}</span>

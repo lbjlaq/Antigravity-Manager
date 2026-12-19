@@ -72,6 +72,25 @@ async function runTests() {
     }
   }
 
+  await test('sends the exact confirmed debug directory in the DELETE body', async () => {
+    const expectedDir = '/tmp/日志 + #1/saved ';
+    await request('clear_debug_files', { expectedDir });
+    assertDeepEqual(captured.pop(), {
+      url: '/api/debug/files',
+      method: 'DELETE',
+      body: JSON.stringify({ expectedDir }),
+    }, 'cleanup confirmation must travel in the JSON body');
+  });
+
+  await test('keeps path and query parameters for other DELETE commands', async () => {
+    await request('delete_account', { accountId: 'a/b', flag: 'test' });
+    assertDeepEqual(captured.pop(), {
+      url: '/api/accounts/a%2Fb?flag=test',
+      method: 'DELETE',
+      body: undefined,
+    }, 'other DELETE commands keep path and query parameters');
+  });
+
   await test('preserves query params matching URL substrings and substitutes path keys', async () => {
     mockJsonResponse = [];
     await request('get_proxy_logs_paginated', {
@@ -110,6 +129,19 @@ async function runTests() {
       'mapped requests',
     );
     assertEqual(captured[3].body, JSON.stringify({ force: true }), 'droid sync body');
+  });
+
+  await test('sends local usage millisecond bounds without serializing open endpoints', async () => {
+    mockJsonResponse = { sources: [] };
+    const report = await request('get_local_recorded_usage', {
+      startTsMs: 1796428800000,
+      endTsMs: null,
+    });
+    assertEqual(captured.length, 1, 'local usage request count');
+    assertEqual(captured[0].method, 'GET', 'local usage method');
+    assertEqual(captured[0].url, '/api/stats/token/local?startTsMs=1796428800000', 'local usage URL');
+    assertEqual(captured[0].body, undefined, 'local usage has no body');
+    assertDeepEqual(report, { sources: [] }, 'report');
   });
 
   await test('substitutes accountId into remove_account_forbidden_model path without duplicating in body', async () => {

@@ -979,11 +979,16 @@ fn convert_chat_response_to_responses_with_custom_tools(
             if let Some(refusal) = refusal {
                 content.push(json!({ "type": "refusal", "refusal": refusal }));
             }
+            let item_status = if choice.finish_reason.as_deref() == Some("content_filter") {
+                "incomplete"
+            } else {
+                "completed"
+            };
             output.push(json!({
                 "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
                 "type": "message",
                 "role": "assistant",
-                "status": "completed",
+                "status": item_status,
                 "content": content
             }));
         }
@@ -1024,12 +1029,27 @@ fn convert_chat_response_to_responses_with_custom_tools(
         }
     }
 
+    let primary_choice = chat_response.choices.first();
+    let (status, incomplete_details) = match primary_choice.and_then(|c| c.finish_reason.as_deref())
+    {
+        Some("content_filter") => {
+            let mut details = json!({ "reason": "content_filter" });
+            if let Some(sr) = primary_choice.and_then(|c| c.safety_rejection.as_ref()) {
+                details["details"] = sr.clone();
+            }
+            ("incomplete", details)
+        }
+        Some("length") => ("incomplete", json!({ "reason": "max_output_tokens" })),
+        _ => ("completed", Value::Null),
+    };
+
     json!({
         "id": format!("resp_{}", uuid::Uuid::new_v4().simple()),
         "object": "response",
         "type": "response",
         "created_at": chrono::Utc::now().timestamp(),
-        "status": "completed",
+        "status": status,
+        "incomplete_details": incomplete_details,
         "error": null,
         "output": output,
         "model": chat_response.model,
@@ -1871,6 +1891,55 @@ data: {"type":"response.failed","response":{"status":"failed","error":{"code":"u
                 .unwrap(),
             wrapped_json
         );
+    }
+
+    #[test]
+    fn test_convert_chat_response_to_responses_preserves_content_filter_and_refusal() {
+        use super::convert_chat_response_to_responses;
+
+        let chat_response = serde_json::from_value(json!({
+            "id": "chatcmpl_safety",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-3.5-pro",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "refusal": "Request was blocked by safety policy (blockReason: SAFETY): Sensitive request"
+                },
+                "finish_reason": "content_filter",
+                "safety_rejection": {
+                    "source": "prompt_feedback",
+                    "blockReason": "SAFETY",
+                    "blockReasonMessage": "Sensitive request",
+                    "safetyRatings": [{ "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH" }]
+                }
+            }],
+            "usage": { "prompt_tokens": 18, "completion_tokens": 0, "total_tokens": 18 }
+        }))
+        .expect("chat response");
+
+        let resp = convert_chat_response_to_responses(&chat_response, false);
+        assert_eq!(resp["status"], "incomplete");
+        assert_eq!(resp["incomplete_details"]["reason"], "content_filter");
+        assert_eq!(
+            resp["incomplete_details"]["details"]["blockReason"],
+            "SAFETY"
+        );
+        assert_eq!(
+            resp["incomplete_details"]["details"]["blockReasonMessage"],
+            "Sensitive request"
+        );
+        assert!(resp["error"].is_null());
+        assert_eq!(resp["output"][0]["status"], "incomplete");
+        assert_eq!(resp["output"][0]["content"][0]["type"], "refusal");
+        assert!(resp["output"][0]["content"][0]["refusal"]
+            .as_str()
+            .unwrap()
+            .contains("blockReason: SAFETY"));
+        assert_eq!(resp["usage"]["input_tokens"], 18);
     }
 
     #[test]
@@ -3753,10 +3822,10 @@ pub async fn handle_chat_completions(
 
         // [FIX] 403 时优先检测 VALIDATION_REQUIRED 并设置 is_forbidden / validation_block 状态，确保及时提取 URL 与更新 UI
         if status_code == 403 {
-            // 地区不支持属于出口 IP / 代理问题，不能判定为账号封禁
-            if crate::models::account::is_location_unsupported_error(&error_text) {
+            // 地区不支持或端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）与账号状态无关，严禁标记账号或模型冻结
+            if crate::models::account::is_non_account_403_error(&error_text) {
                 tracing::warn!(
-                    "[OpenAI] 403 detected on account {} but identified as location unsupported, skipping forbidden mark",
+                    "[OpenAI] 403 detected on account {} but identified as non-account error (location/endpoint), skipping forbidden mark",
                     email
                 );
             } else if let Some(acc_id) = token_manager.get_account_id_by_email(&email) {
@@ -3876,8 +3945,12 @@ pub async fn handle_chat_completions(
             continue; // 重试:下一轮 transform 时读取新代数,派生全新 sessionId
         }
 
-        // 404 等由于模型配置或路径错误的 HTTP 异常，直接报错返回双轨制友好报文，不进行无效轮换
-        if classification.abandons_sticky_account() {
+        // 404 等由于模型配置或路径错误的 HTTP 异常，直接报错返回双轨制友好报文，不进行无效轮换；
+        // 端点级/内部网关型 403 与账号无关，保留现有粘性会话。
+        if classification.abandons_sticky_account()
+            && !(status_code == 403
+                && crate::models::account::is_non_account_endpoint_forbidden(&error_text))
+        {
             token_manager.abandon_session(&affinity_key, &account_id);
             tracing::debug!(
                 "[OpenAI] Unbound session {} from account {} due to non-retryable error (status {})",
@@ -5898,6 +5971,21 @@ pub async fn handle_completions(
             retry_after.as_deref(),
         );
 
+        if is_responses_api
+            && crate::proxy::pipeline::UpstreamClassification::is_structured_validation_challenge(
+                status_code,
+                &error_text,
+            )
+        {
+            let block_until = chrono::Utc::now().timestamp() + 10 * 60;
+            if let Err(error) = token_manager
+                .set_validation_block_public(&account_id, block_until, &error_text)
+                .await
+            {
+                tracing::error!(%error, "Failed to persist upstream account validation challenge");
+            }
+        }
+
         // [FIX session-1M / #4024] 上游按 sessionId 在服务端累计会话输入，最多升代同账号重试 1 次
         if crate::proxy::pipeline::UpstreamClassification::is_input_token_limit_exceeded(
             status_code,
@@ -6093,8 +6181,11 @@ pub async fn handle_completions(
             }
             continue;
         } else {
-            // 不可重试
-            if classification.abandons_sticky_account() {
+            // 不可重试；端点级/内部网关型 403 与账号无关，保留现有粘性会话
+            if classification.abandons_sticky_account()
+                && !(status_code == 403
+                    && crate::models::account::is_non_account_endpoint_forbidden(&error_text))
+            {
                 token_manager.abandon_session(&affinity_key, &account_id);
                 tracing::debug!(
                     "[OpenAI] Unbound session {} from account {} due to non-retryable error (status {})",
@@ -9195,6 +9286,51 @@ mod ws_session_cache_tests {
         assert!(!session_state.tool_call_cache.contains_key("call_487"));
         assert!(session_state.tool_call_cache.contains_key("call_488"));
         assert!(session_state.tool_call_cache.contains_key("call_999"));
+    }
+
+    #[test]
+    fn codex_namespace_keeps_tools_parameter_out_of_declaration_root() {
+        use crate::proxy::mappers::openai::{transform_openai_request, OpenAIRequest};
+
+        // #3157: Gemini rejects a namespace's tools array on a function declaration,
+        // but a user-defined parameter named "tools" is part of the function contract.
+        let converted = convert_codex_to_openai_request(json!({
+            "model": "gemini-2.5-flash",
+            "input": [
+                { "type": "additional_tools", "tools": [{
+                    "type": "namespace", "name": "catalog",
+                    "tools": [{
+                        "type": "function", "name": "list",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "tools": { "type": "string" } },
+                            "required": ["tools"]
+                        }
+                    }]
+                }] },
+                { "type": "message", "role": "user", "content": "List tools" }
+            ],
+            "tools": [{ "type": "function", "name": "ping" }]
+        }));
+        let request: OpenAIRequest = serde_json::from_value(converted).unwrap();
+        let (payload, _, _, _) =
+            transform_openai_request(&request, "test-project", "gemini-2.5-flash", None);
+        let declarations: Vec<&Value> = payload["request"]["tools"]
+            .as_array()
+            .expect("Gemini tool groups")
+            .iter()
+            .filter_map(|group| group.get("functionDeclarations")?.as_array())
+            .flatten()
+            .collect();
+        assert_eq!(declarations.len(), 2);
+        assert!(declarations.iter().all(|decl| decl.get("tools").is_none()));
+        assert!(declarations.iter().any(|decl| decl["name"] == "ping"));
+        let list = declarations
+            .iter()
+            .find(|decl| decl["name"] == "catalog__list")
+            .expect("qualified namespace child");
+        assert_eq!(list["parameters"]["properties"]["tools"]["type"], "STRING");
+        assert_eq!(list["parameters"]["required"], json!(["tools"]));
     }
 
     #[test]

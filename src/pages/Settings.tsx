@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, startTransition } from 'react';
-import { Save, Github, User, MessageCircle, ExternalLink, RefreshCw, Heart, Coffee, LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings as SettingsIcon, Lock, CheckCircle2, Globe, Send, KeyRound, Copy, Check, ShieldAlert, Terminal, BellOff } from 'lucide-react';
+import { Save, Github, User, MessageCircle, ExternalLink, RefreshCw, Trash2, Heart, Coffee, LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings as SettingsIcon, Lock, CheckCircle2, Globe, Send, KeyRound, Copy, Check, ShieldAlert, Terminal, BellOff } from 'lucide-react';
 import { request as invoke } from '../utils/request';
+import { formatBytes } from '../utils/format';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useConfigStore } from '../stores/useConfigStore';
 import { AppConfig, HubFingerprint } from '../types/config';
@@ -23,6 +24,14 @@ import DebugConsole from '../components/debug/DebugConsole';
 import ProxyPoolSettings from '../components/settings/ProxyPoolSettings';
 import { motion } from 'framer-motion';
 import { ZOOM_LEVELS, getStoredZoom, applyZoom } from '../utils/zoom';
+import { rebaseConfigDraft } from '../services/configCoordinator';
+import {
+    clampUpdateCheckInterval,
+    resolveInitialUpdateSettings,
+    stripNonAppConfigUpdateFields,
+    shouldShowQuietAutostart,
+    type UpdateSettingsState,
+} from '../utils/settingsUpdateState';
 
 function normalizeDataDirDisplay(path: string): string {
     const trimmed = path.trim();
@@ -41,12 +50,139 @@ function normalizeDataDirDisplay(path: string): string {
     return trimmed;
 }
 
+type DebugFileUsage = {
+    file_count: number;
+    total_bytes: number;
+    managed_file_count: number;
+    managed_bytes: number;
+    resolved_dir: string;
+};
+type DebugCleanupResult = { deleted_files: number; freed_bytes: number };
+
+function DebugUsageRow({ directoryChanged, targetDir }: { directoryChanged: boolean; targetDir: string }) {
+    const { t } = useTranslation();
+    const [usage, setUsage] = useState<DebugFileUsage | 'error' | null>(null);
+    const [revision, setRevision] = useState(0);
+    const [clearing, setClearing] = useState(false);
+    const [confirmOpen, setConfirmOpen] = useState(false);
+
+    useEffect(() => {
+        if (directoryChanged) return;
+        let active = true;
+        invoke<DebugFileUsage>('get_debug_file_usage').then(
+            result => { if (active) setUsage(result); },
+            () => { if (active) setUsage('error'); },
+        );
+        return () => { active = false; };
+    }, [directoryChanged, revision]);
+
+    const handleConfirmClear = async () => {
+        if (!usage || usage === 'error' || usage.managed_file_count === 0 || clearing) return;
+        const confirmedDir = usage.resolved_dir || targetDir;
+        setConfirmOpen(false);
+        setClearing(true);
+        try {
+            const res = await invoke<DebugCleanupResult>('clear_debug_files', {
+                expectedDir: confirmedDir,
+            });
+            showToast(
+                t('settings.advanced.debug_clear_success', {
+                    files: res.deleted_files.toLocaleString(),
+                    size: formatBytes(res.freed_bytes),
+                }),
+                'success'
+            );
+            setUsage(null);
+            setRevision(value => value + 1);
+        } catch (error) {
+            showToast(`${t('common.error')}: ${error}`, 'error');
+            setUsage(null);
+            setRevision(value => value + 1);
+        } finally {
+            setClearing(false);
+        }
+    };
+
+    const canClear = !directoryChanged && usage !== null && usage !== 'error' && usage.managed_file_count > 0 && !clearing;
+
+    return (
+        <>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-sm text-gray-600 dark:text-gray-400">
+                <span role="status" className="tabular-nums">
+                    {directoryChanged ? t('settings.advanced.debug_usage_save')
+                        : usage === 'error' ? t('settings.advanced.debug_usage_unavailable')
+                        : usage === null ? t('common.loading')
+                        : t('settings.advanced.debug_usage', {
+                            files: usage.file_count.toLocaleString(),
+                            size: formatBytes(usage.total_bytes),
+                        })}
+                </span>
+                {!directoryChanged && (
+                    <div className="flex items-center gap-1">
+                        <button
+                            type="button"
+                            className="btn btn-ghost btn-sm gap-1.5"
+                            disabled={usage === null || clearing}
+                            onClick={() => {
+                                setUsage(null);
+                                setRevision(value => value + 1);
+                            }}
+                        >
+                            <RefreshCw size={14} aria-hidden="true" />
+                            {t('common.refresh')}
+                        </button>
+                        <button
+                            type="button"
+                            className="btn btn-ghost btn-sm gap-1.5 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/20"
+                            disabled={!canClear}
+                            onClick={() => setConfirmOpen(true)}
+                        >
+                            <Trash2 size={14} aria-hidden="true" />
+                            {t('settings.advanced.debug_clear_btn')}
+                        </button>
+                    </div>
+                )}
+            </div>
+            <ModalDialog
+                isOpen={confirmOpen}
+                title={t('settings.advanced.debug_clear_btn')}
+                message={
+                    usage && usage !== 'error'
+                        ? t('settings.advanced.debug_clear_confirm', {
+                            managed: usage.managed_file_count.toLocaleString(),
+                            managedSize: formatBytes(usage.managed_bytes),
+                            files: usage.file_count.toLocaleString(),
+                            size: formatBytes(usage.total_bytes),
+                            dir: usage.resolved_dir || targetDir,
+                        })
+                        : ''
+                }
+                type="confirm"
+                isDestructive
+                confirmText={t('settings.advanced.debug_clear_btn')}
+                cancelText={t('common.cancel')}
+                onConfirm={handleConfirmClear}
+                onCancel={() => setConfirmOpen(false)}
+            />
+        </>
+    );
+}
+
 function Settings() {
     const { t } = useTranslation();
-    const { config, loadConfig, saveConfig, updateLanguage, updateTheme } = useConfigStore();
+    const { config, loadConfig, saveConfig, updateLanguage, updateTheme, mutateConfig } = useConfigStore();
     const { enable, disable, isEnabled } = useDebugConsole();
     const [activeTab, setActiveTab] = useState<'general' | 'account' | 'proxy' | 'advanced' | 'debug' | 'about'>('general');
-    const [appVersion, setAppVersion] = useState<string>('5.0.7');
+    const [appVersion, setAppVersion] = useState<string>('5.0.6-beta.11');
+    const appVersionRef = useRef<string>('5.0.6-beta.7');
+    const [updateSettings, setUpdateSettings] = useState<UpdateSettingsState>(() =>
+        resolveInitialUpdateSettings({}, '5.0.6-beta.7')
+    );
+    const [updateIntervalDraft, setUpdateIntervalDraft] = useState<string>('24');
+    const [autoLaunchEnabled, setAutoLaunchEnabled] = useState<boolean>(false);
+    const [autoLaunchPending, setAutoLaunchPending] = useState<boolean>(false);
+    const autoLaunchLoadedRef = useRef<boolean>(false);
+    const configBaseRef = useRef<AppConfig | null>(null);
     const [formData, setFormData] = useState<AppConfig>({
         language: 'zh',
         theme: 'system',
@@ -62,7 +198,8 @@ function Settings() {
         classic_auto_switch: {
             enabled: false,
             threshold_percentage: 0,
-            monitored_models: ['gemini', 'claude']
+            monitored_models: ['gemini', 'claude'],
+            targets: ['classic']
         },
         proxy: {
             enabled: false,
@@ -77,8 +214,10 @@ function Settings() {
             },
             debug_logging: {
                 enabled: false,
-                output_dir: undefined
-            } as { enabled: boolean; output_dir?: string },
+                output_dir: undefined,
+                max_storage_mb: 512,
+                retention_days: 7,
+            },
             proxy_pool: {
                 enabled: false,
                 proxies: [],
@@ -211,26 +350,27 @@ function Settings() {
         // 加载更新设置
         invoke<{ auto_check: boolean; last_check_time: number; check_interval_hours: number; update_channel?: 'stable' | 'beta' }>('get_update_settings')
             .then(settings => {
-                setFormData(prev => ({
-                    ...prev,
-                    auto_check_update: settings.auto_check,
-                    update_check_interval: settings.check_interval_hours,
-                    update_channel: settings.update_channel || (appVersion.includes('-') ? 'beta' : 'stable'),
-                }));
+                const resolved = resolveInitialUpdateSettings(settings, appVersionRef.current);
+                setUpdateSettings(resolved);
+                setUpdateIntervalDraft(String(resolved.check_interval_hours));
             })
             .catch(err => console.error('Failed to load update settings:', err));
 
         // 获取真实的开机自启状态
         invoke<boolean>('is_auto_launch_enabled')
             .then(enabled => {
-                setFormData(prev => ({ ...prev, auto_launch: enabled }));
+                autoLaunchLoadedRef.current = true;
+                setAutoLaunchEnabled(enabled);
             })
             .catch(err => console.error('Failed to get auto launch status:', err));
 
         // 获取应用真实版本号
         if (isTauri()) {
             import('@tauri-apps/api/app').then(({ getVersion }) => {
-                getVersion().then(v => setAppVersion(v)).catch(() => {});
+                getVersion().then(v => {
+                    appVersionRef.current = v;
+                    setAppVersion(v);
+                }).catch(() => {});
             });
         }
 
@@ -244,8 +384,21 @@ function Settings() {
     }, [loadConfig]);
 
     useEffect(() => {
-        if (config) {
-            setFormData(config);
+        if (!config) return;
+        // React may replay the updater. Capture the previous snapshot once so
+        // the initial placeholder values can never become user edits (#4303).
+        const previous = configBaseRef.current;
+        configBaseRef.current = config;
+        setFormData(current => {
+            if (!previous) return config;
+            const next = rebaseConfigDraft(
+                { base: previous, draft: current, conflict: null },
+                config
+            );
+            return next.conflict ? config : next.draft;
+        });
+        if (!autoLaunchLoadedRef.current && typeof config.auto_launch === 'boolean') {
+            setAutoLaunchEnabled(config.auto_launch);
         }
     }, [config]);
 
@@ -273,7 +426,11 @@ function Settings() {
                 return;
             }
 
-            await saveConfig(formData);
+            await saveConfig(stripNonAppConfigUpdateFields(formData));
+            const latestConfig = useConfigStore.getState().config;
+            if (latestConfig) {
+                configBaseRef.current = latestConfig;
+            }
             showToast(t('common.saved'), 'success');
 
             // 刷新当前 Hub 指纹与更新状态
@@ -466,6 +623,7 @@ function Settings() {
                     proxy: {
                         ...formData.proxy,
                         debug_logging: {
+                            ...formData.proxy?.debug_logging,
                             enabled: formData.proxy?.debug_logging?.enabled ?? false,
                             output_dir: selected,
                         },
@@ -645,6 +803,7 @@ function Settings() {
                                 ? 'bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-gray-100 shadow-sm'
                                 : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
                                 }`}
+                            aria-pressed={activeTab === 'general'}
                             onClick={() => startTransition(() => setActiveTab('general'))}
                         >
                             {t('settings.tabs.general')}
@@ -654,6 +813,7 @@ function Settings() {
                                 ? 'bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-gray-100 shadow-sm'
                                 : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
                                 }`}
+                            aria-pressed={activeTab === 'account'}
                             onClick={() => startTransition(() => setActiveTab('account'))}
                         >
                             {t('settings.tabs.account')}
@@ -663,6 +823,7 @@ function Settings() {
                                 ? 'bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-gray-100 shadow-sm'
                                 : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
                                 }`}
+                            aria-pressed={activeTab === 'proxy'}
                             onClick={() => startTransition(() => setActiveTab('proxy'))}
                         >
                             {t('settings.tabs.proxy')}
@@ -672,6 +833,7 @@ function Settings() {
                                 ? 'bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-gray-100 shadow-sm'
                                 : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
                                 }`}
+                            aria-pressed={activeTab === 'advanced'}
                             onClick={() => startTransition(() => setActiveTab('advanced'))}
                         >
                             {t('settings.tabs.advanced')}
@@ -681,6 +843,7 @@ function Settings() {
                                 ? 'bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-gray-100 shadow-sm'
                                 : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
                                 }`}
+                            aria-pressed={activeTab === 'debug'}
                             onClick={() => startTransition(() => setActiveTab('debug'))}
                         >
                             {t('settings.tabs.debug')}
@@ -690,6 +853,7 @@ function Settings() {
                                 ? 'bg-gray-200 dark:bg-gray-700 text-gray-900 dark:text-gray-100 shadow-sm'
                                 : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
                                 }`}
+                            aria-pressed={activeTab === 'about'}
                             onClick={() => startTransition(() => setActiveTab('about'))}
                         >
                             {t('settings.tabs.about')}
@@ -715,8 +879,9 @@ function Settings() {
 
                             {/* 语言选择 */}
                             <div>
-                                <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.language')}</label>
+                                <label htmlFor="settings-general-language" className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.language')}</label>
                                 <select
+                                    id="settings-general-language"
                                     className="w-full px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
                                     value={formData.language}
                                     onChange={(e) => {
@@ -742,8 +907,9 @@ function Settings() {
 
                             {/* 主题选择 */}
                             <div>
-                                <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.theme')}</label>
+                                <label htmlFor="settings-general-theme" className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.theme')}</label>
                                 <select
+                                    id="settings-general-theme"
                                     className="w-full px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
                                     value={formData.theme}
                                     onChange={(e) => {
@@ -761,7 +927,7 @@ function Settings() {
                             {/* 界面与字体缩放 */}
                             <div>
                                 <div className="flex justify-between items-center mb-2">
-                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content">
+                                    <label htmlFor="settings-general-ui-zoom" className="block text-sm font-medium text-gray-900 dark:text-base-content">
                                         {t('settings.general.ui_zoom', '界面与字体缩放')}
                                     </label>
                                     <span className="text-xs text-gray-500 dark:text-gray-400">
@@ -769,6 +935,7 @@ function Settings() {
                                     </span>
                                 </div>
                                 <select
+                                    id="settings-general-ui-zoom"
                                     className="w-full px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
                                     value={uiZoom}
                                     onChange={(e) => {
@@ -788,66 +955,98 @@ function Settings() {
                             </div>
 
                             {/* 开机自动启动 */}
-                            <div>
-                                <div className="flex justify-between items-center mb-2">
-                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content">{t('settings.general.auto_launch')}</label>
-                                    {!isTauri() && (
-                                        <span className="text-xs text-orange-500 dark:text-orange-400">
-                                            {t('settings.web_mode_limitation', '(Web 模式不支持)')}
-                                        </span>
-                                    )}
-                                </div>
-                                <select
-                                    className="w-full px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
-                                    value={formData.auto_launch ? 'enabled' : 'disabled'}
-                                    onChange={async (e) => {
-                                        const enabled = e.target.value === 'enabled';
-                                        try {
-                                            await invoke('toggle_auto_launch', { enable: enabled });
-                                            setFormData({ ...formData, auto_launch: enabled });
-                                            showToast(enabled ? t('settings.general.auto_launch_enabled') : t('settings.general.auto_launch_disabled'), 'success');
-                                        } catch (error) {
-                                            showToast(`${t('common.error')}: ${error}`, 'error');
-                                        }
-                                    }}
-                                >
-                                    <option value="disabled">{t('settings.general.auto_launch_disabled')}</option>
-                                    <option value="enabled" disabled={!isTauri()}>{t('settings.general.auto_launch_enabled')}</option>
-
-                                </select>
-                                <p className="text-sm text-gray-500 dark:text-gray-400 mt-2">{t('settings.general.auto_launch_desc')}</p>
-                            </div>
-
-                            {isTauri() && (
-                                <div className="flex items-center justify-between p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                            <div className="space-y-3">
+                                <div className="flex items-center justify-between gap-4 p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
                                     <div>
-                                        <div className="font-medium text-gray-900 dark:text-base-content">{t('settings.general.quiet_autostart')}</div>
-                                        <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">{t('settings.general.quiet_autostart_desc')}</p>
+                                        <div className="flex items-center gap-2">
+                                            <label
+                                                htmlFor="settings-general-auto-launch"
+                                                className={cn(
+                                                    "font-medium text-gray-900 dark:text-base-content",
+                                                    isTauri() && !autoLaunchPending && "cursor-pointer"
+                                                )}
+                                            >
+                                                {t('settings.general.auto_launch')}
+                                            </label>
+                                            {!isTauri() && (
+                                                <span className="text-xs text-orange-500 dark:text-orange-400">
+                                                    {t('settings.web_mode_limitation', '(Web 模式不支持)')}
+                                                </span>
+                                            )}
+                                        </div>
+                                        <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">{t('settings.general.auto_launch_desc')}</p>
                                     </div>
-                                    <label className="relative inline-flex items-center cursor-pointer">
+                                    <label
+                                        className={cn(
+                                            "relative inline-flex items-center shrink-0",
+                                            !isTauri() || autoLaunchPending ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+                                        )}
+                                    >
                                         <input
+                                            id="settings-general-auto-launch"
                                             type="checkbox"
                                             className="sr-only peer"
-                                            checked={formData.quiet_autostart !== false}
+                                            disabled={!isTauri() || autoLaunchPending}
+                                            checked={autoLaunchEnabled}
                                             onChange={async (e) => {
+                                                if (!isTauri() || autoLaunchPending) return;
                                                 const enabled = e.target.checked;
-                                                const next = { ...formData, quiet_autostart: enabled };
-                                                setFormData(next);
-                                                if (!config) {
-                                                    return;
-                                                }
+                                                setAutoLaunchPending(true);
                                                 try {
-                                                    await saveConfig(next);
-                                                    showToast(enabled ? t('settings.general.quiet_autostart_enabled') : t('settings.general.quiet_autostart_disabled'), 'success');
+                                                    await mutateConfig(() => invoke('toggle_auto_launch', { enable: enabled }));
+                                                    autoLaunchLoadedRef.current = true;
+                                                    setAutoLaunchEnabled(enabled);
+                                                    showToast(enabled ? t('settings.general.auto_launch_enabled') : t('settings.general.auto_launch_disabled'), 'success');
                                                 } catch (error) {
                                                     showToast(`${t('common.error')}: ${error}`, 'error');
+                                                } finally {
+                                                    setAutoLaunchPending(false);
                                                 }
                                             }}
                                         />
                                         <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
                                     </label>
                                 </div>
-                            )}
+
+                                {shouldShowQuietAutostart(isTauri(), autoLaunchEnabled) && (
+                                    <div className="ml-4 pl-3 border-l-2 border-gray-200 dark:border-base-300">
+                                        <div className="flex items-center justify-between gap-4 p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                                            <div>
+                                                <label
+                                                    htmlFor="settings-general-quiet-autostart"
+                                                    className="font-medium text-gray-900 dark:text-base-content cursor-pointer"
+                                                >
+                                                    {t('settings.general.quiet_autostart')}
+                                                </label>
+                                                <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">{t('settings.general.quiet_autostart_desc')}</p>
+                                            </div>
+                                            <label className="relative inline-flex items-center shrink-0 cursor-pointer">
+                                                <input
+                                                    id="settings-general-quiet-autostart"
+                                                    type="checkbox"
+                                                    className="sr-only peer"
+                                                    checked={formData.quiet_autostart !== false}
+                                                    onChange={async (e) => {
+                                                        const enabled = e.target.checked;
+                                                        const next = { ...formData, quiet_autostart: enabled };
+                                                        setFormData(next);
+                                                        if (!config) {
+                                                            return;
+                                                        }
+                                                        try {
+                                                            await saveConfig(next);
+                                                            showToast(enabled ? t('settings.general.quiet_autostart_enabled') : t('settings.general.quiet_autostart_disabled'), 'success');
+                                                        } catch (error) {
+                                                            showToast(`${t('common.error')}: ${error}`, 'error');
+                                                        }
+                                                    }}
+                                                />
+                                                <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
+                                            </label>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
 
                             {/* 自动检查更新 */}
                             <>
@@ -860,17 +1059,26 @@ function Settings() {
                                         <input
                                             type="checkbox"
                                             className="sr-only peer"
-                                            checked={formData.auto_check_update ?? true}
+                                            checked={updateSettings.auto_check}
                                             onChange={async (e) => {
                                                 const enabled = e.target.checked;
+                                                const nextInterval = clampUpdateCheckInterval(
+                                                    updateIntervalDraft,
+                                                    updateSettings.check_interval_hours
+                                                );
                                                 try {
                                                     await invoke('save_update_settings', {
                                                         settings: {
                                                             auto_check: enabled,
-                                                            check_interval_hours: formData.update_check_interval ?? 24
+                                                            check_interval_hours: nextInterval
                                                         }
                                                     });
-                                                    setFormData({ ...formData, auto_check_update: enabled });
+                                                    setUpdateSettings(prev => ({
+                                                        ...prev,
+                                                        auto_check: enabled,
+                                                        check_interval_hours: nextInterval
+                                                    }));
+                                                    setUpdateIntervalDraft(String(nextInterval));
                                                     showToast(enabled ? t('settings.general.auto_check_update_enabled') : t('settings.general.auto_check_update_disabled'), 'success');
                                                 } catch (error) {
                                                     showToast(`${t('common.error')}: ${error}`, 'error');
@@ -882,7 +1090,7 @@ function Settings() {
                                 </div>
 
                                 {/* 检查间隔 */}
-                                {formData.auto_check_update && (
+                                {updateSettings.auto_check && (
                                     <div className="ml-4">
                                         <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-2">{t('settings.general.update_check_interval')}</label>
                                         <input
@@ -890,16 +1098,22 @@ function Settings() {
                                             className="w-32 px-4 py-4 border border-gray-200 dark:border-base-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900 dark:text-base-content bg-gray-50 dark:bg-base-200"
                                             min="1"
                                             max="168"
-                                            value={formData.update_check_interval ?? 24}
-                                            onChange={(e) => setFormData({ ...formData, update_check_interval: parseInt(e.target.value) })}
+                                            value={updateIntervalDraft}
+                                            onChange={(e) => setUpdateIntervalDraft(e.target.value)}
                                             onBlur={async () => {
+                                                const clamped = clampUpdateCheckInterval(
+                                                    updateIntervalDraft,
+                                                    updateSettings.check_interval_hours
+                                                );
+                                                setUpdateIntervalDraft(String(clamped));
                                                 try {
                                                     await invoke('save_update_settings', {
                                                         settings: {
-                                                            auto_check: formData.auto_check_update ?? true,
-                                                            check_interval_hours: formData.update_check_interval ?? 24
+                                                            auto_check: updateSettings.auto_check,
+                                                            check_interval_hours: clamped
                                                         }
                                                     });
+                                                    setUpdateSettings(prev => ({ ...prev, check_interval_hours: clamped }));
                                                     showToast(t('settings.general.update_check_interval_saved'), 'success');
                                                 } catch (error) {
                                                     showToast(`${t('common.error')}: ${error}`, 'error');
@@ -915,9 +1129,9 @@ function Settings() {
                                     <div>
                                         <div className="font-medium text-gray-900 dark:text-base-content">{t('settings.about.update_channel')}</div>
                                         <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
-                                            {formData.update_channel === 'beta'
+                                            {updateSettings.update_channel === 'beta'
                                                 ? t('settings.about.channel_beta_hint')
-                                                : t('settings.about.channel_stable_desc', { defaultValue: '稳定版本，推荐日常生产使用' })}
+                                                : t('settings.about.channel_stable_desc')}
                                         </p>
                                     </div>
                                     <div className="inline-flex p-1 bg-gray-200/80 dark:bg-base-300 rounded-xl border border-gray-300/60 dark:border-base-100">
@@ -930,7 +1144,7 @@ function Settings() {
                                                             update_channel: 'stable',
                                                         }
                                                     });
-                                                    setFormData(prev => ({ ...prev, update_channel: 'stable' }));
+                                                    setUpdateSettings(prev => ({ ...prev, update_channel: 'stable' }));
                                                     showToast(`${t('settings.about.update_channel')}: ${t('settings.about.channel_stable')}`, 'info');
                                                     handleCheckUpdate('stable');
                                                 } catch (err) {
@@ -938,7 +1152,7 @@ function Settings() {
                                                 }
                                             }}
                                             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                                                (formData.update_channel || 'stable') === 'stable'
+                                                updateSettings.update_channel === 'stable'
                                                     ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm'
                                                     : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                             }`}
@@ -954,7 +1168,7 @@ function Settings() {
                                                             update_channel: 'beta',
                                                         }
                                                     });
-                                                    setFormData(prev => ({ ...prev, update_channel: 'beta' }));
+                                                    setUpdateSettings(prev => ({ ...prev, update_channel: 'beta' }));
                                                     showToast(`${t('settings.about.update_channel')}: ${t('settings.about.channel_beta')}`, 'info');
                                                     handleCheckUpdate('beta');
                                                 } catch (err) {
@@ -962,7 +1176,7 @@ function Settings() {
                                                 }
                                             }}
                                             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1 ${
-                                                formData.update_channel === 'beta'
+                                                updateSettings.update_channel === 'beta'
                                                     ? 'bg-white dark:bg-base-100 text-amber-600 dark:text-amber-400 shadow-sm'
                                                     : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                             }`}
@@ -1269,17 +1483,46 @@ function Settings() {
                                     </label>
                                 </div>
 
-                                <div className="mt-5 pt-5 border-t border-gray-50 dark:border-base-300 flex items-center gap-4 animate-in slide-in-from-top-1 duration-200">
-                                    <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider">{t('settings.account.refresh_interval')}</label>
-                                    <div className="relative">
-                                        <input
-                                            type="number"
-                                            className="w-24 px-3 py-2 bg-gray-50 dark:bg-base-200 border border-gray-100 dark:border-base-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold text-blue-600 dark:text-blue-400"
-                                            min="1"
-                                            max="35791"
-                                            value={formData.refresh_interval}
-                                            onChange={(e) => setFormData({ ...formData, refresh_interval: isNaN(parseInt(e.target.value)) ? 1 : Math.min(Math.max(parseInt(e.target.value), 1), 35791) })}
-                                        />
+                                <div className="mt-5 pt-5 border-t border-gray-50 dark:border-base-300 flex flex-wrap items-center gap-6 animate-in slide-in-from-top-1 duration-200">
+                                    <div className="flex items-center gap-3">
+                                        <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider">{t('settings.account.refresh_interval')}</label>
+                                        <div className="relative">
+                                            <input
+                                                type="number"
+                                                className="w-24 px-3 py-2 bg-gray-50 dark:bg-base-200 border border-gray-100 dark:border-base-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold text-blue-600 dark:text-blue-400"
+                                                min="1"
+                                                max="35791"
+                                                value={formData.refresh_interval}
+                                                onChange={(e) => setFormData({ ...formData, refresh_interval: isNaN(parseInt(e.target.value)) ? 1 : Math.min(Math.max(parseInt(e.target.value), 1), 35791) })}
+                                            />
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-3">
+                                        <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider" title={t('settings.account.idle_refresh_interval_desc', { defaultValue: '留空则与主刷新间隔一致；设为 0 表示仅刷新当前/活跃账号，不自动轮询闲置账号' })}>
+                                            {t('settings.account.idle_refresh_interval', { defaultValue: '闲置账号间隔（分钟）' })}
+                                        </label>
+                                        <div className="relative">
+                                            <input
+                                                type="number"
+                                                className="w-24 px-3 py-2 bg-gray-50 dark:bg-base-200 border border-gray-100 dark:border-base-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold text-blue-600 dark:text-blue-400"
+                                                min="0"
+                                                max="35791"
+                                                placeholder={t('settings.account.idle_refresh_interval_placeholder', { defaultValue: '同主间隔' })}
+                                                value={formData.idle_refresh_interval ?? ''}
+                                                onChange={(e) => {
+                                                    const raw = e.target.value.trim();
+                                                    if (raw === '') {
+                                                        setFormData({ ...formData, idle_refresh_interval: null });
+                                                    } else {
+                                                        const parsed = parseInt(raw, 10);
+                                                        setFormData({
+                                                            ...formData,
+                                                            idle_refresh_interval: isNaN(parsed) ? null : Math.min(Math.max(parsed, 0), 35791)
+                                                        });
+                                                    }
+                                                }}
+                                            />
+                                        </div>
                                     </div>
                                 </div>
                             </div>
@@ -1590,7 +1833,7 @@ function Settings() {
                                             </h4>
                                             <p className={`text-xs mt-0.5 ${formData.antigravity_cli_executable ? 'text-blue-700 dark:text-blue-300/80' : 'text-gray-400 dark:text-gray-500'}`}>
                                                 {t('settings.advanced.patch_eligibility_desc', '新版 agy 二进制强制拦截未授权账号，此操作一键跳过本地准入拦截检查。')}
-                                                {!formData.antigravity_cli_executable && " (需先在上方设置或探测路径)"}
+                                                {!formData.antigravity_cli_executable && ` (${t('settings.advanced.cli_path_required_hint', { defaultValue: 'Set or detect path above first' })})`}
                                             </p>
                                         </div>
                                         <button
@@ -1887,84 +2130,6 @@ function Settings() {
                                     </div>
                                 </div>
 
-
-
-                                <div className="border-t border-gray-200 dark:border-base-200 pt-4">
-                                    <div className="space-y-3">
-                                        <div className="flex items-center justify-between p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
-                                            <div>
-                                                <div className="font-medium text-gray-900 dark:text-base-content">
-                                                    {t('settings.advanced.debug_logs_title')}
-                                                </div>
-                                                <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
-                                                    {t('settings.advanced.debug_logs_enable_desc')}
-                                                </p>
-                                            </div>
-                                            <label className="relative inline-flex items-center cursor-pointer">
-                                                <input
-                                                    type="checkbox"
-                                                    className="sr-only peer"
-                                                    checked={formData.proxy?.debug_logging?.enabled ?? false}
-                                                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFormData({
-                                                        ...formData,
-                                                        proxy: {
-                                                            ...formData.proxy,
-                                                            debug_logging: {
-                                                                enabled: e.target.checked,
-                                                                output_dir: formData.proxy?.debug_logging?.output_dir,
-                                                            },
-                                                        },
-                                                    })}
-                                                />
-                                                <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                                            </label>
-                                        </div>
-                                        {(formData.proxy?.debug_logging?.enabled ?? false) && (
-                                            <>
-                                                <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700/30 rounded-lg p-3">
-                                                    <p className="text-sm text-amber-700 dark:text-amber-400">
-                                                        {t('settings.advanced.debug_logs_desc')}
-                                                    </p>
-                                                </div>
-                                                <div>
-                                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-1">
-                                                        {t('settings.advanced.debug_log_dir')}
-                                                    </label>
-                                                    <div className="flex gap-2">
-                                                        <input
-                                                            type="text"
-                                                            className="flex-1 px-4 py-3 border border-gray-200 dark:border-base-300 rounded-lg bg-gray-50 dark:bg-base-200 text-gray-900 dark:text-base-content font-medium"
-                                                            value={formData.proxy?.debug_logging?.output_dir || ''}
-                                                            placeholder={`${dataDirPath.replace(/\/$/, '')}/debug_logs`}
-                                                            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFormData({
-                                                                ...formData,
-                                                                proxy: {
-                                                                    ...formData.proxy,
-                                                                    debug_logging: {
-                                                                        enabled: formData.proxy?.debug_logging?.enabled ?? false,
-                                                                        output_dir: e.target.value || undefined,
-                                                                    },
-                                                                },
-                                                            })}
-                                                        />
-                                                        {isTauri() && (
-                                                            <button
-                                                                className="px-4 py-2 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors"
-                                                                onClick={handleSelectDebugLogDir}
-                                                            >
-                                                                {t('settings.advanced.select_btn')}
-                                                            </button>
-                                                        )}
-                                                    </div>
-                                                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
-                                                        {t('settings.advanced.debug_log_dir_hint', { path: dataDirPath.replace(/\/$/, '') })}
-                                                    </p>
-                                                </div>
-                                            </>
-                                        )}
-                                    </div>
-                                </div>
-
                             </div>
                         </>
                     )}
@@ -1972,48 +2137,183 @@ function Settings() {
 
                     {/* 调试设置 */}
                     {activeTab === 'debug' && (
-                        <div className="space-y-4 animate-in fade-in duration-500">
-                            {/* 标题和开关 */}
-                            <div className="flex items-center justify-between">
-                                <div>
-                                    <h2 className="text-lg font-semibold text-gray-900 dark:text-base-content">
-                                        {t('settings.debug.title')}
-                                    </h2>
-                                    <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-                                        {t('settings.debug.desc')}
-                                    </p>
-                                </div>
-                                <label className="relative inline-flex items-center cursor-pointer">
-                                    <input
-                                        type="checkbox"
-                                        className="sr-only peer"
-                                        checked={isEnabled}
-                                        onChange={(e) => e.target.checked ? enable() : disable()}
-                                    />
-                                    <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                                    <span className="ml-3 text-sm font-medium text-gray-700 dark:text-gray-300">
-                                        {isEnabled ? t('settings.debug.enabled') : t('settings.debug.disabled')}
-                                    </span>
-                                </label>
-                            </div>
-
-                            {/* 控制台或提示 */}
-                            {isEnabled ? (
-                                <div className="h-[calc(100vh-320px)] min-h-[400px]">
-                                    <DebugConsole embedded />
-                                </div>
-                            ) : (
-                                <div className="h-[calc(100vh-320px)] min-h-[400px] flex items-center justify-center bg-gray-50 dark:bg-base-200 rounded-xl border border-gray-200 dark:border-base-300">
-                                    <div className="text-center">
-                                        <p className="text-gray-500 dark:text-gray-400 text-lg font-medium">
-                                            {t('settings.debug.disabled_hint')}
-                                        </p>
-                                        <p className="text-gray-400 dark:text-gray-500 text-sm mt-2">
-                                            {t('settings.debug.disabled_desc')}
+                        <div className="space-y-6 animate-in fade-in duration-500">
+                            {/* 调试控制台（纯内存实时日志） */}
+                            <div className="space-y-3">
+                                <div className="flex items-center justify-between p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                                    <div>
+                                        <div className="font-medium text-gray-900 dark:text-base-content">
+                                            {t('settings.debug.title')}
+                                        </div>
+                                        <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
+                                            {t('settings.debug.desc')}
                                         </p>
                                     </div>
+                                    <label className="relative inline-flex items-center cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            className="sr-only peer"
+                                            checked={isEnabled}
+                                            onChange={(e) => e.target.checked ? enable() : disable()}
+                                        />
+                                        <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
+                                        <span className="ml-3 text-sm font-medium text-gray-700 dark:text-gray-300">
+                                            {isEnabled ? t('settings.debug.enabled') : t('settings.debug.disabled')}
+                                        </span>
+                                    </label>
                                 </div>
-                            )}
+
+                                {isEnabled && (
+                                    <div className="h-[calc(100vh-420px)] min-h-[360px]">
+                                        <DebugConsole embedded />
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* 调试日志（完整请求/响应报文落盘） */}
+                            <div className="border-t border-gray-200 dark:border-base-200 pt-5">
+                                <div className="space-y-3">
+                                    <div className="flex items-center justify-between p-4 bg-gray-50 dark:bg-base-200 rounded-lg border border-gray-100 dark:border-base-300">
+                                        <div>
+                                            <div className="font-medium text-gray-900 dark:text-base-content">
+                                                {t('settings.advanced.debug_logs_title')}
+                                            </div>
+                                            <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
+                                                {t('settings.advanced.debug_logs_enable_desc')}
+                                            </p>
+                                        </div>
+                                        <label className="relative inline-flex items-center cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                className="sr-only peer"
+                                                checked={formData.proxy?.debug_logging?.enabled ?? false}
+                                                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFormData({
+                                                    ...formData,
+                                                    proxy: {
+                                                        ...formData.proxy,
+                                                        debug_logging: {
+                                                            ...formData.proxy?.debug_logging,
+                                                            enabled: e.target.checked,
+                                                        },
+                                                    },
+                                                })}
+                                            />
+                                            <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
+                                        </label>
+                                    </div>
+                                    {config && (
+                                        <DebugUsageRow
+                                            key={config.config_revision}
+                                            directoryChanged={(formData.proxy?.debug_logging?.output_dir ?? '') !== (config.proxy?.debug_logging?.output_dir ?? '')}
+                                            targetDir={config.proxy?.debug_logging?.output_dir || `${dataDirPath.replace(/\/$/, '')}/debug_logs`}
+                                        />
+                                    )}
+                                    {(formData.proxy?.debug_logging?.enabled ?? false) && (
+                                        <>
+                                            <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700/30 rounded-lg p-3">
+                                                <p className="text-sm text-amber-700 dark:text-amber-400">
+                                                    {t('settings.advanced.debug_logs_desc')}
+                                                </p>
+                                            </div>
+                                            <div>
+                                                <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-1">
+                                                    {t('settings.advanced.debug_log_dir')}
+                                                </label>
+                                                <div className="flex gap-2">
+                                                    <input
+                                                        type="text"
+                                                        className="flex-1 px-4 py-3 border border-gray-200 dark:border-base-300 rounded-lg bg-gray-50 dark:bg-base-200 text-gray-900 dark:text-base-content font-medium"
+                                                        value={formData.proxy?.debug_logging?.output_dir || ''}
+                                                        placeholder={`${dataDirPath.replace(/\/$/, '')}/debug_logs`}
+                                                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFormData({
+                                                            ...formData,
+                                                            proxy: {
+                                                                ...formData.proxy,
+                                                                debug_logging: {
+                                                                    ...formData.proxy?.debug_logging,
+                                                                    enabled: formData.proxy?.debug_logging?.enabled ?? false,
+                                                                    output_dir: e.target.value || undefined,
+                                                                },
+                                                            },
+                                                        })}
+                                                    />
+                                                    {isTauri() && (
+                                                        <button
+                                                            className="px-4 py-2 border border-gray-200 dark:border-base-300 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors"
+                                                            onClick={handleSelectDebugLogDir}
+                                                        >
+                                                            {t('settings.advanced.select_btn')}
+                                                        </button>
+                                                    )}
+                                                </div>
+                                                <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
+                                                    {t('settings.advanced.debug_log_dir_hint', { path: dataDirPath.replace(/\/$/, '') })}
+                                                </p>
+                                            </div>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                                                <div>
+                                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-1">
+                                                        {t('settings.advanced.debug_max_storage_mb')}
+                                                    </label>
+                                                    <input
+                                                        type="number"
+                                                        min={0}
+                                                        max={102400}
+                                                        className="w-full px-4 py-2.5 border border-gray-200 dark:border-base-300 rounded-lg bg-gray-50 dark:bg-base-200 text-gray-900 dark:text-base-content font-medium"
+                                                        value={formData.proxy?.debug_logging?.max_storage_mb ?? 512}
+                                                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                                                            const parsed = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                                            setFormData({
+                                                                ...formData,
+                                                                proxy: {
+                                                                    ...formData.proxy,
+                                                                    debug_logging: {
+                                                                        ...formData.proxy?.debug_logging,
+                                                                        enabled: formData.proxy?.debug_logging?.enabled ?? false,
+                                                                        max_storage_mb: parsed,
+                                                                    },
+                                                                },
+                                                            });
+                                                        }}
+                                                    />
+                                                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-1.5">
+                                                        {t('settings.advanced.debug_max_storage_mb_hint')}
+                                                    </p>
+                                                </div>
+                                                <div>
+                                                    <label className="block text-sm font-medium text-gray-900 dark:text-base-content mb-1">
+                                                        {t('settings.advanced.debug_retention_days')}
+                                                    </label>
+                                                    <input
+                                                        type="number"
+                                                        min={0}
+                                                        max={3650}
+                                                        className="w-full px-4 py-2.5 border border-gray-200 dark:border-base-300 rounded-lg bg-gray-50 dark:bg-base-200 text-gray-900 dark:text-base-content font-medium"
+                                                        value={formData.proxy?.debug_logging?.retention_days ?? 7}
+                                                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                                                            const parsed = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                                            setFormData({
+                                                                ...formData,
+                                                                proxy: {
+                                                                    ...formData.proxy,
+                                                                    debug_logging: {
+                                                                        ...formData.proxy?.debug_logging,
+                                                                        enabled: formData.proxy?.debug_logging?.enabled ?? false,
+                                                                        retention_days: parsed,
+                                                                    },
+                                                                },
+                                                            });
+                                                        }}
+                                                    />
+                                                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-1.5">
+                                                        {t('settings.advanced.debug_retention_days_hint')}
+                                                    </p>
+                                                </div>
+                                            </div>
+                                        </>
+                                    )}
+                                </div>
+                            </div>
                         </div>
                     )}
 
@@ -2295,7 +2595,7 @@ function Settings() {
                                                                 update_channel: 'stable',
                                                             }
                                                         });
-                                                        setFormData(prev => ({ ...prev, update_channel: 'stable' }));
+                                                        setUpdateSettings(prev => ({ ...prev, update_channel: 'stable' }));
                                                         setUpdateInfo(null);
                                                         showToast(`${t('settings.about.update_channel')}: ${t('settings.about.channel_stable')}`, 'info');
                                                     } catch (err) {
@@ -2303,7 +2603,7 @@ function Settings() {
                                                     }
                                                 }}
                                                 className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all ${
-                                                    (formData.update_channel || 'stable') === 'stable'
+                                                    updateSettings.update_channel === 'stable'
                                                         ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm'
                                                         : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                                 }`}
@@ -2319,7 +2619,7 @@ function Settings() {
                                                                 update_channel: 'beta',
                                                             }
                                                         });
-                                                        setFormData(prev => ({ ...prev, update_channel: 'beta' }));
+                                                        setUpdateSettings(prev => ({ ...prev, update_channel: 'beta' }));
                                                         showToast(`${t('settings.about.update_channel')}: ${t('settings.about.channel_beta')}`, 'info');
                                                         handleCheckUpdate('beta');
                                                     } catch (err) {
@@ -2327,7 +2627,7 @@ function Settings() {
                                                     }
                                                 }}
                                                 className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all flex items-center gap-1 ${
-                                                    formData.update_channel === 'beta'
+                                                    updateSettings.update_channel === 'beta'
                                                         ? 'bg-white dark:bg-base-100 text-amber-600 dark:text-amber-400 shadow-sm'
                                                         : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                                 }`}
@@ -2337,7 +2637,7 @@ function Settings() {
                                             </button>
                                         </div>
                                     </div>
-                                    {formData.update_channel === 'beta' && (
+                                    {updateSettings.update_channel === 'beta' && (
                                         <p className="text-[11px] text-amber-600/90 dark:text-amber-400/90">
                                             {t('settings.about.channel_beta_hint')}
                                         </p>

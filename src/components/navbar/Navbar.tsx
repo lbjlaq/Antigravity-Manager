@@ -1,7 +1,7 @@
 import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
-import { isTauri, isLinux } from '../../utils/env';
+import { isTauri } from '../../utils/env';
 import { NavLogo } from './NavLogo';
 import { NavMenu } from './NavMenu';
 import { NavSettings } from './NavSettings';
@@ -31,46 +31,20 @@ function Navbar() {
     ];
 
     // 主题切换逻辑(带 View Transition 动画)
-    const toggleTheme = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    const toggleTheme = async () => {
         if (!config) return;
 
         const newTheme = config.theme === 'light' ? 'dark' : 'light';
 
-        // Use View Transition API if supported, but skip on Linux (may cause crash)
-        if ('startViewTransition' in document && !isLinux() && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-            const x = event.clientX;
-            const y = event.clientY;
-            const endRadius = Math.hypot(
-                Math.max(x, window.innerWidth - x),
-                Math.max(y, window.innerHeight - y)
-            );
-
-            // @ts-ignore
-            const transition = document.startViewTransition(async () => {
-                await updateTheme(newTheme);
-            });
-
-            transition.ready.then(() => {
-                const isDarkMode = newTheme === 'dark';
-                const clipPath = isDarkMode
-                    ? [`circle(${endRadius}px at ${x}px ${y}px)`, `circle(0px at ${x}px ${y}px)`]
-                    : [`circle(0px at ${x}px ${y}px)`, `circle(${endRadius}px at ${x}px ${y}px)`];
-
-                document.documentElement.animate(
-                    {
-                        clipPath: clipPath
-                    },
-                    {
-                        duration: 500,
-                        easing: 'ease-in-out',
-                        fill: 'forwards',
-                        pseudoElement: isDarkMode ? '::view-transition-old(root)' : '::view-transition-new(root)'
-                    }
-                );
-            });
-        } else {
-            // Fallback: direct switch (Linux or browsers without View Transition)
+        const root = document.documentElement;
+        root.classList.add('theme-switching');
+        root.classList.toggle('dark', newTheme === 'dark');
+        try {
             await updateTheme(newTheme);
+        } finally {
+            requestAnimationFrame(() => {
+                root.classList.remove('theme-switching');
+            });
         }
     };
 
@@ -95,26 +69,28 @@ function Navbar() {
                 />
             )}
 
-            <div className="max-w-7xl mx-auto px-8 relative" style={{ zIndex: 10 }}>
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 relative" style={{ zIndex: 10 }}>
                 {/* Flexbox 布局 - 子组件自己处理响应式 */}
-                <div className="flex items-center h-16 gap-4">
+                <div className="flex items-center h-16 gap-2">
                     {/* Logo - 使用父容器宽度做响应式 */}
-                    <div className="@container/logo basis-[200px] shrink min-w-0">
+                    <div className="@container/logo basis-[184px] shrink min-w-8 overflow-hidden">
                         <NavLogo />
                     </div>
 
                     {/* 导航菜单 - 自己处理响应式 */}
-                    <div className="flex-1 flex justify-center">
+                    <div className="flex-1 min-w-0 flex justify-center">
                         <NavMenu navItems={navItems} />
                     </div>
 
                     {/* 设置按钮 - 自己处理响应式 */}
-                    <NavSettings
-                        theme={(config?.theme as 'light' | 'dark') || 'light'}
-                        currentLanguage={config?.language || 'en'}
-                        onThemeToggle={toggleTheme}
-                        onLanguageChange={handleLanguageChange}
-                    />
+                    <div className="shrink-0">
+                        <NavSettings
+                            theme={(config?.theme as 'light' | 'dark') || 'light'}
+                            currentLanguage={config?.language || 'en'}
+                            onThemeToggle={toggleTheme}
+                            onLanguageChange={handleLanguageChange}
+                        />
+                    </div>
                 </div>
             </div>
         </header>

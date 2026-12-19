@@ -18,17 +18,38 @@ const POLL_INTERVAL_SECS: u64 = 10;
 static AUTO_REFRESH_STARTED: AtomicBool = AtomicBool::new(false);
 /// 上次成功触发/完成全量刷新的时间戳（秒）
 static LAST_REFRESH_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
+/// 上次成功触发/完成活跃账号刷新的时间戳（秒）
+static LAST_ACTIVE_REFRESH_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
 /// 标识当前是否有全量刷新任务正在执行中，防止慢速网络下多轮任务重叠并发
 static IS_REFRESHING: AtomicBool = AtomicBool::new(false);
+
+/// 后台自动刷新动作类型（支持区分活跃账号与其余闲置账号，Ref #4206）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoRefreshAction {
+    None,
+    Full,
+    ActiveOnly,
+}
 
 /// 记录全量配额刷新的最新时间戳（无论由启动刷新、手动触发还是后台定时触发）
 pub fn record_refresh_timestamp(ts: i64) {
     LAST_REFRESH_TIMESTAMP.store(ts, Ordering::SeqCst);
+    LAST_ACTIVE_REFRESH_TIMESTAMP.store(ts, Ordering::SeqCst);
+}
+
+/// 记录仅活跃账号刷新的最新时间戳
+pub fn record_active_refresh_timestamp(ts: i64) {
+    LAST_ACTIVE_REFRESH_TIMESTAMP.store(ts, Ordering::SeqCst);
 }
 
 /// 获取上次全量刷新的时间戳
 pub fn get_last_refresh_timestamp() -> i64 {
     LAST_REFRESH_TIMESTAMP.load(Ordering::SeqCst)
+}
+
+/// 获取上次活跃账号刷新的时间戳
+pub fn get_last_active_refresh_timestamp() -> i64 {
+    LAST_ACTIVE_REFRESH_TIMESTAMP.load(Ordering::SeqCst)
 }
 
 /// 检查当前是否正在执行全量刷新
@@ -52,6 +73,59 @@ pub fn should_trigger_auto_refresh(
     }
     let interval_secs = (refresh_interval_mins.max(1) as i64).saturating_mul(60);
     now_ts.saturating_sub(last_refresh_ts) >= interval_secs
+}
+
+/// 根据主刷新间隔（当前/活跃账号）与闲置账号刷新间隔决定本次调度动作（纯函数，便于单测）
+pub fn resolve_auto_refresh_action(
+    auto_refresh_enabled: bool,
+    refresh_interval_mins: i32,
+    idle_refresh_interval_mins: Option<i32>,
+    now_ts: i64,
+    last_full_ts: i64,
+    last_active_ts: i64,
+    currently_refreshing: bool,
+) -> AutoRefreshAction {
+    if !auto_refresh_enabled || refresh_interval_mins <= 0 || currently_refreshing {
+        return AutoRefreshAction::None;
+    }
+
+    let active_interval_secs = (refresh_interval_mins.max(1) as i64).saturating_mul(60);
+    match idle_refresh_interval_mins {
+        // 未配置独立闲置间隔，或与主间隔一致：保持原有全量刷新行为
+        None => {
+            if now_ts.saturating_sub(last_full_ts) >= active_interval_secs {
+                AutoRefreshAction::Full
+            } else {
+                AutoRefreshAction::None
+            }
+        }
+        Some(idle_mins) if idle_mins == refresh_interval_mins => {
+            if now_ts.saturating_sub(last_full_ts) >= active_interval_secs {
+                AutoRefreshAction::Full
+            } else {
+                AutoRefreshAction::None
+            }
+        }
+        // 0 或负数：禁用闲置账号自动轮询，仅按主间隔刷新当前/活跃账号
+        Some(idle_mins) if idle_mins <= 0 => {
+            if now_ts.saturating_sub(last_active_ts) >= active_interval_secs {
+                AutoRefreshAction::ActiveOnly
+            } else {
+                AutoRefreshAction::None
+            }
+        }
+        // 独立闲置间隔：满闲置间隔执行全量刷新（同时覆盖活跃账号），否则满主间隔执行活跃账号刷新
+        Some(idle_mins) => {
+            let idle_interval_secs = (idle_mins as i64).saturating_mul(60);
+            if now_ts.saturating_sub(last_full_ts) >= idle_interval_secs {
+                AutoRefreshAction::Full
+            } else if now_ts.saturating_sub(last_active_ts) >= active_interval_secs {
+                AutoRefreshAction::ActiveOnly
+            } else {
+                AutoRefreshAction::None
+            }
+        }
+    }
 }
 
 /// RAII 刷新并发互斥守卫：保证在任务成功、失败或异常 Panic 栈展开时均能安全释放锁
@@ -132,64 +206,117 @@ pub fn start_auto_refresh(
             };
 
             let now = chrono::Utc::now().timestamp();
-            let last = get_last_refresh_timestamp();
+            let last_full = get_last_refresh_timestamp();
+            let last_active = get_last_active_refresh_timestamp();
 
             // 检测系统时钟回拨（如休眠唤醒、NTP对时修正），重置权威锚点避免调度死锁
-            if last > now {
+            if last_full > now || last_active > now {
                 logger::log_warn(
                     "[AutoRefresh] System clock moved backward; resetting refresh anchor to current time",
                 );
                 record_refresh_timestamp(now);
             }
 
-            if should_trigger_auto_refresh(
+            let action = resolve_auto_refresh_action(
                 !config::is_silent_mode_effective(&app_config) && app_config.auto_refresh,
                 app_config.refresh_interval,
+                app_config.idle_refresh_interval,
                 now,
-                last,
+                last_full,
+                last_active,
                 is_refreshing(),
-            ) {
-                if let Some(guard) = try_acquire_refresh_lock() {
-                    logger::log_info(&format!(
-                        "[AutoRefresh] ⏰ Refresh interval elapsed ({} mins). Auto-refreshing all account quotas in background...",
-                        app_config.refresh_interval
-                    ));
+            );
 
-                    let state_clone = proxy_state.clone();
-                    let handle_clone = app_handle.clone();
-                    let refresh_interval_mins = app_config.refresh_interval;
+            match action {
+                AutoRefreshAction::None => {}
+                AutoRefreshAction::Full => {
+                    if let Some(guard) = try_acquire_refresh_lock() {
+                        let effective_mins = app_config
+                            .idle_refresh_interval
+                            .filter(|&m| m > 0)
+                            .unwrap_or(app_config.refresh_interval);
+                        logger::log_info(&format!(
+                            "[AutoRefresh] ⏰ Full refresh interval elapsed ({} mins). Auto-refreshing all account quotas in background...",
+                            effective_mins
+                        ));
 
-                    // 异步执行刷新，防止长时间阻塞主轮询 tick
-                    tokio::spawn(async move {
-                        let _task_guard = guard;
-                        match crate::commands::refresh_all_quotas_internal(
-                            &state_clone,
-                            handle_clone,
-                        )
-                        .await
-                        {
-                            Ok(stats) => {
-                                logger::log_info(&format!(
-                                    "[AutoRefresh] ✅ Background auto-refresh completed: {}/{} success, {} failed",
-                                    stats.success, stats.total, stats.failed
-                                ));
-                                record_refresh_timestamp(chrono::Utc::now().timestamp());
+                        let state_clone = proxy_state.clone();
+                        let handle_clone = app_handle.clone();
+
+                        tokio::spawn(async move {
+                            let _task_guard = guard;
+                            match crate::commands::refresh_all_quotas_internal(
+                                &state_clone,
+                                handle_clone,
+                            )
+                            .await
+                            {
+                                Ok(stats) => {
+                                    logger::log_info(&format!(
+                                        "[AutoRefresh] ✅ Background full auto-refresh completed: {}/{} success, {} failed",
+                                        stats.success, stats.total, stats.failed
+                                    ));
+                                    record_refresh_timestamp(chrono::Utc::now().timestamp());
+                                }
+                                Err(e) => {
+                                    logger::log_warn(&format!(
+                                        "[AutoRefresh] ❌ Background full auto-refresh failed: {}. Will retry in 60s.",
+                                        e
+                                    ));
+                                    let interval_secs =
+                                        (effective_mins.max(1) as i64).saturating_mul(60);
+                                    let now_ts = chrono::Utc::now().timestamp();
+                                    let retry_anchor =
+                                        now_ts.saturating_sub(interval_secs).saturating_add(60);
+                                    record_refresh_timestamp(retry_anchor);
+                                }
                             }
-                            Err(e) => {
-                                logger::log_warn(&format!(
-                                    "[AutoRefresh] ❌ Background auto-refresh failed: {}. Will retry in 60s.",
-                                    e
-                                ));
-                                // 失败时设置锚点为 60 秒后重试，避免短暂网络异常推迟整个长刷新周期
-                                let interval_secs =
-                                    (refresh_interval_mins.max(1) as i64).saturating_mul(60);
-                                let now_ts = chrono::Utc::now().timestamp();
-                                let retry_anchor =
-                                    now_ts.saturating_sub(interval_secs).saturating_add(60);
-                                record_refresh_timestamp(retry_anchor);
+                        });
+                    }
+                }
+                AutoRefreshAction::ActiveOnly => {
+                    if let Some(guard) = try_acquire_refresh_lock() {
+                        let refresh_interval_mins = app_config.refresh_interval;
+                        let active_window_secs =
+                            (refresh_interval_mins.max(1) as i64).saturating_mul(60);
+                        logger::log_info(&format!(
+                            "[AutoRefresh] ⏰ Active refresh interval elapsed ({} mins). Auto-refreshing active account quotas in background...",
+                            refresh_interval_mins
+                        ));
+
+                        let state_clone = proxy_state.clone();
+                        let handle_clone = app_handle.clone();
+
+                        tokio::spawn(async move {
+                            let _task_guard = guard;
+                            match crate::commands::refresh_active_quotas_internal(
+                                &state_clone,
+                                handle_clone,
+                                active_window_secs,
+                            )
+                            .await
+                            {
+                                Ok(stats) => {
+                                    logger::log_info(&format!(
+                                        "[AutoRefresh] ✅ Background active auto-refresh completed: {}/{} success, {} failed",
+                                        stats.success, stats.total, stats.failed
+                                    ));
+                                    record_active_refresh_timestamp(chrono::Utc::now().timestamp());
+                                }
+                                Err(e) => {
+                                    logger::log_warn(&format!(
+                                        "[AutoRefresh] ❌ Background active auto-refresh failed: {}. Will retry in 60s.",
+                                        e
+                                    ));
+                                    let now_ts = chrono::Utc::now().timestamp();
+                                    let retry_anchor = now_ts
+                                        .saturating_sub(active_window_secs)
+                                        .saturating_add(60);
+                                    record_active_refresh_timestamp(retry_anchor);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
             }
         }
@@ -246,6 +373,36 @@ mod tests {
         let ts = 1731670000;
         record_refresh_timestamp(ts);
         assert_eq!(get_last_refresh_timestamp(), ts);
+        assert_eq!(get_last_active_refresh_timestamp(), ts);
+    }
+
+    #[test]
+    fn test_resolve_auto_refresh_action_split_intervals() {
+        let now = 100_000;
+        // None => 兼容旧逻辑，满主间隔触发全量刷新
+        assert_eq!(
+            resolve_auto_refresh_action(true, 5, None, now, now - 300, now - 300, false),
+            AutoRefreshAction::Full
+        );
+        // Some(0) => 仅刷新活跃账号，永不触发全量
+        assert_eq!(
+            resolve_auto_refresh_action(true, 5, Some(0), now, now - 7200, now - 300, false),
+            AutoRefreshAction::ActiveOnly
+        );
+        assert_eq!(
+            resolve_auto_refresh_action(true, 5, Some(0), now, now - 7200, now - 200, false),
+            AutoRefreshAction::None
+        );
+        // Some(30) => 未满 30 分钟但满 5 分钟 => ActiveOnly
+        assert_eq!(
+            resolve_auto_refresh_action(true, 5, Some(30), now, now - 600, now - 300, false),
+            AutoRefreshAction::ActiveOnly
+        );
+        // Some(30) => 满 30 分钟 => Full（覆盖活跃+闲置）
+        assert_eq!(
+            resolve_auto_refresh_action(true, 5, Some(30), now, now - 1800, now - 100, false),
+            AutoRefreshAction::Full
+        );
     }
 
     #[test]

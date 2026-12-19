@@ -1,0 +1,14 @@
+# Opt in explicitly with -f docker-compose.yml -f docker-compose.local-usage.example.yml.
+# Use a dedicated history-only directory, never your entire Home.
+services:
+  antigravity-manager:
+    environment:
+      ABV_LOCAL_USAGE_HOME: /local-history
+      # ABV_LOCAL_USAGE_GEMINI_HOME: /local-history/gemini-home
+    volumes:
+      - type: bind
+        source: ${ABV_LOCAL_USAGE_HISTORY_DIR:?Set the absolute path to a dedicated history directory}
+        target: /local-history
+        read_only: true
+        bind:
+          create_host_path: false

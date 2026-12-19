@@ -273,27 +273,148 @@ fn extract_version_from_asar_bytes(bytes: &[u8]) -> Option<String> {
     None
 }
 
+#[allow(dead_code)]
+const MAX_ASAR_HEADER_BYTES: usize = 16 * 1024 * 1024;
+#[allow(dead_code)]
+const MAX_ASAR_ENTRY_BYTES: usize = 1024 * 1024;
+
+#[allow(dead_code)]
+fn extract_version_from_json_bytes(bytes: &[u8]) -> Option<AntigravityVersion> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let version = json.get("version")?.as_str()?;
+    let semver = extract_semver(version)?;
+    Some(AntigravityVersion {
+        short_version: semver,
+        bundle_version: version.to_string(),
+    })
+}
+
+#[allow(dead_code)]
+fn parse_asar_offset(entry: &serde_json::Value) -> Option<u64> {
+    let val = entry.get("offset")?;
+    if let Some(s) = val.as_str() {
+        return s.parse::<u64>().ok();
+    }
+    val.as_u64()
+}
+
+/// 按 Electron ASAR (Chromium Pickle) 格式精准读取根目录 package.json / product.json 中的版本，
+/// 避免仅读取前 64KB 遗漏大索引 ASAR，或误匹配 node_modules 内第三方依赖的 version 字段。
+#[allow(dead_code)]
+fn extract_version_from_asar_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> Option<AntigravityVersion> {
+    use std::io::SeekFrom;
+
+    let mut preamble = [0u8; 16];
+    reader.read_exact(&mut preamble).ok()?;
+
+    let size_pickle_len = u32::from_le_bytes(preamble[0..4].try_into().ok()?);
+    let header_size = u32::from_le_bytes(preamble[4..8].try_into().ok()?);
+    let header_payload_size = u32::from_le_bytes(preamble[8..12].try_into().ok()?);
+    let json_len = u32::from_le_bytes(preamble[12..16].try_into().ok()?);
+
+    if size_pickle_len != 4 || header_size < 8 || header_payload_size < 4 {
+        return None;
+    }
+    if header_payload_size > header_size - 4 {
+        return None;
+    }
+    if json_len == 0 || json_len > header_payload_size - 4 {
+        return None;
+    }
+
+    let json_len_usize = usize::try_from(json_len).ok()?;
+    if json_len_usize > MAX_ASAR_HEADER_BYTES {
+        return None;
+    }
+
+    let data_start = 8u64.checked_add(u64::from(header_size))?;
+
+    let mut header_buf = vec![0u8; json_len_usize];
+    reader.read_exact(&mut header_buf).ok()?;
+
+    let header_json: serde_json::Value = serde_json::from_slice(&header_buf).ok()?;
+    let files = header_json.get("files")?.as_object()?;
+
+    for filename in ["package.json", "product.json"] {
+        let Some(entry) = files.get(filename) else {
+            continue;
+        };
+        if entry.get("unpacked").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let Some(size) = entry.get("size").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        if size == 0 || size > MAX_ASAR_ENTRY_BYTES as u64 {
+            continue;
+        }
+        let Some(offset) = parse_asar_offset(entry) else {
+            continue;
+        };
+        let Some(entry_pos) = data_start.checked_add(offset) else {
+            continue;
+        };
+        let Ok(size_usize) = usize::try_from(size) else {
+            continue;
+        };
+
+        if reader.seek(SeekFrom::Start(entry_pos)).is_err() {
+            continue;
+        }
+        let mut entry_buf = vec![0u8; size_usize];
+        if reader.read_exact(&mut entry_buf).is_err() {
+            continue;
+        }
+        if let Some(version) = extract_version_from_json_bytes(&entry_buf) {
+            return Some(version);
+        }
+    }
+
+    None
+}
+
+#[allow(dead_code)]
+fn read_version_from_install_dir(root: &std::path::Path) -> Option<AntigravityVersion> {
+    let candidate_jsons = [
+        root.join("resources/app/package.json"),
+        root.join("resources/app/product.json"),
+        root.join("package.json"),
+        root.join("product.json"),
+    ];
+
+    for json_path in candidate_jsons {
+        if let Ok(bytes) = std::fs::read(json_path) {
+            if let Some(version) = extract_version_from_json_bytes(&bytes) {
+                return Some(version);
+            }
+        }
+    }
+
+    let asar_path = root.join("resources/app.asar");
+    let Ok(mut file) = std::fs::File::open(asar_path) else {
+        return None;
+    };
+    extract_version_from_asar_reader(&mut file)
+}
+
 /// Linux: 从 package.json、product.json 或 asar 静态元数据中读取版本，严禁直接执行 GUI 二进制文件
 #[cfg(target_os = "linux")]
 fn get_version_linux(exe_path: &PathBuf) -> Result<AntigravityVersion, String> {
     // 1. 尝试解析符号链接获取真实可执行文件路径
     let real_exe = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.clone());
 
-    // 2. 构造所有可能的安装根目录及候选 package.json / product.json 路径
-    let mut candidate_json_paths = Vec::new();
-
-    let mut add_parent_candidates = |p: &std::path::Path| {
-        candidate_json_paths.push(p.join("resources/app/package.json"));
-        candidate_json_paths.push(p.join("resources/app/product.json"));
-        candidate_json_paths.push(p.join("package.json"));
-        candidate_json_paths.push(p.join("product.json"));
-    };
-
+    // 2. 按优先级构建候选安装根目录（先查可执行文件所在目录，再兜底常见标准路径）
+    let mut candidate_roots = Vec::new();
     if let Some(parent) = real_exe.parent() {
-        add_parent_candidates(parent);
+        candidate_roots.push(parent.to_path_buf());
     }
     if let Some(parent) = exe_path.parent() {
-        add_parent_candidates(parent);
+        let parent_buf = parent.to_path_buf();
+        if !candidate_roots.contains(&parent_buf) {
+            candidate_roots.push(parent_buf);
+        }
     }
 
     // 常见 Linux 预设安装路径（deb / rpm / AppImage 解包 / 自定义目录）
@@ -307,53 +428,16 @@ fn get_version_linux(exe_path: &PathBuf) -> Result<AntigravityVersion, String> {
     ];
     for root in standard_roots {
         let root_path = PathBuf::from(root);
-        add_parent_candidates(&root_path);
-    }
-
-    // 遍历匹配 package.json / product.json
-    for json_path in &candidate_json_paths {
-        if json_path.exists() {
-            if let Ok(content) = fs::read_to_string(json_path) {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if let Some(version) = json.get("version").and_then(|v| v.as_str()) {
-                        if let Some(semver) = extract_semver(version) {
-                            return Ok(AntigravityVersion {
-                                short_version: semver,
-                                bundle_version: version.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
+        if !candidate_roots.contains(&root_path) {
+            candidate_roots.push(root_path);
         }
     }
 
-    // 3. 检查 resources/app.asar（针对 package.json 打包在 asar 内部的 Electron 应用）
-    let mut candidate_asars = Vec::new();
-    if let Some(parent) = real_exe.parent() {
-        candidate_asars.push(parent.join("resources/app.asar"));
-    }
-    if let Some(parent) = exe_path.parent() {
-        candidate_asars.push(parent.join("resources/app.asar"));
-    }
-    for root in standard_roots {
-        candidate_asars.push(PathBuf::from(root).join("resources/app.asar"));
-    }
-
-    for asar in candidate_asars {
-        if asar.exists() {
-            if let Ok(mut file) = fs::File::open(&asar) {
-                use std::io::Read;
-                let mut buffer = [0u8; 65536];
-                if let Ok(bytes_read) = file.read(&mut buffer) {
-                    if let Some(version) = extract_version_from_asar_bytes(&buffer[..bytes_read]) {
-                        return Ok(AntigravityVersion {
-                            short_version: version.clone(),
-                            bundle_version: version,
-                        });
-                    }
-                }
-            }
+    // 3. 逐目录检查明文 package.json / product.json 与 resources/app.asar，
+    //    防止其他标准目录中的旧版 IDE 覆盖当前运行客户端的 app.asar
+    for root in &candidate_roots {
+        if let Some(version) = read_version_from_install_dir(root) {
+            return Ok(version);
         }
     }
 
@@ -455,6 +539,107 @@ mod tests {
 
         let invalid = b"random header with no version string";
         assert_eq!(extract_version_from_asar_bytes(invalid), None);
+    }
+
+    fn build_test_asar(entries: &[(&str, &[u8])], extra_dummy_files: usize) -> Vec<u8> {
+        let mut files_map = serde_json::Map::new();
+        let mut payload = Vec::new();
+
+        for i in 0..extra_dummy_files {
+            let mut dummy = serde_json::Map::new();
+            dummy.insert("size".to_string(), serde_json::json!(0));
+            dummy.insert("offset".to_string(), serde_json::json!("0"));
+            let key = format!("dummy_entry_{i:05}_padding_to_exceed_64k.js");
+            files_map.insert(key, serde_json::Value::Object(dummy));
+        }
+
+        for (name, content) in entries {
+            let offset = payload.len();
+            payload.extend_from_slice(content);
+            let mut meta = serde_json::Map::new();
+            meta.insert("size".to_string(), serde_json::json!(content.len()));
+            meta.insert("offset".to_string(), serde_json::json!(offset.to_string()));
+            files_map.insert((*name).to_string(), serde_json::Value::Object(meta));
+        }
+
+        let mut root = serde_json::Map::new();
+        root.insert("files".to_string(), serde_json::Value::Object(files_map));
+        let header_json = serde_json::to_vec(&serde_json::Value::Object(root)).unwrap();
+        let json_len = header_json.len() as u32;
+        let pad_len = (4 - (header_json.len() % 4)) % 4;
+        let header_payload_size = 4 + json_len + pad_len as u32;
+        let header_size = 4 + header_payload_size;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&header_size.to_le_bytes());
+        out.extend_from_slice(&header_payload_size.to_le_bytes());
+        out.extend_from_slice(&json_len.to_le_bytes());
+        out.extend_from_slice(&header_json);
+        out.resize(out.len() + pad_len, 0);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn test_extract_version_from_large_asar_ignores_dependency_versions() {
+        let dep_pkg = br#"{"name":"@bufbuild/protobuf","version":"2.11.0"}"#;
+        let root_pkg = br#"{"name":"antigravity","version":"2.39.0"}"#;
+        let asar = build_test_asar(&[("dep.json", dep_pkg), ("package.json", root_pkg)], 1200);
+        assert!(asar.len() > 65536);
+
+        let mut cursor = std::io::Cursor::new(asar);
+        let ver = extract_version_from_asar_reader(&mut cursor).unwrap();
+        assert_eq!(ver.short_version, "2.39.0");
+        assert_eq!(ver.bundle_version, "2.39.0");
+    }
+
+    #[test]
+    fn test_extract_version_from_asar_falls_back_to_product_json() {
+        let root_pkg: &[u8] = br#"{"name":"antigravity"}"#;
+        let product_json: &[u8] = br#"{"version":"2.39.0"}"#;
+        let entries = [("package.json", root_pkg), ("product.json", product_json)];
+        let asar = build_test_asar(&entries, 0);
+
+        let mut cursor = std::io::Cursor::new(asar);
+        let ver = extract_version_from_asar_reader(&mut cursor).unwrap();
+        assert_eq!(ver.short_version, "2.39.0");
+    }
+
+    #[test]
+    fn test_extract_version_from_asar_rejects_malformed_inputs() {
+        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+        assert!(extract_version_from_asar_reader(&mut empty).is_none());
+
+        let bad_bytes = vec![8, 0, 0, 0, 16, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0];
+        let mut bad_pickle = std::io::Cursor::new(bad_bytes);
+        assert!(extract_version_from_asar_reader(&mut bad_pickle).is_none());
+
+        let mut truncated = build_test_asar(&[("package.json", br#"{"version":"2.39.0"}"#)], 0);
+        truncated.truncate(truncated.len() - 5);
+        let mut cursor = std::io::Cursor::new(truncated);
+        assert!(extract_version_from_asar_reader(&mut cursor).is_none());
+    }
+
+    #[test]
+    fn test_read_version_from_install_dir_prefers_plain_json_then_asar() {
+        let dir = tempfile::tempdir().unwrap();
+        let resources_dir = dir.path().join("resources");
+        std::fs::create_dir_all(&resources_dir).unwrap();
+
+        let asar = build_test_asar(&[("package.json", br#"{"version":"2.39.0"}"#)], 1200);
+        std::fs::write(resources_dir.join("app.asar"), asar).unwrap();
+
+        let from_asar = read_version_from_install_dir(dir.path()).unwrap();
+        assert_eq!(from_asar.short_version, "2.39.0");
+
+        let unpacked_app = resources_dir.join("app");
+        std::fs::create_dir_all(&unpacked_app).unwrap();
+        let pkg_path = unpacked_app.join("package.json");
+        std::fs::write(pkg_path, r#"{"version":"2.40.0"}"#).unwrap();
+
+        let from_plain = read_version_from_install_dir(dir.path()).unwrap();
+        assert_eq!(from_plain.short_version, "2.40.0");
     }
 
     #[test]

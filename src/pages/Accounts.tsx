@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  AlertTriangle,
   BookCopy,
   Download,
   LayoutGrid,
@@ -15,7 +16,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import AccountDetailsDialog from "../components/accounts/AccountDetailsDialog";
 import AccountGrid from "../components/accounts/AccountGrid";
 import AccountTable from "../components/accounts/AccountTable";
@@ -80,6 +81,23 @@ function Accounts() {
     autoFetchAccountProjectId,
   } = useAccountStore();
   const { config } = useConfigStore();
+  const [unreadableAccounts, setUnreadableAccounts] = useState<Array<{ id: string; email: string }>>([]);
+  const [unreadableCheckFailed, setUnreadableCheckFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    invoke<Array<{ id: string; email: string }>>('list_unreadable_accounts')
+      .then((result) => {
+        if (active) {
+          setUnreadableAccounts(result);
+          setUnreadableCheckFailed(false);
+        }
+      })
+      .catch(() => {
+        if (active) setUnreadableCheckFailed(true);
+      });
+    return () => { active = false; };
+  }, [accounts]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterType>('all');
@@ -239,7 +257,35 @@ function Accounts() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const pendingSelectionScrollRef = useRef<{ element: HTMLElement; top: number } | null>(null);
   const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
+
+  const captureSelectionScrollPosition = () => {
+    const scroller = containerRef.current?.querySelector<HTMLElement>('.overflow-y-auto');
+    if (scroller) {
+      pendingSelectionScrollRef.current = { element: scroller, top: scroller.scrollTop };
+    }
+  };
+
+  // 首次勾选/清空选择会插入或移除批量工具栏，导致滚动容器高度与动态分页突变。
+  // WebView2 可能在这段布局变化中重置滚动锚点；在同一个提交周期内恢复原位置，
+  // 避免用户正在看的账号列表跳到顶部，同时不改变工具栏原有布局。
+  useLayoutEffect(() => {
+    const pending = pendingSelectionScrollRef.current;
+    if (!pending) return;
+
+    const restore = () => {
+      if (pending.element.isConnected) {
+        pending.element.scrollTop = pending.top;
+      }
+    };
+
+    restore();
+    pendingSelectionScrollRef.current = null;
+    // ResizeObserver 会在布局提交后更新动态分页，再恢复一次以覆盖该异步重排。
+    const frame = requestAnimationFrame(restore);
+    return () => cancelAnimationFrame(frame);
+  }, [selectedIds]);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -370,6 +416,16 @@ function Accounts() {
     };
   }, [searchedAccounts]);
 
+  const filterLabels = {
+    all: `${t('accounts.all')} (${filterCounts.all})`,
+    pro: `${t('accounts.pro')} (${filterCounts.pro})`,
+    plus: `${t('accounts.plus', 'PLUS')} (${filterCounts.plus})`,
+    ultra: `${t('accounts.ultra')} (${filterCounts.ultra})`,
+    enterprise: `${t('accounts.enterprise')} (${filterCounts.enterprise})`,
+    free: `${t('accounts.free')} (${filterCounts.free})`,
+    abnormal: `${t('accounts.filter_abnormal', '异常/封禁')} (${filterCounts.abnormal})`,
+  };
+
   // 过滤和搜索最终结果
   const filteredAccounts = useMemo(() => {
     if (filter === "all") return searchedAccounts;
@@ -404,6 +460,7 @@ function Accounts() {
   }, [filter, searchQuery]);
 
   const handleToggleSelect = (id: string) => {
+    if (!pendingSelectionScrollRef.current) captureSelectionScrollPosition();
     const newSet = new Set(selectedIds);
     if (newSet.has(id)) {
       newSet.delete(id);
@@ -414,6 +471,7 @@ function Accounts() {
   };
 
   const handleToggleAll = () => {
+    if (!pendingSelectionScrollRef.current) captureSelectionScrollPosition();
     // 全选当前页的所有项
     const currentIds = paginatedAccounts.map((a) => a.id);
     const allSelected = currentIds.every((id) => selectedIds.has(id));
@@ -551,6 +609,7 @@ function Accounts() {
         ),
       );
       await Promise.all(promises);
+      captureSelectionScrollPosition();
       showToast(
         enable
           ? t("accounts.toast.proxy_enabled", { count: selectedIds.size })
@@ -908,6 +967,23 @@ function Accounts() {
       transition={{ duration: 0.2, ease: "easeOut" }}
       className="h-full flex flex-col p-5 gap-4 max-w-7xl mx-auto w-full"
     >
+      {(unreadableAccounts.length > 0 || unreadableCheckFailed) && (
+        <div role="alert" className="flex-none flex gap-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-100">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <div className="min-w-0">
+            {unreadableCheckFailed ? (
+              <p>{t('accounts.unreadable_check_failed', { defaultValue: 'Could not check for unreadable accounts. Check the logs and retry.' })}</p>
+            ) : (
+              <>
+                <p>{t('accounts.unreadable_warning', { accountCount: unreadableAccounts.length, defaultValue: '{{accountCount}} account(s) could not be read. Restore a backup or reauthorize them; do not delete their files before checking for recovery.' })}</p>
+                <ul className="mt-1 list-inside list-disc break-all">
+                  {unreadableAccounts.map((account) => <li key={account.id}>{account.email} ({account.id})</li>)}
+                </ul>
+              </>
+            )}
+          </div>
+        </div>
+      )}
       {/* 测试按钮 - 在最顶部 */}
       <input
         ref={fileInputRef}
@@ -920,7 +996,7 @@ function Accounts() {
       {/* 顶部工具栏:搜索、过滤和操作按钮 */}
       <div className="flex-none flex flex-wrap items-center gap-2">
         {/* 搜索框 - 响应式:大屏显示输入框,小屏显示图标 */}
-        <div className="hidden lg:block flex-none w-36 xl:w-44 relative transition-all focus-within:w-48">
+        <div className="hidden lg:block flex-none w-44 xl:w-52 relative transition-all focus-within:w-56">
           <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-400" />
           <input
             type="text"
@@ -1046,7 +1122,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('all')}
-            title={`${t('accounts.all')} (${filterCounts.all})`}
+            aria-label={filterLabels.all}
+            aria-pressed={filter === 'all'}
+            title={filterLabels.all}
           >
             <span className="hidden md:inline">{t('accounts.all')}</span>
             <span className={cn(
@@ -1068,7 +1146,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('pro')}
-            title={`${t('accounts.pro')} (${filterCounts.pro})`}
+            aria-label={filterLabels.pro}
+            aria-pressed={filter === 'pro'}
+            title={filterLabels.pro}
           >
             <span className="hidden md:inline">{t('accounts.pro')}</span>
             <span className={cn(
@@ -1091,7 +1171,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('plus')}
-            title={`${t('accounts.plus', 'PLUS')} (${filterCounts.plus})`}
+            aria-label={filterLabels.plus}
+            aria-pressed={filter === 'plus'}
+            title={filterLabels.plus}
           >
             <span className="hidden md:inline">{t('accounts.plus', 'PLUS')}</span>
             <span className={cn(
@@ -1115,7 +1197,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('ultra')}
-            title={`${t('accounts.ultra')} (${filterCounts.ultra})`}
+            aria-label={filterLabels.ultra}
+            aria-pressed={filter === 'ultra'}
+            title={filterLabels.ultra}
           >
             <span className="hidden md:inline">{t('accounts.ultra')}</span>
             <span className={cn(
@@ -1139,6 +1223,8 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('enterprise')}
+            aria-label={filterLabels.enterprise}
+            aria-pressed={filter === 'enterprise'}
             title={`ENTERPRISE (${filterCounts.enterprise})`}
           >
             <span className="hidden md:inline">ENTERPRISE</span>
@@ -1162,7 +1248,9 @@ function Accounts() {
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('free')}
-            title={`${t('accounts.free')} (${filterCounts.free})`}
+            aria-label={filterLabels.free}
+            aria-pressed={filter === 'free'}
+            title={filterLabels.free}
           >
             <span className="hidden md:inline">{t('accounts.free')}</span>
             <span className={cn(
@@ -1186,7 +1274,9 @@ function Accounts() {
                   : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content hover:bg-white/40"
             )}
             onClick={() => setFilter('abnormal')}
-            title={`${t('accounts.filter_abnormal', '异常/封禁')} (${filterCounts.abnormal})`}
+            aria-label={filterLabels.abnormal}
+            aria-pressed={filter === 'abnormal'}
+            title={filterLabels.abnormal}
           >
             <span className="hidden md:inline">{t('accounts.filter_abnormal', '异常')}</span>
             <span className={cn(
@@ -1296,7 +1386,10 @@ function Accounts() {
             </span>
             <button
               type="button"
-              onClick={() => setSelectedIds(new Set())}
+              onClick={() => {
+                if (!pendingSelectionScrollRef.current) captureSelectionScrollPosition();
+                setSelectedIds(new Set());
+              }}
               className="px-2 py-1 rounded-md text-xs font-medium text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
             >
               {t("accounts.clear_selection", "Clear")}
@@ -1413,7 +1506,15 @@ function Accounts() {
       )}
 
       {/* 账号列表内容区域 */}
-      <div className="flex-1 min-h-0 relative" ref={containerRef}>
+      <div
+        className="flex-1 min-h-0 relative"
+        ref={containerRef}
+        onPointerDownCapture={(event) => {
+          if (event.target instanceof HTMLInputElement && event.target.type === 'checkbox') {
+            captureSelectionScrollPosition();
+          }
+        }}
+      >
         {viewMode === "list" ? (
           <div className="h-full bg-white dark:bg-base-100 rounded-2xl shadow-sm border border-gray-100 dark:border-base-200 flex flex-col overflow-hidden">
             <div className="flex-1 overflow-y-auto">

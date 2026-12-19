@@ -85,13 +85,13 @@ interface ColumnWidths {
 }
 
 const DEFAULT_COL_WIDTHS: ColumnWidths = {
-    status: 70,
-    endpoint: 200,
-    model: 240,
-    account: 150,
-    usage: 185,
-    duration: 105,
-    time: 90,
+    status: 64,
+    endpoint: 164,
+    model: 190,
+    account: 124,
+    usage: 164,
+    duration: 120,
+    time: 102,
 };
 
 const MIN_COL_WIDTHS: Record<keyof ColumnWidths, number> = {
@@ -100,8 +100,8 @@ const MIN_COL_WIDTHS: Record<keyof ColumnWidths, number> = {
     model: 140,
     account: 100,
     usage: 160,
-    duration: 85,
-    time: 75,
+    duration: 95,
+    time: 90,
 };
 
 function extractTtft(log: ProxyRequestLog): number | undefined {
@@ -399,8 +399,15 @@ const LogTable: React.FC<LogTableProps> = ({
                         return (
                             <tr
                                 key={log.id}
-                                className="hover:bg-blue-50/70 dark:hover:bg-base-200/70 cursor-pointer transition-colors"
+                                tabIndex={0}
+                                className="hover:bg-blue-50/70 dark:hover:bg-base-200/70 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
                                 onClick={() => onLogClick(log)}
+                                onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        onLogClick(log);
+                                    }
+                                }}
                             >
                                 {/* 1. 状态 */}
                                 <td style={{ width: `${colWidths.status}px`, maxWidth: `${colWidths.status}px` }} className="py-2.5 px-3 align-middle overflow-hidden box-border">
@@ -825,10 +832,6 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
             setAppConfig(prev =>
                 prev ? { ...prev, proxy: { ...prev.proxy, enable_logging: newState } } : prev
             );
-            useConfigStore.getState().syncConfigLocal(cfg => ({
-                ...cfg,
-                proxy: { ...cfg.proxy, enable_logging: newState },
-            }));
         } catch (e) {
             console.error("Failed to toggle logging", e);
         }
@@ -842,10 +845,6 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
             setAppConfig(prev =>
                 prev ? { ...prev, proxy: { ...prev.proxy, capture_health_logs: newState } } : prev
             );
-            useConfigStore.getState().syncConfigLocal(cfg => ({
-                ...cfg,
-                proxy: { ...cfg.proxy, capture_health_logs: newState },
-            }));
             loadData(1, filter, accountFilter);
         } catch (e) {
             console.error("Failed to toggle capture health logs", e);
@@ -1060,7 +1059,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
         setAppConfig(updatedConfig);
     };
 
-    const updateExperimentalField = (field: 'payload_storage_mode' | 'request_type_mode' | 'thinking_retention_days', value: any) => {
+    const updateExperimentalField = (field: 'payload_storage_mode' | 'request_type_mode' | 'auto_ban_probe_on_quota' | 'thinking_retention_days', value: any) => {
         if (!appConfig) return;
         const currentExp: ExperimentalConfig = appConfig.proxy?.experimental || {
             enable_usage_scaling: true,
@@ -1163,7 +1162,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
                         </span>
                     </div>
 
-                    <button onClick={() => loadData(currentPage, filter)} className="btn btn-sm btn-ghost text-gray-400 hover:text-gray-600 dark:hover:text-gray-200" title={t('common.refresh')}>
+                    <button onClick={() => loadData(currentPage, filter)} className="btn btn-sm btn-ghost text-gray-400 hover:text-gray-600 dark:hover:text-gray-200" title={t('common.refresh')} aria-label={t('common.refresh', 'Refresh')}>
                         <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
                     </button>
                     <button
@@ -1178,7 +1177,7 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
                     >
                         <Settings size={16} />
                     </button>
-                    <button onClick={clearLogs} className="btn btn-sm btn-ghost text-gray-400 hover:text-gray-600 dark:hover:text-gray-200" title={t('monitor.actions.clear_all_requests', { defaultValue: '清空请求日志' })}>
+                    <button onClick={clearLogs} className="btn btn-sm btn-ghost text-gray-400 hover:text-gray-600 dark:hover:text-gray-200" title={t('monitor.actions.clear_all_requests', { defaultValue: '清空请求日志' })} aria-label={t('monitor.actions.clear_all_requests', { defaultValue: '清空请求日志' })}>
                         <Trash2 size={16} />
                     </button>
                 </div>
@@ -1348,6 +1347,22 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
                                     </select>
                                     <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight mt-1">
                                         {t('proxy.config.experimental.request_type_mode_desc', { defaultValue: 'CLI 1.5.17+ 对 custom-agent 请求按 4× 配额计费；切换 standard/none 可按 1× 计费。联网请求不受影响。' })}
+                                    </p>
+                                </div>
+                                <div className="pt-1 border-t border-gray-100 dark:border-base-200/70">
+                                    <label className="flex items-center justify-between gap-2 cursor-pointer">
+                                        <span className="text-xs font-medium text-gray-600 dark:text-gray-300">
+                                            {t('proxy.config.experimental.auto_ban_probe_on_quota_label', { defaultValue: '查额度自动封禁探针' })}
+                                        </span>
+                                        <input
+                                            type="checkbox"
+                                            className="toggle toggle-xs toggle-primary"
+                                            checked={appConfig.proxy.experimental?.auto_ban_probe_on_quota ?? true}
+                                            onChange={(e) => updateExperimentalField('auto_ban_probe_on_quota', e.target.checked)}
+                                        />
+                                    </label>
+                                    <p className="text-[10px] text-gray-500 dark:text-gray-400 leading-tight mt-1">
+                                        {t('proxy.config.experimental.auto_ban_probe_on_quota_desc', { defaultValue: '开启时正常账号每 6 小时查额度自动探活一次；关闭后仅在手动探测或已封禁/403 账号复检时触发。' })}
                                     </p>
                                 </div>
                             </div>

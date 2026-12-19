@@ -619,7 +619,7 @@ impl RateLimitTracker {
             && has_explicit_retry_time
             && model
                 .as_deref()
-                .and_then(normalize_image_model_id)
+                .and_then(crate::proxy::common::model_mapping::normalize_to_standard_id)
                 .is_some();
 
         // 4. 处理默认值与软避让逻辑（根据限流类型设置不同默认值）

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useId, useRef, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronLeft, Clock, RefreshCw, Zap } from 'lucide-react';
 import { useConfigStore } from '../../stores/useConfigStore';
@@ -31,10 +31,13 @@ export default function RefreshMenuControl({
 }: RefreshMenuControlProps) {
     const { t } = useTranslation();
     const { config, saveConfig } = useConfigStore();
+    const settingsId = useId();
 
     // 一级下拉菜单与二级设置菜单开关
     const [isOpen, setIsOpen] = useState(false);
     const [isSubOpen, setIsSubOpen] = useState(false);
+    // 一级下拉菜单对齐方向：右侧空间足够则右对齐（向左展开），换行到最左侧时切换为左对齐防裁切
+    const [menuAlign, setMenuAlign] = useState<'right' | 'left'>('right');
     // 二级菜单展开定位：'left' 为向左浮动（默认），'inline' 为窄屏下在菜单内部手风琴式折叠展开
     const [subPlacement, setSubPlacement] = useState<'left' | 'inline'>('left');
 
@@ -63,8 +66,12 @@ export default function RefreshMenuControl({
         setDelayDraft(String(Number(slideDelay.toFixed(2))));
     }, [slideDelay]);
 
-    // 计算二级菜单是向左展开还是内联手风琴折叠展开（响应式安全防遮蔽）
+    // 计算一级/二级菜单对齐定位（左边缘不足则一级菜单左对齐，二级菜单改用内联折叠防裁切）
     const updatePlacement = useCallback(() => {
+        if (containerRef.current) {
+            const triggerRect = containerRef.current.getBoundingClientRect();
+            setMenuAlign(triggerRect.right < 268 ? 'left' : 'right');
+        }
         if (!primaryMenuRef.current) return;
         const rect = primaryMenuRef.current.getBoundingClientRect();
         // 二级菜单设计宽度约 290px，加上 20px 安全余量，需左侧有至少 310px 空间
@@ -234,7 +241,10 @@ export default function RefreshMenuControl({
                 <div
                     ref={primaryMenuRef}
                     role="menu"
-                    className="absolute right-0 top-full mt-1.5 z-50 w-56 rounded-xl border border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 shadow-xl p-1.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100"
+                    className={cn(
+                        "absolute top-full mt-1.5 z-50 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-gray-200 dark:border-base-300 bg-white dark:bg-base-100 shadow-xl p-1.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100",
+                        menuAlign === 'left' ? "left-0" : "right-0"
+                    )}
                 >
                     {/* 项 1：立即刷新 */}
                     <button
@@ -333,7 +343,7 @@ export default function RefreshMenuControl({
                                 <div>
                                     <div className="flex items-start justify-between gap-3">
                                         <div className="min-w-0">
-                                            <div className="text-xs font-bold text-gray-900 dark:text-gray-100">
+                                            <div id={`${settingsId}-startup`} className="text-xs font-bold text-gray-900 dark:text-gray-100">
                                                 {t('settings.account.startup_refresh', '启动时刷新配额')}
                                             </div>
                                             <p className="mt-0.5 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
@@ -344,6 +354,7 @@ export default function RefreshMenuControl({
                                             <input
                                                 type="checkbox"
                                                 className="sr-only peer"
+                                                aria-labelledby={`${settingsId}-startup`}
                                                 checked={startupEnabled}
                                                 onChange={() => void persist({ startup_refresh: !startupEnabled })}
                                             />
@@ -354,7 +365,7 @@ export default function RefreshMenuControl({
                                     {/* 同时探测账号数输入 */}
                                     <div className="mt-3 pt-3 border-t border-gray-100 dark:border-base-300">
                                         <div className="flex items-center justify-between gap-2">
-                                            <label className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
+                                            <label htmlFor={`${settingsId}-concurrency`} className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
                                                 {t('settings.account.refresh_concurrency', '同时探测账号数')}
                                             </label>
                                             <input
@@ -362,6 +373,7 @@ export default function RefreshMenuControl({
                                                 className="w-16 px-2 py-1 bg-gray-50 dark:bg-base-200 border border-gray-200 dark:border-base-300 rounded-md focus:ring-2 focus:ring-blue-500 outline-none text-xs font-bold text-blue-600 dark:text-blue-400 text-center"
                                                 min="1"
                                                 max="20"
+                                                id={`${settingsId}-concurrency`}
                                                 value={concurrencyDraft}
                                                 onChange={(e) => setConcurrencyDraft(e.target.value)}
                                                 onBlur={commitConcurrency}
@@ -380,7 +392,7 @@ export default function RefreshMenuControl({
                                     {/* 滑动窗口延迟输入 */}
                                     <div className="mt-3 pt-3 border-t border-gray-100 dark:border-base-300">
                                         <div className="flex items-center justify-between gap-2">
-                                            <label className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
+                                            <label htmlFor={`${settingsId}-delay`} className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider">
                                                 {t('settings.account.refresh_slide_delay', '滑动窗口延迟（秒）')}
                                             </label>
                                             <input
@@ -389,6 +401,7 @@ export default function RefreshMenuControl({
                                                 min="0"
                                                 max="10"
                                                 step="0.1"
+                                                id={`${settingsId}-delay`}
                                                 value={delayDraft}
                                                 onChange={(e) => setDelayDraft(e.target.value)}
                                                 onBlur={commitDelay}
@@ -408,7 +421,7 @@ export default function RefreshMenuControl({
                                     <div className="mt-3 pt-3 border-t border-gray-100 dark:border-base-300">
                                         <div className="flex items-start justify-between gap-3">
                                             <div className="min-w-0">
-                                                <div className="text-xs font-bold text-gray-900 dark:text-gray-100">
+                                                <div id={`${settingsId}-background`} className="text-xs font-bold text-gray-900 dark:text-gray-100">
                                                     {t('settings.account.auto_refresh', '后台自动刷新')}
                                                 </div>
                                                 <p className="mt-0.5 text-[10px] leading-relaxed text-gray-400 dark:text-gray-500">
@@ -424,6 +437,7 @@ export default function RefreshMenuControl({
                                                 <input
                                                     type="checkbox"
                                                     className="sr-only peer"
+                                                    aria-labelledby={`${settingsId}-background`}
                                                     checked={autoRefreshEnabled}
                                                     disabled={isQuotaProtectionLocked}
                                                     onChange={() => void persist({ auto_refresh: !autoRefreshEnabled })}

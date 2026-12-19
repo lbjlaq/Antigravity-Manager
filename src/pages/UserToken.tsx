@@ -278,6 +278,7 @@ const UserToken: React.FC = () => {
                         onClick={() => loadData()}
                         className={`p-2 hover:bg-gray-100 dark:hover:bg-base-200 rounded-lg transition-colors ${loading ? 'text-blue-500' : 'text-gray-500'}`}
                         title={t('common.refresh') || 'Refresh'}
+                        aria-label={t('common.refresh') || 'Refresh'}
                     >
                         <RefreshCw size={18} className={loading ? 'animate-spin' : ''} />
                     </button>
@@ -347,8 +348,8 @@ const UserToken: React.FC = () => {
             </div>
 
             {/* Token List */}
-            <div className="flex-1 overflow-auto bg-white dark:bg-base-100 rounded-2xl shadow-sm border border-gray-100 dark:border-base-200">
-                <table className="table table-pin-rows">
+            <div className="flex-1 overflow-x-auto overflow-y-auto bg-white dark:bg-base-100 rounded-2xl shadow-sm border border-gray-100 dark:border-base-200">
+                <table className="table table-sm w-full [&_th]:px-2 [&_td]:px-2 xl:[&_th]:px-3.5 xl:[&_td]:px-3.5">
                     <thead>
                         <tr className="bg-gray-50/50 dark:bg-base-200/50">
                             <th className="bg-transparent text-gray-500 font-medium py-4">{t('user_token.username', { defaultValue: 'Username' })}</th>
@@ -373,24 +374,27 @@ const UserToken: React.FC = () => {
                                     className="hover:bg-gray-50/80 dark:hover:bg-base-200/50 transition-colors group"
                                 >
                                     <td className="py-4">
-                                        <div className="flex items-center gap-3">
-                                            <div className="w-8 h-8 rounded-full bg-purple-50 dark:bg-purple-900/20 flex items-center justify-center text-purple-600 font-bold text-xs">
+                                        <div className="flex items-center gap-2.5">
+                                            <div className="w-8 h-8 rounded-full bg-purple-50 dark:bg-purple-900/20 flex items-center justify-center text-purple-600 font-bold text-xs shrink-0">
                                                 {token.username.substring(0, 2).toUpperCase()}
                                             </div>
-                                            <div>
-                                                <div className="font-semibold text-gray-900 dark:text-white uppercase tracking-wider text-xs">{token.username}</div>
-                                                <div className="text-[10px] text-gray-500">{token.description || '-'}</div>
+                                            <div className="min-w-0 max-w-[140px] xl:max-w-[230px]">
+                                                <div className="font-semibold text-gray-900 dark:text-white uppercase tracking-wider text-xs truncate" title={token.username}>{token.username}</div>
+                                                <div className="text-[10px] text-gray-500 truncate" title={token.description || ''}>{token.description || '-'}</div>
                                             </div>
                                         </div>
                                     </td>
                                     <td>
-                                        <div className="flex items-center gap-2 group/token">
-                                            <code className="bg-gray-50 dark:bg-base-200 px-2 py-1 rounded border border-gray-100 dark:border-base-300 text-[11px] font-mono text-gray-600 dark:text-gray-400">
+                                        <div className="flex items-center gap-1 group/token">
+                                            <code className="bg-gray-50 dark:bg-base-200 px-2 py-1 rounded border border-gray-100 dark:border-base-300 text-[11px] font-mono text-gray-600 dark:text-gray-400 whitespace-nowrap">
                                                 {token.token.substring(0, 8)}••••••••
                                             </code>
                                             <button
+                                                type="button"
                                                 onClick={() => handleCopyToken(token.token)}
-                                                className="p-1.5 hover:bg-gray-200 dark:hover:bg-base-300 rounded-md transition-all text-gray-400 hover:text-gray-600 dark:hover:text-white"
+                                                className="p-1.5 hover:bg-gray-200 dark:hover:bg-base-300 rounded-md transition-all text-gray-400 hover:text-gray-600 dark:hover:text-white shrink-0"
+                                                title={t('common.copy', { defaultValue: 'Copy Token' })}
+                                                aria-label={t('common.copy', { defaultValue: 'Copy Token' })}
                                             >
                                                 <Copy size={13} />
                                             </button>
@@ -400,14 +404,15 @@ const UserToken: React.FC = () => {
                                         <div className={`text-xs font-medium mb-1 ${getExpiresStatus(token.expires_at)}`}>
                                             {token.expires_at ? formatTime(token.expires_at) : t('user_token.never', { defaultValue: 'Never' })}
                                         </div>
-                                        <div className="flex items-center gap-2">
-                                            <span className="text-[10px] px-1.5 py-0.5 bg-gray-100 dark:bg-base-200 text-gray-500 rounded lowercase">
+                                        <div className="flex items-center gap-1.5 whitespace-nowrap">
+                                            <span className="text-[10px] px-1.5 py-0.5 bg-gray-100 dark:bg-base-200 text-gray-500 rounded lowercase whitespace-nowrap">
                                                 {getExpiresLabel(token.expires_type)}
                                             </span>
                                             {token.expires_at && token.expires_at < Date.now() / 1000 && (
                                                 <button
+                                                    type="button"
                                                     onClick={() => handleRenew(token.id, token.expires_type)}
-                                                    className="text-[10px] text-blue-500 hover:underline font-medium"
+                                                    className="text-[10px] text-blue-500 hover:underline font-medium whitespace-nowrap"
                                                 >
                                                     {t('user_token.renew_button', { defaultValue: 'Renew' })}
                                                 </button>
@@ -436,8 +441,8 @@ const UserToken: React.FC = () => {
                                     </td>
                                     <td>
                                         {token.max_ips === 0
-                                            ? <span className="px-2 py-0.5 bg-gray-100 dark:bg-base-200 text-gray-500 text-[10px] rounded-full">{t('user_token.unlimited', { defaultValue: 'Unlimited' })}</span>
-                                            : <span className="px-2 py-0.5 bg-orange-50 dark:bg-orange-900/20 text-orange-600 dark:text-orange-400 text-[10px] font-medium rounded-full border border-orange-100 dark:border-orange-900/30">{token.max_ips} IPs</span>
+                                            ? <span className="inline-block whitespace-nowrap px-2 py-0.5 bg-gray-100 dark:bg-base-200 text-gray-500 text-[10px] rounded-full">{t('user_token.unlimited', { defaultValue: 'Unlimited' })}</span>
+                                            : <span className="inline-block whitespace-nowrap px-2 py-0.5 bg-orange-50 dark:bg-orange-900/20 text-orange-600 dark:text-orange-400 text-[10px] font-medium rounded-full border border-orange-100 dark:border-orange-900/30">{token.max_ips} IPs</span>
                                         }
                                         {token.curfew_start && token.curfew_end && (
                                             <div className="text-[10px] text-gray-400 mt-1.5 flex items-center gap-1 bg-gray-50 dark:bg-base-200 w-fit px-1.5 py-0.5 rounded">
@@ -484,10 +489,12 @@ const UserToken: React.FC = () => {
                                                         }`}
                                                     >
                                                         {hasWarning && <AlertTriangle size={10} />}
-                                                        {t('user_token.bound_accounts_count', {
-                                                            count: boundIds.length,
-                                                            defaultValue: '{{count}} Accounts',
-                                                        })}
+                                                        {boundIds.length === 1
+                                                            ? t('user_token.bound_account_single', { defaultValue: '1 Account' })
+                                                            : t('user_token.bound_accounts_count', {
+                                                                  count: boundIds.length,
+                                                                  defaultValue: '{{count}} Accounts',
+                                                              })}
                                                     </span>
                                                 );
                                             })()}
@@ -533,38 +540,51 @@ const UserToken: React.FC = () => {
                                         {formatTime(token.created_at)}
                                     </td>
                                     <td className="text-right">
-                                        <div className="flex justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                                        <div className="flex justify-end gap-1 opacity-70 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                                             <button
+                                                type="button"
                                                 onClick={() => {
                                                     setStatsToken(token);
                                                     setShowStatsModal(true);
                                                 }}
                                                 className="p-1.5 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-lg text-gray-500 hover:text-blue-500 transition-colors"
                                                 title={t('user_token.view_stats', { defaultValue: '用量统计' })}
+                                                aria-label={t('user_token.view_stats', { defaultValue: 'Usage Stats' })}
                                             >
                                                 <BarChart2 size={14} />
                                             </button>
                                             <button
+                                                type="button"
                                                 onClick={() => handleEdit(token)}
                                                 className="p-1.5 hover:bg-gray-100 dark:hover:bg-base-200 rounded-lg text-gray-500 hover:text-blue-500 transition-colors"
                                                 title={t('common.edit', { defaultValue: 'Edit' })}
+                                                aria-label={t('common.edit', { defaultValue: 'Edit' })}
                                             >
                                                 <Settings size={14} />
                                             </button>
                                             <div className="dropdown dropdown-end">
-                                                <label tabIndex={0} className="p-1.5 hover:bg-gray-100 dark:hover:bg-base-200 rounded-lg text-gray-500 hover:text-green-500 transition-colors inline-block cursor-pointer">
+                                                <button
+                                                    type="button"
+                                                    aria-haspopup="menu"
+                                                    aria-label={t('user_token.renew', { defaultValue: 'Renew' })}
+                                                    title={t('user_token.renew', { defaultValue: 'Renew' })}
+                                                    className="p-1.5 hover:bg-gray-100 dark:hover:bg-base-200 rounded-lg text-gray-500 hover:text-green-500 transition-colors inline-flex items-center justify-center cursor-pointer"
+                                                >
                                                     <RefreshCw size={14} />
-                                                </label>
-                                                <ul tabIndex={0} className="dropdown-content z-[10] menu p-2 shadow-xl bg-white dark:bg-base-100 rounded-xl w-32 border border-gray-100 dark:border-base-200 mt-1">
+                                                </button>
+                                                <ul role="menu" className="dropdown-content z-[10] menu p-2 shadow-xl bg-white dark:bg-base-100 rounded-xl w-32 border border-gray-100 dark:border-base-200 mt-1">
                                                     <div className="px-3 py-1.5 text-[10px] font-bold text-gray-400 uppercase tracking-widest">{t('user_token.renew')}</div>
-                                                    <li><a className="text-xs py-2" onClick={() => handleRenew(token.id, 'day')}>{t('user_token.expires_day', { defaultValue: '1 Day' })}</a></li>
-                                                    <li><a className="text-xs py-2" onClick={() => handleRenew(token.id, 'week')}>{t('user_token.expires_week', { defaultValue: '1 Week' })}</a></li>
-                                                    <li><a className="text-xs py-2" onClick={() => handleRenew(token.id, 'month')}>{t('user_token.expires_month', { defaultValue: '1 Month' })}</a></li>
+                                                    <li><button type="button" className="text-xs py-2 w-full text-left" onClick={() => handleRenew(token.id, 'day')}>{t('user_token.expires_day', { defaultValue: '1 Day' })}</button></li>
+                                                    <li><button type="button" className="text-xs py-2 w-full text-left" onClick={() => handleRenew(token.id, 'week')}>{t('user_token.expires_week', { defaultValue: '1 Week' })}</button></li>
+                                                    <li><button type="button" className="text-xs py-2 w-full text-left" onClick={() => handleRenew(token.id, 'month')}>{t('user_token.expires_month', { defaultValue: '1 Month' })}</button></li>
                                                 </ul>
                                             </div>
                                             <button
+                                                type="button"
                                                 onClick={() => handleDelete(token.id)}
                                                 className="p-1.5 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg text-gray-400 hover:text-red-500 transition-colors"
+                                                title={t('common.delete', { defaultValue: 'Delete' })}
+                                                aria-label={t('common.delete', { defaultValue: 'Delete' })}
                                             >
                                                 <Trash2 size={14} />
                                             </button>
@@ -598,7 +618,7 @@ const UserToken: React.FC = () => {
             {/* Create Modal */}
             {showCreateModal && (
                 <div className="modal modal-open">
-                    <div className="modal-box max-h-[90vh] overflow-y-auto">
+                    <div className="modal-box max-h-[calc(100vh-2rem)] my-4 overflow-y-auto">
                         <h3 className="font-bold text-lg mb-4">{t('user_token.create_title', { defaultValue: 'Create New Token' })}</h3>
 
                         <div className="form-control w-full mb-3">
@@ -737,7 +757,7 @@ const UserToken: React.FC = () => {
             {/* Edit Modal */}
             {showEditModal && editingToken && (
                 <div className="modal modal-open">
-                    <div className="modal-box max-h-[90vh] overflow-y-auto">
+                    <div className="modal-box max-h-[calc(100vh-2rem)] my-4 overflow-y-auto">
                         <h3 className="font-bold text-lg mb-4">{t('user_token.edit_title', { defaultValue: 'Edit Token' })}</h3>
 
                         <div className="form-control w-full mb-3">

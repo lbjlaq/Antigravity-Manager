@@ -32,7 +32,7 @@ export default function SelectionCheckbox({
         <label
             onClick={(e) => e.stopPropagation()}
             className={cn(
-                'inline-flex items-center justify-center w-7 h-7 rounded-md transition-colors select-none',
+                'relative inline-flex items-center justify-center w-7 h-7 rounded-md transition-colors select-none',
                 disabled
                     ? 'opacity-50 cursor-not-allowed'
                     : 'cursor-pointer hover:bg-gray-100/80 dark:hover:bg-white/5',
@@ -45,10 +45,12 @@ export default function SelectionCheckbox({
                 checked={checked}
                 disabled={disabled}
                 onChange={onChange}
+                onClick={(e) => e.stopPropagation()}
                 aria-label={ariaLabel}
-                className="sr-only peer"
+                className="peer absolute inset-0 m-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
             />
             <span
+                aria-hidden="true"
                 className={cn(
                     'w-4 h-4 rounded-[5px] border flex items-center justify-center transition-all',
                     'peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500/60 peer-focus-visible:ring-offset-1 dark:peer-focus-visible:ring-offset-base-100',

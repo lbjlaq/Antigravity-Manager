@@ -455,6 +455,7 @@ export default function AccountDetailsDialog({
                     <button
                         onClick={onClose}
                         className="btn btn-sm btn-circle btn-ghost text-gray-400 hover:bg-gray-100 dark:hover:bg-base-200 hover:text-gray-600 dark:hover:text-base-content transition-colors"
+                        aria-label={t('common.close', 'Close')}
                     >
                         <X size={18} />
                     </button>

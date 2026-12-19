@@ -1033,7 +1033,6 @@ impl ThinkingStore {
                 }
             }
         }
-
         let mut restored = 0usize;
         for turn in model_turns {
             if turn.already_complete {
@@ -7056,12 +7055,16 @@ mod signature_placement_tests {
         let anchor2 = compute_causal_anchor(Some(&user2));
         let anchor3 = compute_causal_anchor(Some(&user3));
 
-        let sig1 = format!("EsID{}", "1".repeat(56));
-        let sig2 = format!("EtgD{}", "2".repeat(56));
-        let sig3 = format!("EuID{}", "3".repeat(56));
+        let sig1 = gemini_sig(1);
+        let sig2 = gemini_sig(2);
+        let sig3 = gemini_sig(3);
 
         for (anchor, sig) in [(&anchor1, &sig1), (&anchor2, &sig2), (&anchor3, &sig3)] {
             let mut acc = TurnAccumulator::with_anchor(anchor);
+            acc.ingest_part(&json!({
+                "thought": true,
+                "text": "Checking the approval result"
+            }));
             acc.ingest_part(&json!({
                 "text": r#"{"outcome":"allow"}"#,
                 "thoughtSignature": sig
@@ -7091,9 +7094,9 @@ mod signature_placement_tests {
         let mut warm_contents = build_history();
         let restored_warm = store.restore_gemini_contents(&store_key, &mut warm_contents);
         assert_eq!(restored_warm, 3);
-        assert_eq!(warm_contents[1]["parts"][0]["thoughtSignature"], sig1);
-        assert_eq!(warm_contents[3]["parts"][0]["thoughtSignature"], sig2);
-        assert_eq!(warm_contents[5]["parts"][0]["thoughtSignature"], sig3);
+        assert_eq!(warm_contents[1]["parts"][1]["thoughtSignature"], sig1);
+        assert_eq!(warm_contents[3]["parts"][1]["thoughtSignature"], sig2);
+        assert_eq!(warm_contents[5]["parts"][1]["thoughtSignature"], sig3);
 
         // 2. Cold L2 SQLite restore (if DB is initialized in test env)
         if crate::modules::proxy_db::load_thinking_records(&store_key)
@@ -7104,9 +7107,9 @@ mod signature_placement_tests {
             let mut cold_contents = build_history();
             let restored_cold = store.restore_gemini_contents(&store_key, &mut cold_contents);
             assert_eq!(restored_cold, 3);
-            assert_eq!(cold_contents[1]["parts"][0]["thoughtSignature"], sig1);
-            assert_eq!(cold_contents[3]["parts"][0]["thoughtSignature"], sig2);
-            assert_eq!(cold_contents[5]["parts"][0]["thoughtSignature"], sig3);
+            assert_eq!(cold_contents[1]["parts"][1]["thoughtSignature"], sig1);
+            assert_eq!(cold_contents[3]["parts"][1]["thoughtSignature"], sig2);
+            assert_eq!(cold_contents[5]["parts"][1]["thoughtSignature"], sig3);
         }
 
         let _ = crate::modules::proxy_db::delete_thinking_records_for_session(&store_key);
@@ -7124,12 +7127,16 @@ mod signature_placement_tests {
 
         let anchor2 = compute_causal_anchor(Some(&user2));
         let anchor3 = compute_causal_anchor(Some(&user3));
-        let sig2 = format!("EsID{}", "a".repeat(56));
-        let sig3 = format!("EtgD{}", "b".repeat(56));
+        let sig2 = gemini_sig(4);
+        let sig3 = gemini_sig(5);
 
         // Turn 1 was never stored; only Turn 2 and Turn 3 exist.
         for (anchor, sig) in [(&anchor2, &sig2), (&anchor3, &sig3)] {
             let mut acc = TurnAccumulator::with_anchor(anchor);
+            acc.ingest_part(&json!({
+                "thought": true,
+                "text": "Checking the approval result"
+            }));
             acc.ingest_part(&json!({
                 "text": r#"{"outcome":"allow"}"#,
                 "thoughtSignature": sig
@@ -7152,8 +7159,8 @@ mod signature_placement_tests {
             contents[1]["parts"][0].get("thoughtSignature").is_none(),
             "Turn 1 must not steal Turn 2's anchored signature"
         );
-        assert_eq!(contents[3]["parts"][0]["thoughtSignature"], sig2);
-        assert_eq!(contents[5]["parts"][0]["thoughtSignature"], sig3);
+        assert_eq!(contents[3]["parts"][1]["thoughtSignature"], sig2);
+        assert_eq!(contents[5]["parts"][1]["thoughtSignature"], sig3);
 
         let _ = crate::modules::proxy_db::delete_thinking_records_for_session(&store_key);
     }

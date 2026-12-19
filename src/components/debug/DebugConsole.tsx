@@ -220,6 +220,7 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                                 : "text-zinc-400 dark:text-zinc-500 hover:text-zinc-600 dark:hover:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/5"
                         )}
                         title={autoScroll ? t('debug_console.pause_scroll', { defaultValue: 'Pause scroll' }) : t('debug_console.resume_scroll', { defaultValue: 'Resume scroll' })}
+                        aria-label={autoScroll ? t('debug_console.pause_scroll', { defaultValue: 'Pause scroll' }) : t('debug_console.resume_scroll', { defaultValue: 'Resume scroll' })}
                     >
                         {autoScroll ? <Pause size={14} /> : <Play size={14} />}
                     </button>
@@ -231,6 +232,7 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                         }}
                         className="p-1.5 rounded-md text-zinc-400 dark:text-zinc-500 hover:text-red-500 dark:hover:text-red-400 hover:bg-zinc-100 dark:hover:bg-white/5 transition-all"
                         title={t('debug_console.clear', { defaultValue: 'Clear' })}
+                        aria-label={t('debug_console.clear', { defaultValue: 'Clear' })}
                     >
                         <Trash2 size={14} />
                     </button>
@@ -239,6 +241,7 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                         <button
                             onClick={close}
                             className="p-1.5 rounded-md text-zinc-400 dark:text-zinc-500 hover:text-zinc-800 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-white/5 transition-all ml-1"
+                            aria-label={t('common.close', { defaultValue: 'Close' })}
                         >
                             <X size={14} />
                         </button>

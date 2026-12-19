@@ -16,6 +16,7 @@ const NetworkMonitor: React.FC = () => {
                     onClick={() => setIsOpen(true)}
                     className="btn btn-circle btn-primary shadow-lg"
                     title={t('monitor.network.open', 'ネットワークモニターを開く')}
+                    aria-label={t('monitor.network.open', 'Open Network Monitor')}
                 >
                     <Activity size={24} />
                     {requests.filter(r => r.status === 'pending').length > 0 && (
@@ -47,6 +48,9 @@ const NetworkMonitor: React.FC = () => {
                         title={isRecording
                             ? t('monitor.network.stop_recording', '記録を停止')
                             : t('monitor.network.start_recording', '記録を開始')}
+                        aria-label={isRecording
+                            ? t('monitor.network.stop_recording', 'Stop Recording')
+                            : t('monitor.network.start_recording', 'Start Recording')}
                     >
                         {isRecording ? <Pause size={14} /> : <Play size={14} />}
                     </button>
@@ -54,12 +58,14 @@ const NetworkMonitor: React.FC = () => {
                         onClick={clearRequests}
                         className="btn btn-sm btn-circle btn-ghost"
                         title={t('monitor.network.clear_requests', 'リクエストをクリア')}
+                        aria-label={t('monitor.network.clear_requests', 'Clear Requests')}
                     >
                         <Trash2 size={16} />
                     </button>
                     <button
                         onClick={() => setIsOpen(false)}
                         className="btn btn-sm btn-circle btn-ghost"
+                        aria-label={t('common.close', 'Close')}
                     >
                         <X size={20} />
                     </button>

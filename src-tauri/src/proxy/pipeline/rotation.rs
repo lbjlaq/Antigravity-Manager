@@ -235,10 +235,13 @@ impl RequestRetryState {
             RotationDecision::Rotate => TerminalNextStep::Rotate,
             RotationDecision::Stop => TerminalNextStep::Stop,
         };
+        let is_non_account_endpoint_403 = status_code == 403
+            && crate::models::account::is_non_account_endpoint_forbidden(error_text);
         HttpRetryPlan {
             strategy,
             next,
-            abandon_sticky_account: next != TerminalNextStep::RetrySameAccount
+            abandon_sticky_account: !is_non_account_endpoint_403
+                && next != TerminalNextStep::RetrySameAccount
                 && classification.abandons_sticky_account(),
         }
     }
@@ -1287,5 +1290,30 @@ mod tests {
         );
         assert_eq!(long_plan.next, TerminalNextStep::Rotate);
         assert!(long_plan.abandon_sticky_account);
+    }
+
+    #[test]
+    fn non_account_endpoint_403_does_not_abandon_sticky_account() {
+        let mut state = RequestRetryState::default();
+        let uberproxy_html = "<!DOCTYPE html><html><head><title>&Uuml;berProxy: Error 403</title></head><body>Error Code 69: Sandbox Service Lockdown (go/service-lockdown)</body></html>";
+        let cls = UpstreamClassification::classify(403, uberproxy_html, None);
+        let plan = state.plan_http_retry(
+            "acc-1",
+            403,
+            uberproxy_html,
+            None,
+            false,
+            0,
+            1,
+            SchedulingMode::CacheFirst,
+            true,
+            180,
+            true,
+            &cls,
+        );
+        assert!(
+            !plan.abandon_sticky_account,
+            "non-account endpoint 403 must not break sticky session binding"
+        );
     }
 }

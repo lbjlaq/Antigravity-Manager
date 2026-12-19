@@ -110,7 +110,10 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                         </div>
                     </div>
                     <button
+                        type="button"
                         onClick={onClose}
+                        aria-label={t('common.close', 'Close')}
+                        title={t('common.close', 'Close')}
                         className="p-1.5 rounded-xl text-gray-400 hover:text-gray-700 dark:text-gray-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/10 transition-colors"
                     >
                         <X className="w-5 h-5" />
@@ -155,11 +158,11 @@ export const PricingModal: React.FC<PricingModalProps> = ({
 
                 {/* 表头 */}
                 <div className="grid grid-cols-12 gap-2 text-[11px] font-semibold text-gray-500 dark:text-gray-400 px-3 py-2 border-b border-gray-100 dark:border-white/5 uppercase tracking-wider shrink-0">
-                    <div className="col-span-5">{t('token_stats.model_pattern_label', '模型匹配标识')}</div>
+                    <div className="col-span-4">{t('token_stats.model_pattern_label', '模型匹配标识')}</div>
                     <div className="col-span-2 text-right">{t('token_stats.input_price_label', '输入 ($/1M)')}</div>
                     <div className="col-span-2 text-right">{t('token_stats.output_price_label', '输出 ($/1M)')}</div>
                     <div className="col-span-2 text-right">{t('token_stats.cache_price_label', '缓存 ($/1M)')}</div>
-                    <div className="col-span-1 text-center">{t('token_stats.actions', '操作')}</div>
+                    <div className="col-span-2 text-center">{t('token_stats.actions', '操作')}</div>
                 </div>
 
                 {/* 规则可滚动列表 */}
@@ -176,7 +179,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                                     key={mName}
                                     className="grid grid-cols-12 gap-2 items-center px-3 py-2 rounded-xl bg-gray-50/80 dark:bg-white/[0.03] border border-gray-200/70 dark:border-white/[0.06] text-xs hover:border-gray-300 dark:hover:border-white/20 transition-colors"
                                 >
-                                    <div className="col-span-5 flex items-center gap-1.5 min-w-0" title={mName}>
+                                    <div className="col-span-4 flex items-center gap-1.5 min-w-0" title={mName}>
                                         {getProviderBadge(cat)}
                                         <span className="font-mono text-[11px] font-medium text-gray-900 dark:text-gray-200 truncate">
                                             {mName}
@@ -227,9 +230,10 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                                             className="w-full text-right px-2 py-1 bg-white dark:bg-black/30 border border-gray-300/80 dark:border-white/10 rounded-lg text-xs font-mono text-gray-900 dark:text-gray-100 focus:outline-none focus:border-emerald-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none transition-colors"
                                         />
                                     </div>
-                                    <div className="col-span-1 flex justify-center">
+                                    <div className="col-span-2 flex justify-center">
                                         {mName !== 'default' ? (
                                             <button
+                                                type="button"
                                                 onClick={() => {
                                                     const next = { ...tempPricing };
                                                     delete next[mName];
@@ -237,11 +241,12 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                                                 }}
                                                 className="text-red-400 hover:text-red-600 dark:text-red-400/80 dark:hover:text-red-400 p-1 rounded-md hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
                                                 title={t('token_stats.delete', '删除')}
+                                                aria-label={t('token_stats.delete', 'Delete')}
                                             >
                                                 <Trash2 className="w-3.5 h-3.5" />
                                             </button>
                                         ) : (
-                                            <span className="text-[10px] text-gray-400 select-none">默认</span>
+                                            <span className="text-[10px] text-gray-400 select-none">{t('token_stats.default_badge', 'Default')}</span>
                                         )}
                                     </div>
                                 </div>

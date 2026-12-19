@@ -45,7 +45,7 @@ interface ConfigState {
     setConfigLocal: (config: AppConfig) => void;
     syncConfigLocal: (update: (cfg: AppConfig) => AppConfig) => void;
     updateConfig: (update: (config: AppConfig) => AppConfig) => Promise<void>;
-    mutateConfig: (action: () => Promise<unknown>) => Promise<void>;
+    mutateConfig: (action: (current: AppConfig) => Promise<unknown>) => Promise<void>;
     updateTheme: (theme: string) => Promise<void>;
     updateLanguage: (language: string) => Promise<void>;
     toggleShowAllQuotas: () => void;

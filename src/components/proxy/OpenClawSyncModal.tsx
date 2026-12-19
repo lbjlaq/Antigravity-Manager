@@ -6,6 +6,7 @@ import { cn } from '../../utils/cn';
 import { request as invoke } from '../../utils/request';
 import { showToast } from '../common/ToastContainer';
 import { useProxyModels } from '../../hooks/useProxyModels';
+import { Checkbox } from '../common/Checkbox';
 
 interface OpenClawSyncModalProps {
     apiKey: string;
@@ -192,7 +193,7 @@ export function OpenClawSyncModal({ apiKey, getFormattedProxyUrl, onClose, onSyn
                                 <p className="text-[10px] text-gray-400 mt-0.5">$OPENCLAW_CONFIG_PATH / ~/.openclaw/openclaw.json → models.providers.antigravity-manager</p>
                             </div>
                         </div>
-                        <button type="button" onClick={onClose} className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-base-300 transition-colors">
+                        <button type="button" onClick={onClose} aria-label={t('common.close', { defaultValue: 'Close' })} className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-base-300 transition-colors">
                             <X size={16} className="text-gray-400" />
                         </button>
                     </div>
@@ -379,7 +380,7 @@ export function OpenClawSyncModal({ apiKey, getFormattedProxyUrl, onClose, onSyn
                             {/* 4. 默认主模型 */}
                             <section className="space-y-2">
                                 <label className={cn("flex items-start gap-2 p-3 rounded-xl border cursor-pointer transition-all", activateProvider ? "border-red-500/70 bg-red-500/[0.04] dark:bg-red-500/[0.08]" : "border-gray-200 dark:border-base-300")}>
-                                    <input type="checkbox" checked={activateProvider} onChange={e => setActivateProvider(e.target.checked)} className="checkbox checkbox-xs checkbox-error mt-0.5" />
+                                    <Checkbox checked={activateProvider} onChange={setActivateProvider} size="xs" tone="error" className="mt-0.5" />
                                     <span>
                                         <span className="block text-xs font-bold">{t('proxy.openclaw_sync.activate_provider', { defaultValue: '设为 OpenClaw 默认主要模型 (Primary)' })}</span>
                                         <span className="block text-[10px] text-gray-400 mt-0.5">{t('proxy.openclaw_sync.activate_provider_desc', { defaultValue: '勾选后将自动更新 agents.defaults.model.primary' })}</span>

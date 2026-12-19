@@ -1,0 +1,14 @@
+{
+  "Cargo.toml": "18361d6d738cf5d127a615185fe01ba66830a3d938f6b83d826aa79a3008ff62",
+  "LICENSE": "6f0afc78b16f446941c6201dcc0a53e1d19dcb96b9fc2ccb497b1bf029aa3512",
+  "src/antigravity/conv_db.rs": "4b06af4a25ac67b1f99dde9e890b0cf7bb707c2801919224c741f5cb75b2663e",
+  "src/antigravity/mod.rs": "ad5742dd4973982f673385130202db27f522f48208881394c8c9ab9bcdea3c8f",
+  "src/antigravity/snapshot.rs": "17eefa434b499fa099818533e136e911b3987de62fc2f6c1691f8b334f9e8232",
+  "src/antigravity/transcript.rs": "ba3adb77d94f7c9ed13911e404c7fc4fff8c8415ca748d3c23ac006c1d30ec8c",
+  "src/gemini_cli.rs": "d8153ac3cb83112a1641379a82c4e4c8a88f83439124d86d32a68db7bdacf698",
+  "src/lib.rs": "ddbfe9588753ea187df33bf14656dc1e7aa81604fc52c43ab9b80533481b2116",
+  "src/report.rs": "c87725a820075a1f90ae927ad108f0ece225d57d1e2fab8bdd420c41603ae599",
+  "src/scan.rs": "1913a335775ff02dcbc7b33e0a515b1ac074c8b1a0036345ad8dda77ff9ec465",
+  "src/types.rs": "58e16764f770870432af51a180da1648f66171cd06492fa2fcd599f753a0553b",
+  "tests/reports.rs": "f2718a75b8071dac778807fb33159154b53bed0801f48b9b678b389ce7ee5d96"
+}

@@ -122,6 +122,27 @@ impl UpstreamClassification {
             || lower.contains("no quota accounts")
     }
 
+    /// Only an explicit upstream account challenge may persist a validation lock.
+    pub(crate) fn is_structured_validation_challenge(status: u16, body: &str) -> bool {
+        if status != 403 {
+            return false;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+            return false;
+        };
+        value
+            .pointer("/error/details")
+            .and_then(|details| details.as_array())
+            .is_some_and(|details| {
+                details.iter().any(|detail| {
+                    detail.get("@type").and_then(|kind| kind.as_str())
+                        == Some("type.googleapis.com/google.rpc.ErrorInfo")
+                        && detail.get("reason").and_then(|reason| reason.as_str())
+                            == Some("VALIDATION_REQUIRED")
+                })
+            })
+    }
+
     /// 该分类是否应该触发 TokenManager 的账号冷却锁定
     pub fn should_lock_account(&self) -> bool {
         matches!(self, UpstreamClassification::RateLimited { .. })
@@ -387,6 +408,27 @@ pub fn apply_model_not_found_with_ua(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_validation_challenge_requires_structured_403_reason() {
+        let challenge = r#"{"error":{"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}"#;
+        let permission = r#"{"error":{"message":"See VALIDATION_REQUIRED docs","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_DENIED"}]}}"#;
+        let untyped = r#"{"error":{"details":[{"reason":"VALIDATION_REQUIRED"}]}}"#;
+
+        assert!(UpstreamClassification::is_structured_validation_challenge(
+            403, challenge
+        ));
+        for (status, body) in [
+            (403, permission),
+            (403, untyped),
+            (403, "<html>Verify your account</html>"),
+            (429, challenge),
+        ] {
+            assert!(!UpstreamClassification::is_structured_validation_challenge(
+                status, body
+            ));
+        }
+    }
 
     #[test]
     fn test_abandons_sticky_account_policies() {

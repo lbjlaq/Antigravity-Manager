@@ -472,7 +472,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                     </div>
                 ) : (
                     <div className="flex flex-col gap-1.5 content-start">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="grid grid-cols-1 gap-1.5">
                             {groupSummaries.filter(s => s.key !== 'argon').map((summary) => (
                                 <GroupQuotaCard
                                     key={summary.key}

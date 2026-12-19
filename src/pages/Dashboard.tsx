@@ -430,6 +430,7 @@ function Dashboard() {
                         <div className="flex items-center bg-gray-100 dark:bg-white/[0.04] p-1 rounded-xl text-xs dark:border dark:border-white/[0.08]">
                             <button
                                 type="button"
+                                aria-pressed={quotaView === 'weighted'}
                                 onClick={() => setQuotaView('weighted')}
                                 className={`px-2.5 py-1 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
                                     quotaView === 'weighted'
@@ -443,6 +444,7 @@ function Dashboard() {
                             </button>
                             <button
                                 type="button"
+                                aria-pressed={quotaView === '5h'}
                                 onClick={() => setQuotaView('5h')}
                                 className={`px-2.5 py-1 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
                                     quotaView === '5h'
@@ -456,6 +458,7 @@ function Dashboard() {
                             </button>
                             <button
                                 type="button"
+                                aria-pressed={quotaView === 'weekly'}
                                 onClick={() => setQuotaView('weekly')}
                                 className={`px-2.5 py-1 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
                                     quotaView === 'weekly'
@@ -577,17 +580,17 @@ function Dashboard() {
                                 </div>
 
                                 {/* 底部操作栏胶囊 */}
-                                <div className="pt-3 mt-3 border-t border-gray-100 dark:border-white/[0.08] flex items-center justify-between text-xs">
-                                    <span className="text-[11px] text-gray-600 dark:text-zinc-400 font-mono tabular-nums font-medium">
+                                <div className="pt-3 mt-3 border-t border-gray-100 dark:border-white/[0.08] flex items-center justify-between gap-2 text-xs">
+                                    <span className="text-[11px] text-gray-600 dark:text-zinc-400 font-mono tabular-nums font-medium whitespace-nowrap">
                                         {Math.round((stats.available / (stats.total || 1)) * 100)}% {t('dashboard.asset_rate', '资产率')}
                                     </span>
                                     <button
                                         type="button"
                                         onClick={() => navigate('/accounts')}
-                                        className="px-3 py-1 bg-gray-100 hover:bg-gray-200 dark:bg-white/10 dark:hover:bg-white/15 text-gray-800 dark:text-zinc-200 text-[11px] font-semibold rounded-lg transition-colors flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                        className="px-2.5 py-1 bg-gray-100 hover:bg-gray-200 dark:bg-white/10 dark:hover:bg-white/15 text-gray-800 dark:text-zinc-200 text-[11px] font-semibold rounded-lg transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                                     >
                                         <span>{t('dashboard.view_all_accounts', '查看账号')}</span>
-                                        <ArrowRight className="w-3 h-3" aria-hidden="true" />
+                                        <ArrowRight className="w-3 h-3 shrink-0" aria-hidden="true" />
                                     </button>
                                 </div>
                             </motion.div>
@@ -635,6 +638,7 @@ function Dashboard() {
                                             {/* 5H 滚动子卡槽 */}
                                             <button
                                                 type="button"
+                                                aria-pressed={quotaView === '5h'}
                                                 onClick={() => setQuotaView('5h')}
                                                 className={`p-2 rounded-xl border text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
                                                     quotaView === '5h'
@@ -642,11 +646,11 @@ function Dashboard() {
                                                         : 'bg-gray-50/70 hover:bg-gray-100/70 dark:bg-white/[0.04] dark:hover:bg-white/[0.08] border-gray-100 dark:border-white/[0.08]'
                                                 }`}
                                             >
-                                                <div className="flex items-center justify-between text-[11px] mb-1.5">
-                                                    <span className={`text-[10px] font-medium ${quotaView === '5h' ? 'text-emerald-700 dark:text-emerald-300 font-bold' : 'text-gray-600 dark:text-zinc-400'}`}>
+                                                <div className="flex items-center justify-between gap-1.5 text-[11px] mb-1.5 min-w-0">
+                                                    <span className={`text-[10px] font-medium truncate min-w-0 ${quotaView === '5h' ? 'text-emerald-700 dark:text-emerald-300 font-bold' : 'text-gray-600 dark:text-zinc-400'}`}>
                                                         {t('dashboard.view_mode_5h', '5H 滚动')}
                                                     </span>
-                                                    <span className={`font-mono tabular-nums text-xs font-bold ${quotaView === '5h' ? 'text-emerald-700 dark:text-emerald-300' : 'text-gray-700 dark:text-zinc-200'}`}>
+                                                    <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === '5h' ? 'text-emerald-700 dark:text-emerald-300' : 'text-gray-700 dark:text-zinc-200'}`}>
                                                         {stats.gemini.avg5h}%
                                                     </span>
                                                 </div>
@@ -661,6 +665,7 @@ function Dashboard() {
                                             {/* 7天周配额子卡槽 */}
                                             <button
                                                 type="button"
+                                                aria-pressed={quotaView === 'weekly'}
                                                 onClick={() => setQuotaView('weekly')}
                                                 className={`p-2 rounded-xl border text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${
                                                     quotaView === 'weekly'
@@ -668,11 +673,11 @@ function Dashboard() {
                                                         : 'bg-gray-50/70 hover:bg-gray-100/70 dark:bg-white/[0.04] dark:hover:bg-white/[0.08] border-gray-100 dark:border-white/[0.08]'
                                                 }`}
                                             >
-                                                <div className="flex items-center justify-between text-[11px] mb-1.5">
-                                                    <span className={`text-[10px] font-medium ${quotaView === 'weekly' ? 'text-teal-700 dark:text-teal-300 font-bold' : 'text-gray-600 dark:text-zinc-400'}`}>
+                                                <div className="flex items-center justify-between gap-1.5 text-[11px] mb-1.5 min-w-0">
+                                                    <span className={`text-[10px] font-medium truncate min-w-0 ${quotaView === 'weekly' ? 'text-teal-700 dark:text-teal-300 font-bold' : 'text-gray-600 dark:text-zinc-400'}`}>
                                                         {t('dashboard.view_mode_weekly', '7天周配额')}
                                                     </span>
-                                                    <span className={`font-mono tabular-nums text-xs font-bold ${quotaView === 'weekly' ? 'text-teal-700 dark:text-teal-300' : 'text-gray-700 dark:text-zinc-200'}`}>
+                                                    <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === 'weekly' ? 'text-teal-700 dark:text-teal-300' : 'text-gray-700 dark:text-zinc-200'}`}>
                                                         {stats.gemini.avgWeekly}%
                                                     </span>
                                                 </div>
@@ -742,6 +747,7 @@ function Dashboard() {
                                             {/* 5H 滚动子卡槽 */}
                                             <button
                                                 type="button"
+                                                aria-pressed={quotaView === '5h'}
                                                 onClick={() => setQuotaView('5h')}
                                                 className={`p-2 rounded-xl border text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
                                                     quotaView === '5h'
@@ -749,11 +755,11 @@ function Dashboard() {
                                                         : 'bg-gray-50/70 hover:bg-gray-100/70 dark:bg-white/[0.04] dark:hover:bg-white/[0.08] border-gray-100 dark:border-white/[0.08]'
                                                 }`}
                                             >
-                                                <div className="flex items-center justify-between text-[11px] mb-1.5">
-                                                    <span className={`text-[10px] font-medium ${quotaView === '5h' ? 'text-cyan-700 dark:text-cyan-300 font-bold' : 'text-gray-600 dark:text-zinc-400'}`}>
+                                                <div className="flex items-center justify-between gap-1.5 text-[11px] mb-1.5 min-w-0">
+                                                    <span className={`text-[10px] font-medium truncate min-w-0 ${quotaView === '5h' ? 'text-cyan-700 dark:text-cyan-300 font-bold' : 'text-gray-600 dark:text-zinc-400'}`}>
                                                         {t('dashboard.view_mode_5h', '5H 滚动')}
                                                     </span>
-                                                    <span className={`font-mono tabular-nums text-xs font-bold ${quotaView === '5h' ? 'text-cyan-700 dark:text-cyan-300' : 'text-gray-700 dark:text-zinc-200'}`}>
+                                                    <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === '5h' ? 'text-cyan-700 dark:text-cyan-300' : 'text-gray-700 dark:text-zinc-200'}`}>
                                                         {hasClaudePool ? `${stats.claude.avg5h}%` : '-'}
                                                     </span>
                                                 </div>
@@ -768,6 +774,7 @@ function Dashboard() {
                                             {/* 7天周配额子卡槽 */}
                                             <button
                                                 type="button"
+                                                aria-pressed={quotaView === 'weekly'}
                                                 onClick={() => setQuotaView('weekly')}
                                                 className={`p-2 rounded-xl border text-left transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
                                                     quotaView === 'weekly'
@@ -775,11 +782,11 @@ function Dashboard() {
                                                         : 'bg-gray-50/70 hover:bg-gray-100/70 dark:bg-white/[0.04] dark:hover:bg-white/[0.08] border-gray-100 dark:border-white/[0.08]'
                                                 }`}
                                             >
-                                                <div className="flex items-center justify-between text-[11px] mb-1.5">
-                                                    <span className={`text-[10px] font-medium ${quotaView === 'weekly' ? 'text-indigo-700 dark:text-indigo-300 font-bold' : 'text-gray-600 dark:text-zinc-400'}`}>
+                                                <div className="flex items-center justify-between gap-1.5 text-[11px] mb-1.5 min-w-0">
+                                                    <span className={`text-[10px] font-medium truncate min-w-0 ${quotaView === 'weekly' ? 'text-indigo-700 dark:text-indigo-300 font-bold' : 'text-gray-600 dark:text-zinc-400'}`}>
                                                         {t('dashboard.view_mode_weekly', '7天周配额')}
                                                     </span>
-                                                    <span className={`font-mono tabular-nums text-xs font-bold ${quotaView === 'weekly' ? 'text-indigo-700 dark:text-indigo-300' : 'text-gray-700 dark:text-zinc-200'}`}>
+                                                    <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === 'weekly' ? 'text-indigo-700 dark:text-indigo-300' : 'text-gray-700 dark:text-zinc-200'}`}>
                                                         {hasClaudePool ? `${stats.claude.avgWeekly}%` : '-'}
                                                     </span>
                                                 </div>

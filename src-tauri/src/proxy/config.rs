@@ -440,6 +440,7 @@ static GLOBAL_THINKING_RETENTION_DAYS: OnceLock<RwLock<u32>> = OnceLock::new();
 static GLOBAL_THINKING_MAX_MEMORY_TURNS: OnceLock<RwLock<u32>> = OnceLock::new();
 static GLOBAL_ENABLE_GLOBAL_COMPACTION_STRIP: OnceLock<RwLock<bool>> = OnceLock::new();
 static GLOBAL_REQUEST_TYPE_MODE: OnceLock<RwLock<String>> = OnceLock::new();
+static GLOBAL_AUTO_BAN_PROBE_ON_QUOTA: OnceLock<RwLock<bool>> = OnceLock::new();
 
 fn write_or_init<T: Clone>(slot: &OnceLock<RwLock<T>>, value: T) {
     if let Some(lock) = slot.get() {
@@ -503,6 +504,19 @@ pub fn set_request_type_mode(mode: &str) {
         _ => "agent".to_string(),
     };
     write_or_init(&GLOBAL_REQUEST_TYPE_MODE, normalized);
+}
+
+/// 刷新额度时是否对正常账号自动发起封禁探针（默认 true，6 小时冷却）
+pub fn get_auto_ban_probe_on_quota() -> bool {
+    GLOBAL_AUTO_BAN_PROBE_ON_QUOTA
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|v| *v)
+        .unwrap_or(true)
+}
+
+pub fn set_auto_ban_probe_on_quota(enabled: bool) {
+    write_or_init(&GLOBAL_AUTO_BAN_PROBE_ON_QUOTA, enabled);
 }
 
 pub fn get_thinking_retention_days() -> u32 {
@@ -866,6 +880,11 @@ pub struct ExperimentalConfig {
     /// 用户可切换为 `standard` 或 `none` 以按 1× 计费
     #[serde(default = "default_request_type_mode")]
     pub request_type_mode: String,
+
+    /// 刷新额度时是否对正常账号自动发起封禁探针（默认 true，每 6 小时最多一次）。
+    /// 关闭后仅在手动探测或已封禁/403 锁定账号复检时触发探针。
+    #[serde(default = "default_true")]
+    pub auto_ban_probe_on_quota: bool,
 }
 
 impl Default for ExperimentalConfig {
@@ -885,6 +904,7 @@ impl Default for ExperimentalConfig {
             enable_cowork_manual_compact: false,
             enable_global_compaction_strip: false,
             request_type_mode: default_request_type_mode(),
+            auto_ban_probe_on_quota: true,
         }
     }
 }
@@ -1201,12 +1221,26 @@ fn default_false() -> bool {
     false
 }
 
+fn default_debug_log_max_storage_mb() -> u64 {
+    512
+}
+
+fn default_debug_log_retention_days() -> u64 {
+    7
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugLoggingConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub output_dir: Option<String>,
+    /// Maximum total size in MB for debug log files (0 = unlimited)
+    #[serde(default = "default_debug_log_max_storage_mb")]
+    pub max_storage_mb: u64,
+    /// Maximum retention period in days for debug log files (0 = unlimited)
+    #[serde(default = "default_debug_log_retention_days")]
+    pub retention_days: u64,
 }
 
 impl Default for DebugLoggingConfig {
@@ -1214,7 +1248,27 @@ impl Default for DebugLoggingConfig {
         Self {
             enabled: false,
             output_dir: None,
+            max_storage_mb: default_debug_log_max_storage_mb(),
+            retention_days: default_debug_log_retention_days(),
         }
+    }
+}
+
+impl DebugLoggingConfig {
+    pub fn effective_max_storage_mb(&self) -> u64 {
+        std::env::var("ANTIGRAVITY_DEBUG_LOG_MAX_STORAGE_MB")
+            .ok()
+            .or_else(|| std::env::var("DEBUG_LOG_MAX_STORAGE_MB").ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(self.max_storage_mb)
+    }
+
+    pub fn effective_retention_days(&self) -> u64 {
+        std::env::var("ANTIGRAVITY_DEBUG_LOG_RETENTION_DAYS")
+            .ok()
+            .or_else(|| std::env::var("DEBUG_LOG_RETENTION_DAYS").ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(self.retention_days)
     }
 }
 
@@ -2021,18 +2075,20 @@ pub struct ProxyAuth {
 /// 单个代理配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyEntry {
-    pub id: String,                       // 唯一标识
-    pub name: String,                     // 显示名称
-    pub url: String,                      // 代理地址 (http://, https://, socks5://)
-    pub auth: Option<ProxyAuth>,          // 认证信息 (可选)
-    pub enabled: bool,                    // 是否启用
-    pub priority: i32,                    // 优先级 (数字越小优先级越高)
-    pub tags: Vec<String>,                // 标签 (如 "美国", "住宅IP")
-    pub max_accounts: Option<usize>,      // 最大绑定账号数 (0 = 无限制)
+    pub id: String,   // 唯一标识
+    pub name: String, // 显示名称
+    pub url: String,  // 代理地址 (http://, https://, socks5://, socks5h://)
+    #[serde(default)]
+    pub skip_tls_verify: bool, // 是否跳过该代理客户端的 TLS 证书校验
+    pub auth: Option<ProxyAuth>, // 认证信息 (可选)
+    pub enabled: bool, // 是否启用
+    pub priority: i32, // 优先级 (数字越小优先级越高)
+    pub tags: Vec<String>, // 标签 (如 "美国", "住宅IP")
+    pub max_accounts: Option<usize>, // 最大绑定账号数 (0 = 无限制)
     pub health_check_url: Option<String>, // 健康检查 URL
-    pub last_check_time: Option<i64>,     // 上次检查时间
-    pub is_healthy: bool,                 // 健康状态
-    pub latency: Option<u64>,             // 延迟 (毫秒) [NEW]
+    pub last_check_time: Option<i64>, // 上次检查时间
+    pub is_healthy: bool, // 健康状态
+    pub latency: Option<u64>, // 延迟 (毫秒) [NEW]
 }
 
 /// 代理池配置

@@ -18,6 +18,7 @@ mod official_alignment_tests;
 pub mod policy;
 pub mod qos;
 pub mod rotation;
+pub mod safety;
 pub mod stream_lifecycle;
 pub mod stream_peek;
 pub mod terminal;
@@ -56,6 +57,10 @@ pub use rotation::{
     determine_retry_strategy_with_grace, extract_retry_after_seconds, is_model_not_found_error,
     next_rotation_attempt, scheduling_allows_grace, should_rotate_account, HttpRetryPlan,
     RequestRetryState, RetryStrategy, RotationDecision,
+};
+pub use safety::{
+    extract_prompt_block_reason, is_prompt_block_reason, is_safety_rejection_finish_reason,
+    GeminiSafetyRejection, SafetyRejectionSource, SAFETY_REJECTION_FINISH_REASONS,
 };
 pub use stream_lifecycle::{run_stream_lifecycle, ProtocolStreamHandler, StreamLifecycleConfig};
 pub use stream_peek::{

@@ -5,6 +5,7 @@ const isTauri = typeof window !== 'undefined' && (!!(window as any).__TAURI_INTE
 const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'DELETE' | 'PATCH' }> = {
   // Accounts
   'list_accounts': { url: '/api/accounts', method: 'GET' },
+  'list_unreadable_accounts': { url: '/api/accounts/unreadable', method: 'GET' },
   'get_current_account': { url: '/api/accounts/current', method: 'GET' },
   'switch_account': { url: '/api/accounts/switch', method: 'POST' },
   'add_account': { url: '/api/accounts', method: 'POST' },
@@ -115,6 +116,7 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_droid_config_content': { url: '/api/proxy/droid/config', method: 'POST' },
 
   // Stats
+  'get_local_recorded_usage': { url: '/api/stats/token/local', method: 'GET' },
   'get_token_stats_minute': { url: '/api/stats/token/minute', method: 'GET' },
   'get_token_stats_hourly': { url: '/api/stats/token/hourly', method: 'GET' },
   'get_token_stats_daily': { url: '/api/stats/token/daily', method: 'GET' },
@@ -133,6 +135,8 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   // System
   'get_data_dir_path': { url: '/api/system/data-dir', method: 'GET' },
   'get_internal_error_log_path': { url: '/api/system/error-log-path', method: 'GET' },
+  'get_debug_file_usage': { url: '/api/debug/files/usage', method: 'GET' },
+  'clear_debug_files': { url: '/api/debug/files', method: 'DELETE' },
   'get_internal_error_log_disk_size': { url: '/api/system/error-log-size', method: 'GET' },
   'set_data_dir': { url: '/api/system/data-dir', method: 'POST' },
   'get_update_settings': { url: '/api/system/updates/settings', method: 'GET' },
@@ -215,6 +219,10 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_account_proxy_binding': { url: '/api/proxy/pool/binding/:accountId', method: 'GET' },
 };
 
+const WEB_MODE_FALLBACKS: Record<string, unknown> = {
+  get_active_clients_status: {},
+};
+
 export async function request<T>(cmd: string, args?: any): Promise<T> {
   // 1. Tauri 环境：直接使用 invoke ...
   if (isTauri) {
@@ -230,6 +238,9 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
   // 2. Web 环境：映射到 HTTP API
   const mapping = COMMAND_MAPPING[cmd];
   if (!mapping) {
+    if (cmd in WEB_MODE_FALLBACKS) {
+      return WEB_MODE_FALLBACKS[cmd] as T;
+    }
     console.error(`Command [${cmd}] is not yet mapped for Web mode. Failing.`);
     throw new Error(`Command [${cmd}] not supported in Web mode.`);
   }
@@ -271,7 +282,10 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
     },
   };
 
-  if ((mapping.method === 'GET' || mapping.method === 'DELETE') && args) {
+  // The cleanup endpoint validates the confirmed directory in a JSON body.
+  const useQuery = mapping.method === 'GET' ||
+    (mapping.method === 'DELETE' && cmd !== 'clear_debug_files');
+  if (useQuery && args) {
     const params = new URLSearchParams();
     Object.entries(args).forEach(([key, value]) => {
       // [FIX] 跳过已用于路径替换的参数（按 key 精确匹配，避免值出现在路径中导致 query 参数被误丢弃）
@@ -282,7 +296,7 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
     });
     const qs = params.toString();
     if (qs) url += `?${qs}`;
-  } else if ((mapping.method === 'POST' || mapping.method === 'PATCH') && bodyArgs) {
+  } else if (!useQuery && bodyArgs) {
     // [FIX] 如果有 request 包装，提取其内容作为 body
     const body = bodyArgs.request !== undefined ? bodyArgs.request : bodyArgs;
     options.body = JSON.stringify(body);

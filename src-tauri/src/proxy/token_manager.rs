@@ -121,7 +121,10 @@ async fn update_account_json(
         update(&mut content);
         let serialized = serde_json::to_string_pretty(&content)
             .map_err(|e| format!("序列化 JSON 失败: {}", e))?;
-        std::fs::write(&path, serialized).map_err(|e| format!("写入文件失败: {}", e))
+        // A failed update must preserve the last readable credentials.
+        // Never truncate the live account file before the replacement succeeds.
+        crate::utils::fs::write_atomic(&path, serialized.as_bytes())
+            .map_err(|e| format!("写入文件失败: {}", e))
     })
     .await
     .map_err(|e| format!("spawn_blocking panicked: {}", e))?
@@ -814,35 +817,30 @@ impl TokenManager {
                         let new_rt = token_response.refresh_token;
                         let write_ts = now + expires_in;
                         let client_key = token_response.oauth_client_key;
-                        tokio::task::spawn_blocking(move || {
-                            let Ok(_lk) = crate::modules::account::lock_account_file_updates()
-                            else {
-                                return;
-                            };
-                            let Ok(raw) = std::fs::read_to_string(&write_path) else {
-                                return;
-                            };
-                            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw)
-                            else {
-                                return;
-                            };
-                            val["token"]["access_token"] = access_token.into();
-                            val["token"]["expires_in"] = expires_in.into();
-                            val["token"]["expiry_timestamp"] = write_ts.into();
-                            if let Some(it) = id_token {
-                                val["token"]["id_token"] = it.into();
-                            }
-                            if let Some(rt) = new_rt {
-                                val["token"]["refresh_token"] = rt.into();
-                            }
-                            if let Some(ck) = client_key {
-                                if crate::modules::oauth::is_gcp_enterprise_client(Some(&ck)) {
-                                    val["token"]["is_gcp_tos"] = serde_json::Value::Bool(true);
+                        tokio::spawn(async move {
+                            let result = update_account_json(&write_path, move |val| {
+                                val["token"]["access_token"] = access_token.into();
+                                val["token"]["expires_in"] = expires_in.into();
+                                val["token"]["expiry_timestamp"] = write_ts.into();
+                                if let Some(it) = id_token {
+                                    val["token"]["id_token"] = it.into();
                                 }
-                                val["token"]["oauth_client_key"] = ck.into();
-                            }
-                            if let Ok(s) = serde_json::to_string_pretty(&val) {
-                                let _ = std::fs::write(&write_path, s);
+                                if let Some(rt) = new_rt {
+                                    val["token"]["refresh_token"] = rt.into();
+                                }
+                                if let Some(ck) = client_key {
+                                    if crate::modules::oauth::is_gcp_enterprise_client(Some(&ck)) {
+                                        val["token"]["is_gcp_tos"] = serde_json::Value::Bool(true);
+                                    }
+                                    val["token"]["oauth_client_key"] = ck.into();
+                                }
+                            })
+                            .await;
+                            if let Err(error) = result {
+                                tracing::error!(
+                                    "Failed to persist refreshed account token: {}",
+                                    error
+                                );
                             }
                         });
                     }
@@ -964,19 +962,13 @@ impl TokenManager {
                     }
                     // 写盘后台化，避免阻塞热请求路径
                     let pid_clone = trimmed.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let Ok(_lk) = crate::modules::account::lock_account_file_updates() else {
-                            return;
-                        };
-                        let Ok(raw) = std::fs::read_to_string(&write_path) else {
-                            return;
-                        };
-                        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                            return;
-                        };
-                        val["token"]["project_id"] = pid_clone.into();
-                        if let Ok(s) = serde_json::to_string_pretty(&val) {
-                            let _ = std::fs::write(&write_path, s);
+                    tokio::spawn(async move {
+                        let result = update_account_json(&write_path, move |val| {
+                            val["token"]["project_id"] = pid_clone.into();
+                        })
+                        .await;
+                        if let Err(error) = result {
+                            tracing::error!("Failed to persist account project ID: {}", error);
                         }
                     });
                     trimmed
@@ -1947,128 +1939,22 @@ impl TokenManager {
             return Ok(None);
         }
 
-        // 验证锁：按 until 判断；过期后只清验证相关状态，不得误清 hard 403。
+        // 验证锁：只有权威推理探针成功或用户显式解除才能清除。
+        // `validation_blocked_until` 只是自动重探冷却，加载账号绝不能据此自动放行。
         if account
             .get("validation_blocked")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            let block_until = account
-                .get("validation_blocked_until")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let now = chrono::Utc::now().timestamp();
-            let last_used = account
-                .get("last_used")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(now);
-            let is_val_active = if block_until == 0 {
-                now.saturating_sub(last_used) < 86400
-            } else {
-                now < block_until
-            };
-
-            if is_val_active {
-                tracing::debug!(
-                    "Skipping validation-blocked account: {:?} (email={}, blocked until {})",
-                    path,
-                    account
-                        .get("email")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("<unknown>"),
-                    chrono::DateTime::from_timestamp(block_until, 0)
-                        .map(|dt| dt.format("%H:%M:%S").to_string())
-                        .unwrap_or_else(|| block_until.to_string())
-                );
-                return Ok(None);
-            }
-
-            let is_proxy_disabled = account
-                .get("proxy_disabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let manual_proxy_disabled = account
-                .get("manual_proxy_disabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let proxy_reason = account
-                .get("proxy_disabled_reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let proxy_kind = if is_proxy_disabled {
-                classify_lock_reason(proxy_reason)
-            } else {
-                AccountLockKind::Manual
-            };
-            let quota_is_forbidden = account
-                .pointer("/quota/is_forbidden")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let quota_reason = account
-                .pointer("/quota/forbidden_reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let quota_kind = classify_lock_reason(quota_reason);
-            let keep_hard_lock = matches!(
-                proxy_kind,
-                AccountLockKind::Banned | AccountLockKind::HardForbidden
-            ) || (quota_is_forbidden
-                && matches!(
-                    quota_kind,
-                    AccountLockKind::Banned | AccountLockKind::HardForbidden
-                ));
-
-            account["validation_blocked"] = serde_json::json!(false);
-            account["validation_blocked_until"] = serde_json::json!(0);
-            account["validation_blocked_reason"] = serde_json::Value::Null;
-            account["validation_url"] = serde_json::Value::Null;
-            if !keep_hard_lock {
-                if let Some(q) = account.get_mut("quota").and_then(|v| v.as_object_mut()) {
-                    q.insert("is_forbidden".to_string(), serde_json::json!(false));
-                    q.insert("forbidden_reason".to_string(), serde_json::Value::Null);
-                }
-                if proxy_kind == AccountLockKind::Validation {
-                    if manual_proxy_disabled {
-                        account["proxy_disabled"] = serde_json::json!(true);
-                        account["proxy_disabled_reason"] = serde_json::json!("manual");
-                    } else {
-                        account["proxy_disabled"] = serde_json::json!(false);
-                        account["proxy_disabled_reason"] = serde_json::Value::Null;
-                        account["proxy_disabled_at"] = serde_json::Value::Null;
-                    }
-                }
-            }
-
-            update_account_json(path, move |latest| {
-                latest["validation_blocked"] = serde_json::json!(false);
-                latest["validation_blocked_until"] = serde_json::json!(0);
-                latest["validation_blocked_reason"] = serde_json::Value::Null;
-                latest["validation_url"] = serde_json::Value::Null;
-                if !keep_hard_lock {
-                    if let Some(q) = latest.get_mut("quota").and_then(|v| v.as_object_mut()) {
-                        q.insert("is_forbidden".to_string(), serde_json::json!(false));
-                        q.insert("forbidden_reason".to_string(), serde_json::Value::Null);
-                    }
-                    if proxy_kind == AccountLockKind::Validation {
-                        if manual_proxy_disabled {
-                            latest["proxy_disabled"] = serde_json::json!(true);
-                            latest["proxy_disabled_reason"] = serde_json::json!("manual");
-                        } else {
-                            latest["proxy_disabled"] = serde_json::json!(false);
-                            latest["proxy_disabled_reason"] = serde_json::Value::Null;
-                            latest["proxy_disabled_at"] = serde_json::Value::Null;
-                        }
-                    }
-                }
-            })
-            .await?;
-            tracing::info!(
-                "Validation block expired and cleared for account: {}",
+            tracing::debug!(
+                "Skipping validation-blocked account: {:?} (email={})",
+                path,
                 account
                     .get("email")
                     .and_then(|v| v.as_str())
                     .unwrap_or("<unknown>")
             );
+            return Ok(None);
         }
 
         // 残留/不一致的 quota.is_forbidden：验证类软锁可清；hard 403 与未知原因保守跳过。
@@ -3480,6 +3366,23 @@ impl TokenManager {
         Ok(false)
     }
 
+    // Only match the advertised catalog. Cold-start and quota fallbacks differ by caller.
+    fn catalog_matches_model(available: &HashSet<String>, target: &str, base: &str) -> bool {
+        if available.contains(target) {
+            return true;
+        }
+        if base.is_empty() {
+            return false;
+        }
+        available.contains(base)
+            || available.iter().any(|model| {
+                crate::proxy::common::model_mapping::strip_tier_suffix(model) == base
+                    || model
+                        .strip_prefix(base)
+                        .is_some_and(|suffix| suffix.starts_with('-') || suffix.starts_with('@'))
+            })
+    }
+
     /// 动态检测账号是否支持指定的高阶模型（如 Claude >= 5.0 系列）。
     ///
     /// 匹配策略：
@@ -3845,6 +3748,64 @@ impl TokenManager {
             normalized_target,
             quota_protection_enabled,
         )
+    }
+
+    /// FNV-1a 64-bit Rendezvous (HRW) hash for deterministic ApiKey-scoped account anchoring.
+    /// Guarantees restart-stable selection and minimal remapping when unrelated accounts change.
+    fn rendezvous_hash_64(affinity_key: &str, account_id: &str) -> u64 {
+        const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME: u64 = 0x100000001b3;
+        let mut hash = FNV_OFFSET_BASIS;
+        for b in affinity_key.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        for b in account_id.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash
+    }
+
+    /// Deterministically select a stable anchor account for `AffinityScope::ApiKey`
+    /// using Rendezvous Hashing (HRW) over eligible healthy candidates.
+    fn select_deterministic_anchor_for_model<'a>(
+        &self,
+        candidates: &'a [ProxyToken],
+        attempted: &HashSet<String>,
+        normalized_target: &str,
+        quota_protection_enabled: bool,
+        affinity_key: &str,
+    ) -> Option<&'a ProxyToken> {
+        let mut available: Vec<&ProxyToken> = candidates
+            .iter()
+            .filter(|t| !attempted.contains(&t.account_id))
+            .filter(|t| {
+                !quota_protection_enabled || !t.protected_models.contains(normalized_target)
+            })
+            .filter(|t| !self.qos_guardian.is_jailed_or_probing(&t.account_id))
+            .collect();
+
+        if available.is_empty() {
+            return None;
+        }
+
+        let healthy: Vec<&ProxyToken> = available
+            .iter()
+            .copied()
+            .filter(|t| self.qos_guardian.is_healthy(&t.account_id))
+            .collect();
+        if !healthy.is_empty() {
+            available = healthy;
+        }
+
+        available.into_iter().max_by(|a, b| {
+            let ha = Self::rendezvous_hash_64(affinity_key, &a.account_id);
+            let hb = Self::rendezvous_hash_64(affinity_key, &b.account_id);
+            ha.cmp(&hb).then_with(|| b.account_id.cmp(&a.account_id))
+        })
     }
 
     fn select_with_p2c_for_model<'a>(
@@ -4610,15 +4571,7 @@ impl TokenManager {
             .tokens
             .iter()
             .map(|e| e.value().clone())
-            .filter(|token| {
-                if token.validation_blocked
-                    && (token.validation_blocked_until == 0
-                        || token.validation_blocked_until > now_ts)
-                {
-                    return false;
-                }
-                true
-            })
+            .filter(|token| !token.validation_blocked)
             .collect();
         tokens_snapshot.retain(|token| !excluded_accounts.contains(&token.account_id));
         if let Some(allowed) = allowed_accounts {
@@ -4845,24 +4798,8 @@ impl TokenManager {
                     // 该账号尚未刷新 available_models（冷启动未刷新的账号）：退回 model_quotas 归一化桶兜底
                     return t.model_quotas.contains_key(&normalized_target);
                 }
-                // Step A: 精确匹配（含档位后缀的完整名，如 gemini-4-argon-high / claude-opus-5-5-high / claude-opus-4-6-thinking）
-                if t.available_models.contains(&target_lower) {
+                if Self::catalog_matches_model(&t.available_models, &target_lower, &base_name) {
                     return true;
-                }
-                // Step B: 基名匹配（剥离档位后缀，如 gemini-4-argon-high → gemini-4-argon，或 claude-opus-4-6 → claude-opus-4-6-thinking）
-                if !base_name.is_empty() {
-                    if t.available_models.contains(&base_name) {
-                        return true;
-                    }
-                    if t.available_models.iter().any(|m| {
-                        let m_base = crate::proxy::common::model_mapping::strip_tier_suffix(m);
-                        m == &base_name
-                            || m_base == base_name
-                            || m.starts_with(&format!("{}-", base_name))
-                            || m.starts_with(&format!("{}@", base_name))
-                    }) {
-                        return true;
-                    }
                 }
                 // Step C: 高阶模型与专属独立配额组能力推导（对齐 line 2613 accounts_with_capability 判定，涵盖 Argon 独立配额组）
                 if Self::token_supports_advanced_model(t, target_model) {
@@ -5073,10 +5010,7 @@ impl TokenManager {
                                 )
                                 .unwrap_or_else(|| target_model.to_string());
 
-                            let is_validation_blocked = preferred_token.validation_blocked
-                                && (preferred_token.validation_blocked_until == 0
-                                    || preferred_token.validation_blocked_until
-                                        > chrono::Utc::now().timestamp());
+                            let is_validation_blocked = preferred_token.validation_blocked;
 
                             let is_rate_limited = self
                                 .is_rate_limited(
@@ -5259,10 +5193,7 @@ impl TokenManager {
                                 && !(quota_protection_enabled
                                     && t.protected_models.contains(&normalized_target))
                                 && !self.qos_guardian.is_jailed_or_probing(&t.account_id)
-                                && !(t.validation_blocked
-                                    && (t.validation_blocked_until == 0
-                                        || t.validation_blocked_until
-                                            > chrono::Utc::now().timestamp()))
+                                && !t.validation_blocked
                                 && t.model_quotas
                                     .get(&normalized_target)
                                     .or_else(|| t.model_quotas.get(target_model))
@@ -5274,10 +5205,7 @@ impl TokenManager {
                         let is_qos_jailed = self
                             .qos_guardian
                             .is_jailed_or_probing(&bound_token.account_id);
-                        let is_validation_blocked = bound_token.validation_blocked
-                            && (bound_token.validation_blocked_until == 0
-                                || bound_token.validation_blocked_until
-                                    > chrono::Utc::now().timestamp());
+                        let is_validation_blocked = bound_token.validation_blocked;
 
                         if is_validation_blocked {
                             tracing::warn!(
@@ -5463,10 +5391,7 @@ impl TokenManager {
                                         && !(quota_protection_enabled
                                             && t.protected_models.contains(&normalized_target))
                                         && !self.qos_guardian.is_jailed_or_probing(&t.account_id)
-                                        && !(t.validation_blocked
-                                            && (t.validation_blocked_until == 0
-                                                || t.validation_blocked_until
-                                                    > chrono::Utc::now().timestamp()))
+                                        && !t.validation_blocked
                                         && t.model_quotas
                                             .get(&normalized_target)
                                             .or_else(|| t.model_quotas.get(target_model))
@@ -5537,13 +5462,30 @@ impl TokenManager {
                         }
                     }
 
-                    if let Some(selected) = self.select_with_p2c_for_model(
-                        &non_limited,
-                        &attempted,
-                        target_model,
-                        &normalized_target,
-                        quota_protection_enabled,
-                    ) {
+                    // Only key affinity with an actual key uses a deterministic anchor.
+                    // An exhausted anchor must not trigger a second selection here.
+                    let anchor_key = session_id.filter(|_| {
+                        scheduling.resolve_affinity_scope()
+                            == crate::proxy::sticky_config::AffinityScope::ApiKey
+                    });
+                    let selected_opt = match anchor_key {
+                        Some(sid) => self.select_deterministic_anchor_for_model(
+                            &non_limited,
+                            &attempted,
+                            &normalized_target,
+                            quota_protection_enabled,
+                            sid,
+                        ),
+                        None => self.select_with_p2c_for_model(
+                            &non_limited,
+                            &attempted,
+                            target_model,
+                            &normalized_target,
+                            quota_protection_enabled,
+                        ),
+                    };
+
+                    if let Some(selected) = selected_opt {
                         target_token = Some(selected.clone());
                         need_update_last_used =
                             Some((selected.account_id.clone(), std::time::Instant::now()));
@@ -6188,7 +6130,17 @@ impl TokenManager {
         let Ok(serialized) = serde_json::to_string_pretty(&content) else {
             return false;
         };
-        std::fs::write(path, serialized).is_ok()
+        match crate::utils::fs::write_atomic(&path, serialized.as_bytes()) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to clear persisted live limits for {}: {}",
+                    account_id,
+                    error
+                );
+                false
+            }
+        }
     }
 
     /// 标记账号请求成功，重置连续失败计数
@@ -6349,9 +6301,7 @@ impl TokenManager {
         let now_ts = chrono::Utc::now().timestamp();
         self.tokens.iter().any(|entry| {
             let token = entry.value();
-            if token.validation_blocked
-                && (token.validation_blocked_until == 0 || token.validation_blocked_until > now_ts)
-            {
+            if token.validation_blocked {
                 return false;
             }
             allowed_accounts
@@ -6397,11 +6347,9 @@ impl TokenManager {
                 if token.is_model_forbidden(model) {
                     return false;
                 }
-                // 验证锁定且未过期的账号跳过
+                // 验证锁只有权威探针成功或用户显式解除才能清除。
                 if token.validation_blocked {
-                    if token.validation_blocked_until == 0 || token.validation_blocked_until > now {
-                        return false;
-                    }
+                    return false;
                 }
 
                 // 生图独立大池判定
@@ -6690,15 +6638,11 @@ impl TokenManager {
 
             // 0.1 验证锁定中或禁用状态
             if token.validation_blocked {
-                let now = chrono::Utc::now().timestamp();
-                if token.validation_blocked_until == 0 || token.validation_blocked_until > now {
-                    tracing::debug!(
-                        "[Fallback Check] Account {} is validation blocked until {}, skipping",
-                        token.email,
-                        token.validation_blocked_until
-                    );
-                    continue;
-                }
+                tracing::debug!(
+                    "[Fallback Check] Account {} is validation blocked, skipping",
+                    token.email
+                );
+                continue;
             }
 
             // 1. 检查是否被限流（兼顾全账号级与特定模型级 QuotaExhausted）
@@ -6736,17 +6680,7 @@ impl TokenManager {
                 let has_cap = if token.available_models.is_empty() {
                     token.model_quotas.contains_key(&normalized_target)
                 } else {
-                    token.available_models.contains(&target_lower)
-                        || (!base_name.is_empty() && token.available_models.contains(&base_name))
-                        || (!base_name.is_empty()
-                            && token.available_models.iter().any(|m| {
-                                let m_base =
-                                    crate::proxy::common::model_mapping::strip_tier_suffix(m);
-                                m == &base_name
-                                    || m_base == base_name
-                                    || m.starts_with(&format!("{}-", base_name))
-                                    || m.starts_with(&format!("{}@", base_name))
-                            }))
+                    Self::catalog_matches_model(&token.available_models, &target_lower, &base_name)
                         || Self::token_supports_advanced_model(token, target_model)
                         || (normalized_target != "claude"
                             && token.model_quotas.contains_key(&normalized_target))
@@ -7356,7 +7290,7 @@ impl TokenManager {
             return None;
         }
         if model
-            .and_then(crate::proxy::rate_limit::normalize_image_model_id)
+            .and_then(crate::proxy::common::model_mapping::normalize_to_standard_id)
             .is_some()
         {
             match crate::modules::account::lock_account_file_updates() {
@@ -7694,7 +7628,8 @@ impl TokenManager {
         error_body: &str,
         info: &crate::proxy::rate_limit::RateLimitInfo,
     ) {
-        let Some(model_key) = model.and_then(crate::proxy::rate_limit::normalize_image_model_id)
+        let Some(model_key) =
+            model.and_then(crate::proxy::common::model_mapping::normalize_to_standard_id)
         else {
             return;
         };
@@ -7756,8 +7691,8 @@ impl TokenManager {
         let Ok(serialized) = serde_json::to_string_pretty(&content) else {
             return;
         };
-        if let Err(e) = std::fs::write(&path, serialized) {
-            tracing::debug!("Failed to persist live limit for {}: {}", account_id, e);
+        if let Err(e) = crate::utils::fs::write_atomic(&path, serialized.as_bytes()) {
+            tracing::warn!("Failed to persist live limit for {}: {}", account_id, e);
         }
     }
 
@@ -7812,8 +7747,8 @@ impl TokenManager {
             let Ok(serialized) = serde_json::to_string_pretty(&content) else {
                 return;
             };
-            if let Err(error) = std::fs::write(&path, serialized) {
-                tracing::debug!("Failed to clear live limit for {}: {}", account_id, error);
+            if let Err(error) = crate::utils::fs::write_atomic(&path, serialized.as_bytes()) {
+                tracing::warn!("Failed to clear live limit for {}: {}", account_id, error);
                 return;
             }
         }
@@ -9148,13 +9083,14 @@ impl TokenManager {
         block_until: i64,
         reason: &str,
     ) -> Result<(), String> {
-        // 1. Update memory
-        if let Some(mut token) = self.tokens.get_mut(account_id) {
-            token.validation_blocked = true;
-            token.validation_blocked_until = block_until;
+        if crate::models::account::is_non_account_403_error(reason) {
+            tracing::debug!(
+                account_id,
+                "Ignoring non-account HTML/endpoint 403 response for account validation"
+            );
+            return Ok(());
         }
 
-        // 2. Persist to disk
         let path = self
             .data_dir
             .join("accounts")
@@ -9163,77 +9099,26 @@ impl TokenManager {
             return Err(format!("Account file not found: {:?}", path));
         }
 
-        // [NEW] 尝试从消息中提取验证链接 (#1522)
-        let extracted_url = if let Ok(parsed_json) =
-            serde_json::from_str::<serde_json::Value>(reason)
-        {
-            // 尝试从特定的 Google RPC error 结构中取
-            let mut url = None;
-            if let Some(details) = parsed_json.pointer("/error/details") {
-                if let Some(arr) = details.as_array() {
-                    for detail in arr {
-                        if let Some(meta) = detail.get("metadata") {
-                            if let Some(v_url) = meta.get("validation_url").and_then(|v| v.as_str())
-                            {
-                                url = Some(v_url.to_string());
-                                break;
-                            }
-                            if let Some(a_url) = meta.get("appeal_url").and_then(|v| v.as_str()) {
-                                url = Some(a_url.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            url
-        } else {
-            // 回退方案：通过更严格的正则及反序列化解码可能的 \u0026
-            let url_regex = regex::Regex::new(r#"https://[^\s"'\\]+"#).unwrap();
-            url_regex.find(reason).map(|m| {
-                let raw_url = m.as_str().to_string();
-                raw_url.replace("\\u0026", "&")
-            })
-        };
-
-        if let Some(ref url) = extracted_url {
-            if let Some(mut token) = self.tokens.get_mut(account_id) {
-                token.validation_url = Some(url.clone());
-            }
-        }
-
-        // [FIX] 403 人机验证阻断时，同步标记 proxy_disabled = true，确保前端直接展示禁用反代状态并停止参与调度
-        // 关键防护：此为系统锁调用，manual_intent 必须传 false，严禁把验证阻断写成“用户手动禁用”！
-        let _ = crate::modules::account::toggle_proxy_status_with_intent(
-            account_id,
-            false,
-            Some("validation_required"),
-            false,
-        );
-
+        // 账号文件是唯一权威源：先原子落盘，再移除内存池与粘性会话。
+        let account_id_owned = account_id.to_string();
         let reason_owned = reason.to_string();
-        update_account_json(&path, move |account| {
-            account["validation_blocked"] = serde_json::Value::Bool(true);
-            account["validation_blocked_until"] =
-                serde_json::Value::Number(serde_json::Number::from(block_until));
-            account["validation_blocked_reason"] = serde_json::Value::String(reason_owned);
-            if let Some(url) = extracted_url {
-                account["validation_url"] = serde_json::Value::String(url);
-            }
+        tokio::task::spawn_blocking(move || {
+            crate::modules::account::mark_account_validation_blocked(
+                &account_id_owned,
+                block_until,
+                &reason_owned,
+            )
         })
-        .await?;
+        .await
+        .map_err(|e| format!("validation block task panicked: {}", e))??;
 
-        // Clear sticky session if blocked
-        self.session_accounts
-            .retain(|_, v| v.as_str() != account_id);
-
+        self.remove_account_and_clear_locks(account_id).await;
         tracing::info!(
             "🚫 Account {} validation blocked until {} (reason: {})",
             account_id,
             block_until,
             reason
         );
-
         Ok(())
     }
 
@@ -9352,6 +9237,201 @@ mod tests {
     use std::cmp::Ordering;
     use std::time::Duration;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn account_update_preserves_credentials_when_temp_file_cannot_be_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping permission fault injection when running as root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        let original = br#"{"id":"test","token":{"refresh_token":"keep"}}"#;
+        std::fs::write(&path, original).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            update_account_json(&path, |account| {
+                account["token"]["refresh_token"] = "new".into();
+            }),
+        )
+        .await
+        .expect("account update must not deadlock");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(result.is_err(), "failed temporary write must be reported");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_account_updates_preserve_both_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        std::fs::write(&path, br#"{"token":{"refresh_token":"old"}}"#).unwrap();
+        let (token_result, project_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                update_account_json(&path, |account| {
+                    account["token"]["refresh_token"] = "new".into();
+                }),
+                update_account_json(&path, |account| {
+                    account["token"]["project_id"] = "project".into();
+                })
+            )
+        })
+        .await
+        .expect("concurrent account updates must not deadlock");
+        token_result.unwrap();
+        project_result.unwrap();
+        let account: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(account["token"]["refresh_token"], "new");
+        assert_eq!(account["token"]["project_id"], "project");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_live_limits_preserves_credentials_when_atomic_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping permission fault injection when running as root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let path = accounts.join("test.json");
+        let original =
+            br#"{"id":"test","token":{"refresh_token":"keep"},"live_limited_models":{"model":{}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let manager = TokenManager::new(dir.path().to_path_buf());
+        std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let success = manager.clear_all_persisted_live_limits("test");
+        std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!success);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disable_account_reports_write_failure_and_preserves_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping permission fault injection when running as root");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let path = accounts.join("test.json");
+        let token = crate::models::token::TokenData::new(
+            "access".into(),
+            "keep".into(),
+            3600,
+            Some("test@example.com".into()),
+            None,
+            None,
+            true,
+            None,
+        );
+        let account =
+            crate::models::account::Account::new("test".into(), "test@example.com".into(), token);
+        let original = serde_json::to_vec(&account).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let manager = TokenManager::new(dir.path().to_path_buf());
+        std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.disable_account("test", "test"),
+        )
+        .await
+        .expect("account disable must not deadlock");
+        std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let loaded = tokio::time::timeout(Duration::from_secs(5), manager.load_accounts())
+            .await
+            .expect("account reload must not deadlock")
+            .unwrap();
+        assert_eq!(loaded, 1);
+        assert!(manager.tokens.contains_key("test"));
+    }
+
+    #[tokio::test]
+    async fn test_gateway_validation_block_keeps_account_when_error_is_html() {
+        let sandbox = crate::modules::config::TestDataDirGuard::new("gateway_html_validation");
+        let accounts = sandbox.dir.join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let path = accounts.join("validation-test.json");
+        let token = crate::models::TokenData::new(
+            "fixture-access".into(),
+            "fixture-refresh".into(),
+            3600,
+            Some("validation@example.invalid".into()),
+            None,
+            None,
+            true,
+            None,
+        );
+        let account = crate::models::Account::new(
+            "validation-test".into(),
+            "validation@example.invalid".into(),
+            token,
+        );
+        let original = serde_json::to_vec(&account).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let manager = TokenManager::new(sandbox.dir.clone());
+            manager.load_accounts().await.unwrap();
+            assert!(manager.tokens.contains_key("validation-test"));
+            let until = chrono::Utc::now().timestamp() + 600;
+            manager
+                .set_validation_block_public(
+                    "validation-test",
+                    until,
+                    "<!doctype html><html><title>Gateway error</title></html>",
+                )
+                .await
+                .unwrap();
+            let html_preserved_pool = manager.tokens.contains_key("validation-test");
+            let html_preserved_file = std::fs::read(&path).unwrap() == original;
+
+            manager
+                .set_validation_block_public(
+                    "validation-test",
+                    until,
+                    r#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}"#,
+                )
+                .await
+                .unwrap();
+            let persisted: crate::models::Account =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            (
+                html_preserved_pool,
+                html_preserved_file,
+                persisted.validation_blocked,
+                manager.tokens.contains_key("validation-test"),
+            )
+        })
+        .await;
+
+        let (html_preserved_pool, html_preserved_file, json_blocked, json_in_pool) =
+            result.expect("gateway validation block must not deadlock");
+        assert!(
+            html_preserved_pool && html_preserved_file,
+            "HTML must not change the account file or token pool"
+        );
+        assert!(
+            json_blocked && !json_in_pool,
+            "a real validation response must still block the account"
+        );
+    }
+
     #[tokio::test]
     async fn test_set_forbidden_location_unsupported_does_not_poison_memory_or_sticky_session() {
         let tmp_root = std::env::temp_dir().join(format!(
@@ -9416,6 +9496,111 @@ mod tests {
                 .map(|b| b.account_id.as_str()),
             Some("acc-loc"),
             "location 403 must preserve existing sticky session"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn set_forbidden_uberproxy_preserves_pool_and_sticky_session() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-token-manager-test-uberproxy-403-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let future_reset = chrono::DateTime::from_timestamp(now + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let acc_json = serde_json::json!({
+            "id": "acc-uber",
+            "email": "user@example.com",
+            "token": {
+                "access_token": "atk-test",
+                "refresh_token": "rtk-test",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "quota": {
+                "last_updated": now,
+                "models": [
+                    { "name": "gemini-3.8-flash-high", "percentage": 80, "reset_time": future_reset }
+                ]
+            },
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            accounts_dir.join("acc-uber.json"),
+            serde_json::to_string_pretty(&acc_json).unwrap(),
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        manager.load_accounts().await.unwrap();
+        assert_eq!(manager.tokens.len(), 1);
+        manager.session_accounts.insert(
+            "sess-uber".to_string(),
+            SessionAccountBinding::new("acc-uber".to_string()),
+        );
+
+        let uberproxy_html = r#"<!DOCTYPE html>
+<html>
+<head><title>&Uuml;berProxy: Error 403</title></head>
+<body>
+<p>Error Code 69: Access to this sandbox service has been restricted to Google-internal users under Sandbox Service Lockdown (go/service-lockdown).</p>
+<a id="columbo403-link" href="https://columbo403.corp.google.com/up403?acl_name=uberproxy&amp;client=203.0.113.1">Debug</a>
+</body>
+</html>"#;
+
+        manager
+            .set_forbidden_with_models(
+                "acc-uber",
+                uberproxy_html,
+                Some("gemini-3.8-flash-high"),
+                Some("gemini-3.8-flash-high"),
+            )
+            .await
+            .unwrap();
+
+        let token = manager
+            .tokens
+            .get("acc-uber")
+            .expect("ÜberProxy HTML 403 must keep account in pool");
+        assert!(
+            token.forbidden_models.is_empty(),
+            "ÜberProxy HTML 403 must not freeze any model: {:?}",
+            token.forbidden_models
+        );
+        drop(token);
+
+        assert_eq!(
+            manager
+                .session_accounts
+                .get("sess-uber")
+                .as_deref()
+                .map(|b| b.account_id.as_str()),
+            Some("acc-uber"),
+            "ÜberProxy HTML 403 must preserve existing sticky session"
+        );
+
+        let custom_mapping = tokio::sync::RwLock::new(std::collections::HashMap::new());
+        let allowed_scope: std::collections::HashSet<String> =
+            ["acc-uber".to_string()].into_iter().collect();
+        let gate = crate::proxy::common::model_gate::gate_inbound_model_scoped(
+            Some("gemini-3.8-flash-high"),
+            &custom_mapping,
+            &manager,
+            Some(&allowed_scope),
+        )
+        .await;
+        assert!(
+            matches!(gate, crate::proxy::common::model_gate::ModelGate::Allow(_)),
+            "subsequent model_gate check must allow request instead of returning 503, got: {:?}",
+            gate
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
@@ -10138,7 +10323,11 @@ mod tests {
         })
         .await
         .unwrap();
-        manager.load_single_account(&account_path).await.unwrap();
+        let loaded = manager.load_single_account(&account_path).await.unwrap();
+        assert!(
+            loaded.is_none(),
+            "expired cooldown must not clear validation lock"
+        );
 
         let updated: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&account_path).unwrap()).unwrap();
@@ -10146,7 +10335,7 @@ mod tests {
             updated["live_limited_models"]["gemini-3-pro-image"],
             live_limit
         );
-        assert_eq!(updated["validation_blocked"], false);
+        assert_eq!(updated["validation_blocked"], true);
         assert_eq!(
             updated["protected_models"],
             serde_json::json!(["gemini-3-flash"])
@@ -10236,7 +10425,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_concurrent_image_limits_persist_and_clear_exact_bucket() {
+    async fn task_concurrent_image_and_text_limits_persist_and_clear_exact_bucket() {
         let tmp_root = std::env::temp_dir().join(format!(
             "antigravity-live-limit-test-{}",
             uuid::Uuid::new_v4()
@@ -10277,6 +10466,26 @@ mod tests {
         assert!(
             flash_limit["until"].as_i64().unwrap() - chrono::Utc::now().timestamp() > 71 * 3600
         );
+
+        let text_model = "gemini-3-flash";
+        manager.record_rate_limit_atomic(
+            account_id,
+            429,
+            None,
+            body,
+            Some(text_model),
+            &[60, 300],
+            TrackerParserMode::Current,
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&account_path).unwrap()).unwrap();
+        let text_limit = &persisted["live_limited_models"][text_model];
+        assert_eq!(text_limit["status"], 429);
+        assert!(crate::proxy::rate_limit::is_active_persisted_long_limit(
+            text_model,
+            &serde_json::from_value(text_limit.clone()).unwrap(),
+            chrono::Utc::now().timestamp(),
+        ));
 
         manager.clear_persisted_live_limit(account_id, Some("gemini-3.1-flash-image-4k"));
         std::thread::scope(|scope| {
@@ -11927,14 +12136,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_optimistic_reset_rescues_all_accounts_transiently_rate_limited() {
+    async fn test_get_token_waits_for_transient_cooldown() {
         let temp_dir = tempfile::tempdir().unwrap();
         let manager = TokenManager::new(temp_dir.path().to_path_buf());
 
+        const MODEL: &str = "gemini-3.1-pro-high";
+        let bucket = crate::proxy::common::model_mapping::normalize_to_standard_id(MODEL).unwrap();
         let mut quotas = HashMap::new();
-        quotas.insert("gemini-3-pro-high".to_string(), 100);
+        quotas.insert(bucket.clone(), 100);
         let mut limits = HashMap::new();
-        limits.insert("gemini-3-pro-high".to_string(), 64000);
+        limits.insert(bucket.clone(), 64000);
 
         let token1 = ProxyToken {
             account_id: "acc_transient_1".to_string(),
@@ -11944,7 +12155,7 @@ mod tests {
             timestamp: chrono::Utc::now().timestamp() + 3600,
             email: "acc1@example.com".to_string(),
             account_path: temp_dir.path().join("acc1.json"),
-            project_id: None,
+            project_id: Some("test-project".to_string()),
             subscription_tier: Some("PRO".to_string()),
             remaining_quota: Some(100),
             priority: 0,
@@ -11976,38 +12187,32 @@ mod tests {
 
         manager.tokens.insert(token1.account_id.clone(), token1);
 
-        // 模拟遭遇单次 429 导致账号被锁定 5 秒 (wait_sec = 5 > 2s)
-        manager.rate_limit_tracker.parse_from_error(
+        // #3685: a short 429 must expire before the account can be reused.
+        let tracker = &manager.rate_limit_tracker;
+        tracker.parse_from_error(
             "acc_transient_1",
             429,
-            None,
-            r#"{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota)."}}"#,
-            Some("gemini-3-pro-high".to_string()),
-            &[60, 300],
+            Some("2"),
+            r#"{"error":{"code":429,"message":"Rate limit exceeded"}}"#,
+            Some(bucket.clone()),
+            &[2],
         );
-
-        assert!(manager
-            .rate_limit_tracker
-            .is_rate_limited("acc_transient_1", Some("gemini-3-pro-high")));
-        let wait = manager
-            .rate_limit_tracker
-            .get_remaining_wait("acc_transient_1", Some("gemini-3-pro-high"));
+        let limited = || tracker.is_rate_limited("acc_transient_1", Some(&bucket));
+        assert!(limited());
+        let request = manager.get_token("gemini", false, None, MODEL);
+        tokio::pin!(request);
         assert!(
-            wait > 2,
-            "Wait must be > 2s to test Layer 2 optimistic reset trigger"
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut request)
+                .await
+                .is_err()
         );
-
-        // [Issue #3506 核心断言] 发起新请求时，TokenManager 检测到全池受限但仅为瞬态 RateLimitExceeded，
-        // 必须成功触发乐观重置并解救账号，严禁直接抛出 503 "All accounts limited"
-        let res = manager
-            .get_token("gemini", false, None, "gemini-3.1-pro-high")
-            .await;
-        assert!(
-            res.is_ok(),
-            "Optimistic reset must rescue transiently rate limited account instead of returning 503 error"
-        );
-        let (token_str, _, _, _, _) = res.unwrap();
-        assert_eq!(token_str, "token1");
+        assert!(limited(), "selection must not erase a live cooldown");
+        let (token, _, _, _, _) = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+            .await
+            .expect("selection stalled")
+            .expect("account should recover after cooldown");
+        assert_eq!(token, "token1");
+        assert!(!limited());
     }
 
     #[tokio::test]
@@ -16385,6 +16590,127 @@ mod tests {
             err_msg.contains("Exclusive model binding"),
             "error message must clearly indicate exclusive binding: {}",
             err_msg
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_api_key_affinity_deterministic_anchor_across_restarts_and_failover() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("ats-hrw-anchor-{}", uuid::Uuid::new_v4()));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        for id in ["acc-a", "acc-b", "acc-c", "acc-d"] {
+            let acc_json = serde_json::json!({
+                "id": id,
+                "email": format!("{id}@example.com"),
+                "token": {
+                    "access_token": format!("atk-{id}"),
+                    "refresh_token": format!("rtk-{id}"),
+                    "expires_in": 3600,
+                    "expiry_timestamp": now + 3600,
+                    "project_id": "test-project"
+                },
+                "disabled": false,
+                "quota": {
+                    "models": [
+                        { "name": "gemini-2.5-flash", "percentage": 100, "reset_time": "2026-12-31T00:00:00Z" }
+                    ]
+                },
+                "created_at": now,
+                "last_used": now
+            });
+            std::fs::write(
+                accounts_dir.join(format!("{id}.json")),
+                serde_json::to_string_pretty(&acc_json).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let affinity_key = "apikey:user-token-alpha";
+        let excluded = HashSet::new();
+
+        // Simulate two independent restarts loading the same account pool.
+        let m1 = TokenManager::new(tmp_root.clone());
+        m1.load_accounts().await.unwrap();
+        m1.update_sticky_config(crate::proxy::sticky_config::StickySessionConfig {
+            mode: crate::proxy::sticky_config::SchedulingMode::CacheFirst,
+            affinity_scope: crate::proxy::sticky_config::AffinityScope::ApiKey,
+            ..Default::default()
+        })
+        .await;
+
+        let m2 = TokenManager::new(tmp_root.clone());
+        m2.load_accounts().await.unwrap();
+        m2.update_sticky_config(crate::proxy::sticky_config::StickySessionConfig {
+            mode: crate::proxy::sticky_config::SchedulingMode::CacheFirst,
+            affinity_scope: crate::proxy::sticky_config::AffinityScope::ApiKey,
+            ..Default::default()
+        })
+        .await;
+
+        let (_, _, _, first_pick, _) = m1
+            .get_token_filtered(
+                "gemini",
+                false,
+                Some(affinity_key),
+                "gemini-2.5-flash",
+                &excluded,
+            )
+            .await
+            .expect("first manager should pick an anchor");
+
+        let (_, _, _, second_pick, _) = m2
+            .get_token_filtered(
+                "gemini",
+                false,
+                Some(affinity_key),
+                "gemini-2.5-flash",
+                &excluded,
+            )
+            .await
+            .expect("restarted manager should pick an anchor");
+
+        assert_eq!(
+            first_pick, second_pick,
+            "ApiKey affinity must deterministically select the same anchor across restarts"
+        );
+
+        // When the primary anchor is excluded (hard failure), both managers must deterministically
+        // fall back to the exact same secondary anchor.
+        let mut excluded_primary = HashSet::new();
+        excluded_primary.insert(first_pick.clone());
+        m1.clear_session_binding(affinity_key);
+        m2.clear_session_binding(affinity_key);
+
+        let (_, _, _, failover_1, _) = m1
+            .get_token_filtered(
+                "gemini",
+                false,
+                Some(affinity_key),
+                "gemini-2.5-flash",
+                &excluded_primary,
+            )
+            .await
+            .expect("m1 failover should succeed");
+        let (_, _, _, failover_2, _) = m2
+            .get_token_filtered(
+                "gemini",
+                false,
+                Some(affinity_key),
+                "gemini-2.5-flash",
+                &excluded_primary,
+            )
+            .await
+            .expect("m2 failover should succeed");
+
+        assert_ne!(failover_1, first_pick);
+        assert_eq!(
+            failover_1, failover_2,
+            "Failover anchor must also be deterministic across restarts"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
