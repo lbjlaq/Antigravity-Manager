@@ -5,6 +5,26 @@
 
 ---
 
+## am-v0.0.21 (2026-12-20)
+
+### English
+
+- **Fix Antigravity 2.40+ 1-Hour `unauthorized_client` Sign-Out, Dual-Channel OAuth & Quota Track** ([Issue #4351](https://github.com/lbjlaq/Antigravity-Manager/issues/4351)):
+  - Add `antigravity_unified` OAuth channel (`884354919052-...`, `is_gcp_tos: false`) and `token.channel_tokens` to store both personal and Enterprise/Unified credentials under the same email without duplication or overwriting.
+  - Auto-rebuild missing `gemini/antigravity-unified` Keychain slot and `antigravity-unified-session` marker on Antigravity `>= 2.40.0` switches, while allowing legacy personal-only accounts to switch with a non-blocking warning toast.
+  - Fix `getAccountTier` to prioritize `loadCodeAssist` `subscription_tier` / `raw_tier` so personal accounts authorized via Enterprise/Unified channel display `FREE` / `PRO` / `ULTRA` accurately instead of `ENTERPRISE`.
+  - Auto-retry `retrieveUserQuotaSummary` and `fetchAvailableModels` with `X-Aicode-Account-Track: consumer` when `project_id` is `aicode-consumers` or on `403 SUBSCRIPTION_REQUIRED`, restoring accurate weekly quota without polluting enterprise accounts.
+  - Default "Add Account" OAuth to Enterprise/Unified, add clickable channel status badges (`Dual` / `Ent` / `Per`) for one-click re-auth, add an announcement bell in the navbar and a one-time 2.40+ notice modal with full 12-language i18n support.
+
+### 中文
+
+- **修复 Antigravity 2.40+ 约 1 小时续期 `unauthorized_client` 掉线、双通道 OAuth 存储与配额查询**（[Issue #4351](https://github.com/lbjlaq/Antigravity-Manager/issues/4351)）：
+  - 新增 `antigravity_unified` 通道定义（`884354919052-...`，`is_gcp_tos: false`）与 `token.channel_tokens` 字段，同一邮箱自动合并保存新旧通道凭证，不重复、不覆盖。
+  - 切换至 Antigravity `>= 2.40.0` 时自动重建缺失的 `gemini/antigravity-unified` Keychain 槽位与 `antigravity-unified-session` 标记；对仅含旧个人通道的账号允许切换并弹出警告提示。
+  - 修正 `getAccountTier` 订阅标签优先级，优先使用 `loadCodeAssist` 返回的 `subscription_tier` / `raw_tier`，避免使用企业/Unified 通道授权的个人号被误标为 `ENTERPRISE`。
+  - 配额查询在 `project_id` 为 `aicode-consumers` 或遇到 `403 SUBSCRIPTION_REQUIRED` 时自动补带 `X-Aicode-Account-Track: consumer` 重试，同时不影响企业账号真实配额。
+  - 「添加账号」默认选中企业/Unified 通道并补充说明，账号列表新增可点击通道徽章（`双通道` / `企` / `个`）一键补齐授权，右上角新增系统公告图标与 2.40+ 一次性升级提醒弹窗（完整支持 12 国语言）。
+
 ## am-v0.0.20 (2026-12-17)
 
 ### English

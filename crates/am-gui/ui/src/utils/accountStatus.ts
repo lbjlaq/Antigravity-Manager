@@ -21,12 +21,14 @@ export function getAccountTier(account: {
         clientKey.includes('vertex'))
   );
 
-  if (rawTier?.includes('enterprise') || rawTier?.startsWith('gcp_') || isEnterpriseClient) {
+  if (rawTier?.includes('enterprise') || rawTier?.startsWith('gcp_')) {
     return 'ENTERPRISE';
   }
 
   if (rawTier?.includes('plus') || ((!rawTier || rawTier === 'free') && account.quota?.raw_tier?.toLowerCase().includes('plus'))) return 'PLUS';
-  if (!rawTier) return 'FREE';
+  if (!rawTier) {
+    return isEnterpriseClient ? 'ENTERPRISE' : 'FREE';
+  }
 
   if (rawTier.includes('ultra') || rawTier.includes('helium')) return 'ULTRA';
   if (rawTier.includes('free') || rawTier.includes('starter')) return 'FREE';

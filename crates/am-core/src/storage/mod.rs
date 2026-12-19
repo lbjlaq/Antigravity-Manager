@@ -606,6 +606,7 @@ mod tests {
                 id_token: None,
                 oauth_client_key: None,
                 is_gcp_tos: None,
+                channel_tokens: None,
             }
         });
         serde_json::from_value(val).unwrap()

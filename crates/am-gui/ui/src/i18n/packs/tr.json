@@ -586,5 +586,15 @@
   "toolbox_log_guard_toast_rule_installed": "Koruma kuralı ~/.gemini/GEMINI.md içine eklendi",
   "toolbox_log_guard_toast_rule_uninstalled": "Koruma kuralı ~/.gemini/GEMINI.md içinden kaldırıldı",
   "settings_launch_args_title": "Ek Başlatma Argümanları",
-  "settings_launch_args_desc": "Boşlukla ayrılmış; yeniden başlatmada uygulanır (--remote-debugging-port otomatik korunur)"
+  "settings_launch_args_desc": "Boşlukla ayrılmış; yeniden başlatmada uygulanır (--remote-debugging-port otomatik korunur)",
+  "add_acc_oauth_enterprise_240_note": "Antigravity 2.40+ için varsayılan kanaldır; kişisel kanaldaki 1 saatlik oturum kapanmasını önler",
+  "channel_dual": "Çift",
+  "channel_enterprise": "Kur",
+  "channel_personal": "Kiş",
+  "toast_switch_legacy_warning": " (Uyarı: bu hesap yalnızca eski kişisel kanal kimlik bilgilerine sahip; Antigravity 2.40+ sürümünde ~1 saat sonra unauthorized_client ile çıkış yapabilir. Kurumsal/Unified ile yeniden yetkilendirin.)",
+  "notice_unified_title": "Antigravity 2.40+ OAuth Kanal Bildirimi",
+  "notice_unified_badge": "Önemli",
+  "notice_unified_p1": "Antigravity 2.40+ artık Kurumsal / Unified kanalını kullanıyor. Yalnızca eski kişisel kanala sahip hesaplar geçiş yapabilir ancak ~1 saatlik yenilemede unauthorized_client ile çıkış yapabilir.",
+  "notice_unified_p2": "Tek tıkla Kurumsal / Unified kanalını yetkilendirmek için hesabın yanındaki kişisel kanal rozetine tıklayın (aynı e-posta altında birleştirilir).",
+  "notice_unified_ack": "Anladım (Tekrar gösterme)"
 }

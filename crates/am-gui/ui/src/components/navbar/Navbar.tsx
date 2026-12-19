@@ -1,7 +1,7 @@
 import React from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Minus, Square, Copy, X } from 'lucide-react';
+import { Minus, Square, Copy, X, Bell } from 'lucide-react';
 import { NavLogo } from './NavLogo';
 import { NavMenu, TabId } from './NavMenu';
 import { NavActions } from './NavActions';
@@ -82,6 +82,14 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           {/* 右侧 语言与主题切换圆钮群 */}
           <div className="flex-1 min-w-fit flex items-center justify-end gap-2" data-tauri-drag-region>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('am-open-announcement'))}
+              title={lang.startsWith('zh') ? '系统公告' : 'Announcements'}
+              className="p-1.5 rounded-lg text-gray-500 hover:text-gray-800 hover:bg-gray-100 dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-zinc-800/80 transition-colors cursor-pointer"
+            >
+              <Bell className="w-4 h-4" />
+            </button>
             <NavActions
               theme={theme}
               onThemeToggle={onThemeToggle}

@@ -586,5 +586,15 @@
   "toolbox_log_guard_toast_rule_installed": "Regra instalada em ~/.gemini/GEMINI.md",
   "toolbox_log_guard_toast_rule_uninstalled": "Regra removida de ~/.gemini/GEMINI.md",
   "settings_launch_args_title": "Argumentos extras de inicialização",
-  "settings_launch_args_desc": "Separados por espaço; aplicados ao reiniciar (--remote-debugging-port herdado automaticamente)"
+  "settings_launch_args_desc": "Separados por espaço; aplicados ao reiniciar (--remote-debugging-port herdado automaticamente)",
+  "add_acc_oauth_enterprise_240_note": "Padrão para Antigravity 2.40+ para evitar desconexões a cada 1 hora no canal pessoal",
+  "channel_dual": "Duplo",
+  "channel_enterprise": "Emp",
+  "channel_personal": "Pes",
+  "toast_switch_legacy_warning": " (Aviso: esta conta possui apenas credenciais do canal pessoal antigo e pode desconectar com unauthorized_client após ~1 hora no Antigravity 2.40+; reautorize via Empresa/Unified.)",
+  "notice_unified_title": "Aviso de canal OAuth no Antigravity 2.40+",
+  "notice_unified_badge": "Importante",
+  "notice_unified_p1": "O Antigravity 2.40+ agora usa o canal Empresa / Unified. Contas apenas com credenciais pessoais antigas ainda podem alternar, mas podem desconectar com unauthorized_client após ~1 hora.",
+  "notice_unified_p2": "Clique no selo do canal pessoal ao lado da conta para autorizar o canal Empresa / Unified em um clique (mesclado automaticamente no mesmo e-mail).",
+  "notice_unified_ack": "Entendi (Não mostrar novamente)"
 }

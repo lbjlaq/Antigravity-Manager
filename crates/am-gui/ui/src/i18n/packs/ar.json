@@ -586,5 +586,15 @@
   "toolbox_log_guard_toast_rule_installed": "تم تثبيت قاعدة الحماية في ~/.gemini/GEMINI.md",
   "toolbox_log_guard_toast_rule_uninstalled": "تمت إزالة قاعدة الحماية من ~/.gemini/GEMINI.md",
   "settings_launch_args_title": "وسائط التشغيل الإضافية",
-  "settings_launch_args_desc": "مفصولة بمسافات؛ تُطبّق عند إعادة التشغيل (يُحتفظ بـ --remote-debugging-port تلقائياً)"
+  "settings_launch_args_desc": "مفصولة بمسافات؛ تُطبّق عند إعادة التشغيل (يُحتفظ بـ --remote-debugging-port تلقائياً)",
+  "add_acc_oauth_enterprise_240_note": "القناة الافتراضية لـ Antigravity 2.40+ لتجنب تسجيل الخروج كل ساعة في القناة الشخصية",
+  "channel_dual": "مزدوج",
+  "channel_enterprise": "مؤسسة",
+  "channel_personal": "شخصي",
+  "toast_switch_legacy_warning": " (تحذير: يحتوي هذا الحساب على بيانات القناة الشخصية القديمة فقط وقد يتم تسجيل الخروج بسبب unauthorized_client بعد حوالي ساعة في Antigravity 2.40+؛ يرجى إعادة التفويض عبر قناة المؤسسة/Unified.)",
+  "notice_unified_title": "إشعار تغيير قناة OAuth في Antigravity 2.40+",
+  "notice_unified_badge": "مهم",
+  "notice_unified_p1": "يستخدم Antigravity 2.40+ الآن قناة المؤسسة / Unified. لا يزال بإمكان الحسابات ذات القناة الشخصية القديمة التبديل، لكنها قد تسجل الخروج بسبب unauthorized_client بعد حوالي ساعة.",
+  "notice_unified_p2": "انقر على شارة القناة الشخصية بجانب أي حساب لتفويض قناة المؤسسة / Unified بنقرة واحدة (يتم الدمج تحت نفس البريد الإلكتروني).",
+  "notice_unified_ack": "فهمت (عدم الإظهار مجدداً)"
 }

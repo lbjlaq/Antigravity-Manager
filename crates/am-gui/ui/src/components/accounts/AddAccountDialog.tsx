@@ -21,6 +21,7 @@ interface AddAccountDialogProps {
   onSuccess: () => Promise<void> | void;
   lang: string;
   reauthEmail?: string | null;
+  initialAccountType?: 'personal' | 'enterprise';
 }
 
 type Status = 'idle' | 'loading' | 'success' | 'error';
@@ -31,11 +32,12 @@ export function AddAccountDialog({
   onSuccess,
   lang,
   reauthEmail,
+  initialAccountType,
 }: AddAccountDialogProps) {
   const [activeTab, setActiveTab] = useState<'oauth' | 'token' | 'import'>(
     isTauri() ? 'oauth' : 'token'
   );
-  const [accountType, setAccountType] = useState<'personal' | 'enterprise'>('personal');
+  const [accountType, setAccountType] = useState<'personal' | 'enterprise'>('enterprise');
   const [refreshToken, setRefreshToken] = useState('');
   const [oauthUrl, setOauthUrl] = useState('');
   const [oauthUrlCopied, setOauthUrlCopied] = useState(false);
@@ -67,8 +69,11 @@ export function AddAccountDialog({
   useEffect(() => {
     if (isOpen) {
       resetState();
+      if (initialAccountType) {
+        setAccountType(initialAccountType);
+      }
     }
-  }, [isOpen, activeTab]);
+  }, [isOpen, activeTab, initialAccountType]);
 
   // Listen for generated OAuth URL event
   useEffect(() => {
@@ -512,6 +517,11 @@ export function AddAccountDialog({
                       ? tUi(lang, 'add_acc_oauth_enterprise_desc')
                       : tUi(lang, 'add_acc_oauth_desc')}
                   </p>
+                  {accountType === 'enterprise' && (
+                    <p className="text-[11px] text-blue-600 dark:text-blue-400 max-w-sm mx-auto">
+                      {tUi(lang, 'add_acc_oauth_enterprise_240_note')}
+                    </p>
+                  )}
                 </div>
               </div>
 

@@ -114,23 +114,24 @@ impl QuotaClient {
         endpoints: &[&str],
         access_token: &str,
         body: &Value,
+        account_track: Option<&str>,
     ) -> (Option<Value>, reqwest::StatusCode, String, Option<String>) {
         let mut last_status = reqwest::StatusCode::OK;
         let mut last_err_body = String::new();
         let mut last_net_err: Option<String> = None;
 
         for endpoint in endpoints {
-            match self
+            let mut req = self
                 .client
                 .post(*endpoint)
                 .timeout(std::time::Duration::from_secs(15))
                 .bearer_auth(access_token)
                 .header(reqwest::header::USER_AGENT, &self.ua)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .json(body)
-                .send()
-                .await
-            {
+                .header(reqwest::header::CONTENT_TYPE, "application/json");
+            if let Some(track) = account_track {
+                req = req.header("X-Aicode-Account-Track", track);
+            }
+            match req.json(body).send().await {
                 Ok(res) => {
                     let status = res.status();
                     last_status = status;
@@ -164,10 +165,49 @@ impl QuotaClient {
             serde_json::json!({})
         };
 
-        let (summary_res, models_res) = tokio::join!(
-            self.post_first_ok(&USER_QUOTA_SUMMARY_ENDPOINTS, access_token, &body),
-            self.post_first_ok(&FETCH_MODELS_ENDPOINTS, access_token, &body),
+        let initial_track = match project_id {
+            Some("aicode-consumers") => Some("consumer"),
+            _ => None,
+        };
+
+        let (mut summary_res, mut models_res) = tokio::join!(
+            self.post_first_ok(
+                &USER_QUOTA_SUMMARY_ENDPOINTS,
+                access_token,
+                &body,
+                initial_track
+            ),
+            self.post_first_ok(&FETCH_MODELS_ENDPOINTS, access_token, &body, initial_track),
         );
+
+        // 若不带 X-Aicode-Account-Track 时 retrieveUserQuotaSummary 返回 403 SUBSCRIPTION_REQUIRED，
+        // 说明该令牌可能是通过 Unified/884354919052 通道授权的个人账号，自动补带 consumer track 重试。
+        if initial_track.is_none()
+            && summary_res.0.is_none()
+            && summary_res.1 == reqwest::StatusCode::FORBIDDEN
+            && summary_res.2.contains("SUBSCRIPTION_REQUIRED")
+        {
+            let (retry_summary, retry_models) = tokio::join!(
+                self.post_first_ok(
+                    &USER_QUOTA_SUMMARY_ENDPOINTS,
+                    access_token,
+                    &body,
+                    Some("consumer"),
+                ),
+                self.post_first_ok(
+                    &FETCH_MODELS_ENDPOINTS,
+                    access_token,
+                    &body,
+                    Some("consumer"),
+                ),
+            );
+            if retry_summary.0.is_some() {
+                summary_res = retry_summary;
+            }
+            if retry_models.0.is_some() {
+                models_res = retry_models;
+            }
+        }
 
         if summary_res.0.is_some() || models_res.0.is_some() {
             let summary =

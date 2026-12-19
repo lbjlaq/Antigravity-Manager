@@ -88,6 +88,8 @@ export interface AccountItem {
   rawError?: string;
   refreshToken?: string;
   fingerprint?: string;
+  hasPersonalChannel?: boolean;
+  hasUnifiedChannel?: boolean;
 }
 
 interface AccountCheckboxProps {
@@ -251,6 +253,13 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [unifiedNoticeOpen, setUnifiedNoticeOpen] = useState(false);
+
+  useEffect(() => {
+    const onOpenAnnouncement = () => setUnifiedNoticeOpen(true);
+    window.addEventListener('am-open-announcement', onOpenAnnouncement);
+    return () => window.removeEventListener('am-open-announcement', onOpenAnnouncement);
+  }, []);
 
   // 视图模式切换：列表风格 (table) vs 卡片风格 (card)，localStorage + config.json 双写记忆
   const initialStoredViewRef = useRef<ViewMode | null>(readStoredAccountsViewMode());
@@ -496,10 +505,54 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
             geminiQuota,
             claudeQuota,
             argonQuota,
+            hasPersonalChannel: (() => {
+              const k = (acc.token?.oauth_client_key || '').trim().toLowerCase();
+              const mainPersonal = !k || k === 'antigravity_enterprise' || k === 'antigravity';
+              const ch = (acc.token as any)?.channel_tokens;
+              const chPersonal =
+                ch &&
+                typeof ch === 'object' &&
+                Object.keys(ch).some((ck) => {
+                  const lk = ck.toLowerCase();
+                  return lk === 'antigravity_enterprise' || lk === 'antigravity';
+                });
+              return Boolean(mainPersonal || chPersonal);
+            })(),
+            hasUnifiedChannel: (() => {
+              const k = (acc.token?.oauth_client_key || '').trim().toLowerCase();
+              const mainUnified =
+                k === 'antigravity_gcp' ||
+                k === 'antigravity_unified' ||
+                k.includes('unified') ||
+                k.includes('gcp') ||
+                k.includes('vertex');
+              const ch = (acc.token as any)?.channel_tokens;
+              const chUnified =
+                ch &&
+                typeof ch === 'object' &&
+                Object.keys(ch).some((ck) => {
+                  const lk = ck.toLowerCase();
+                  return (
+                    lk === 'antigravity_gcp' ||
+                    lk === 'antigravity_unified' ||
+                    lk.includes('unified') ||
+                    lk.includes('gcp') ||
+                    lk.includes('vertex')
+                  );
+                });
+              return Boolean(mainUnified || chUnified);
+            })(),
           };
         });
 
         setAccounts(mapped);
+        if (
+          typeof window !== 'undefined' &&
+          localStorage.getItem('am_notice_unified_oauth_v1') !== '1' &&
+          mapped.some((a) => a.hasPersonalChannel && !a.hasUnifiedChannel)
+        ) {
+          setUnifiedNoticeOpen(true);
+        }
       } else if (backendAccounts) {
         setAccounts([]);
       }
@@ -793,7 +846,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
       );
 
       // 2. 调用底层切换接口
-      await api.switchAccount(accountId, host, false);
+      const switched = await api.switchAccount(accountId, host, false);
 
       // 3. 重新向后端拉取最新的真实宿主状态 (对齐 active_account.json 与 accounts.json)
       await loadAccountsData();
@@ -811,10 +864,40 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
 
       const successMsg = tUi(lang, 'toast_switched_host', { host: hostLabel, version: verStr, account: emailName });
 
-      setSwitchToast({
-        message: successMsg,
-        type: 'success',
-      });
+      const appVer = activeHostsStatus?.app_version;
+      const isUnifiedApp = (() => {
+        if (host !== 'app' || !appVer) return false;
+        const parts = appVer.split('.').map((n) => parseInt(n, 10) || 0);
+        return parts[0] > 2 || (parts[0] === 2 && (parts[1] || 0) >= 40);
+      })();
+      const hasUnifiedCred = (() => {
+        const tok = (switched as any)?.token;
+        if (!tok) return true;
+        const k = (tok.oauth_client_key || '').trim().toLowerCase();
+        if (k === 'antigravity_gcp' || k === 'antigravity_unified' || k.includes('unified') || k.includes('gcp') || k.includes('vertex')) {
+          return true;
+        }
+        const ch = tok.channel_tokens;
+        if (ch && typeof ch === 'object') {
+          return Object.keys(ch).some((ck) => {
+            const lk = ck.toLowerCase();
+            return lk === 'antigravity_gcp' || lk === 'antigravity_unified' || lk.includes('unified') || lk.includes('gcp') || lk.includes('vertex');
+          });
+        }
+        return false;
+      })();
+
+      if (isUnifiedApp && !hasUnifiedCred) {
+        setSwitchToast({
+          message: `${successMsg}${tUi(lang, 'toast_switch_legacy_warning')}`,
+          type: 'error',
+        });
+      } else {
+        setSwitchToast({
+          message: successMsg,
+          type: 'success',
+        });
+      }
     } catch (e: any) {
       console.error('Failed to switch host account:', e);
       // 发生真实错误时重新同步回当前真实状态
@@ -1697,6 +1780,34 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                           >
                             {acc.tier}
                           </span>
+                          {/* OAuth 通道状态标签：点击可快捷补齐缺失通道 */}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveModal({ type: 'oauth', account: acc });
+                            }}
+                            title={
+                              acc.hasUnifiedChannel && acc.hasPersonalChannel
+                                ? '已同时具备企业/Unified 与旧个人双通道凭证'
+                                : acc.hasUnifiedChannel
+                                ? '当前仅含企业/Unified 通道（2.40+ 推荐），点击可补齐旧个人通道'
+                                : '当前仅含旧个人通道（2.40+ 下约 1 小时可能掉线），点击一键补齐企业/Unified 通道'
+                            }
+                            className={`px-1 py-0 text-[8px] font-bold rounded shrink-0 cursor-pointer transition-opacity hover:opacity-80 ${
+                              acc.hasUnifiedChannel && acc.hasPersonalChannel
+                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : acc.hasUnifiedChannel
+                                ? 'bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300'
+                                : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                            }`}
+                          >
+                            {acc.hasUnifiedChannel && acc.hasPersonalChannel
+                              ? tUi(lang, 'channel_dual')
+                              : acc.hasUnifiedChannel
+                              ? tUi(lang, 'channel_enterprise')
+                              : tUi(lang, 'channel_personal')}
+                          </button>
 
                           {/* 复制账号 Refresh Token (RT) */}
                           <button
@@ -2369,12 +2480,50 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
         </div>
       )}
 
+      {unifiedNoticeOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 shadow-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-gray-900 dark:text-zinc-100">
+                {tUi(lang, 'notice_unified_title')}
+              </h3>
+              <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+                {tUi(lang, 'notice_unified_badge')}
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-gray-600 dark:text-zinc-300">
+              {tUi(lang, 'notice_unified_p1')}
+            </p>
+            <p className="text-xs leading-relaxed text-gray-600 dark:text-zinc-300">
+              {tUi(lang, 'notice_unified_p2')}
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  localStorage.setItem('am_notice_unified_oauth_v1', '1');
+                  setUnifiedNoticeOpen(false);
+                }}
+                className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors cursor-pointer"
+              >
+                {tUi(lang, 'notice_unified_ack')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <AddAccountDialog
         isOpen={activeModal?.type === 'oauth'}
         onClose={() => setActiveModal(null)}
         onSuccess={loadAccountsData}
         lang={lang}
         reauthEmail={activeModal?.type === 'oauth' ? activeModal.account?.email : null}
+        initialAccountType={
+          activeModal?.type === 'oauth' && activeModal.account?.hasUnifiedChannel
+            ? 'personal'
+            : 'enterprise'
+        }
       />
 
       {/* 模态浮层：设备指纹 / 标签管理 / 导出备份 / 导入备份 / 异常诊断 / 删除确认 */}

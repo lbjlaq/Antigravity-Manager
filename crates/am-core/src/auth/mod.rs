@@ -14,6 +14,7 @@ pub const GCP_CLIENT_ID: &str =
 pub const GCP_CLIENT_SECRET: &str = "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";
 
 pub const BUILTIN_STANDARD_CLIENT_KEY: &str = "antigravity";
+pub const BUILTIN_UNIFIED_CLIENT_KEY: &str = "antigravity_unified";
 pub const BUILTIN_GCP_CLIENT_KEY: &str = "antigravity_gcp";
 
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -81,6 +82,14 @@ impl OAuthClient {
             .filter(|k| !k.is_empty())
             .map(|k| k.to_ascii_lowercase());
         if let Some(ref key) = normalized {
+            if key == BUILTIN_UNIFIED_CLIENT_KEY || key.contains("unified") {
+                return (
+                    BUILTIN_UNIFIED_CLIENT_KEY,
+                    GCP_CLIENT_ID,
+                    GCP_CLIENT_SECRET,
+                    false,
+                );
+            }
             if key == BUILTIN_GCP_CLIENT_KEY
                 || key == "enterprise"
                 || key.contains("gcp")
@@ -183,6 +192,7 @@ impl OAuthClient {
             id_token: token_resp.id_token,
             oauth_client_key: Some(resolved_key.to_string()),
             is_gcp_tos: Some(is_gcp_tos),
+            channel_tokens: None,
         })
     }
 
@@ -235,6 +245,7 @@ impl OAuthClient {
             id_token: token_resp.id_token,
             oauth_client_key: Some(resolved_key.to_string()),
             is_gcp_tos: Some(is_gcp_tos),
+            channel_tokens: None,
         })
     }
 
@@ -338,5 +349,11 @@ mod tests {
         assert_eq!(resolved, BUILTIN_GCP_CLIENT_KEY);
         assert!(url_ent.contains(GCP_CLIENT_ID));
         assert!(url_ent.contains("include_granted_scopes=true"));
+
+        let (key_uni, id_uni, _, gcp_uni) =
+            OAuthClient::resolve_client_credentials(Some(BUILTIN_UNIFIED_CLIENT_KEY));
+        assert_eq!(key_uni, BUILTIN_UNIFIED_CLIENT_KEY);
+        assert_eq!(id_uni, GCP_CLIENT_ID);
+        assert!(!gcp_uni);
     }
 }

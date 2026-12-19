@@ -410,6 +410,7 @@ mod tests {
                 id_token: Some("eyJ.test.id".to_string()),
                 oauth_client_key: None,
                 is_gcp_tos: Some(is_gcp_tos),
+                channel_tokens: None,
             }
         });
         serde_json::from_value(json).expect("valid test account")
@@ -429,7 +430,24 @@ mod tests {
             requires_unified_app_keyring, sync_unified_with, uses_unified_app_keyring,
         };
         use std::cell::RefCell;
-        let account = make_test_account("new@example.com", None, false);
+        let mut account = make_test_account("new@example.com", None, false);
+        // 旧个人通道在 unified marker 存在时也允许切换，并在槽位缺失时自动重建
+        account.token.oauth_client_key = Some("antigravity_enterprise".to_string());
+        let rebuilt = RefCell::new(None);
+        sync_unified_with(
+            &account,
+            true,
+            false,
+            || Ok(rebuilt.borrow().clone()),
+            |value| {
+                *rebuilt.borrow_mut() = Some(value.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(rebuilt.borrow().is_some());
+        // 使用 884354919052-... 通道时正常同步并保留原有元数据
+        account.token.oauth_client_key = Some("antigravity_unified".to_string());
         let original = serde_json::json!({
             "token": {"access_token":"old", "refresh_token":"old", "extra":"keep"},
             "id_token_email":"old@example.com", "unified":true, "writer_id":"client"
@@ -552,7 +570,8 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let account = make_test_account("new@example.com", None, false);
+        let mut account = make_test_account("new@example.com", None, false);
+        account.token.oauth_client_key = Some("antigravity_unified".to_string());
         let unsupported =
             SwitchEngine::sync_unified_app_keyring_in(&account, true, false, Some(&guard.0))
                 .unwrap_err();

@@ -169,6 +169,7 @@ impl BackupManager {
                         id_token: None,
                         oauth_client_key: None,
                         is_gcp_tos: None,
+                        channel_tokens: None,
                     },
                     device_profile: Some(crate::device::generate_device_profile()),
                     quota: None,

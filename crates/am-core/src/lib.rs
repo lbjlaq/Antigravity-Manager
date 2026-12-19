@@ -1029,7 +1029,47 @@ impl AntigravityManager {
             {
                 acc.name = user_info.name;
             }
+            let mut merged_channels = acc.token.channel_tokens.take().unwrap_or_default();
+            let old_key = acc
+                .token
+                .oauth_client_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| crate::auth::BUILTIN_STANDARD_CLIENT_KEY.to_string());
+            merged_channels.entry(old_key).or_insert(crate::types::ChannelTokenInfo {
+                access_token: acc.token.access_token.clone(),
+                refresh_token: acc.token.refresh_token.clone(),
+                expires_in: acc.token.expires_in,
+                token_type: acc.token.token_type.clone(),
+                expiry_timestamp: acc.token.expiry_timestamp,
+                id_token: acc.token.id_token.clone(),
+                is_gcp_tos: acc.token.is_gcp_tos,
+            });
+            let new_key = token_info
+                .oauth_client_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| crate::auth::BUILTIN_STANDARD_CLIENT_KEY.to_string());
+            merged_channels.insert(
+                new_key,
+                crate::types::ChannelTokenInfo {
+                    access_token: token_info.access_token.clone(),
+                    refresh_token: token_info.refresh_token.clone(),
+                    expires_in: token_info.expires_in,
+                    token_type: token_info.token_type.clone(),
+                    expiry_timestamp: token_info.expiry_timestamp,
+                    id_token: token_info.id_token.clone(),
+                    is_gcp_tos: token_info.is_gcp_tos,
+                },
+            );
             acc.token = token_info;
+            if !merged_channels.is_empty() {
+                acc.token.channel_tokens = Some(merged_channels);
+            }
             for tag in tags {
                 let trimmed = tag.trim().to_string();
                 if !trimmed.is_empty() && !acc.tags.contains(&trimmed) {

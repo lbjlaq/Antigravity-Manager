@@ -73,6 +73,23 @@ impl std::str::FromStr for TargetHost {
     }
 }
 
+/// 按 OAuth 通道存储的凭证快照（用于同一邮箱兼容新旧客户端通道）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ChannelTokenInfo {
+    pub access_token: String,
+    pub refresh_token: String,
+    #[serde(default, serialize_with = "serialize_expires_in")]
+    pub expires_in: Option<i64>,
+    #[serde(default, serialize_with = "serialize_token_type")]
+    pub token_type: Option<String>,
+    #[serde(default, serialize_with = "serialize_i64_or_zero")]
+    pub expiry_timestamp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+    #[serde(default, serialize_with = "serialize_bool_or_false")]
+    pub is_gcp_tos: Option<bool>,
+}
+
 /// OAuth 令牌信息
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TokenInfo {
@@ -92,6 +109,8 @@ pub struct TokenInfo {
     pub oauth_client_key: Option<String>,
     #[serde(default, serialize_with = "serialize_bool_or_false")]
     pub is_gcp_tos: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_tokens: Option<std::collections::HashMap<String, ChannelTokenInfo>>,
 }
 
 /// 账号实体 (存储在 ~/.antigravity_tools/accounts/<id>.json)

@@ -38,9 +38,31 @@ fn unified_app_payload(raw: &str, account: &crate::types::Account) -> Result<Str
         .get_mut("token")
         .and_then(|v| v.as_object_mut())
         .context("Unified credential has no token object")?;
-    let raw_expiry = account
+    let effective_channel = account
         .token
-        .expiry_timestamp
+        .oauth_client_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_ascii_lowercase)
+        .filter(|k| is_unified_key(k))
+        .is_none()
+        .then(|| {
+            account.token.channel_tokens.as_ref().and_then(|map| {
+                map.get(crate::auth::BUILTIN_UNIFIED_CLIENT_KEY)
+                    .or_else(|| map.get(crate::auth::BUILTIN_GCP_CLIENT_KEY))
+                    .or_else(|| {
+                        map.iter()
+                            .find(|(k, _)| is_unified_key(&k.to_ascii_lowercase()))
+                            .map(|(_, v)| v)
+                    })
+            })
+        })
+        .flatten();
+
+    let raw_expiry = effective_channel
+        .and_then(|c| c.expiry_timestamp)
+        .or(account.token.expiry_timestamp)
         .unwrap_or_else(|| chrono::Utc::now().timestamp() + 3600);
     let expiry = if raw_expiry > 10_000_000_000 {
         raw_expiry / 1000
@@ -50,22 +72,22 @@ fn unified_app_payload(raw: &str, account: &crate::types::Account) -> Result<Str
     let expiry = chrono::DateTime::from_timestamp(expiry, 0)
         .context("Invalid token expiry")?
         .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    token.insert(
-        "access_token".into(),
-        account.token.access_token.clone().into(),
-    );
-    token.insert(
-        "refresh_token".into(),
-        account.token.refresh_token.clone().into(),
-    );
+    let access_token = effective_channel
+        .map(|c| c.access_token.as_str())
+        .unwrap_or(account.token.access_token.as_str());
+    let refresh_token = effective_channel
+        .map(|c| c.refresh_token.as_str())
+        .unwrap_or(account.token.refresh_token.as_str());
+    let id_token = effective_channel
+        .and_then(|c| c.id_token.as_deref())
+        .or(account.token.id_token.as_deref());
+    token.insert("access_token".into(), access_token.into());
+    token.insert("refresh_token".into(), refresh_token.into());
     token.insert("token_type".into(), "Bearer".into());
     token.insert("expiry".into(), expiry.into());
     token.insert("expires_in".into(), 3599.into());
     object.insert("id_token_email".into(), account.email.clone().into());
-    object.insert(
-        "id_token".into(),
-        serde_json::to_value(&account.token.id_token)?,
-    );
+    object.insert("id_token".into(), serde_json::to_value(&id_token)?);
     let json = serde_json::to_string(&value)?;
     Ok(if encoded {
         format!("go-keyring-base64:{}", STANDARD.encode(json))
@@ -114,6 +136,57 @@ fn security_output(
     }
 }
 
+fn is_unified_key(key: &str) -> bool {
+    key == crate::auth::BUILTIN_GCP_CLIENT_KEY
+        || key == crate::auth::BUILTIN_UNIFIED_CLIENT_KEY
+        || key.contains("unified")
+        || key.contains("gcp")
+        || key.contains("vertex")
+}
+
+pub fn is_unified_compatible_account(account: &crate::types::Account) -> bool {
+    let key = account
+        .token
+        .oauth_client_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let Some(ref k) = key {
+        if is_unified_key(k) {
+            return true;
+        }
+        if k == "antigravity_enterprise" || k == crate::auth::BUILTIN_STANDARD_CLIENT_KEY {
+            return account
+                .token
+                .channel_tokens
+                .as_ref()
+                .map(|m| m.keys().any(|ck| is_unified_key(&ck.to_ascii_lowercase())))
+                .unwrap_or(false);
+        }
+    }
+    if let Some(id_token) = account.token.id_token.as_deref() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        if let Some(payload) = id_token.split('.').nth(1) {
+            if let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(azp) = val.get("azp").and_then(|v| v.as_str()) {
+                        if azp == crate::auth::GCP_CLIENT_ID {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    account
+        .token
+        .channel_tokens
+        .as_ref()
+        .map(|m| m.keys().any(|ck| is_unified_key(&ck.to_ascii_lowercase())))
+        .unwrap_or(false)
+}
+
 pub(super) fn sync_unified_with<F, W>(
     account: &crate::types::Account,
     marker_exists: bool,
@@ -125,12 +198,28 @@ where
     F: Fn() -> Result<Option<String>>,
     W: Fn(&str) -> Result<()>,
 {
-    // Preserve client-owned metadata; never replace an unknown unified format or create one by guesswork.
-    let Some(old) = read()? else {
-        if marker_exists {
-            anyhow::bail!("Antigravity antigravity-unified-session marker is present but its unified Keychain credential is unavailable; please sign in once in Antigravity App to rebuild unified credentials");
+    if marker_exists && !is_unified_compatible_account(account) {
+        tracing::warn!(
+            "该账号（{}）使用旧版个人通道授权，在 Antigravity 2.40+ 下约 1 小时续期时会因 unauthorized_client 退出登录；建议重新使用企业/Unified 通道授权",
+            account.email
+        );
+    }
+    let old = match read()? {
+        Some(existing) => existing,
+        None => {
+            if !marker_exists {
+                return Ok(());
+            }
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            let template = serde_json::json!({
+                "auth_method": "consumer",
+                "unified": true,
+                "id_token_email": account.email,
+                "token": {}
+            })
+            .to_string();
+            format!("go-keyring-base64:{}", STANDARD.encode(template))
         }
-        return Ok(());
     };
     let updated =
         unified_app_payload(&old, account).context("Unsupported unified credential format")?;
@@ -148,21 +237,36 @@ impl SwitchEngine {
         let marker = dirs::home_dir()
             .map(|home| home.join(".gemini/antigravity-unified-session").exists())
             .unwrap_or(false);
-        let version = if marker {
-            match crate::version::get_antigravity_version(crate::types::TargetHost::App) {
-                Ok(version) => Some(version.short_version),
-                Err(error) => {
+        let version = match crate::version::get_antigravity_version(crate::types::TargetHost::App) {
+            Ok(version) => Some(version.short_version),
+            Err(error) => {
+                if marker {
                     tracing::warn!(
                         "Cannot determine Antigravity version while antigravity-unified-session marker exists; refusing an unverified legacy fallback: {}",
                         error
                     );
-                    None
+                }
+                None
+            }
+        };
+        let requires_unified = version
+            .as_deref()
+            .map(uses_unified_app_keyring)
+            .unwrap_or(marker);
+        if requires_unified {
+            if let Some(home) = dirs::home_dir() {
+                let marker_path = home.join(".gemini/antigravity-unified-session");
+                if !marker_path.exists() {
+                    if let Some(parent) = marker_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .open(&marker_path);
                 }
             }
-        } else {
-            None
-        };
-        let requires_unified = requires_unified_app_keyring(version.as_deref(), marker, false);
+        }
         #[cfg(target_os = "macos")]
         {
             Self::sync_unified_app_keyring_in(account, requires_unified, false, None)
