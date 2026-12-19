@@ -1031,12 +1031,21 @@ impl ProxyPoolManager {
     pub fn parse_and_clean_proxy_url(raw_url: &str) -> (String, Option<(String, String)>) {
         match url::Url::parse(raw_url) {
             Ok(mut u) => {
+                // url::Url::username()/password() return percent-encoded forms; the
+                // Basic auth sent to the proxy must be the decoded credentials, or a
+                // password containing @, :, / or # always fails with HTTP 407.
+                let decode = |s: &str| {
+                    percent_encoding::percent_decode_str(s)
+                        .decode_utf8()
+                        .map(|d| d.into_owned())
+                        .unwrap_or_else(|_| s.to_string())
+                };
                 let user = if !u.username().is_empty() {
-                    Some(u.username().to_string())
+                    Some(decode(u.username()))
                 } else {
                     None
                 };
-                let pass = u.password().map(|p| p.to_string());
+                let pass = u.password().map(|p| decode(p));
 
                 // 清理 URL 中的凭据以防特定底层库解析异常
                 // 注意：必须先清理 password 再清理 username，确保符合 WHATWG URL 规范并杜绝凭据残留
@@ -1397,6 +1406,14 @@ mod tests {
         let (clean_url, auth) = ProxyPoolManager::parse_and_clean_proxy_url(raw);
         assert_eq!(clean_url, "http://127.0.0.1:10080/");
         assert_eq!(auth, Some(("myuser".to_string(), "mypassword".to_string())));
+    }
+
+    #[test]
+    fn test_parse_and_clean_proxy_url_decodes_percent_encoded_credentials() {
+        let raw = "http://us%65r:p%40ss%3Aword@127.0.0.1:10080";
+        let (clean_url, auth) = ProxyPoolManager::parse_and_clean_proxy_url(raw);
+        assert_eq!(clean_url, "http://127.0.0.1:10080/");
+        assert_eq!(auth, Some(("user".to_string(), "p@ss:word".to_string())));
     }
 
     #[test]

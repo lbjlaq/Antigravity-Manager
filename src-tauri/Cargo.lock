@@ -118,6 +118,7 @@ dependencies = [
  "machine-uid",
  "once_cell",
  "parking_lot",
+ "percent-encoding",
  "pin-project",
  "plist",
  "rand 0.8.5",
