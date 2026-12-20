@@ -1765,43 +1765,12 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                       <div className="flex flex-col gap-1 min-w-0 pr-1">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span
-                            className="font-semibold truncate text-[11px] text-gray-900 dark:text-zinc-100"
+                            className="font-semibold truncate text-[11px] text-gray-900 dark:text-zinc-100 flex-1 min-w-0"
                             title={acc.email}
                           >
                             {acc.email}
                           </span>
 
-                          {/* 复制账号 Refresh Token (RT) */}
-                          <button
-                            onClick={() => handleCopyRefreshToken(acc.id)}
-                            className="p-0.5 rounded hover:bg-gray-100 dark:hover:bg-zinc-800 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0 cursor-pointer ml-auto"
-                            title={tUi(lang, 'acc_copy_rt')}
-                          >
-                            {copiedId === acc.id ? (
-                              <CheckCircle2 className="w-3 h-3 text-emerald-500" />
-                            ) : (
-                              <BookCopy className="w-3 h-3" />
-                            )}
-                          </button>
-                        </div>
-
-                        {/* 第二行：订阅等级 + 通道徽章 + 应用激活状态标签 + 用户自定义标签（flex-wrap 自动折行） */}
-                        <div className="flex flex-wrap items-center gap-1 min-w-0">
-                          <span
-                            className={`px-1.5 py-0 text-[8.5px] font-extrabold tracking-wide rounded shrink-0 ${
-                              acc.tier === 'PRO'
-                                ? 'bg-gradient-to-r from-blue-600 to-indigo-500 text-white shadow-xs ring-1 ring-blue-400/25'
-                                : acc.tier === 'ULTRA'
-                                ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white shadow-xs ring-1 ring-amber-400/30'
-                                : acc.tier === 'ENTERPRISE'
-                                ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white shadow-xs ring-1 ring-emerald-400/30'
-                                : acc.tier !== 'FREE' && acc.tier !== 'PLUS'
-                                ? 'bg-gradient-to-r from-violet-600 to-purple-500 text-white shadow-xs ring-1 ring-violet-400/30 whitespace-normal break-words leading-tight text-center'
-                                : 'bg-gray-200/80 text-gray-600 dark:bg-zinc-800 dark:text-zinc-400'
-                            }`}
-                          >
-                            {acc.tier}
-                          </span>
                           {/* OAuth 通道状态标签：点击可快捷补齐缺失通道 */}
                           <button
                             type="button"
@@ -1830,6 +1799,38 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                               ? tUi(lang, 'channel_enterprise')
                               : tUi(lang, 'channel_personal')}
                           </button>
+
+                          {/* 复制账号 Refresh Token (RT) */}
+                          <button
+                            onClick={() => handleCopyRefreshToken(acc.id)}
+                            className="p-0.5 rounded hover:bg-gray-100 dark:hover:bg-zinc-800 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0 cursor-pointer"
+                            title={tUi(lang, 'acc_copy_rt')}
+                          >
+                            {copiedId === acc.id ? (
+                              <CheckCircle2 className="w-3 h-3 text-emerald-500" />
+                            ) : (
+                              <BookCopy className="w-3 h-3" />
+                            )}
+                          </button>
+                        </div>
+
+                        {/* 第二行：订阅等级 + 应用激活状态标签 + 用户自定义标签（flex-wrap 自动折行） */}
+                        <div className="flex flex-wrap items-center gap-1 min-w-0">
+                          <span
+                            className={`px-1.5 py-0 text-[8.5px] font-extrabold tracking-wide rounded shrink-0 ${
+                              acc.tier === 'PRO'
+                                ? 'bg-gradient-to-r from-blue-600 to-indigo-500 text-white shadow-xs ring-1 ring-blue-400/25'
+                                : acc.tier === 'ULTRA'
+                                ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white shadow-xs ring-1 ring-amber-400/30'
+                                : acc.tier === 'ENTERPRISE'
+                                ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white shadow-xs ring-1 ring-emerald-400/30'
+                                : acc.tier !== 'FREE' && acc.tier !== 'PLUS'
+                                ? 'bg-gradient-to-r from-violet-600 to-purple-500 text-white shadow-xs ring-1 ring-violet-400/30 whitespace-normal break-words leading-tight text-center'
+                                : 'bg-gray-200/80 text-gray-600 dark:bg-zinc-800 dark:text-zinc-400'
+                            }`}
+                          >
+                            {acc.tier}
+                          </span>
                           {/* 状态徽章：已禁用 / 已封禁 / 403 受限 / 需验证（与 Antigravity Tools 严格分离） */}
                           {acc.isDisabled && (
                             <span className="px-1.5 py-0 text-[8.5px] font-bold rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 border border-rose-200/60 dark:border-rose-800/50 shrink-0">
