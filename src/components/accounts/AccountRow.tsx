@@ -1,3 +1,4 @@
+import { ChannelBadge } from './ChannelBadge';
 import { ArrowRightLeft, RefreshCw, Trash2, Download, Info, Lock, Ban, Diamond, Gem, Circle, Clock, ToggleLeft, ToggleRight, Fingerprint, Shield } from 'lucide-react';
 import { Account, getAccountTier } from '../../types/account';
 import { getQuotaColor, formatTimeRemaining, getTimeRemainingColor } from '../../utils/format';
@@ -97,6 +98,7 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
                     )} title={account.email}>
                         {account.email}
                     </span>
+                    <ChannelBadge account={account} />
 
                     <div className="flex items-center gap-1.5 shrink-0">
                         {isCurrent && (

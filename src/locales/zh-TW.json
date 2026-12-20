@@ -1,4 +1,13 @@
 {
+    "announcements": {
+        "title": "系統公告",
+        "heading": "Antigravity 2.40+ 授權提醒",
+        "body": "只有舊版個人授權的帳號仍可切換，但約一小時後自動續期時可能登出。",
+        "action": "在帳號管理中點選「舊版個人 +」，選擇 Unified 並登入原 Google 帳號，兩種授權會自動合併。",
+        "ack": "知道了，不再提醒",
+        "warning": "切換成功。僅有舊版個人授權，約一小時後可能登出。請補充 Unified 授權。",
+        "team": "團隊統一配額 / 按量計費 (PAYG)"
+    },
     "thinking_adaptive": {
         "title": "思考檔位：閘道自適應（官方結構體驅動）",
         "tag": "推薦",
@@ -524,6 +533,20 @@
         "switch_next_short": "切下一個",
         "weekly_exhausted_tooltip": "週配額已耗盡，已觸發自動保護",
         "type": {
+            "modern": "企業 / Unified (2.40+)",
+            "gcp_opt_in": "使用企業 GCP / Vertex AI 專案（個人帳號無須勾選）",
+            "legacy": "舊版個人",
+            "dual": "雙通道",
+            "channel_badge": {
+                "enterprise": "企",
+                "enterprise_title": "企業通道",
+                "personal_title": "個人通道，點選以同一 Google 帳號補充企業通道授權",
+                "dual_title": "雙通道：個人 + 企業"
+            },
+            "unknown_channel": "未標記",
+            "supplement": "在帳號管理中點選「舊版個人 +」，選擇 Unified 並登入原 Google 帳號，兩種授權會自動合併。",
+            "unified": "Unified (2.40+)",
+            "unified_desc": "在帳號管理中點選「舊版個人 +」，選擇 Unified 並登入原 Google 帳號，兩種授權會自動合併。",
             "personal": "個人帳號 (Personal)",
             "enterprise": "企業 / GCP (Vertex AI)"
         },

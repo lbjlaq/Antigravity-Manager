@@ -1,4 +1,13 @@
 {
+    "announcements": {
+        "title": "お知らせ",
+        "heading": "Antigravity 2.40+ の認証変更",
+        "body": "旧個人認証のみでも切り替えられますが、約1時間後の更新時にログアウトする場合があります。",
+        "action": "アカウントの「旧個人 +」から Unified を選び、同じ Google アカウントでログインすると両方の認証が保存されます。",
+        "ack": "確認しました。今後は表示しない",
+        "warning": "切り替えました。約1時間後のログアウトを防ぐため Unified 認証を追加してください。",
+        "team": "チーム共通クォータ / 従量課金 (PAYG)"
+    },
     "thinking_adaptive": {
         "title": "思考レベル：ゲートウェイ適応（公式カタログ駆動）",
         "tag": "推奨",
@@ -523,6 +532,20 @@
         "switch_next_short": "次へ",
         "weekly_exhausted_tooltip": "週間クォータが枯渇し、自動保護が有効化されました",
         "type": {
+            "modern": "企業 / Unified (2.40+)",
+            "gcp_opt_in": "企業の GCP / Vertex AI プロジェクトを使用（個人はオフ）",
+            "legacy": "旧個人",
+            "dual": "デュアル",
+            "channel_badge": {
+                "enterprise": "企",
+                "enterprise_title": "企業チャネル",
+                "personal_title": "個人チャネル：同じ Google アカウントで企業チャネルの認証を追加",
+                "dual_title": "デュアルチャネル：個人 + 企業"
+            },
+            "unknown_channel": "不明",
+            "supplement": "アカウントの「旧個人 +」から Unified を選び、同じ Google アカウントでログインすると両方の認証が保存されます。",
+            "unified": "Unified (2.40+)",
+            "unified_desc": "アカウントの「旧個人 +」から Unified を選び、同じ Google アカウントでログインすると両方の認証が保存されます。",
             "personal": "個人アカウント (Personal)",
             "enterprise": "企業 / GCP (Vertex AI)"
         },

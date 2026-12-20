@@ -1,6 +1,8 @@
+import { supplementUnified } from './ChannelBadge';
+import { authorizationKey } from '../../utils/accountChannels';
 import { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Plus, Database, Globe, Loader2, CheckCircle2, XCircle, Copy, Check, Info, Link2, Network } from 'lucide-react';
+import { Plus, Database, Globe, Loader2, CheckCircle2, XCircle, Copy, Check, Info, Link2, Network, ChevronDown } from 'lucide-react';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
@@ -46,7 +48,19 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
     const fetchAccounts = useAccountStore(state => state.fetchAccounts);
     const [isOpen, setIsOpen] = useState(false);
     const [activeTab, setActiveTab] = useState<'oauth' | 'token' | 'import'>(isTauri() ? 'oauth' : 'token');
-    const [accountType, setAccountType] = useState<'personal' | 'enterprise'>('personal');
+    const [accountType, setAccountType] = useState<'personal' | 'unified' | 'enterprise'>('unified');
+    const clientKey = { personal: 'antigravity_enterprise', unified: 'antigravity_unified', enterprise: 'antigravity_gcp' }[accountType];
+    const modern = accountType !== 'personal';
+
+    function selectChannel(type: typeof accountType) {
+        if (type === accountType) return;
+        setAccountType(type);
+        setOauthUrl('');
+        setOauthUrlCopied(false);
+        setManualCode('');
+        setMessage('');
+        setStatus('idle');
+    }
     const [refreshToken, setRefreshToken] = useState('');
     const [oauthUrl, setOauthUrl] = useState('');
     const [oauthUrlCopied, setOauthUrlCopied] = useState(false);
@@ -69,7 +83,7 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
     const webOAuthCleanupRef = useRef<(() => void) | null>(null);
     // Snapshot of account ids taken when a web OAuth flow starts, so a late manual
     // code submission can detect that the callback already completed the login.
-    const oauthPrevAccountIdsRef = useRef<Set<string> | null>(null);
+    const oauthBaselineRef = useRef<Set<string> | null>(null);
 
     useEffect(() => {
         oauthUrlRef.current = oauthUrl;
@@ -184,13 +198,25 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
         strictProxy,
     });
 
+    useEffect(() => {
+        const openUnified = () => {
+            setActiveTab('oauth');
+            setAccountType('unified');
+            setOauthUrl('');
+            setIsOpen(true);
+        };
+        window.addEventListener(supplementUnified, openUnified);
+        return () => window.removeEventListener(supplementUnified, openUnified);
+    }, []);
+
     // Pre-generate OAuth URL when dialog opens on OAuth tab (so URL is shown BEFORE "Start OAuth")
     useEffect(() => {
         if (!isOpen) return;
         if (activeTab !== 'oauth') return;
 
         let cancelled = false;
-        const clientKey = accountType === 'enterprise' ? 'antigravity_gcp' : 'antigravity_enterprise';
+        setOauthUrl('');
+        setOauthUrlCopied(false);
 
         accountService.prepareOAuthUrl(clientKey, {
             ...(selectedProxyId ? { proxyId: selectedProxyId } : {}),
@@ -215,7 +241,7 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
         return () => {
             cancelled = true;
         };
-    }, [isOpen, activeTab, accountType, selectedProxyId, strictProxy]);
+    }, [isOpen, activeTab, clientKey, selectedProxyId, strictProxy]);
 
     // If user navigates away from OAuth tab, cancel prepared flow to release the port.
     useEffect(() => {
@@ -232,6 +258,7 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
         setStatus('idle');
         setMessage('');
         setRefreshToken('');
+        setManualCode('');
         setOauthUrl('');
         setOauthUrlCopied(false);
     };
@@ -375,9 +402,8 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
             setStatus('loading');
             setMessage(t('accounts.add.oauth.btn_start') + '...');
 
-            const clientKey = accountType === 'enterprise' ? 'antigravity_gcp' : 'antigravity_enterprise';
-            const prevAccountIds = new Set(useAccountStore.getState().accounts.map((acc) => acc.id));
-            oauthPrevAccountIdsRef.current = prevAccountIds;
+            const previousAuthorizations = new Set(useAccountStore.getState().accounts.map(authorizationKey));
+            oauthBaselineRef.current = previousAuthorizations;
 
             // 1. 获取 URL (复用已有 URL，避免重复触发 prepare_oauth_url 导致后端 Flow 状态被覆盖重置)
             let url = oauthUrl;
@@ -477,7 +503,7 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
                 if (finished || !isOpenRef.current || statusRef.current !== 'loading') return;
                 try {
                     const latest = await accountService.listAccounts();
-                    if (latest.some((acc) => !prevAccountIds.has(acc.id))) {
+                    if (latest.some((acc) => !previousAuthorizations.has(authorizationKey(acc)))) {
                         await finishSuccess();
                     }
                 } catch {
@@ -522,7 +548,6 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
             handleOAuthWeb();
             return;
         }
-        const clientKey = accountType === 'enterprise' ? 'antigravity_gcp' : 'antigravity_enterprise';
         // Default flow: opens the default browser and completes automatically.
         // (If user opened the URL manually, completion is also triggered by oauth-callback-received.)
         handleAction(t('accounts.add.tabs.oauth'), () => startOAuthLogin(clientKey, currentProxyOptions()), { clearOauthUrl: false });
@@ -589,11 +614,11 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
                 // closed early, COOP, browser retry) a late manual submission lands here
                 // even though the login already succeeded. Refresh accounts first: if the
                 // login did land a new account, finish as success instead of showing an error.
-                const baseline = oauthPrevAccountIdsRef.current;
+                const baseline = oauthBaselineRef.current;
                 if (baseline && baseline.size > 0) {
                     await fetchAccounts();
                     const latest = useAccountStore.getState().accounts;
-                    if (latest.some((acc) => !baseline.has(acc.id))) {
+                    if (latest.some((acc) => !baseline.has(authorizationKey(acc)))) {
                         setStatus('success');
                         setMessage(t('accounts.add.oauth_success') || t('common.success'));
                         setManualCode('');
@@ -679,7 +704,10 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
         <>
             <button
                 className="px-2.5 lg:px-4 py-2 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-300 text-sm font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-2 shadow-sm border border-gray-200/50 dark:border-base-300"
-                onClick={() => setIsOpen(true)}
+                onClick={() => {
+                    selectChannel('unified');
+                    setIsOpen(true);
+                }}
                 title={!showText ? t('accounts.add_account') : undefined}
             >
                 <Plus className="w-4 h-4" />
@@ -732,128 +760,135 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
                             </button>
                         </div>
 
-                        {/* 账号类型选择：个人账号 vs 企业 / Google Cloud (Vertex AI) 账号 */}
-                        <div className="flex p-1 bg-gray-100 dark:bg-base-200 rounded-xl mb-4">
-                            <button
-                                type="button"
-                                className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-medium transition-all duration-200 ${accountType === 'personal'
-                                    ? 'bg-white dark:bg-base-100 shadow-sm text-blue-600 dark:text-blue-400'
-                                    : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
-                                    }`}
-                                onClick={() => {
-                                    setAccountType('personal');
-                                    setOauthUrl('');
-                                }}
-                            >
-                                {t('accounts.type.personal', '个人账号 (Personal)')}
-                            </button>
-                            <button
-                                type="button"
-                                className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-medium transition-all duration-200 ${accountType === 'enterprise'
-                                    ? 'bg-white dark:bg-base-100 shadow-sm text-blue-600 dark:text-blue-400'
-                                    : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'
-                                    }`}
-                                onClick={() => {
-                                    setAccountType('enterprise');
-                                    setOauthUrl('');
-                                }}
-                            >
-                                {t('accounts.type.enterprise', '企业 / GCP (Vertex AI)')}
-                            </button>
-                        </div>
+                        {activeTab === 'oauth' && (
+                            <div className="mb-3 space-y-2">
+                                <div className="flex rounded-xl bg-gray-100 p-1 dark:bg-base-200">
+                                    {(['personal', 'unified'] as const).map(type => {
+                                        const selected = type === 'personal' ? !modern : modern;
+                                        return (
+                                            <button key={type} type="button" aria-pressed={selected}
+                                                disabled={status === 'loading' || status === 'success'}
+                                                className={`flex-1 rounded-lg px-2 py-2 text-xs font-medium transition-colors disabled:opacity-60 ${selected
+                                                    ? 'bg-white shadow-sm text-blue-600 dark:bg-base-100 dark:text-blue-400'
+                                                    : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'}`}
+                                                onClick={() => { if (!selected) selectChannel(type); }}>
+                                                {type === 'personal' ? t('accounts.type.legacy') : t('accounts.type.modern')}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                                {modern && (
+                                    <label className="flex items-center gap-2 px-1 text-xs text-gray-600 dark:text-gray-300 cursor-pointer">
+                                        <input type="checkbox" className="checkbox checkbox-xs checkbox-primary"
+                                            checked={accountType === 'enterprise'}
+                                            disabled={status === 'loading' || status === 'success'}
+                                            onChange={e => selectChannel(e.target.checked ? 'enterprise' : 'unified')} />
+                                        {t('accounts.type.gcp_opt_in')}
+                                    </label>
+                                )}
+                            </div>
+                        )}
 
                         {/* 预选代理节点与严格代理模式（OAuth 与 Refresh Token 导入均支持） */}
                         {(activeTab === 'oauth' || activeTab === 'token') && (
-                            <div className="mb-4 p-3 rounded-xl bg-gray-50 dark:bg-base-200/70 border border-gray-200/80 dark:border-base-300 space-y-2.5">
-                                <div className="flex items-center justify-between gap-2 flex-wrap">
-                                    <label
-                                        htmlFor="add-account-proxy-select"
-                                        className="text-xs font-semibold text-gray-700 dark:text-gray-200 flex items-center gap-1.5"
-                                    >
-                                        <Network className="w-3.5 h-3.5 text-blue-500" />
-                                        {t('accounts.add.proxy.label', '代理节点（可选）')}
-                                    </label>
-                                    <button
-                                        type="button"
-                                        role="switch"
-                                        aria-checked={strictProxy}
+                            <details className="group mb-3 rounded-xl bg-gray-50 dark:bg-base-200/70 border border-gray-200/80 dark:border-base-300">
+                                <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5 text-xs text-gray-600 dark:text-gray-300 [&::-webkit-details-marker]:hidden">
+                                    <Network className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                                    <span className="shrink-0 font-medium">{t('accounts.add.proxy.label')}</span>
+                                    <span className="ml-auto truncate">{proxyNodes.find(node => node.id === selectedProxyId)?.name || (selectedProxyId ? selectedProxyId : t('accounts.add.proxy.default_option'))}</span>
+                                    {strictProxy && <span className="shrink-0 text-amber-600">{t('accounts.add.proxy.strict_label')}</span>}
+                                    <ChevronDown className="h-4 w-4 shrink-0 transition-transform group-open:rotate-180" />
+                                </summary>
+                                <div className="px-3 pb-3 space-y-2.5">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                        <label
+                                            htmlFor="add-account-proxy-select"
+                                            className="text-xs font-semibold text-gray-700 dark:text-gray-200 flex items-center gap-1.5"
+                                        >
+                                            {t('accounts.add.proxy.label', '代理节点（可选）')}
+                                        </label>
+                                        <button
+                                            type="button"
+                                            role="switch"
+                                            aria-checked={strictProxy}
+                                            disabled={status === 'loading' || status === 'success'}
+                                            onClick={() => {
+                                                setStrictProxy(prev => !prev);
+                                                if (status === 'error') {
+                                                    setStatus('idle');
+                                                    setMessage('');
+                                                }
+                                            }}
+                                            title={t('accounts.add.proxy.strict_hint')}
+                                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border disabled:opacity-50 ${
+                                                strictProxy
+                                                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20'
+                                                    : 'bg-white dark:bg-base-100 text-gray-600 dark:text-gray-400 border-gray-200 dark:border-base-300 hover:bg-gray-100 dark:hover:bg-base-300/60'
+                                            }`}
+                                        >
+                                            <span
+                                                className={`w-1.5 h-1.5 rounded-full ${
+                                                    strictProxy ? 'bg-amber-500' : 'bg-gray-400 dark:bg-gray-500'
+                                                }`}
+                                            />
+                                            {t('accounts.add.proxy.strict_label', '严格代理模式')}
+                                            <span className="opacity-75">
+                                                · {strictProxy
+                                                    ? t('accounts.add.proxy.strict_on', '已开启（禁止回退直连）')
+                                                    : t('accounts.add.proxy.strict_off', '未开启（允许按配置回退）')}
+                                            </span>
+                                        </button>
+                                    </div>
+
+                                    <select
+                                        id="add-account-proxy-select"
+                                        value={selectedProxyId}
                                         disabled={status === 'loading' || status === 'success'}
-                                        onClick={() => {
-                                            setStrictProxy(prev => !prev);
+                                        onChange={(e) => {
+                                            setSelectedProxyId(e.target.value);
                                             if (status === 'error') {
                                                 setStatus('idle');
                                                 setMessage('');
                                             }
                                         }}
-                                        title={t('accounts.add.proxy.strict_hint')}
-                                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border disabled:opacity-50 ${
-                                            strictProxy
-                                                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20'
-                                                : 'bg-white dark:bg-base-100 text-gray-600 dark:text-gray-400 border-gray-200 dark:border-base-300 hover:bg-gray-100 dark:hover:bg-base-300/60'
-                                        }`}
+                                        className="w-full px-3 py-1.5 rounded-lg text-xs bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 text-gray-800 dark:text-base-content focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 disabled:opacity-60"
                                     >
-                                        <span
-                                            className={`w-1.5 h-1.5 rounded-full ${
-                                                strictProxy ? 'bg-amber-500' : 'bg-gray-400 dark:bg-gray-500'
-                                            }`}
-                                        />
-                                        {t('accounts.add.proxy.strict_label', '严格代理模式')}
-                                        <span className="opacity-75">
-                                            · {strictProxy
-                                                ? t('accounts.add.proxy.strict_on', '已开启（禁止回退直连）')
-                                                : t('accounts.add.proxy.strict_off', '未开启（允许按配置回退）')}
-                                        </span>
-                                    </button>
-                                </div>
+                                        <option value="">
+                                            {t('accounts.add.proxy.default_option', '默认（跟随代理池策略 / 全局代理）')}
+                                        </option>
+                                        {proxyNodes.map((proxy) => {
+                                            const tags: string[] = [];
+                                            if (!proxy.enabled) {
+                                                tags.push(t('accounts.add.proxy.disabled_tag', '已禁用'));
+                                            } else if (!proxy.is_healthy) {
+                                                tags.push(t('accounts.add.proxy.unhealthy_tag', '异常'));
+                                            } else if (typeof proxy.latency === 'number') {
+                                                tags.push(`${proxy.latency}ms`);
+                                            }
+                                            const suffix = tags.length > 0 ? ` [${tags.join(' · ')}]` : '';
+                                            const displayName = proxy.name?.trim() ? `${proxy.name} (${proxy.url})` : proxy.url;
+                                            return (
+                                                <option key={proxy.id} value={proxy.id} disabled={!proxy.enabled && !strictProxy}>
+                                                    {displayName}{suffix}
+                                                </option>
+                                            );
+                                        })}
+                                    </select>
 
-                                <select
-                                    id="add-account-proxy-select"
-                                    value={selectedProxyId}
-                                    disabled={status === 'loading' || status === 'success'}
-                                    onChange={(e) => {
-                                        setSelectedProxyId(e.target.value);
-                                        if (status === 'error') {
-                                            setStatus('idle');
-                                            setMessage('');
-                                        }
-                                    }}
-                                    className="w-full px-3 py-1.5 rounded-lg text-xs bg-white dark:bg-base-100 border border-gray-200 dark:border-base-300 text-gray-800 dark:text-base-content focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 disabled:opacity-60"
-                                >
-                                    <option value="">
-                                        {t('accounts.add.proxy.default_option', '默认（跟随代理池策略 / 全局代理）')}
-                                    </option>
-                                    {proxyNodes.map((proxy) => {
-                                        const tags: string[] = [];
-                                        if (!proxy.enabled) {
-                                            tags.push(t('accounts.add.proxy.disabled_tag', '已禁用'));
-                                        } else if (!proxy.is_healthy) {
-                                            tags.push(t('accounts.add.proxy.unhealthy_tag', '异常'));
-                                        } else if (typeof proxy.latency === 'number') {
-                                            tags.push(`${proxy.latency}ms`);
-                                        }
-                                        const suffix = tags.length > 0 ? ` [${tags.join(' · ')}]` : '';
-                                        const displayName = proxy.name?.trim() ? `${proxy.name} (${proxy.url})` : proxy.url;
-                                        return (
-                                            <option key={proxy.id} value={proxy.id} disabled={!proxy.enabled && !strictProxy}>
-                                                {displayName}{suffix}
-                                            </option>
-                                        );
-                                    })}
-                                </select>
-
-                                {strictProxy && (
-                                    <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
-                                        {t('accounts.add.proxy.strict_hint')}
-                                    </p>
-                                )}
-
-                                <div className="text-[11px] text-gray-500 dark:text-gray-400 leading-relaxed space-y-1 pt-0.5">
-                                    <div>• {t('accounts.add.proxy.scope_server')}</div>
-                                    {activeTab === 'oauth' && (
-                                        <div>• {t('accounts.add.proxy.scope_browser')}</div>
+                                    {strictProxy && (
+                                        <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                                            {t('accounts.add.proxy.strict_hint')}
+                                        </p>
                                     )}
+
+                                    <div className="text-[11px] text-gray-500 dark:text-gray-400 leading-relaxed space-y-1 pt-0.5">
+                                        <div>• {t('accounts.add.proxy.scope_server')}</div>
+                                        {activeTab === 'oauth' && (
+                                            <div>• {t('accounts.add.proxy.scope_browser')}</div>
+                                        )}
+                                    </div>
                                 </div>
-                            </div>
+                            </details>
                         )}
 
                         {/* 添加 Web 模式提示 */}
@@ -870,21 +905,21 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
                         <div className="min-h-[200px]">
                             {/* OAuth 授权 */}
                             {activeTab === 'oauth' && (
-                                <div className="space-y-6 py-4">
+                                <div className="space-y-4 py-2">
                                     <div className="text-center space-y-3">
-                                        <div className="bg-blue-50 dark:bg-blue-900/20 p-6 rounded-full w-20 h-20 mx-auto flex items-center justify-center">
-                                            <Globe className="w-10 h-10 text-blue-500" />
+                                        <div className="bg-blue-50 dark:bg-blue-900/20 p-3 rounded-full w-12 h-12 mx-auto flex items-center justify-center">
+                                            <Globe className="w-6 h-6 text-blue-500" />
                                         </div>
                                         <div className="space-y-1">
                                             <h4 className="font-medium text-gray-900 dark:text-gray-100">
                                                 {accountType === 'enterprise'
                                                     ? t('accounts.add.oauth.enterprise_title', 'Google Cloud / Vertex AI 企业授权')
-                                                    : t('accounts.add.oauth.recommend')}
+                                                    : accountType === 'unified' ? t('accounts.type.unified', 'Unified personal account') : t('accounts.add.oauth.recommend')}
                                             </h4>
                                             <p className="text-sm text-gray-500 dark:text-gray-400 max-w-xs mx-auto">
                                                 {accountType === 'enterprise'
                                                     ? t('accounts.add.oauth.enterprise_desc', '使用官方企业 GCP 专属客户端授权，自动保留企业配额并关联 Vertex AI 项目')
-                                                    : t('accounts.add.oauth.desc')}
+                                                    : accountType === 'unified' ? t('accounts.type.unified_desc', 'For Antigravity 2.40+. Choose the same Google account to keep both authorizations.') : t('accounts.add.oauth.desc')}
                                             </p>
                                         </div>
                                     </div>

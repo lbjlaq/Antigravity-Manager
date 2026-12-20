@@ -12,6 +12,7 @@ export function sanitizeAccountForCache(account: Account): Account {
     const {
         id_token: _idToken,
         session_id: _sessionId,
+        channel_tokens,
         ...restToken
     } = account.token as TokenData & { id_token?: unknown; session_id?: unknown };
 
@@ -19,6 +20,10 @@ export function sanitizeAccountForCache(account: Account): Account {
         ...account,
         token: {
             ...restToken,
+            // The badge only needs channel names. Never persist nested OAuth grants.
+            ...(channel_tokens && { channel_tokens: Object.fromEntries(
+                Object.keys(channel_tokens).map(key => [key, {}])
+            ) }),
             access_token: '',
             refresh_token: '',
         },

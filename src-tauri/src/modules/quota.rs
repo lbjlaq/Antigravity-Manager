@@ -109,6 +109,7 @@ struct QuotaSummaryGroup {
     #[serde(rename = "displayName")]
     display_name: Option<String>,
     description: Option<String>,
+    #[serde(default)]
     buckets: Vec<QuotaSummaryBucket>,
 }
 
@@ -134,6 +135,8 @@ struct LoadProjectResponse {
     current_tier: Option<Tier>,
     #[serde(rename = "paidTier")]
     paid_tier: Option<Tier>,
+    #[serde(rename = "isWorkspaceUser")]
+    is_workspace_user: Option<bool>,
     #[serde(rename = "allowedTiers")]
     allowed_tiers: Option<Vec<Tier>>,
     #[allow(dead_code)]
@@ -396,13 +399,42 @@ async fn fetch_project_id(
     account_id: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let client = create_standard_client(account_id).await;
+    // Explicit GCP projects keep their original business context.
+    let consumer = account_id
+        .and_then(|id| crate::modules::load_account(id).ok())
+        .is_some_and(|a| {
+            a.token.project_id.as_deref() == Some("aicode-consumers")
+                || (!a.token.is_gcp_tos
+                    && (a.token.key() == crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY
+                        || a.quota
+                            .as_ref()
+                            .and_then(|q| q.raw_tier.as_deref())
+                            .is_some_and(|id| id.starts_with("ws-"))))
+        });
+    fetch_project_from_endpoints(
+        &client,
+        get_quota_endpoint_health(),
+        &CLOUD_CODE_LOAD_PROJECT_ENDPOINTS,
+        access_token,
+        email,
+        consumer,
+    )
+    .await
+}
+
+async fn fetch_project_from_endpoints(
+    client: &rquest::Client,
+    health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
+    endpoints: &[&str],
+    access_token: &str,
+    email: &str,
+    consumer: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
     let meta = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
-    let health_tracker = get_quota_endpoint_health();
-    let candidate_endpoints =
-        health_tracker.get_ordered_endpoints(&CLOUD_CODE_LOAD_PROJECT_ENDPOINTS);
+    let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
 
     for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
-        let res = client
+        let request = client
             .post(*ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .header(
@@ -413,7 +445,8 @@ async fn fetch_project_id(
             .header(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
-            )
+            );
+        let res = with_consumer_track(request, consumer)
             .json(&meta)
             .send()
             .await;
@@ -426,15 +459,16 @@ async fn fetch_project_id(
                     if let Ok(data) = res.json::<LoadProjectResponse>().await {
                         let project_id = data.project_id.clone();
 
-                        // 等级提取优先级：
-                        // 1. 优先取 paid_tier：若有付费信息（g1-plus-tier / g1-pro-tier / g1-ultra-tier），直接作为权威付费等级；
-                        // 2. 其次取 current_tier：若当前生效档位为 free-tier，则为 FREE；
-                        // 3. 再次检查 allowed_tiers：若包含且仅能用 free-tier，则为 FREE；
-                        // 4. 若 paid_tier 与 current_tier 均为 null（如地理位置受限、受限账号），则权威判为 FREE，绝不误判为 PRO。
+                        // paidTier 优先；Workspace 缺少付费等级时不能被 currentTier 降为个人免费档。
                         let raw_tier = data
                             .paid_tier
                             .as_ref()
                             .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
+                            .filter(|tier| !tier.trim().is_empty())
+                            .or_else(|| {
+                                (data.is_workspace_user == Some(true))
+                                    .then(|| "ENTERPRISE".to_string())
+                            })
                             .or_else(|| {
                                 data.current_tier
                                     .as_ref()
@@ -456,7 +490,10 @@ async fn fetch_project_id(
                         let subscription_tier = {
                             let normalized =
                                 crate::models::quota::normalize_subscription_tier(&raw_tier);
-                            if crate::models::quota::is_known_tier(&normalized) {
+                            if crate::models::quota::is_known_tier(&normalized)
+                                || crate::models::quota::workspace_subscription_tier(&raw_tier)
+                                    .is_some()
+                            {
                                 Some(normalized)
                             } else {
                                 // standard-tier 或其他未知档位安全归入 FREE
@@ -576,6 +613,14 @@ pub async fn fetch_quota_with_cache(
     .await
 }
 
+fn with_consumer_track(request: rquest::RequestBuilder, enabled: bool) -> rquest::RequestBuilder {
+    if enabled {
+        request.header("X-Aicode-Account-Track", "consumer")
+    } else {
+        request
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_quota_from_endpoints(
     client: &rquest::Client,
@@ -602,14 +647,15 @@ async fn fetch_quota_from_endpoints(
     for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
         let has_next = ep_idx + 1 < candidate_endpoints.len();
 
-        match client
+        let request = client
             .post(*ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .bearer_auth(access_token)
             .header(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
-            )
+            );
+        match with_consumer_track(request, project_id.as_deref() == Some("aicode-consumers"))
             .json(&payload)
             .send()
             .await
@@ -761,11 +807,21 @@ async fn fetch_quota_from_endpoints(
 
                 // 归一化订阅等级。注意：**不再**用模型列表做兜底推断
                 // （fetchAvailableModels 对免费号和 Pro 号返回完全相同的全量目录）。
-                let final_tier =
-                    crate::models::quota::resolve_subscription_tier(subscription_tier.as_deref());
+                let final_tier = raw_tier
+                    .as_deref()
+                    .and_then(crate::models::quota::workspace_subscription_tier)
+                    .unwrap_or_else(|| {
+                        crate::models::quota::resolve_subscription_tier(
+                            subscription_tier.as_deref(),
+                        )
+                    });
                 quota_data.subscription_tier = Some(final_tier.clone());
                 quota_data.raw_tier = raw_tier.clone();
-                let is_ultra = final_tier == "ULTRA";
+                let is_ultra = final_tier == "ULTRA"
+                    && raw_tier
+                        .as_deref()
+                        .and_then(crate::models::quota::workspace_subscription_tier)
+                        .is_none();
 
                 // Best-effort: 先行获取分组配额摘要 (weekly + 5h windows)。
                 // 若 retrieveUserQuotaSummary 返回明确的人机验证或封禁 403，直接中止配额构建并标记账号受限，
@@ -1341,6 +1397,24 @@ fn record_quota_403_forbidden(
     q
 }
 
+fn subscription_track_mismatch(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let error = &value["error"];
+    error["status"] == "SUBSCRIPTION_REQUIRED"
+        || error["reason"] == "SUBSCRIPTION_REQUIRED"
+        || error["details"].as_array().is_some_and(|details| {
+            details
+                .iter()
+                .any(|d| d["reason"] == "SUBSCRIPTION_REQUIRED")
+        })
+        || error["message"].as_str().is_some_and(|m| {
+            m.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == "SUBSCRIPTION_REQUIRED")
+        })
+}
+
 /// Fetch grouped quota summary (weekly + 5h windows) via retrieveUserQuotaSummary.
 ///
 /// Try the fallback endpoint before treating a generic 403 as a denied quota read.
@@ -1356,19 +1430,22 @@ async fn fetch_quota_summary(
     let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
 
     let mut denied = false;
-    for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
-        let res = client
+    let mut consumer = payload["project"].as_str() == Some("aicode-consumers");
+    let mut endpoints = candidate_endpoints.iter().enumerate();
+    let mut retry = None;
+    while let Some((ep_idx, ep_url)) = retry.take().or_else(|| endpoints.next()) {
+        let request = client
             .post(*ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .bearer_auth(access_token)
             .header(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
-            )
+            );
+        let res = with_consumer_track(request, consumer)
             .json(payload)
             .send()
             .await;
-
         match res {
             Ok(response) => {
                 let status = response.status();
@@ -1384,6 +1461,12 @@ async fn fetch_quota_summary(
                                 body,
                                 is_validation,
                             };
+                        }
+                        // Preserve validation/ban precedence and retry only an explicit track mismatch once.
+                        if !consumer && subscription_track_mismatch(&body) {
+                            consumer = true;
+                            retry = Some((ep_idx, ep_url));
+                            continue;
                         }
                         denied = true;
                     }
@@ -1485,33 +1568,17 @@ pub async fn fetch_all_quotas(
 pub async fn get_valid_token_for_warmup(
     account: &crate::models::account::Account,
 ) -> Result<(String, String), String> {
-    let mut account = account.clone();
-
-    // Check and auto-refresh token
-    let new_token =
-        crate::modules::oauth::ensure_fresh_token(&account.token, Some(&account.id)).await?;
-
-    // If token changed (meant refreshed), save it
-    if new_token.access_token != account.token.access_token {
-        account.token = new_token;
-        if let Err(e) = crate::modules::account::save_account(&account) {
-            crate::modules::logger::log_warn(&format!(
-                "[Warmup] Failed to save refreshed token: {}",
-                e
-            ));
-        } else {
-            crate::modules::logger::log_info(&format!(
-                "[Warmup] Successfully refreshed and saved new token for {}",
-                account.email
-            ));
-        }
-    }
+    use crate::modules::oauth::{RefreshScope, TOKEN_REFRESH_SKEW_SECONDS};
+    let token = crate::modules::account::refresh_stored(
+        account,
+        RefreshScope::Primary(TOKEN_REFRESH_SKEW_SECONDS),
+    )
+    .await?;
 
     // 探活只需要 project_id，不需要每次重新拉取订阅等级。已有缓存时直接复用，
     // 避免自动选号遍历多个候选时重复请求 loadCodeAssist。
     // 注意：fetch_quota_with_cache 仍必须每次调用 loadCodeAssist 作为 tier 权威源。
-    let final_pid = if let Some(pid) = account
-        .token
+    let final_pid = if let Some(pid) = token
         .project_id
         .as_deref()
         .map(str::trim)
@@ -1519,16 +1586,12 @@ pub async fn get_valid_token_for_warmup(
     {
         pid.to_string()
     } else {
-        let (project_id, _, _) = fetch_project_id(
-            &account.token.access_token,
-            &account.email,
-            Some(&account.id),
-        )
-        .await;
+        let (project_id, _, _) =
+            fetch_project_id(&token.access_token, &account.email, Some(&account.id)).await;
         project_id.unwrap_or_else(|| "bamboo-precept-lgxtn".to_string())
     };
 
-    Ok((account.token.access_token, final_pid))
+    Ok((token.access_token, final_pid))
 }
 
 /// Send warmup request via proxy internal API
@@ -1648,7 +1711,12 @@ pub(crate) fn select_models_for_manual_warmup(
     let is_ultra = fresh_quota
         .subscription_tier
         .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("ULTRA"));
+        .is_some_and(|t| t.eq_ignore_ascii_case("ULTRA"))
+        && fresh_quota
+            .raw_tier
+            .as_deref()
+            .and_then(crate::models::quota::workspace_subscription_tier)
+            .is_none();
     let mut known_codenames: Vec<String> = Vec::new();
     for m in &fresh_quota.models {
         if let Some(code) = extract_g4_codename(&m.name.to_lowercase()) {
@@ -2343,6 +2411,238 @@ mod tests {
         assert!(active_persisted_model_limit(&limits, "gemini-3-pro", now).is_some());
         assert!(active_persisted_model_limit(&limits, "gemini-3-flash", now).is_none());
         assert!(active_persisted_model_limit(&limits, "gemini-3.1-pro-high", now).is_none());
+    }
+
+    #[test]
+    fn workspace_ultra_label_does_not_grant_argon_warmup() {
+        let mut quota: QuotaData = serde_json::from_value(json!({
+            "models": [{"name": "gemini-4-argon-high", "percentage": 100, "reset_time": ""}],
+            "last_updated": 1,
+            "subscription_tier": "ULTRA",
+            "raw_tier": "ws-ultra-tier"
+        }))
+        .unwrap();
+        assert!(select_models_for_manual_warmup(&quota).is_empty());
+        quota.raw_tier = Some("g1-ultra-tier".into());
+        assert_eq!(select_models_for_manual_warmup(&quota).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn workspace_tier_refresh_survives_persistence_and_pool_reload() {
+        use axum::{extract::Path, http::HeaderMap, routing::post, Router};
+        use std::time::Duration;
+
+        let _guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let data_dir = tempfile::tempdir().unwrap();
+        let _restore_data_dir = RestoreDataDir(std::env::var_os("ABV_DATA_DIR"));
+        std::env::set_var("ABV_DATA_DIR", data_dir.path());
+        let app = Router::new()
+            .route("/load/:case", post(|Path(case): Path<String>| async move {
+                let mut response = match case.as_str() {
+                    "teams" => json!({"isWorkspaceUser": true, "paidTier": {"id": "ws-gemini-teams-standard-tier"}, "currentTier": {"id": "free-tier"}}),
+                    "workspace-fallback" => json!({"isWorkspaceUser": true, "currentTier": {"id": "free-tier"}}),
+                    "workspace-empty-paid" => json!({"isWorkspaceUser": true, "paidTier": {"id": ""}, "currentTier": {"id": "free-tier"}}),
+                    "paid-priority" => json!({"isWorkspaceUser": true, "paidTier": {"id": "g1-pro-tier"}, "currentTier": {"id": "free-tier"}}),
+                    "personal-free" => json!({"currentTier": {"id": "free-tier"}}),
+                    "personal-null-workspace" => json!({"isWorkspaceUser": null, "currentTier": {"id": "free-tier"}}),
+                    "personal-pro" => json!({"isWorkspaceUser": false, "paidTier": {"id": "g1-pro-tier"}}),
+                    "future-workspace" => json!({"paidTier": {"id": "ws-business-plus-tier"}}),
+                    _ => panic!("unexpected fixture"),
+                };
+                response["cloudaicompanionProject"] = json!("aicode-consumers");
+                axum::Json(response)
+            }))
+            .route("/models", post(|headers: HeaderMap| async move {
+                assert_eq!(headers["x-aicode-account-track"], "consumer");
+                axum::Json(json!({"models": {"gemini-3.8-flash": {"quotaInfo": {"remainingFraction": 1.0}}}}))
+            }))
+            .route("/summary", post(|| async {
+                axum::Json(json!({"groups": [{"displayName": "Team", "description": "Shared quota"}]}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+        let result = tokio::time::timeout(Duration::from_secs(12), async {
+            let mut teams = None;
+            for (case, expected, raw) in [
+                ("teams", "TEAMS STANDARD", "ws-gemini-teams-standard-tier"),
+                ("workspace-fallback", "ENTERPRISE", "ENTERPRISE"),
+                ("workspace-empty-paid", "ENTERPRISE", "ENTERPRISE"),
+                ("paid-priority", "PRO", "g1-pro-tier"),
+                ("personal-free", "FREE", "free-tier"),
+                ("personal-null-workspace", "FREE", "free-tier"),
+                ("personal-pro", "PRO", "g1-pro-tier"),
+                ("future-workspace", "BUSINESS PLUS", "ws-business-plus-tier"),
+            ] {
+                let endpoint = format!("http://{address}/load/{case}");
+                let (project, tier, raw_tier) = fetch_project_from_endpoints(
+                    &client,
+                    &health,
+                    &[&endpoint],
+                    "fixture",
+                    "workspace@example.invalid",
+                    true,
+                )
+                .await;
+                assert_eq!(tier.as_deref(), Some(expected), "{case}");
+                assert_eq!(raw_tier.as_deref(), Some(raw), "{case}");
+                let models = format!("http://{address}/models");
+                let summary = format!("http://{address}/summary");
+                let (mut quota, _) = fetch_quota_from_endpoints(
+                    &client,
+                    &health,
+                    &[&models],
+                    &[&summary],
+                    "fixture",
+                    "workspace@example.invalid",
+                    None,
+                    project,
+                    tier,
+                    raw_tier,
+                )
+                .await
+                .unwrap();
+                quota.ensure_subscription_tier();
+                assert_eq!(quota.subscription_tier.as_deref(), Some(expected), "{case}");
+                assert_eq!(quota.raw_tier.as_deref(), Some(raw), "{case}");
+                if case == "teams" {
+                    teams = Some(quota);
+                }
+            }
+            let token = crate::models::TokenData::new(
+                "fixture-access".into(),
+                "fixture-refresh".into(),
+                3600,
+                Some("workspace@example.invalid".into()),
+                Some("aicode-consumers".into()),
+                None,
+                false,
+                None,
+            );
+            let mut account = crate::modules::account::upsert_account(
+                "workspace@example.invalid".into(),
+                None,
+                token,
+            )
+            .unwrap();
+            let mut old_quota = QuotaData::new();
+            old_quota.subscription_tier = Some("FREE".into());
+            account.quota = Some(old_quota);
+            account.update_quota(teams.unwrap());
+            crate::modules::account::save_account(&account).unwrap();
+            let restored = crate::modules::account::load_account(&account.id).unwrap();
+            assert_eq!(
+                restored
+                    .quota
+                    .as_ref()
+                    .unwrap()
+                    .subscription_tier
+                    .as_deref(),
+                Some("TEAMS STANDARD")
+            );
+            let manager =
+                crate::proxy::token_manager::TokenManager::new(data_dir.path().to_path_buf());
+            assert_eq!(manager.load_accounts().await.unwrap(), 1);
+            assert_eq!(
+                manager
+                    .get_token_by_id(&account.id)
+                    .unwrap()
+                    .subscription_tier
+                    .as_deref(),
+                Some("ENTERPRISE")
+            );
+            let mut updated = restored;
+            updated.quota.as_mut().unwrap().raw_tier = Some("ws-business-plus-tier".into());
+            updated.quota.as_mut().unwrap().ensure_subscription_tier();
+            crate::modules::account::save_account(&updated).unwrap();
+            manager.reload_account(&account.id).await.unwrap();
+            assert_eq!(
+                manager
+                    .get_token_by_id(&account.id)
+                    .unwrap()
+                    .subscription_tier
+                    .as_deref(),
+                Some("ENTERPRISE")
+            );
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+        result.expect("workspace refresh entry points timed out");
+    }
+
+    #[tokio::test]
+    async fn dual_channel_summary_retries_subscription_once_and_preserves_workspace_description() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            routing::post,
+            Router,
+        };
+        use std::time::Duration;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |headers: HeaderMap| async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if headers
+                    .get("x-aicode-account-track")
+                    .is_some_and(|v| v == "consumer")
+                {
+                    (
+                        StatusCode::OK,
+                        axum::Json(
+                            json!({"groups":[{"displayName":"Team","description":"shared"}]}),
+                        ),
+                    )
+                } else {
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(
+                            json!({"error":{"details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}),
+                        ),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+        for (project, n) in [("default", 2), ("aicode-consumers", 3)] {
+            let summary = tokio::time::timeout(
+                Duration::from_secs(4),
+                fetch_quota_summary(
+                    &client,
+                    &health,
+                    &[&url],
+                    "fixture",
+                    "test@example.invalid",
+                    &json!({"project":project}),
+                ),
+            )
+            .await
+            .unwrap();
+            let QuotaSummaryOutcome::Groups {
+                groups,
+                prior_denial: false,
+            } = summary
+            else {
+                panic!("expected team summary");
+            };
+            assert_eq!(groups[0].description.as_deref(), Some("shared"));
+            assert!(groups[0].buckets.is_empty());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), n);
+        }
+        server.abort();
+        assert!(!subscription_track_mismatch("unstructured 403"));
     }
 
     #[tokio::test]

@@ -1,4 +1,13 @@
 {
+    "announcements": {
+        "title": "系统公告",
+        "heading": "Antigravity 2.40+ 授权提醒",
+        "body": "仅有旧版个人授权的账号仍可切换，但约一小时后自动续期时可能退出登录。",
+        "action": "在账号管理中点击「旧版个人 +」，选择 Unified 并登录原 Google 账号。两套授权会合并到同一账号。",
+        "ack": "知道了，不再提醒",
+        "warning": "切换成功。当前账号仅有旧版个人授权，约一小时后可能退出登录。请补充 Unified 授权。",
+        "team": "团队统一配额 / 按量计费 (PAYG)"
+    },
     "thinking_adaptive": {
         "title": "思考档位：网关自适应（官方结构体驱动）",
         "tag": "推荐",
@@ -496,6 +505,20 @@
             "proxy_disabled_single": "已停用反代"
         },
         "type": {
+            "unknown_channel": "通道未标记",
+            "dual": "双通道",
+            "channel_badge": {
+                "enterprise": "企",
+                "enterprise_title": "企业通道",
+                "personal_title": "个人通道，点击使用同一 Google 账号补充企业通道授权",
+                "dual_title": "双通道：个人 + 企业"
+            },
+            "modern": "企业 / Unified (2.40+)",
+            "gcp_opt_in": "使用企业 GCP / Vertex AI 项目（个人账号无需勾选）",
+            "legacy": "旧版个人",
+            "supplement": "使用同一 Google 账号补充 Unified 授权",
+            "unified": "新版个人账号",
+            "unified_desc": "Antigravity 2.40+ 推荐使用此通道，避免旧版授权约一小时后续期掉线。补授权时请选择原 Google 账号。",
             "personal": "个人账号 (Personal)",
             "enterprise": "企业 / GCP (Vertex AI)"
         },

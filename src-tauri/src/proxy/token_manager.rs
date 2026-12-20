@@ -790,62 +790,30 @@ impl TokenManager {
                 timeout_duration
             );
 
-            let refresh_future =
-                crate::modules::oauth::refresh_access_token(&refresh_token, Some(account_id));
-
-            match refresh_future.await {
-                Ok(token_response) => {
-                    tracing::debug!("账号 {} Token 刷新成功！", token_email);
+            let refreshed = crate::modules::account::refresh_at_path(
+                account_path.clone(),
+                account_id,
+                crate::modules::oauth::RefreshScope::Primary(buffer_secs),
+                None,
+            )
+            .await;
+            match refreshed {
+                Ok(fresh) => {
                     self.invalid_grant_failures.remove(account_id);
-
-                    let updated_token = if let Some(mut entry) = self.tokens.get_mut(account_id) {
-                        entry.access_token = token_response.access_token.clone();
-                        entry.expires_in = token_response.expires_in;
-                        entry.timestamp = now + token_response.expires_in;
-                        entry.clone()
-                    } else {
-                        return Err(format!("账号 {} 在刷新过程中被移除", account_id));
-                    };
-
-                    // 写盘操作后台化：内存已更新，磁盘持久化 spawn 到 blocking 线程池
-                    // 避免因磁盘 I/O 或锁争抢阻塞当前请求
-                    {
-                        let write_path = account_path;
-                        let access_token = token_response.access_token;
-                        let expires_in = token_response.expires_in;
-                        let id_token = token_response.id_token;
-                        let new_rt = token_response.refresh_token;
-                        let write_ts = now + expires_in;
-                        let client_key = token_response.oauth_client_key;
-                        tokio::spawn(async move {
-                            let result = update_account_json(&write_path, move |val| {
-                                val["token"]["access_token"] = access_token.into();
-                                val["token"]["expires_in"] = expires_in.into();
-                                val["token"]["expiry_timestamp"] = write_ts.into();
-                                if let Some(it) = id_token {
-                                    val["token"]["id_token"] = it.into();
-                                }
-                                if let Some(rt) = new_rt {
-                                    val["token"]["refresh_token"] = rt.into();
-                                }
-                                if let Some(ck) = client_key {
-                                    if crate::modules::oauth::is_gcp_enterprise_client(Some(&ck)) {
-                                        val["token"]["is_gcp_tos"] = serde_json::Value::Bool(true);
-                                    }
-                                    val["token"]["oauth_client_key"] = ck.into();
-                                }
-                            })
-                            .await;
-                            if let Err(error) = result {
-                                tracing::error!(
-                                    "Failed to persist refreshed account token: {}",
-                                    error
-                                );
-                            }
-                        });
+                    let mut entry = self
+                        .tokens
+                        .get_mut(account_id)
+                        .ok_or("Account removed during refresh")?;
+                    if entry.refresh_token != refresh_token {
+                        return Err("Account reloaded during refresh".into());
                     }
-
-                    Ok(updated_token)
+                    entry.access_token = fresh.access_token;
+                    entry.refresh_token = fresh.refresh_token;
+                    entry.expires_in = fresh.expires_in;
+                    entry.timestamp = fresh.expiry_timestamp;
+                    entry.is_gcp_tos = fresh.is_gcp_tos;
+                    entry.project_id = fresh.project_id;
+                    Ok(entry.clone())
                 }
                 Err(e) => {
                     tracing::error!("Token 刷新失败 ({}): {}", token_email, e);
@@ -863,6 +831,24 @@ impl TokenManager {
                             *fail_count
                         };
                         if current_fails >= 2 {
+                            let latest = tokio::fs::read(&account_path)
+                                .await
+                                .ok()
+                                .and_then(|raw| {
+                                    serde_json::from_slice::<serde_json::Value>(&raw).ok()
+                                })
+                                .and_then(|v| {
+                                    serde_json::from_value::<crate::models::TokenData>(
+                                        v["token"].clone(),
+                                    )
+                                    .ok()
+                                });
+                            if !latest.is_some_and(|t| {
+                                t.refresh_token == refresh_token && !t.has_independent_channel()
+                            }) {
+                                self.invalid_grant_failures.remove(account_id);
+                                return Err(e);
+                            }
                             tracing::error!(
                                 "账号 {} 连续 {} 次确认为 invalid_grant，正式执行停用",
                                 token_email,
@@ -2345,6 +2331,15 @@ impl TokenManager {
             .and_then(|q| q.get("raw_tier"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let subscription_tier = if raw_tier
+            .as_deref()
+            .and_then(crate::models::quota::workspace_subscription_tier)
+            .is_some()
+        {
+            Some("ENTERPRISE".to_string())
+        } else {
+            subscription_tier
+        };
 
         // [FIX #563] 提取最大剩余配额百分比用于优先级排序 (Option<i32> now)
         let remaining_quota = account
@@ -2949,14 +2944,22 @@ impl TokenManager {
             .and_then(|q| q.get("quota_groups").or_else(|| q.get("quotaGroups")))
             .and_then(|g| g.as_array())
         {
-            let tier_upper = account
-                .get("quota")
-                .and_then(|q| {
+            let tier_upper = account.get("quota").and_then(|q| {
+                // Workspace display labels must retain ENTERPRISE gates, never ULTRA privileges.
+                if q.get("raw_tier")
+                    .or_else(|| q.get("rawTier"))
+                    .and_then(|t| t.as_str())
+                    .and_then(crate::models::quota::workspace_subscription_tier)
+                    .is_some()
+                {
+                    Some("ENTERPRISE".to_string())
+                } else {
                     q.get("subscription_tier")
                         .or_else(|| q.get("subscriptionTier"))
-                })
-                .and_then(|t| t.as_str())
-                .map(|s| s.to_uppercase());
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.to_uppercase())
+                }
+            });
             let is_ultra = tier_upper.as_deref() == Some("ULTRA");
             let is_pro = matches!(
                 tier_upper.as_deref(),
@@ -5776,146 +5779,39 @@ impl TokenManager {
         Ok(())
     }
 
-    /// 保存刷新后的 token 到账号文件
-    async fn save_refreshed_token(
-        &self,
-        account_id: &str,
-        token_response: &crate::modules::oauth::TokenResponse,
-    ) -> Result<(), String> {
-        let path = self
-            .tokens
-            .get(account_id)
-            .ok_or("账号不存在")?
-            .account_path
-            .clone();
-        let now = chrono::Utc::now().timestamp();
-        let access_token = token_response.access_token.clone();
-        let expires_in = token_response.expires_in;
-        let id_token = token_response.id_token.clone();
-        let refresh_token = token_response.refresh_token.clone();
-        let oauth_client_key = token_response.oauth_client_key.clone();
-        let expiry_timestamp = now + expires_in;
-        update_account_json(&path, move |content| {
-            content["token"]["access_token"] = serde_json::Value::String(access_token);
-            content["token"]["expires_in"] = serde_json::Value::Number(expires_in.into());
-            content["token"]["expiry_timestamp"] =
-                serde_json::Value::Number(expiry_timestamp.into());
-
-            // 如果获取到了新的 id_token，则保存它
-            if let Some(it) = id_token {
-                content["token"]["id_token"] = serde_json::Value::String(it);
-            }
-
-            // 如果获取到了新的 refresh_token（Token 轮转），也一并保存
-            if let Some(rt) = refresh_token {
-                content["token"]["refresh_token"] = serde_json::Value::String(rt);
-            }
-
-            if let Some(ck) = oauth_client_key {
-                if crate::modules::oauth::is_gcp_enterprise_client(Some(&ck)) {
-                    content["token"]["is_gcp_tos"] = serde_json::Value::Bool(true);
-                }
-                content["token"]["oauth_client_key"] = serde_json::Value::String(ck);
-            }
-        })
-        .await?;
-
-        tracing::debug!("已保存刷新后的 token 到账号 {}", account_id);
-        Ok(())
-    }
-
     pub fn len(&self) -> usize {
         self.tokens.len()
     }
 
-    /// 通过 email 获取指定账号的 Token（用于预热等需要指定账号的场景）
-    /// 此方法会自动刷新过期的 token
+    /// Warmup shares the same absolute expiry timestamp, timeout and rotation path.
     pub async fn get_token_by_email(
         &self,
         email: &str,
     ) -> Result<(String, String, String, String, u64), String> {
-        // 查找账号信息
-        let token_info = {
-            let mut found = None;
-            for entry in self.tokens.iter() {
-                let token = entry.value();
-                if token.email == email {
-                    found = Some((
-                        token.account_id.clone(),
-                        token.access_token.clone(),
-                        token.refresh_token.clone(),
-                        token.timestamp,
-                        token.expires_in,
-                        chrono::Utc::now().timestamp(),
-                        token.project_id.clone(),
-                    ));
-                    break;
-                }
-            }
-            found
-        };
-
-        let (
-            account_id,
-            current_access_token,
-            refresh_token,
-            timestamp,
-            expires_in,
-            now,
-            project_id_opt,
-        ) = match token_info {
-            Some(info) => info,
-            None => return Err(format!("未找到账号: {}", email)),
-        };
-
-        let project_id = project_id_opt
+        let account_id = self
+            .tokens
+            .iter()
+            .find(|t| t.email == email)
+            .map(|t| t.account_id.clone())
+            .ok_or_else(|| format!("未找到账号: {}", email))?;
+        let token = self
+            .refresh_account_token_with_timeout(
+                &account_id,
+                300,
+                std::time::Duration::from_millis(3500),
+            )
+            .await?;
+        let project_id = token
+            .project_id
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "bamboo-precept-lgxtn".to_string());
-
-        // 检查是否过期 (提前5分钟)
-        if now < timestamp + expires_in - 300 {
-            return Ok((
-                current_access_token,
-                project_id,
-                email.to_string(),
-                account_id,
-                0,
-            ));
-        }
-
-        tracing::info!("[Warmup] Token for {} is expiring, refreshing...", email);
-
-        // 调用 OAuth 刷新 token
-        match crate::modules::oauth::refresh_access_token(&refresh_token, Some(&account_id)).await {
-            Ok(token_response) => {
-                tracing::info!("[Warmup] Token refresh successful for {}", email);
-                let new_now = chrono::Utc::now().timestamp();
-
-                // 更新缓存
-                if let Some(mut entry) = self.tokens.get_mut(&account_id) {
-                    entry.access_token = token_response.access_token.clone();
-                    entry.expires_in = token_response.expires_in;
-                    entry.timestamp = new_now;
-                }
-
-                // 保存到磁盘
-                let _ = self
-                    .save_refreshed_token(&account_id, &token_response)
-                    .await;
-
-                Ok((
-                    token_response.access_token,
-                    project_id,
-                    email.to_string(),
-                    account_id,
-                    0,
-                ))
-            }
-            Err(e) => Err(format!(
-                "[Warmup] Token refresh failed for {}: {}",
-                email, e
-            )),
-        }
+        Ok((
+            token.access_token,
+            project_id,
+            email.to_owned(),
+            account_id,
+            0,
+        ))
     }
 
     // ===== 限流管理方法 =====
@@ -10791,6 +10687,47 @@ mod tests {
     }
 
     /// 创建测试用的 ProxyToken
+    #[tokio::test]
+    async fn dual_channel_gateway_reuses_newer_mirror_and_preserves_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TokenManager::new(dir.path().to_owned());
+        let mut entry = create_test_token("dual@example.invalid", None, 1.0, None, None);
+        entry.timestamp = 0;
+        entry.account_path = dir.path().join("dual.json");
+        let path = entry.account_path.clone();
+        let id = entry.account_id.clone();
+        let now = chrono::Utc::now().timestamp();
+        let data = serde_json::json!({"extra": 1,"token": {
+        "access_token":"old","refresh_token":entry.refresh_token,"token_type":"Bearer",
+        "expires_in":3600,"expiry_timestamp":0,"oauth_client_key":"antigravity_gcp",
+        "is_gcp_tos":true,"unknown":42,"channel_tokens":{
+            "antigravity_gcp":{"access_token":"new","refresh_token":entry.refresh_token,
+                "expiry_timestamp":now+3600,"expires_in":3600,"token_type":"Bearer","is_gcp_tos":true},
+            "antigravity_enterprise":{"access_token":"other","refresh_token":"different","extra":3}
+        }}});
+        std::fs::write(&path, data.to_string()).unwrap();
+        manager.insert_token_for_test(entry);
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(
+                manager.get_token_by_email(&id),
+                manager.get_token_by_email(&id)
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(a.unwrap().0, "new");
+        assert_eq!(b.unwrap().0, "new");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["token"]["access_token"], "new");
+        assert_eq!(saved["token"]["unknown"], 42);
+        assert_eq!(
+            saved["token"]["channel_tokens"]["antigravity_enterprise"]["extra"],
+            3
+        );
+        assert_eq!(saved["extra"], 1);
+    }
+
     fn create_test_token(
         email: &str,
         tier: Option<&str>,
@@ -15293,6 +15230,145 @@ mod tests {
         );
         token.model_reset_times.insert("gemini".to_string(), 999);
         token.assert_quota_state_consistent();
+    }
+
+    fn workspace_parse_available_models_fixture(
+        tier: &str,
+        raw_tier: Option<&str>,
+        group_name: &str,
+        camel_case: bool,
+    ) -> HashSet<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.json");
+        let mut quota = serde_json::json!({
+            "models": [
+                { "name": "gemini-3.8-flash-high", "percentage": 90 },
+                { "name": "gemini-4-hydrogen-high", "percentage": 85 },
+                { "name": "gemini-4-carbon-high", "percentage": 85 },
+                { "name": "gemini-4-argon-high", "percentage": 85 },
+                { "name": "gemini-pro-orchestrator-g1-pro", "percentage": 85 }
+            ]
+        });
+        let (tier_key, raw_key, groups_key, display_key) = if camel_case {
+            ("subscriptionTier", "rawTier", "quotaGroups", "displayName")
+        } else {
+            (
+                "subscription_tier",
+                "raw_tier",
+                "quota_groups",
+                "display_name",
+            )
+        };
+        quota[tier_key] = serde_json::json!(tier);
+        if let Some(raw) = raw_tier {
+            quota[raw_key] = serde_json::json!(raw);
+        }
+        let mut group = serde_json::json!({
+            "buckets": [{
+                "bucket_id": format!("{}-5h", group_name.to_lowercase()),
+                "window": "5h",
+                "remaining_fraction": 0.90
+            }]
+        });
+        group[display_key] = serde_json::json!(group_name);
+        quota[groups_key] = serde_json::json!([group]);
+        let account = serde_json::json!({ "quota": quota });
+        std::fs::write(&path, serde_json::to_string_pretty(&account).unwrap()).unwrap();
+        TokenManager::parse_available_models_from_json(&path).unwrap()
+    }
+
+    #[test]
+    fn workspace_available_models_preserve_enterprise_g4_gates() {
+        for camel_case in [false, true] {
+            for group_name in ["Gemini", "Argon"] {
+                let enterprise = workspace_parse_available_models_fixture(
+                    "ENTERPRISE",
+                    None,
+                    group_name,
+                    camel_case,
+                );
+                let ultra =
+                    workspace_parse_available_models_fixture("ULTRA", None, group_name, camel_case);
+                for model in [
+                    "gemini-4-carbon",
+                    "gemini-4-carbon-high",
+                    "gemini-4-carbon-xhigh",
+                    "gemini-pro-orchestrator",
+                    "gemini-4-hydrogen-high",
+                ] {
+                    assert!(enterprise.contains(model), "ENTERPRISE must retain {model}");
+                }
+                for model in [
+                    "gemini-4-argon",
+                    "gemini-4-argon-high",
+                    "gemini-pro-orchestrator-g1-pro",
+                    "gemini-pro-orchestrator-argon",
+                ] {
+                    assert_eq!(enterprise.contains(model), group_name == "Argon");
+                    assert!(ultra.contains(model), "ULTRA must retain {model}");
+                }
+                for (raw, label) in [
+                    ("ws-gemini-teams-standard-tier", "TEAMS STANDARD"),
+                    ("ws-business-plus-tier", "BUSINESS PLUS"),
+                ] {
+                    let workspace = workspace_parse_available_models_fixture(
+                        label,
+                        Some(raw),
+                        group_name,
+                        camel_case,
+                    );
+                    assert_eq!(
+                        workspace, enterprise,
+                        "{label} must keep ENTERPRISE gates ({group_name}, camel_case={camel_case})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_available_models_ultra_label_does_not_escalate() {
+        for camel_case in [false, true] {
+            let enterprise =
+                workspace_parse_available_models_fixture("ENTERPRISE", None, "Gemini", camel_case);
+            let ultra =
+                workspace_parse_available_models_fixture("ULTRA", None, "Gemini", camel_case);
+            assert_ne!(enterprise, ultra);
+            for (raw, label) in [
+                ("ws-custom-ultra-tier", "CUSTOM ULTRA"),
+                ("ws-ultra-tier", "ULTRA"),
+            ] {
+                let workspace = workspace_parse_available_models_fixture(
+                    label,
+                    Some(raw),
+                    "Gemini",
+                    camel_case,
+                );
+                assert_eq!(workspace, enterprise, "{raw} must not inherit ULTRA gates");
+                assert!(workspace.contains("gemini-4-carbon-high"));
+                assert!(!workspace.contains("gemini-4-argon-high"));
+                assert!(!workspace.contains("gemini-pro-orchestrator-g1-pro"));
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_available_models_non_workspace_raw_tier_preserves_fallback() {
+        for camel_case in [false, true] {
+            for tier in ["FREE", "PRO", "ENTERPRISE", "ultra", "TEAMS STANDARD"] {
+                let baseline =
+                    workspace_parse_available_models_fixture(tier, None, "Gemini", camel_case);
+                for raw in ["g1-ultra-tier", "standard-tier", "unknown-tier"] {
+                    let actual = workspace_parse_available_models_fixture(
+                        tier,
+                        Some(raw),
+                        "Gemini",
+                        camel_case,
+                    );
+                    assert_eq!(actual, baseline, "non-Workspace {raw} must preserve {tier}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

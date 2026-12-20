@@ -1,4 +1,13 @@
 {
+    "announcements": {
+        "title": "Avisos",
+        "heading": "Autorização no Antigravity 2.40+",
+        "body": "Contas apenas com autorização pessoal antiga podem ser alternadas, mas a sessão pode terminar ao renovar após cerca de uma hora.",
+        "action": "Em Contas, clique em Antiga +, escolha Unified e entre com a mesma conta Google para manter ambas as autorizações.",
+        "ack": "Entendi, não mostrar novamente",
+        "warning": "Conta alterada. A sessão pode terminar em uma hora. Adicione a autorização Unified.",
+        "team": "Cota de equipe / Pagamento conforme o uso (PAYG)"
+    },
     "thinking_adaptive": {
         "title": "Nível de pensamento: adaptativo do gateway (catálogo oficial)",
         "tag": "Recomendado",
@@ -527,6 +536,20 @@
         "switch_next_short": "Próximo",
         "weekly_exhausted_tooltip": "Cota semanal esgotada, proteção ativada",
         "type": {
+            "modern": "Empresa / Unified (2.40+)",
+            "gcp_opt_in": "Usar projeto empresarial GCP / Vertex AI (desmarque para contas pessoais)",
+            "legacy": "Antiga",
+            "dual": "Duplo",
+            "channel_badge": {
+                "enterprise": "Emp",
+                "enterprise_title": "Canal empresarial",
+                "personal_title": "Canal pessoal; adicione autorização empresarial com a mesma conta Google",
+                "dual_title": "Dois canais: pessoal + empresarial"
+            },
+            "unknown_channel": "Não identificado",
+            "supplement": "Em Contas, clique em Antiga +, escolha Unified e entre com a mesma conta Google para manter ambas as autorizações.",
+            "unified": "Unified (2.40+)",
+            "unified_desc": "Em Contas, clique em Antiga +, escolha Unified e entre com a mesma conta Google para manter ambas as autorizações.",
             "personal": "Conta pessoal",
             "enterprise": "Corporativo / GCP (Vertex AI)"
         },

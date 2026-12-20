@@ -1,3 +1,4 @@
+import { showToast } from '../common/ToastContainer';
 import { useEffect, useState, useMemo } from 'react';
 import {
     Maximize2, RefreshCw, ShieldAlert, Tag, Users,
@@ -374,7 +375,8 @@ export default function MiniView() {
         setIsSwitching(true);
         setShowAccountList(false);
         try {
-            await switchAccount(accountId, activeTab);
+            const result = await switchAccount(accountId, activeTab);
+            if (result === 'legacy-warning') showToast(t('announcements.warning'), 'warning', 9000);
             await fetchAccounts();
             await fetchCurrentAccount();
         } catch (err) {

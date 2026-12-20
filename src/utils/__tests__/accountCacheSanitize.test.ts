@@ -44,6 +44,7 @@ test('sanitizeAccountForCache scrubs secret tokens while keeping display metadat
             expiry_timestamp: 2000000000,
             token_type: 'Bearer',
             project_id: 'proj-123',
+            channel_tokens: { antigravity_unified: { access_token: 'nested-secret', refresh_token: 'nested-secret', id_token: 'nested-secret' } },
             oauth_client_key: 'ide',
             is_gcp_tos: true,
         },
@@ -57,6 +58,8 @@ test('sanitizeAccountForCache scrubs secret tokens while keeping display metadat
     assertEqual(sanitized.token.refresh_token, '', 'refresh_token must be scrubbed');
     assertEqual('id_token' in sanitized.token, false, 'id_token must be removed');
     assertEqual('session_id' in sanitized.token, false, 'session_id must be removed');
+    assertEqual(JSON.stringify(sanitized).includes('nested-secret'), false);
+    assertEqual(JSON.stringify(sanitized.token.channel_tokens), '{"antigravity_unified":{}}');
     assertEqual(sanitized.token.project_id, 'proj-123');
     assertEqual(sanitized.token.oauth_client_key, 'ide');
     assertEqual(sanitized.token.is_gcp_tos, true);

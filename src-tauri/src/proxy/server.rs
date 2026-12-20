@@ -273,6 +273,7 @@ struct ErrorResponse {
 
 #[derive(Serialize)]
 struct AccountResponse {
+    oauth_channels: Vec<String>,
     id: String,
     email: String,
     name: Option<String>,
@@ -319,6 +320,7 @@ struct AccountResponse {
 
 #[derive(Serialize)]
 struct QuotaResponse {
+    raw_tier: Option<String>,
     models: Vec<ModelQuota>,
     last_updated: i64,
     subscription_tier: Option<String>,
@@ -383,11 +385,25 @@ struct AccountListResponse {
     current_account_id: Option<String>,
 }
 
+// The admin UI needs channel labels only. Never serialize the grants here.
+fn oauth_channels(token: &crate::models::TokenData) -> Vec<String> {
+    let mut keys: Vec<_> = token
+        .oauth_client_key
+        .iter()
+        .chain(token.channel_tokens.iter().flat_map(|m| m.keys()))
+        .cloned()
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 fn to_account_response(
     account: &crate::models::account::Account,
     current_id: &Option<String>,
 ) -> AccountResponse {
     AccountResponse {
+        oauth_channels: oauth_channels(&account.token),
         id: account.id.clone(),
         email: account.email.clone(),
         name: account.name.clone(),
@@ -416,6 +432,7 @@ fn to_account_response(
                 })
                 .collect(),
             last_updated: q.last_updated,
+            raw_tier: q.raw_tier.clone(),
             subscription_tier: q.subscription_tier.clone(),
             is_forbidden: q.is_forbidden,
             quota_groups: q
@@ -1790,6 +1807,7 @@ async fn admin_list_accounts(
                     })
                     .collect(),
                 last_updated: q.last_updated,
+                raw_tier: q.raw_tier,
                 subscription_tier: q.subscription_tier,
                 is_forbidden: q.is_forbidden,
                 quota_groups: q
@@ -1819,6 +1837,7 @@ async fn admin_list_accounts(
                 .get_jailed_remaining_seconds(&acc.id);
 
             AccountResponse {
+                oauth_channels: oauth_channels(&acc.token),
                 id: acc.id,
                 email: acc.email,
                 name: acc.name,
@@ -1905,6 +1924,7 @@ async fn admin_get_current_account(
                     })
                     .collect(),
                 last_updated: q.last_updated,
+                raw_tier: q.raw_tier,
                 subscription_tier: q.subscription_tier,
                 is_forbidden: q.is_forbidden,
                 quota_groups: q
@@ -1934,6 +1954,7 @@ async fn admin_get_current_account(
                 .get_jailed_remaining_seconds(&acc.id);
 
             AccountResponse {
+                oauth_channels: oauth_channels(&acc.token),
                 id: acc.id,
                 email: acc.email,
                 name: acc.name,
@@ -6194,6 +6215,32 @@ mod image_scheduler_tests {
         assert!(scheduler.try_acquire("account-1").is_none());
         drop(permit);
         assert_eq!(scheduler.available_slots(), 1);
+    }
+
+    #[test]
+    fn dual_channel_web_response_exposes_only_channel_names() {
+        let legacy = crate::models::TokenData::new(
+            "secret-at".into(),
+            "secret-rt".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some("antigravity".into()));
+        let mut newer = legacy
+            .clone()
+            .with_oauth_client_key(Some("antigravity_unified".into()));
+        newer.merge_authorization(&legacy);
+        let account = crate::models::Account::new("test".into(), "a@example.invalid".into(), newer);
+        let payload = serde_json::to_value(super::to_account_response(&account, &None)).unwrap();
+        assert_eq!(
+            payload["oauth_channels"],
+            serde_json::json!(["antigravity", "antigravity_unified"])
+        );
+        assert!(!payload.to_string().contains("secret-"));
     }
 
     #[test]

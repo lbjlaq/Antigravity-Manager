@@ -1,4 +1,13 @@
 {
+    "announcements": {
+        "title": "Duyurular",
+        "heading": "Antigravity 2.40+ yetkilendirmesi",
+        "body": "Yalnızca eski kişisel yetkiye sahip hesaplara geçilebilir ancak yaklaşık bir saat sonra yenileme sırasında oturum kapanabilir.",
+        "action": "Hesaplarda Eski + düğmesine basın, Unified seçin ve iki yetkiyi korumak için aynı Google hesabıyla giriş yapın.",
+        "ack": "Anladım, tekrar gösterme",
+        "warning": "Hesap değiştirildi. Oturum bir saat içinde kapanabilir. Unified yetkisi ekleyin.",
+        "team": "Ekip Kotası / Kullandıkça Öde (PAYG)"
+    },
     "thinking_adaptive": {
         "title": "Düşünme seviyesi: ağ geçidi uyarlamalı (resmi katalog temelli)",
         "tag": "Önerilen",
@@ -523,6 +532,20 @@
         "switch_next_short": "Sonraki",
         "weekly_exhausted_tooltip": "Haftalık kota tükendi, otomatik koruma devrede",
         "type": {
+            "modern": "Kurumsal / Unified (2.40+)",
+            "gcp_opt_in": "Kurumsal GCP / Vertex AI projesi kullan (kişisel hesaplar için kapalı)",
+            "legacy": "Eski",
+            "dual": "Çift",
+            "channel_badge": {
+                "enterprise": "Kur",
+                "enterprise_title": "Kurumsal kanal",
+                "personal_title": "Kişisel kanal; aynı Google hesabıyla kurumsal yetkilendirme ekleyin",
+                "dual_title": "Çift kanal: kişisel + kurumsal"
+            },
+            "unknown_channel": "Bilinmiyor",
+            "supplement": "Hesaplarda Eski + düğmesine basın, Unified seçin ve iki yetkiyi korumak için aynı Google hesabıyla giriş yapın.",
+            "unified": "Unified (2.40+)",
+            "unified_desc": "Hesaplarda Eski + düğmesine basın, Unified seçin ve iki yetkiyi korumak için aynı Google hesabıyla giriş yapın.",
             "personal": "Kişisel Hesap",
             "enterprise": "Kurumsal / GCP (Vertex AI)"
         },

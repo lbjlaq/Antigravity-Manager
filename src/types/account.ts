@@ -26,6 +26,7 @@ export interface Account {
     priority?: number;
     model_priorities?: ModelPriorities;
     model_access?: ModelAccessRule;
+    oauth_channels?: string[];
     token: TokenData;
     device_profile?: DeviceProfile;
     device_history?: DeviceProfileVersion[];
@@ -61,6 +62,7 @@ export interface Account {
 }
 
 export interface ActiveClientsStatus {
+    classic_version?: string | null;
     classic_account_id?: string | null;
     classic_email?: string | null;
     ide_account_id?: string | null;
@@ -90,6 +92,7 @@ export interface TokenData {
     project_id?: string;
     is_gcp_tos?: boolean;
     oauth_client_key?: string;
+    channel_tokens?: Record<string, unknown>;
 }
 
 export type AccountTier = 'ultra' | 'pro' | 'plus' | 'enterprise' | 'free';
@@ -183,13 +186,16 @@ function classifyTierString(value?: string | null): AccountTier | null {
  *
  * 只依据 `quota.subscription_tier` / `quota.raw_tier`, 即后端 `loadCodeAssist` 回填的权威值。
  * OAuth client key (`antigravity_gcp` 等) 仅决定认证通道，不等价于企业订阅。
- * 关键词表与 Rust 侧 `normalize_subscription_tier` 保持严格一致，避免前后端判定分叉。
+ * Workspace 标签只用于展示，分类与 Rust 运行时档位保持一致。
  *
  * ⚠️ 不要恢复「模型列表兜底」：实测 `fetchAvailableModels` 对免费号与 Pro 号返回
  * **完全相同的全量目录**（都含 claude-* / gpt-*，且 remainingFraction 恒为 1），
  * 用它推断会把所有免费号判成 Pro (这正是「free 账号被标记成 pro」的根因)。
  */
 export function getAccountTier(account: { quota?: QuotaData | null; token?: { is_gcp_tos?: boolean; oauth_client_key?: string } }): AccountTier {
+    if ([account.quota?.raw_tier, account.quota?.subscription_tier].some(tier => /^ws-/i.test(tier?.trim() ?? ''))) {
+        return 'enterprise';
+    }
     const primary = classifyTierString(account.quota?.subscription_tier);
     const fallback = classifyTierString(account.quota?.raw_tier);
 

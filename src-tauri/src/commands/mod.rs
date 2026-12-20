@@ -312,12 +312,27 @@ pub async fn get_current_account() -> Result<Option<Account>, String> {
     }
 }
 
-/// 获取经典款、Antigravity IDE、Antigravity CLI 三大客户端独立生效的当前账号状态
+#[derive(serde::Serialize)]
+pub struct ClientStatusResponse {
+    #[serde(flatten)]
+    status: crate::models::ActiveClientsStatus,
+    classic_version: Option<String>,
+}
+
 #[tauri::command]
-pub async fn get_active_clients_status() -> Result<crate::models::ActiveClientsStatus, String> {
-    tokio::task::spawn_blocking(modules::account::detect_active_clients_status)
-        .await
-        .unwrap_or_else(|_| Err("Task panicked".to_string()))
+pub async fn get_active_clients_status() -> Result<ClientStatusResponse, String> {
+    tokio::task::spawn_blocking(|| {
+        let status = modules::account::detect_active_clients_status()?;
+        let classic_version = modules::version::get_antigravity_version(Some("classic"))
+            .ok()
+            .map(|v| v.short_version);
+        Ok(ClientStatusResponse {
+            status,
+            classic_version,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| Err("Task panicked".to_string()))
 }
 
 /// 导出账号（包含 refresh_token）

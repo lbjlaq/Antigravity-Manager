@@ -166,18 +166,28 @@ test('resolves hierarchical priority precedence (exact > series > family > defau
 test('formats account card/table priority badge and tooltip cleanly', () => {
     const plain = { priority: 50 };
     assert.equal(hasAnyCustomModelPriorities(plain), false);
-    assert.equal(formatAccountPriorityBadge(plain, 'Priority'), 'Priority: 50');
+    assert.equal(formatAccountPriorityBadge(plain), '50');
+    assert.equal(formatAccountPriorityTooltip(plain, { priority: 'Priority', defaultHint: 'hint' }), 'Priority: 50 · hint');
+    assert.equal(formatAccountPriorityBadge({}), '50');
+    for (const priority of [1, 20, 100]) {
+        const custom = { priority };
+        assert.equal(formatAccountPriorityBadge(custom), String(priority));
+        assert.equal(formatAccountPriorityTooltip(custom, { priority: '优先级', defaultHint: '提示' }), `优先级: ${priority} · 提示`);
+    }
+    for (const priority of [0, 101, NaN]) {
+        assert.equal(formatAccountPriorityBadge({ priority }), '50');
+    }
 
     const familyOnly = { priority: 50, model_priorities: { gemini: 80, claude: 1 } };
     assert.equal(hasAnyCustomModelPriorities(familyOnly), true);
-    assert.equal(formatAccountPriorityBadge(familyOnly, 'Priority'), 'Priority: G:80 · C:1');
+    assert.equal(formatAccountPriorityBadge(familyOnly), 'G:80 · C:1');
 
     const specificOnly = {
         priority: 50,
         model_priorities: { 'gemini-4-argon': 1, 'claude-opus-5-5': 5 },
     };
     assert.equal(hasAnyCustomModelPriorities(specificOnly), true);
-    assert.equal(formatAccountPriorityBadge(specificOnly, 'Priority'), 'Priority: 50 · +2');
+    assert.equal(formatAccountPriorityBadge(specificOnly), '50 · +2');
     assert.equal(
         formatAccountPriorityTooltip(specificOnly, { priority: 'Priority', defaultHint: 'hint' }),
         'Gemini: 50 | Claude: 50 (Priority: 50) | claude-opus-5-5: 5, gemini-4-argon: 1'
@@ -187,7 +197,7 @@ test('formats account card/table priority badge and tooltip cleanly', () => {
         priority: 50,
         model_priorities: { gemini: 80, 'gemini-4-argon': 1 },
     };
-    assert.equal(formatAccountPriorityBadge(mixed, 'Priority'), 'Priority: G:80 · C:50 · +1');
+    assert.equal(formatAccountPriorityBadge(mixed), 'G:80 · C:50 · +1');
     assert.deepEqual(getSpecificModelPriorityEntries(mixed.model_priorities), [['gemini-4-argon', 1]]);
 });
 

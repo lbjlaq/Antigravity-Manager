@@ -21,7 +21,7 @@ import { extractGroupQuotaPercentage, findImageQuotaModel, findQuotaModel } from
 import CurrentAccount from '../components/dashboard/CurrentAccount';
 import { useAccountStore } from '../stores/useAccountStore';
 import { useConfigStore } from '../stores/useConfigStore';
-import { Account } from '../types/account';
+import { Account, getAccountTier } from '../types/account';
 import { isAccountRestricted } from '../utils/accountStatus';
 import { DashboardQuotaView } from '../utils/quotaDisplay';
 import {
@@ -253,8 +253,8 @@ function Dashboard() {
                 }
 
                 // 套餐权重加权 (ULTRA 2.0, PRO 1.5, PLUS 1.25, FREE 1.0)
-                const tier = (a.quota?.subscription_tier || '').toUpperCase();
-                const weight = tier.includes('ULTRA') ? 2.0 : tier.includes('PRO') ? 1.5 : tier.includes('PLUS') ? 1.25 : 1.0;
+                const tier = getAccountTier(a);
+                const weight = tier === 'ultra' ? 2.0 : tier === 'pro' ? 1.5 : tier === 'plus' ? 1.25 : 1.0;
                 sumWeighted += effectiveVal * weight;
                 totalWeight += weight;
             }
@@ -324,8 +324,9 @@ function Dashboard() {
         isSwitchingRef.current = true;
         console.log('[Dashboard] handleSwitch called for', accountId, 'targetIde:', targetIde);
         try {
-            await switchAccount(accountId, targetIde);
-            showToast(t('dashboard.toast.switch_success'), 'success');
+            const result = await switchAccount(accountId, targetIde);
+            if (result === 'legacy-warning') showToast(t('announcements.warning'), 'warning', 9000);
+            else showToast(t('dashboard.toast.switch_success'), 'success');
         } catch (error) {
             console.error('切换账号失败:', error);
             showToast(`${t('dashboard.toast.switch_error')}: ${error}`, 'error');

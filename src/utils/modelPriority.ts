@@ -200,8 +200,7 @@ export function hasAnyCustomModelPriorities(account: {
 }
 
 export function formatAccountPriorityBadge(
-    account: { priority?: number; model_priorities?: ModelPriorities },
-    priorityLabel: string
+    account: { priority?: number; model_priorities?: ModelPriorities }
 ): string {
     const base = isValidPriorityNumber(account.priority) ? account.priority : 50;
     const overrides = getNormalizedOverrideMap(account.model_priorities);
@@ -213,25 +212,25 @@ export function formatAccountPriorityBadge(
     const specificCount = Object.keys(overrides).filter(k => !isCoarseModelPriorityGroup(k)).length;
 
     if (!hasFamilyDiff && specificCount === 0) {
-        return `${priorityLabel}: ${base}`;
+        return `${base}`;
     }
     if (hasFamilyDiff && specificCount === 0) {
-        return `${priorityLabel}: G:${g} · C:${c}`;
+        return `G:${g} · C:${c}`;
     }
     if (hasFamilyDiff) {
-        return `${priorityLabel}: G:${g} · C:${c} · +${specificCount}`;
+        return `G:${g} · C:${c} · +${specificCount}`;
     }
-    return `${priorityLabel}: ${base} · +${specificCount}`;
+    return `${base} · +${specificCount}`;
 }
 
 export function formatAccountPriorityTooltip(
     account: { priority?: number; model_priorities?: ModelPriorities },
     labels: { priority: string; defaultHint: string }
 ): string {
-    if (!hasAnyCustomModelPriorities(account)) {
-        return labels.defaultHint;
-    }
     const base = isValidPriorityNumber(account.priority) ? account.priority : 50;
+    if (!hasAnyCustomModelPriorities(account)) {
+        return `${labels.priority}: ${base} · ${labels.defaultHint}`;
+    }
     const overrides = getNormalizedOverrideMap(account.model_priorities);
     const g = overrides.gemini ?? base;
     const c = overrides.claude ?? base;

@@ -503,8 +503,12 @@ function Accounts() {
     setSwitchingAccountId(accountId);
     console.log("[Accounts] handleSwitch called for:", accountId, "targetIde:", targetIde);
     try {
-      await switchAccount(accountId, targetIde);
-      showToast(t("common.success"), "success");
+      const result = await switchAccount(accountId, targetIde);
+      if (result === "legacy-warning") {
+        showToast(t("announcements.warning"), "warning", 9000);
+      } else {
+        showToast(t("common.success"), "success");
+      }
     } catch (error) {
       console.error("[Accounts] Switch failed:", error);
       showToast(`${t("common.error")}: ${error}`, "error");

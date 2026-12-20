@@ -1,4 +1,13 @@
 {
+    "announcements": {
+        "title": "Announcements",
+        "heading": "Antigravity 2.40+ sign-in update",
+        "body": "Accounts with only legacy personal authorization can still switch, but may sign out when the session renews after about an hour.",
+        "action": "Select Legacy + in Accounts, choose Unified and sign in with the same Google account to keep both authorizations.",
+        "ack": "Got it, don’t show again",
+        "warning": "Switched successfully. Legacy authorization may sign you out in about an hour. Add Unified authorization.",
+        "team": "Team Quota / Pay-as-you-go"
+    },
     "thinking_adaptive": {
         "title": "Thinking level: gateway adaptive (official catalog driven)",
         "tag": "Recommended",
@@ -494,6 +503,20 @@
             "proxy_disabled_single": "Proxy disabled"
         },
         "type": {
+            "unknown_channel": "Unknown channel",
+            "dual": "Dual",
+            "channel_badge": {
+                "enterprise": "Ent",
+                "enterprise_title": "Enterprise channel",
+                "personal_title": "Personal channel; add enterprise authorization with the same Google account",
+                "dual_title": "Dual channels: personal + enterprise"
+            },
+            "modern": "Enterprise / Unified (2.40+)",
+            "gcp_opt_in": "Use an enterprise GCP / Vertex AI project (leave off for personal accounts)",
+            "legacy": "Legacy",
+            "supplement": "Add Unified authorization with the same Google account",
+            "unified": "Unified personal account",
+            "unified_desc": "For Antigravity 2.40+. Choose the same Google account to keep both authorizations.",
             "personal": "Personal Account",
             "enterprise": "Enterprise / GCP (Vertex AI)"
         },

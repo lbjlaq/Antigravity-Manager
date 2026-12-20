@@ -1,4 +1,13 @@
 {
+    "announcements": {
+        "title": "Thông báo",
+        "heading": "Xác thực Antigravity 2.40+",
+        "body": "Bạn vẫn có thể chuyển sang tài khoản chỉ có xác thực cá nhân cũ nhưng có thể bị đăng xuất khi gia hạn sau khoảng một giờ.",
+        "action": "Trong Tài khoản, nhấn Cũ +, chọn Unified và đăng nhập bằng cùng tài khoản Google để giữ cả hai phương thức.",
+        "ack": "Đã hiểu, không hiện lại",
+        "warning": "Đã chuyển tài khoản. Phiên có thể kết thúc sau một giờ. Hãy thêm xác thực Unified.",
+        "team": "Hạn mức nhóm / Trả theo mức sử dụng (PAYG)"
+    },
     "thinking_adaptive": {
         "title": "Mức suy nghĩ: thích ứng qua gateway (theo catalog chính thức)",
         "tag": "Khuyến nghị",
@@ -523,6 +532,20 @@
         "switch_next_short": "Tiếp",
         "weekly_exhausted_tooltip": "Hạn mức tuần đã cạn, đã kích hoạt bảo vệ",
         "type": {
+            "modern": "Doanh nghiệp / Unified (2.40+)",
+            "gcp_opt_in": "Dùng dự án GCP / Vertex AI doanh nghiệp (bỏ chọn nếu là tài khoản cá nhân)",
+            "legacy": "Cũ",
+            "dual": "Kép",
+            "channel_badge": {
+                "enterprise": "DN",
+                "enterprise_title": "Kênh doanh nghiệp",
+                "personal_title": "Kênh cá nhân; thêm quyền doanh nghiệp bằng cùng tài khoản Google",
+                "dual_title": "Hai kênh: cá nhân + doanh nghiệp"
+            },
+            "unknown_channel": "Chưa xác định",
+            "supplement": "Trong Tài khoản, nhấn Cũ +, chọn Unified và đăng nhập bằng cùng tài khoản Google để giữ cả hai phương thức.",
+            "unified": "Unified (2.40+)",
+            "unified_desc": "Trong Tài khoản, nhấn Cũ +, chọn Unified và đăng nhập bằng cùng tài khoản Google để giữ cả hai phương thức.",
             "personal": "Tài khoản cá nhân",
             "enterprise": "Doanh nghiệp / GCP (Vertex AI)"
         },

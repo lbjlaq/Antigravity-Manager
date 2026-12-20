@@ -1,3 +1,4 @@
+import { warnOnLegacySwitch } from '../utils/accountChannels';
 import { create } from 'zustand';
 import { Account, ActiveClientsStatus, ModelPriorities, ModelAccessRule } from '../types/account';
 import * as accountService from '../services/accountService';
@@ -20,7 +21,7 @@ interface AccountState {
     addAccount: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<void>;
     deleteAccount: (accountId: string) => Promise<void>;
     deleteAccounts: (accountIds: string[]) => Promise<void>;
-    switchAccount: (accountId: string, targetIde?: string) => Promise<void>;
+    switchAccount: (accountId: string, targetIde?: string) => Promise<'switched' | 'legacy-warning'>;
     refreshQuota: (accountId: string) => Promise<void>;
     refreshAllQuotas: () => Promise<accountService.RefreshStats>;
     reorderAccounts: (accountIds: string[]) => Promise<void>;
@@ -56,7 +57,10 @@ const getInitialAccounts = (): Account[] => {
         if (saved) {
             const parsed = JSON.parse(saved);
             if (Array.isArray(parsed) && parsed.length > 0) {
-                return sanitizeAccountsForCache(parsed);
+                const clean = sanitizeAccountsForCache(parsed);
+                const serialized = JSON.stringify(clean);
+                if (saved !== serialized) localStorage.setItem(ACCOUNTS_CACHE_KEY, serialized);
+                return clean;
             }
         }
     } catch (_) {}
@@ -69,7 +73,10 @@ const getInitialCurrentAccount = (): Account | null => {
         if (saved) {
             const parsed = JSON.parse(saved);
             if (parsed && typeof parsed === 'object') {
-                return sanitizeAccountForCache(parsed);
+                const clean = sanitizeAccountForCache(parsed);
+                const serialized = JSON.stringify(clean);
+                if (saved !== serialized) localStorage.setItem(CURRENT_ACCOUNT_CACHE_KEY, serialized);
+                return clean;
             }
         }
     } catch (_) {}
@@ -215,6 +222,9 @@ export const useAccountStore = create<AccountState>((set, get) => ({
                 get().fetchActiveClients(),
             ]);
             set({ loading: false });
+            const { accounts, activeClients } = get();
+            return warnOnLegacySwitch(accounts.find(a => a.id === accountId), targetIde, activeClients.classic_version)
+                ? 'legacy-warning' : 'switched';
         } catch (error) {
             set({ error: String(error), loading: false });
             throw error;

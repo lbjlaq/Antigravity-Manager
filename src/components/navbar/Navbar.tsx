@@ -1,3 +1,4 @@
+import { Announcements } from './Announcements';
 import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
@@ -83,7 +84,8 @@ function Navbar() {
                     </div>
 
                     {/* 设置按钮 - 自己处理响应式 */}
-                    <div className="shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
+                        <Announcements />
                         <NavSettings
                             theme={(config?.theme as 'light' | 'dark') || 'light'}
                             currentLanguage={config?.language || 'en'}

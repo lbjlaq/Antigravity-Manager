@@ -911,7 +911,17 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
 
     // 1. 订阅等级梯队 (Tier Priority)
     if let Some(ref q) = account.quota {
-        if let Some(ref tier) = q.subscription_tier {
+        let tier = if q
+            .raw_tier
+            .as_deref()
+            .and_then(crate::models::quota::workspace_subscription_tier)
+            .is_some()
+        {
+            Some("ENTERPRISE")
+        } else {
+            q.subscription_tier.as_deref()
+        };
+        if let Some(tier) = tier {
             match tier.to_uppercase().as_str() {
                 "ULTRA" => score += 200_000,
                 "PRO" | "ENTERPRISE" => score += 100_000,
@@ -1335,6 +1345,36 @@ mod tests {
         let best = find_best_candidate("current", &accounts, 10, &monitored);
         assert!(best.is_some());
         assert_eq!(best.unwrap().id, "cand2");
+    }
+
+    #[test]
+    fn test_workspace_tier_keeps_enterprise_candidate_priority() {
+        let enterprise = make_test_account(
+            "enterprise",
+            "enterprise@test.com",
+            100,
+            100,
+            Some("ENTERPRISE"),
+        );
+        let free = make_test_account("free", "free@test.com", 100, 100, Some("FREE"));
+        for raw in [
+            "ws-gemini-teams-standard-tier",
+            "ws-business-plus-tier",
+            "ws-custom-ultra-tier",
+        ] {
+            let mut workspace =
+                make_test_account("workspace", "workspace@test.com", 100, 100, Some("FREE"));
+            let quota = workspace.quota.as_mut().unwrap();
+            quota.raw_tier = Some(raw.into());
+            quota.ensure_subscription_tier();
+            assert_eq!(
+                calculate_candidate_score(&workspace, &[]),
+                calculate_candidate_score(&enterprise, &[])
+            );
+            let selected =
+                find_best_candidate("current", &[free.clone(), workspace], 0, &[]).unwrap();
+            assert_eq!(selected.id, "workspace");
+        }
     }
 
     #[test]

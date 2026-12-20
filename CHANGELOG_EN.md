@@ -3,6 +3,29 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.8-beta.3 (2026-12-20)**:
+        -   **[Accounts & Dual-Channel Authorization] Support Coexisting Legacy Personal and 2.40+ Unified Grants with Independent Refresh (Fixes #4351)**:
+            -   **Dual-Channel Credential Storage and Merging**: Store `channel_tokens` per OAuth slot and merge different channel grants when the same account is authorized again without mixing access/refresh/expiry/id_token fields; the top-level token remains a compatibility mirror.
+            -   **Serialized Refresh and Race Protection**: Route quota, account-switch, and proxy refreshes through an account-level gate with credential snapshot checks before commit, preventing stale snapshots from overwriting a rotated refresh token; commit the primary grant first and keep other grants intact when an auxiliary channel refresh fails.
+            -   **Legacy Grant Renewal Warning**: Detect accounts that only have a legacy personal grant on 2.40+ clients, prompt for Unified authorization on the Accounts page, warn after switching that sign-out may occur, and add an announcement with an entry point for supplementing authorization with the same Google account.
+        -   **[Accounts & Dual-Channel Authorization] Align 884 OAuth Clients with Native `flexible-api` Scope**:
+            -   **Enterprise / Unified Scope Convergence**: New authorization URLs for the 884 clients (`antigravity_gcp`, `antigravity_unified`) now request only `flexible-api`, matching the native default sign-in and dropping `include_granted_scopes`; Google still expands the grant to the enterprise base scopes, `aicode`, and userinfo permissions.
+            -   **Compatibility Preserved**: The 10710 legacy personal client scope is unchanged; stored `oauth_client_key` / `channel_tokens` keys and refresh parameters remain the same, so existing enterprise grants need no re-login or migration.
+        -   **[Workspace Subscription & Quota] Align Workspace User Detection and Team Quota Display**:
+            -   **Authoritative Tier Resolution**: Support `isWorkspaceUser` and raw `ws-*` tiers from `loadCodeAssist`; preserve display labels such as `TEAMS STANDARD` and `BUSINESS PLUS` while mapping Workspace runtime tier to `ENTERPRISE`, without incorrectly granting ULTRA/PRO privileges, warmups, or model gates.
+            -   **Team Quota Summary and Request Track**: Preserve windowless team quota descriptions and show the shared team quota / PAYG badge; retry a quota summary once with the consumer track on `SUBSCRIPTION_REQUIRED` without changing validation or ban precedence.
+            -   **API Fields**: Return channel names only via `oauth_channels` and include `raw_tier` in account responses without serializing nested grants; sanitize cached frontend data to keep channel keys only.
+        -   **[Account Switching & Desktop Integration] Harden 2.40+ Unified Credential Writes (Fixes #4354)**:
+            -   **Write Verification and Failure Protection**: Verify unified credentials with readback and only create the session marker after verification succeeds; when the credential store is locked or denied, do not activate the session or close a healthy client, and write again after restart to avoid host shutdown overwrites.
+            -   **Independent Grants and Cross-Platform Support**: Use one complete Unified grant for Classic unified credential payloads; add Linux Secret Service unified credential synchronization and handle timeouts and pipe draining consistently in credential utility calls.
+            -   **Switch View Isolation**: Isolate the Classic switch view from the gateway primary grant so temporary projections cannot overwrite stored primary or custom GCP authorization.
+        -   **[Account UI] Streamline Channel Badges, Priority Badges, and Add-Account Options**:
+            -   **Channel and Priority Display**: Show compact Ent / Dual / legacy personal supplement badges beside the account email; render priority as a colored numeric badge (default 50 in gray, custom overrides in blue, Pedal in amber) while retaining full details in tooltips.
+            -   **Add-Account Flow**: Add legacy personal and Enterprise / Unified 2.40+ channel selection with an optional Enterprise GCP / Vertex AI checkbox; move proxy settings into a collapsible section with strict proxy guidance.
+            -   **Localization and Page Updates**: Update all 12 locales, align dashboard tier weights and automatic account selection, and display shared team quota accounts with a team quota badge.
+        -   **[Stats & Performance] Share Account Token Stats Row Decoding in Hybrid Query (Ref #4342; PR #4353, Thanks to @cubelikeplayDaniel)**:
+            -   Extract shared aggregate row decoding for AccountTokenStats time buckets to remove duplicate logic while preserving query results.
+
     *   **v5.0.8-beta.2 (2026-12-19)**:
         -   **[Model Routing] Support Bare Gemini Helium Routing, Effort Overrides, and Tiered Fallback (Ref #4343; PR #4348, #4352, Thanks to @cubelikeplayDaniel)**:
             -   **Bare Alias & Effort Override**: Allow bare `gemini-helium` in alias derivation with a `low`/`medium`/`high`/`xhigh` fallback when the catalog has not yet synced, so `override_suffixed_models` switches explicit-tier requests to the requested effort.

@@ -304,7 +304,7 @@ impl AccountService {
             Some(user_info.email.clone()),
             project_id,
             None,
-            false, // 默认不开启，由后续逻辑或用户手动调整
+            modules::oauth::is_gcp_enterprise_client(token_res.oauth_client_key.as_deref()),
             token_res.id_token,
         )
         .with_oauth_client_key(token_res.oauth_client_key.clone());

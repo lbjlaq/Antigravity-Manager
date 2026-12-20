@@ -1004,6 +1004,7 @@ mod tests {
 
         let now = chrono::Utc::now().timestamp();
         let token = crate::models::TokenData {
+            channel_tokens: None,
             access_token: "at_denied_test".to_string(),
             refresh_token: "1//rt_denied_test".to_string(),
             expires_in: 3600,

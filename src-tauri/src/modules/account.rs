@@ -135,6 +135,77 @@ mod tests {
         account
     }
 
+    #[test]
+    fn dual_channel_upsert_and_stale_refresh() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        let previous = std::env::var_os("ABV_DATA_DIR");
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let a = create_probe_test_account("dual-upsert");
+        let mut new = a
+            .token
+            .clone()
+            .with_oauth_client_key(Some("antigravity_unified".into()));
+        new.refresh_token = "unified".into();
+        new.access_token = "fresh".into();
+        let merged = upsert_account(a.email.clone(), a.name.clone(), new).unwrap();
+        assert_eq!(merged.id, a.id);
+        assert_eq!(merged.token.channel_tokens.as_ref().unwrap().len(), 2);
+        let path = get_accounts_dir().unwrap().join(format!("{}.json", a.id));
+        assert!(commit_refresh(&path, &a.token, a.token.clone()).is_err());
+        assert_eq!(load_account(&a.id).unwrap().token, merged.token);
+        assert!(save_quota_metadata(&a, true).is_err());
+        assert!(merged.token.matches_refresh_token(&a.token.refresh_token));
+        if let Some(old) = previous {
+            std::env::set_var("ABV_DATA_DIR", old)
+        } else {
+            std::env::remove_var("ABV_DATA_DIR")
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_channel_classic_view_preserves_gateway_primary() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        let previous = std::env::var_os("ABV_DATA_DIR");
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+        let mut account = create_probe_test_account("dual-classic");
+        account.token.oauth_client_key = Some("antigravity".into());
+        let mut modern = account
+            .token
+            .clone()
+            .with_oauth_client_key(Some("antigravity_unified".into()));
+        modern.refresh_token = "other".into();
+        modern.access_token = "modern".into();
+        modern.merge_authorization(&account.token);
+        let mut old = account.token.clone();
+        old.merge_authorization(&modern);
+        for primary in [modern, old] {
+            account.token = primary.clone();
+            save_account(&account).unwrap();
+            for (newer, key) in [(true, "antigravity_unified"), (false, "antigravity")] {
+                let view = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    refresh_switch_view(&account, modules::oauth::RefreshScope::Classic(newer)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(view.key(), key);
+                assert_eq!(load_account(&account.id).unwrap().token, primary);
+            }
+        }
+        if let Some(old) = previous {
+            std::env::set_var("ABV_DATA_DIR", old)
+        } else {
+            std::env::remove_var("ABV_DATA_DIR")
+        }
+    }
+
     fn healthy_test_quota() -> QuotaData {
         let mut quota = QuotaData::new();
         quota.models.push(crate::models::quota::ModelQuota {
@@ -3952,7 +4023,148 @@ pub fn load_account(account_id: &str) -> Result<Account, String> {
     load_account_at_path(&account_path)
 }
 
-/// Save account data at specific file path (thread-safe and atomic)
+// Serialize exchanges across quota, switch and proxy callers. Never keep a
+// synchronous guard over the exchange. AM can change the file independently,
+// so compare the credential snapshot again before committing any response.
+static REFRESH_GATES: Lazy<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>> =
+    Lazy::new(dashmap::DashMap::new);
+
+pub(crate) async fn refresh_at_path(
+    path: PathBuf,
+    id: &str,
+    scope: crate::modules::oauth::RefreshScope,
+    expected: Option<&TokenData>,
+) -> Result<TokenData, String> {
+    // When quota maintenance is refreshing a secondary grant, a still-fresh
+    // primary on disk must remain usable without waiting for its network call.
+    if let crate::modules::oauth::RefreshScope::Primary(skew) = scope {
+        let disk = read_token_at_path(&path).await?;
+        if !disk.access_token.is_empty()
+            && disk.expiry_timestamp > chrono::Utc::now().timestamp() + skew
+            && expected.is_none_or(|t| t.refresh_token == disk.refresh_token)
+        {
+            return Ok(disk);
+        }
+    }
+    let gate = REFRESH_GATES.entry(id.to_owned()).or_default().clone();
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(20), gate.lock())
+        .await
+        .map_err(|_| "Timed out waiting for account refresh".to_owned())?;
+    let before = read_token_at_path(&path).await?;
+    if let Some(expected) = expected {
+        if expected.refresh_token != before.refresh_token
+            || expected.oauth_client_key != before.oauth_client_key
+        {
+            return Err("Account authorization changed, reload account".into());
+        }
+        if matches!(scope, crate::modules::oauth::RefreshScope::Forced)
+            && expected.access_token != before.access_token
+        {
+            return Ok(before);
+        }
+    }
+    let after = crate::modules::oauth::refresh_for(&before, Some(id), scope).await?;
+    if before == after {
+        return Ok(after);
+    }
+    let lock = get_account_lock(id);
+    tokio::task::spawn_blocking(move || {
+        let _write = lock_account_file_updates()?;
+        let _file = lock
+            .lock()
+            .map_err(|_| "Account file lock poisoned".to_owned())?;
+        commit_refresh(&path, &before, after)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn read_token_at_path(path: &std::path::Path) -> Result<TokenData, String> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        token: TokenData,
+    }
+    let raw = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+    serde_json::from_slice::<Stored>(&raw)
+        .map(|s| s.token)
+        .map_err(|e| e.to_string())
+}
+
+fn commit_refresh(
+    path: &std::path::Path,
+    before: &TokenData,
+    after: TokenData,
+) -> Result<TokenData, String> {
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let current: TokenData =
+        serde_json::from_value(doc["token"].clone()).map_err(|e| e.to_string())?;
+    if current != *before {
+        return Err("Account changed during OAuth refresh, reload account".into());
+    }
+    let fields = serde_json::to_value(&after).map_err(|e| e.to_string())?;
+    for (k, v) in fields.as_object().ok_or("Invalid token")? {
+        doc["token"][k] = v.clone();
+    }
+    let data = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    crate::utils::fs::write_atomic(path, &data).map_err(|e| e.to_string())?;
+    tracing::debug!(target: "account_channels", "[channels] persisted credential update");
+    Ok(after)
+}
+
+// Quota metadata is not a new authorization. Never upsert an account snapshot
+// fetched before a network request over a more recent grant.
+fn save_quota_metadata(account: &Account, project: bool) -> Result<(), String> {
+    let _write = lock_account_file_updates()?;
+    let mut latest = load_account(&account.id)?;
+    if latest.token.refresh_token != account.token.refresh_token {
+        return Err("Account changed during quota query".into());
+    }
+    if project {
+        latest
+            .token
+            .project_id
+            .clone_from(&account.token.project_id);
+    } else {
+        latest.name.clone_from(&account.name);
+        let mut index = load_account_index()?;
+        if let Some(entry) = index.accounts.iter_mut().find(|e| e.id == account.id) {
+            entry.name.clone_from(&latest.name);
+            save_account_index(&index)?;
+        }
+    }
+    save_account(&latest)
+}
+
+pub(crate) async fn refresh_stored(
+    account: &Account,
+    scope: crate::modules::oauth::RefreshScope,
+) -> Result<TokenData, String> {
+    let path = get_accounts_dir()?.join(format!("{}.json", account.id));
+    if !path.exists() {
+        // Pre-import quota checks have no persisted account yet.
+        return crate::modules::oauth::refresh_for(&account.token, Some(&account.id), scope).await;
+    }
+    use crate::modules::oauth::{RefreshScope, TOKEN_REFRESH_SKEW_SECONDS};
+    if matches!(
+        scope,
+        RefreshScope::Quota | RefreshScope::Switch | RefreshScope::Classic(_)
+    ) && account.token.has_independent_channel()
+    {
+        // Commit a rotated primary before any best-effort secondary exchange.
+        let primary = refresh_at_path(
+            path.clone(),
+            &account.id,
+            RefreshScope::Primary(TOKEN_REFRESH_SKEW_SECONDS),
+            Some(&account.token),
+        )
+        .await?;
+        return refresh_at_path(path, &account.id, scope, Some(&primary)).await;
+    }
+    refresh_at_path(path, &account.id, scope, Some(&account.token)).await
+}
+
 fn save_account_at_path(account_path: &PathBuf, account: &Account) -> Result<(), String> {
     let _lock = get_account_lock(&account.id);
     let _guard = _lock.lock().unwrap();
@@ -4056,17 +4268,14 @@ pub fn update_account_project_id(
 
 /// Automatically fetch and associate Project ID from upstream for a given account.
 pub async fn auto_fetch_account_project_id(account_id: &str) -> Result<String, String> {
-    let mut account = load_account(account_id)?;
-
-    // Ensure access token is valid before querying upstream
-    let token = crate::modules::oauth::ensure_fresh_token(&account.token, Some(&account.id))
-        .await
-        .map_err(|e| format!("Failed to refresh token: {}", e))?;
-
-    if token.access_token != account.token.access_token {
-        account.token = token.clone();
-        let _ = save_account(&account);
-    }
+    let account = load_account(account_id)?;
+    let token = refresh_stored(
+        &account,
+        crate::modules::oauth::RefreshScope::Primary(
+            crate::modules::oauth::TOKEN_REFRESH_SKEW_SECONDS,
+        ),
+    )
+    .await?;
 
     match crate::proxy::project_resolver::fetch_project_id_for_account(
         &token.access_token,
@@ -4182,7 +4391,7 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
 pub fn find_agy_account(accounts: Vec<Account>, refresh_token: &str) -> Result<Account, String> {
     accounts
         .into_iter()
-        .find(|account| !refresh_token.is_empty() && account.token.refresh_token == refresh_token)
+        .find(|account| !refresh_token.is_empty() && account.token.matches_refresh_token(refresh_token))
         .ok_or_else(|| {
             "The agy keyring credentials do not match a managed account; import the current login before syncing.".into()
         })
@@ -4223,6 +4432,8 @@ pub fn upsert_account(
             Ok(mut account) => {
                 let old_access_token = account.token.access_token.clone();
                 let old_refresh_token = account.token.refresh_token.clone();
+                let mut token = token;
+                token.merge_authorization(&account.token);
                 account.token = token;
                 account.name = name.clone();
                 if account.disabled
@@ -4477,6 +4688,25 @@ fn run_post_prepare_test_hook(account_id: &str, target_ide: Option<&str>) {
     }
 }
 
+async fn refresh_switch_view(
+    account: &Account,
+    scope: modules::oauth::RefreshScope,
+) -> Result<TokenData, String> {
+    let mut view = refresh_stored(account, scope).await?;
+    if let modules::oauth::RefreshScope::Classic(modern) = scope {
+        if let Some((key, channel)) = view.classic_channel(modern) {
+            // Historical GCP-labeled grants are accepted by the Unified slot only.
+            // They must not turn a personal account into a paid project.
+            if !channel.is_gcp_tos && key != modules::oauth::BUILTIN_GCP_CLIENT_KEY {
+                let (key, channel) = (key.to_owned(), channel.clone());
+                view.set_primary(&channel);
+                view.oauth_client_key = Some(key);
+            }
+        }
+    }
+    Ok(view)
+}
+
 async fn prepare_account_for_switch(
     account_id: &str,
     target_ide: Option<&str>,
@@ -4502,23 +4732,44 @@ async fn prepare_account_for_switch(
     ));
 
     // 2. Ensure token is valid before switch. Surface clearer hints for known account-state failures.
-    let fresh_token = match oauth::ensure_fresh_token(&account.token, Some(&account.id)).await {
+    let scope = if target_ide == Some("classic") {
+        let detected = tokio::task::spawn_blocking(|| {
+            modules::version::get_antigravity_version(Some("classic"))
+        });
+        match tokio::time::timeout(std::time::Duration::from_secs(3), detected).await {
+            Ok(Ok(Ok(v))) => oauth::RefreshScope::Classic(
+                modules::version::compare_version(&v.short_version, "2.40.0")
+                    != std::cmp::Ordering::Less,
+            ),
+            _ => oauth::RefreshScope::Switch,
+        }
+    } else if modules::integration::is_acp_target(target_ide) {
+        oauth::RefreshScope::Primary(oauth::TOKEN_REFRESH_SKEW_SECONDS)
+    } else {
+        oauth::RefreshScope::Switch
+    };
+    let fresh_token = match refresh_switch_view(&account, scope).await {
         Ok(token) => token,
         Err(e) => {
-            if is_account_access_blocked_message(&e) {
+            if is_account_access_blocked_message(&e)
+                && !(account.token.has_independent_channel() && e.contains("invalid_grant"))
+            {
                 persist_validation_block(&mut account, &e).await?;
             }
             return Err(format_switch_refresh_error(&e));
         }
     };
 
-    // If Token updated, save back to account file
-    if fresh_token.access_token != account.token.access_token {
+    // Persist profile/project changes against the stored primary, not the client view.
+    let mut fresh_token = fresh_token;
+    let projected = fresh_token.oauth_client_key != account.token.oauth_client_key;
+    if projected {
+        account.token = load_account(account_id)?.token;
+    } else {
         account.token = fresh_token.clone();
-        save_account(&account)?;
+        ensure_enterprise_project_ready(&mut account).await?;
+        fresh_token.project_id.clone_from(&account.token.project_id);
     }
-
-    ensure_enterprise_project_ready(&mut account).await?;
 
     // [FIX] Ensure account has a device profile for isolation
     if account.device_profile.is_none() {
@@ -4535,6 +4786,7 @@ async fn prepare_account_for_switch(
         )?;
     }
 
+    account.token = fresh_token;
     Ok(account)
 }
 
@@ -4571,7 +4823,7 @@ pub async fn switch_account_with_pre_write_check<F>(
 where
     F: FnOnce() -> Result<Option<crate::modules::wsl_sync::VerifiedWslSyncScope>, String>,
 {
-    let mut account = prepare_account_for_switch(account_id, target_ide).await?;
+    let account = prepare_account_for_switch(account_id, target_ide).await?;
 
     #[cfg(test)]
     run_post_prepare_test_hook(account_id, target_ide);
@@ -4586,8 +4838,13 @@ where
     // 4. Update tool internal state
     set_current_account_id_with_target(account_id, target_ide)?;
 
-    account.update_last_used();
-    save_account(&account)?;
+    // The host switch may have waited for a restart while OAuth rotated.
+    {
+        let _write = lock_account_file_updates()?;
+        let mut latest = load_account(account_id)?;
+        latest.update_last_used();
+        save_account(&latest)?;
+    }
 
     // 5. 跨环境凭据同步：Desktop IDE/经典版路径已在重启前有界同步；此处兜底 Headless/CLI 及 agy/ACP 路径
     let wsl_synced_by_integration = integration.handles_wsl_sync(target_ide);
@@ -5196,7 +5453,7 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
         ];
         for candidate_id in candidates.into_iter().flatten() {
             if let Ok(acc) = load_account(candidate_id) {
-                if acc.token.refresh_token == rt {
+                if acc.token.matches_refresh_token(rt) {
                     return Some((acc.id, acc.email));
                 }
             }
@@ -5205,7 +5462,7 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
         // 未命中候选时，遍历索引进行懒加载匹配，找到即停
         for summary in &index.accounts {
             if let Ok(acc) = load_account(&summary.id) {
-                if acc.token.refresh_token == rt {
+                if acc.token.matches_refresh_token(rt) {
                     return Some((acc.id, acc.email));
                 }
             }
@@ -5505,7 +5762,7 @@ pub fn select_round_robin_candidate_with_accounts(
 
 /// Live-probe a single account's quota and eligibility before CLI auto-switch.
 ///
-/// Uses a fast 8s path (`ensure_fresh_token` + `fetch_quota_with_cache`, with one 401 refresh retry),
+/// Uses a fast 8s path (`refresh_stored` + `fetch_quota_with_cache`, with one 401 refresh retry),
 /// intentionally skipping `probe_account_ban` (`generateContent`) so CLI round-robin preflight
 /// remains bounded even on large pools. Persists any `invalid_grant`, `VALIDATION_REQUIRED`,
 /// or `403` state and returns `Ok(account)` so callers can skip newly blocked accounts; transient
@@ -5517,10 +5774,15 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
     let mut account = load_account(account_id)?;
 
     let probe = tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        let token = match oauth::ensure_fresh_token(&account.token, Some(&account.id)).await {
+        let token = match refresh_stored(
+            &account,
+            oauth::RefreshScope::Primary(oauth::TOKEN_REFRESH_SKEW_SECONDS),
+        )
+        .await
+        {
             Ok(t) => t,
             Err(e) => {
-                if e.contains("invalid_grant") {
+                if e.contains("invalid_grant") && !account.token.has_independent_channel() {
                     account.disabled = true;
                     account.disabled_at = Some(chrono::Utc::now().timestamp());
                     account.disabled_reason = Some(format!("invalid_grant: {}", e));
@@ -5531,9 +5793,8 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
             }
         };
 
-        if token.access_token != account.token.access_token {
-            account.token = token.clone();
-            let _ = upsert_account(account.email.clone(), account.name.clone(), token);
+        if token != account.token {
+            account.token = token;
         }
 
         let mut res = modules::fetch_quota_with_cache(
@@ -5545,48 +5806,20 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
         .await;
 
         if matches!(res, Err(AppError::Network(_, Some(401)))) {
-            let refreshed = oauth::refresh_access_token_with_client(
-                &account.token.refresh_token,
-                Some(&account.id),
-                account.token.oauth_client_key.as_deref(),
-            )
-            .await
-            .map_err(|e| {
-                if e.contains("invalid_grant") {
-                    account.disabled = true;
-                    account.disabled_at = Some(chrono::Utc::now().timestamp());
-                    account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                    let _ = save_account(&account);
-                    crate::proxy::server::trigger_account_reload(&account.id);
-                }
-                AppError::OAuth(e)
-            })?;
+            let new_token = refresh_stored(&account, oauth::RefreshScope::Forced)
+                .await
+                .map_err(|e| {
+                    if e.contains("invalid_grant") && !account.token.has_independent_channel() {
+                        account.disabled = true;
+                        account.disabled_at = Some(chrono::Utc::now().timestamp());
+                        account.disabled_reason = Some(format!("invalid_grant: {}", e));
+                        let _ = save_account(&account);
+                        crate::proxy::server::trigger_account_reload(&account.id);
+                    }
+                    AppError::OAuth(e)
+                })?;
 
-            let is_gcp_tos = oauth::is_gcp_enterprise_client(
-                refreshed
-                    .oauth_client_key
-                    .as_deref()
-                    .or(account.token.oauth_client_key.as_deref()),
-            ) || account.token.is_gcp_tos;
-
-            let new_token = TokenData::new(
-                refreshed.access_token,
-                account.token.refresh_token.clone(),
-                refreshed.expires_in,
-                account.token.email.clone(),
-                account.token.project_id.clone(),
-                None,
-                is_gcp_tos,
-                refreshed.id_token,
-            )
-            .with_oauth_client_key(
-                refreshed
-                    .oauth_client_key
-                    .or_else(|| account.token.oauth_client_key.clone()),
-            );
-
-            account.token = new_token.clone();
-            let _ = upsert_account(account.email.clone(), account.name.clone(), new_token);
+            account.token = new_token;
 
             res = modules::fetch_quota_with_cache(
                 &account.token.access_token,
@@ -5601,11 +5834,7 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
             Ok((q, project_id)) => {
                 if project_id.is_some() && project_id != account.token.project_id {
                     account.token.project_id = project_id;
-                    let _ = upsert_account(
-                        account.email.clone(),
-                        account.name.clone(),
-                        account.token.clone(),
-                    );
+                    let _ = save_quota_metadata(&account, true);
                 }
                 let q = demote_model_scoped_quota(&mut account, q);
                 Ok(q)
@@ -7403,10 +7632,10 @@ where
     use crate::modules::oauth;
 
     // 1. Time-based check - ensure Token is valid first
-    let token = match oauth::ensure_fresh_token(&account.token, Some(&account.id)).await {
+    let token = match refresh_stored(account, oauth::RefreshScope::Quota).await {
         Ok(t) => t,
         Err(e) => {
-            if e.contains("invalid_grant") {
+            if e.contains("invalid_grant") && !account.token.has_independent_channel() {
                 modules::logger::log_error(&format!(
                     "Disabling account {} due to invalid_grant during token refresh (quota check)",
                     account.email
@@ -7421,25 +7650,7 @@ where
         }
     };
 
-    if token.access_token != account.token.access_token {
-        modules::logger::log_info(&format!("Time-based Token refresh: {}", account.email));
-        account.token = token.clone();
-
-        // Get display name (incidental to Token refresh)
-        let name = if account.name.is_none()
-            || account.name.as_ref().map_or(false, |n| n.trim().is_empty())
-        {
-            match oauth::get_user_info(&token.access_token, Some(&account.id)).await {
-                Ok(user_info) => user_info.get_display_name(),
-                Err(_) => None,
-            }
-        } else {
-            account.name.clone()
-        };
-
-        account.name = name.clone();
-        upsert_account(account.email.clone(), name, token.clone()).map_err(AppError::Account)?;
-    }
+    account.token = token;
 
     // 0. Supplement display name (if missing or upper step failed)
     if account.name.is_none() || account.name.as_ref().map_or(false, |n| n.trim().is_empty()) {
@@ -7455,11 +7666,9 @@ where
                     "Successfully fetched display name: {:?}",
                     display_name
                 ));
-                account.name = display_name.clone();
+                account.name = display_name;
                 // Save immediately
-                if let Err(e) =
-                    upsert_account(account.email.clone(), display_name, account.token.clone())
-                {
+                if let Err(e) = save_quota_metadata(account, false) {
                     modules::logger::log_warn(&format!("Failed to save display name: {}", e));
                 }
             }
@@ -7568,11 +7777,7 @@ where
                 account.email
             ));
             account.token.project_id = project_id.clone();
-            if let Err(e) = upsert_account(
-                account.email.clone(),
-                account.name.clone(),
-                account.token.clone(),
-            ) {
+            if let Err(e) = save_quota_metadata(account, true) {
                 modules::logger::log_warn(&format!("Failed to sync project_id: {}", e));
             }
         }
@@ -7588,16 +7793,10 @@ where
                 ));
 
                 // Force refresh
-                let token_res = match oauth::refresh_access_token_with_client(
-                    &account.token.refresh_token,
-                    Some(&account.id),
-                    account.token.oauth_client_key.as_deref(),
-                )
-                .await
-                {
+                let new_token = match refresh_stored(account, oauth::RefreshScope::Forced).await {
                     Ok(t) => t,
                     Err(e) => {
-                        if e.contains("invalid_grant") {
+                        if e.contains("invalid_grant") && !account.token.has_independent_channel() {
                             modules::logger::log_error(&format!(
                                 "Disabling account {} due to invalid_grant during forced refresh (quota check)",
                                 account.email
@@ -7612,51 +7811,7 @@ where
                     }
                 };
 
-                let is_gcp_tos = if crate::modules::oauth::is_gcp_enterprise_client(
-                    token_res
-                        .oauth_client_key
-                        .as_deref()
-                        .or(account.token.oauth_client_key.as_deref()),
-                ) {
-                    true
-                } else {
-                    account.token.is_gcp_tos
-                };
-
-                let new_token = TokenData::new(
-                    token_res.access_token.clone(),
-                    account.token.refresh_token.clone(),
-                    token_res.expires_in,
-                    account.token.email.clone(),
-                    account.token.project_id.clone(), // Keep original project_id
-                    None,                             // Add None as session_id
-                    is_gcp_tos,
-                    token_res.id_token.clone(),
-                )
-                .with_oauth_client_key(
-                    token_res
-                        .oauth_client_key
-                        .clone()
-                        .or_else(|| account.token.oauth_client_key.clone()),
-                );
-
-                // Re-fetch display name
-                let name = if account.name.is_none()
-                    || account.name.as_ref().map_or(false, |n| n.trim().is_empty())
-                {
-                    match oauth::get_user_info(&token_res.access_token, Some(&account.id)).await {
-                        Ok(user_info) => user_info.get_display_name(),
-                        Err(_) => None,
-                    }
-                } else {
-                    account.name.clone()
-                };
-
                 account.token = new_token.clone();
-                account.name = name.clone();
-                upsert_account(account.email.clone(), name, new_token.clone())
-                    .map_err(AppError::Account)?;
-
                 // Retry query (pass cached project_id if available)
                 let retry_result: crate::error::AppResult<(QuotaData, Option<String>)> =
                     fetch_quota(
@@ -7675,11 +7830,7 @@ where
                             account.email
                         ));
                         account.token.project_id = project_id.clone();
-                        let _ = upsert_account(
-                            account.email.clone(),
-                            account.name.clone(),
-                            account.token.clone(),
-                        );
+                        let _ = save_quota_metadata(account, true);
                     }
                 }
 

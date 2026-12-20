@@ -1,8 +1,10 @@
+import { TeamQuota, hasSharedQuota, workspaceLabel } from './TeamQuota';
+import { ChannelBadge } from './ChannelBadge';
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Power, MoreHorizontal, BookCopy, Check, Trash2, X, Shield } from 'lucide-react';
 import { Account, ActiveClientsStatus, getAccountTier, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
-import { formatAccountPriorityBadge, formatAccountPriorityTooltip } from '../../utils/modelPriority';
+import { formatAccountPriorityBadge, formatAccountPriorityTooltip, isValidPriorityNumber } from '../../utils/modelPriority';
 import { cn } from '../../utils/cn';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
@@ -163,6 +165,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                         )} title={account.email}>
                             {account.email}
                         </h3>
+                        <ChannelBadge account={account} />
                         <button
                             type="button"
                             onClick={handleCopyCredentials}
@@ -307,7 +310,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                     return (
                                         <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-gradient-to-r from-emerald-600 to-teal-600 text-white text-[9px] font-bold shadow-sm" title={account.token?.project_id ? `GCP: ${account.token.project_id}` : 'GCP / Vertex AI Enterprise'}>
                                             <Diamond className="w-2.5 h-2.5 fill-current" />
-                                            ENTERPRISE
+                                            <span className="whitespace-normal break-words">{workspaceLabel(account.quota) ?? 'ENTERPRISE'}</span>
                                         </span>
                                     );
                                 } else if (tier === 'pro') {
@@ -346,11 +349,11 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                             {/* 优先级 */}
                             <span
                                 className={cn(
-                                    "px-1.5 py-0.5 rounded-md text-[9px] font-bold",
+                                    "inline-flex items-center whitespace-nowrap px-1.5 py-0.5 rounded-md text-[9px] font-bold tabular-nums",
                                     isPedaling
                                         ? "bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 border border-amber-300/80 dark:border-amber-700/80 shadow-2xs"
-                                        : hasCustomModelPriorities(account)
-                                            ? "bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/50"
+                                        : hasCustomModelPriorities(account) || (isValidPriorityNumber(account.priority) && account.priority !== 50)
+                                            ? "bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-800/50"
                                             : "bg-gray-100 dark:bg-white/10 text-gray-500 dark:text-gray-400"
                                 )}
                                 title={formatAccountPriorityTooltip(account, {
@@ -358,7 +361,7 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                                     defaultHint: t('accounts.priority_hint'),
                                 })}
                             >
-                                {formatAccountPriorityBadge(account, t('accounts.priority'))}
+                                {formatAccountPriorityBadge(account)}
                             </span>
                             {/* 多标签平铺渲染 (最多显示 2 个，超出的显示 +N 徽章，点击直接编辑标签) */}
                             {tags.length > 0 && (
@@ -470,6 +473,8 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                             {t('accounts.view_error')}
                         </button>
                     </div>
+                ) : hasSharedQuota(account.quota) ? (
+                    <TeamQuota quota={account.quota} />
                 ) : (
                     <div className="flex flex-col gap-1.5 content-start">
                         <div className="grid grid-cols-1 gap-1.5">

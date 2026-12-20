@@ -1,4 +1,13 @@
 {
+    "announcements": {
+        "title": "Pengumuman",
+        "heading": "Kebenaran Antigravity 2.40+",
+        "body": "Akaun yang hanya mempunyai kebenaran lama masih boleh ditukar tetapi sesi mungkin tamat semasa pembaharuan selepas kira-kira sejam.",
+        "action": "Dalam Akaun, pilih Lama +, pilih Unified dan log masuk dengan akaun Google yang sama untuk menyimpan kedua-dua kebenaran.",
+        "ack": "Faham, jangan tunjuk lagi",
+        "warning": "Akaun ditukar. Sesi mungkin tamat selepas sejam. Tambah kebenaran Unified.",
+        "team": "Kuota Pasukan / Bayar ikut penggunaan (PAYG)"
+    },
     "thinking_adaptive": {
         "title": "တွေးခေါ်မှုအဆင့်- gateway ကိုယ်တိုင်လိုက်လျောညီထွေ (တရားဝင် catalog အခြေခံ)",
         "tag": "အကြံပြု",
@@ -521,6 +530,20 @@
         "switch_next_short": "Seterusnya",
         "weekly_exhausted_tooltip": "Kuota mingguan habis, perlindungan automatik diaktifkan",
         "type": {
+            "modern": "Organisasi / Unified (2.40+)",
+            "gcp_opt_in": "Gunakan projek GCP / Vertex AI organisasi (matikan untuk akaun peribadi)",
+            "legacy": "Lama",
+            "dual": "Dwi",
+            "channel_badge": {
+                "enterprise": "လုပ်ငန်း",
+                "enterprise_title": "လုပ်ငန်းသုံးချန်နယ်",
+                "personal_title": "ကိုယ်ပိုင်ချန်နယ်၊ တူညီသော Google အကောင့်ဖြင့် လုပ်ငန်းသုံးခွင့်ပြုချက် ထည့်ပါ",
+                "dual_title": "ချန်နယ်နှစ်ခု: ကိုယ်ပိုင် + လုပ်ငန်းသုံး"
+            },
+            "unknown_channel": "Tidak diketahui",
+            "supplement": "Dalam Akaun, pilih Lama +, pilih Unified dan log masuk dengan akaun Google yang sama untuk menyimpan kedua-dua kebenaran.",
+            "unified": "Unified (2.40+)",
+            "unified_desc": "Dalam Akaun, pilih Lama +, pilih Unified dan log masuk dengan akaun Google yang sama untuk menyimpan kedua-dua kebenaran.",
             "personal": "ကိုယ်ပိုင်အကောင့် (Personal)",
             "enterprise": "လုပ်ငန်းသုံး / GCP (Vertex AI)"
         },

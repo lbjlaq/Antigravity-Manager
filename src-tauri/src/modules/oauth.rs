@@ -13,13 +13,15 @@ const GCP_CLIENT_SECRET: &str = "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";
 
 pub const BUILTIN_PERSONAL_CLIENT_KEY: &str = "antigravity_personal";
 pub const BUILTIN_ENTERPRISE_CLIENT_KEY: &str = "antigravity_enterprise";
+pub const BUILTIN_UNIFIED_CLIENT_KEY: &str = "antigravity_unified";
 pub const BUILTIN_GCP_CLIENT_KEY: &str = "antigravity_gcp";
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
-const TOKEN_REFRESH_SKEW_SECONDS: i64 = 900;
+pub(crate) const TOKEN_REFRESH_SKEW_SECONDS: i64 = 900;
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const FLEXIBLE_API_SCOPE: &str = "https://www.googleapis.com/auth/flexible-api";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TokenResponse {
@@ -123,6 +125,13 @@ fn build_registry() -> OAuthClientRegistry {
             label: "Google Cloud / Vertex AI (Enterprise)".to_string(),
             client_id: GCP_CLIENT_ID.to_string(),
             client_secret: GCP_CLIENT_SECRET.to_string(),
+            is_builtin: true,
+        },
+        OAuthClientConfig {
+            key: BUILTIN_UNIFIED_CLIENT_KEY.into(),
+            label: "Antigravity Unified (Personal, 2.40+)".into(),
+            client_id: GCP_CLIENT_ID.into(),
+            client_secret: GCP_CLIENT_SECRET.into(),
             is_builtin: true,
         },
     ];
@@ -250,7 +259,7 @@ fn get_candidate_clients(preferred_client_key: Option<&str>) -> Vec<OAuthClientC
     let mut seen = std::collections::HashSet::new();
 
     let mut push_candidate = |client: &OAuthClientConfig| {
-        if seen.insert(client.key.clone()) {
+        if seen.insert(client.client_id.clone()) {
             candidates.push(client.clone());
         }
     };
@@ -363,6 +372,13 @@ pub fn is_builtin_oauth_client(client_key: Option<&str>) -> bool {
         .unwrap_or(true)
 }
 
+fn uses_flexible_api_scope(client: &OAuthClientConfig) -> bool {
+    let key = normalize_client_key(&client.key);
+    key == BUILTIN_GCP_CLIENT_KEY
+        || key == BUILTIN_UNIFIED_CLIENT_KEY
+        || client.client_id == GCP_CLIENT_ID
+}
+
 /// Generate OAuth authorization URL with optional client selection.
 /// Returns (auth_url, resolved_client_key).
 pub fn get_auth_url_with_client(
@@ -371,29 +387,36 @@ pub fn get_auth_url_with_client(
     client_key: Option<&str>,
 ) -> Result<(String, String), String> {
     let client = select_auth_client(client_key)?;
+    let use_flexible_api = uses_flexible_api_scope(&client);
 
-    let scopes = vec![
-        "openid",
-        "https://www.googleapis.com/auth/cloud-platform",
-        "https://www.googleapis.com/auth/userinfo.email",
-        "https://www.googleapis.com/auth/userinfo.profile",
-        "https://www.googleapis.com/auth/cclog",
-        "https://www.googleapis.com/auth/experimentsandconfigs",
-        // Required by recent official AGY CLI releases (e.g. v1.5.x).
-        "https://www.googleapis.com/auth/aicode",
-    ]
-    .join(" ");
+    let scopes = if use_flexible_api {
+        FLEXIBLE_API_SCOPE.to_string()
+    } else {
+        [
+            "openid",
+            "https://www.googleapis.com/auth/cloud-platform",
+            "https://www.googleapis.com/auth/userinfo.email",
+            "https://www.googleapis.com/auth/userinfo.profile",
+            "https://www.googleapis.com/auth/cclog",
+            "https://www.googleapis.com/auth/experimentsandconfigs",
+            // Required by recent official AGY CLI releases (e.g. v1.5.x).
+            "https://www.googleapis.com/auth/aicode",
+        ]
+        .join(" ")
+    };
 
-    let params = vec![
+    let mut params = vec![
         ("client_id", client.client_id.as_str()),
         ("redirect_uri", redirect_uri),
         ("response_type", "code"),
-        ("scope", &scopes),
+        ("scope", scopes.as_str()),
         ("access_type", "offline"),
         ("prompt", "consent"),
-        ("include_granted_scopes", "true"),
         ("state", state),
     ];
+    if !use_flexible_api {
+        params.push(("include_granted_scopes", "true"));
+    }
 
     let url = url::Url::parse_with_params(AUTH_URL, &params)
         .map_err(|e| format!("Invalid Auth URL: {}", e))?;
@@ -738,7 +761,20 @@ pub async fn refresh_access_token_with_options(
     preferred_client_key: Option<&str>,
     proxy_options: Option<&AddAccountProxyOptions>,
 ) -> Result<TokenResponse, String> {
-    let candidates = get_candidate_clients(preferred_client_key);
+    // AM uses "antigravity" for the legacy desktop client. Keep fallback
+    // discovery for imports without a known issuer, not for named grants.
+    let candidates = match preferred_client_key.filter(|k| !k.trim().is_empty()) {
+        Some(key) => {
+            let resolved = match key {
+                "antigravity" | BUILTIN_PERSONAL_CLIENT_KEY => BUILTIN_ENTERPRISE_CLIENT_KEY,
+                _ => key,
+            };
+            let mut client = select_auth_client(Some(resolved))?;
+            client.key = key.to_owned();
+            vec![client]
+        }
+        None => get_candidate_clients(None),
+    };
     if candidates.is_empty() {
         return Err("No OAuth clients configured".to_string());
     }
@@ -816,7 +852,7 @@ pub async fn refresh_access_token_with_options(
 }
 
 /// Refresh access_token using refresh_token with optional preferred OAuth client key.
-/// If client mismatch occurs, it retries with other configured clients.
+/// Only unbound imports may try multiple configured clients.
 pub async fn refresh_access_token_with_client(
     refresh_token: &str,
     account_id: Option<&str>,
@@ -883,51 +919,266 @@ pub async fn get_user_info(
     get_user_info_with_options(access_token, account_id, None).await
 }
 
-/// Check and refresh Token if needed
-/// Returns the latest access_token
-pub async fn ensure_fresh_token(
-    current_token: &crate::models::TokenData,
-    account_id: Option<&str>,
-) -> Result<crate::models::TokenData, String> {
-    let now = chrono::Local::now().timestamp();
+use crate::models::TokenData;
 
-    // Keep enough validity to avoid immediate post-switch refresh failure.
-    if current_token.expiry_timestamp > now + TOKEN_REFRESH_SKEW_SECONDS {
-        return Ok(current_token.clone());
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RefreshScope {
+    Primary(i64),
+    Quota,
+    Switch,
+    Classic(bool),
+    Forced,
+}
+
+fn compatible_keys(a: &str, b: &str) -> bool {
+    let unified = |k: &str| matches!(k, BUILTIN_GCP_CLIENT_KEY | BUILTIN_UNIFIED_CLIENT_KEY);
+    let legacy = |k: &str| {
+        matches!(
+            k,
+            "antigravity" | BUILTIN_ENTERPRISE_CLIENT_KEY | BUILTIN_PERSONAL_CLIENT_KEY
+        )
+    };
+    a == b || (unified(a) && unified(b)) || (legacy(a) && legacy(b))
+}
+
+// A top-level token is a compatibility mirror, not a third grant.
+// Group before refreshing so a rotated RT cannot trigger a second exchange.
+async fn refresh_channels<F, Fut>(
+    token: &TokenData,
+    scope: RefreshScope,
+    mut exchange: F,
+) -> Result<TokenData, String>
+where
+    F: FnMut(String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<TokenResponse, String>>,
+{
+    let mut result = token.clone();
+    let now = chrono::Utc::now().timestamp();
+    let primary = token.snapshot();
+    let mut groups = vec![(token.key().to_owned(), primary.clone())];
+    let target = match scope {
+        RefreshScope::Classic(modern) => token.classic_channel(modern),
+        RefreshScope::Switch => token.unified_channel(),
+        _ => None,
     }
+    .map(|(k, _)| k);
+    for (key, ch) in token.channel_tokens.iter().flatten() {
+        if ch.refresh_token.trim().is_empty() {
+            continue;
+        }
+        if let Some((_, existing)) = groups
+            .iter_mut()
+            .find(|(k, v)| compatible_keys(k, key) && v.same_grant(ch))
+        {
+            if !ch.access_token.is_empty()
+                && (existing.access_token.is_empty()
+                    || ch.expiry_timestamp > existing.expiry_timestamp)
+            {
+                existing.copy_credentials(ch);
+            }
+        } else if matches!(scope, RefreshScope::Quota) || Some(key.as_str()) == target {
+            groups.push((key.clone(), ch.clone()));
+        }
+    }
+    tracing::debug!(target: "account_channels", "[channels] plan scope={scope:?} grants={} slots={}", groups.len(), 1 + token.channel_tokens.as_ref().map_or(0, |m| m.len()));
+    for (i, (key, mut grant)) in groups.into_iter().enumerate() {
+        let before = grant.clone();
+        let skew = match scope {
+            RefreshScope::Primary(secs) => secs,
+            RefreshScope::Quota if i > 0 => 300,
+            _ => TOKEN_REFRESH_SKEW_SECONDS,
+        };
+        if matches!(scope, RefreshScope::Forced)
+            || grant.access_token.is_empty()
+            || grant.expiry_timestamp <= now + skew
+        {
+            let preferred = if i == 0 {
+                token.oauth_client_key.clone()
+            } else {
+                Some(key.clone())
+            };
+            let channel = match key.as_str() {
+                BUILTIN_GCP_CLIENT_KEY => "gcp",
+                BUILTIN_UNIFIED_CLIENT_KEY => "unified",
+                BUILTIN_ENTERPRISE_CLIENT_KEY | BUILTIN_PERSONAL_CLIENT_KEY | "antigravity" => {
+                    "legacy"
+                }
+                _ => "custom",
+            };
+            tracing::debug!(target: "account_channels", "[channels] refresh start slot={i} channel={channel}");
+            let exchange_result = exchange(grant.refresh_token.clone(), preferred).await;
+            if let Err(e) = &exchange_result {
+                let reason = [
+                    "invalid_grant",
+                    "unauthorized_client",
+                    "invalid_client",
+                    "timed out",
+                ]
+                .into_iter()
+                .find(|kind| e.contains(kind))
+                .unwrap_or("other");
+                tracing::debug!(target: "account_channels", "[channels] refresh failed slot={i} channel={channel} reason={reason}");
+            }
+            let response = match exchange_result {
+                Ok(r) => r,
+                Err(_) if i > 0 && matches!(scope, RefreshScope::Quota) => {
+                    tracing::warn!("Optional OAuth channel refresh failed for {}", key);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if i == 0 {
+                result.oauth_client_key =
+                    normalize_refreshed_oauth_client_key(token, response.oauth_client_key);
+            }
+            tracing::debug!(target: "account_channels", "[channels] refresh ok slot={i} channel={channel} ttl={}", response.expires_in);
+            grant.access_token = response.access_token;
+            grant.expires_in = response.expires_in;
+            grant.expiry_timestamp = chrono::Utc::now().timestamp() + response.expires_in;
+            if let Some(rt) = response.refresh_token.filter(|s| !s.trim().is_empty()) {
+                grant.refresh_token = rt;
+            }
+            if let Some(id) = response.id_token {
+                grant.id_token = Some(id);
+            }
+            if !response.token_type.is_empty() {
+                grant.token_type = response.token_type;
+            }
+        }
+        if i == 0 {
+            result.set_primary(&grant);
+        }
+        for (k, ch) in result.channel_tokens.iter_mut().flatten() {
+            if compatible_keys(&key, k) && ch.same_grant(&before) {
+                ch.copy_credentials(&grant);
+            }
+        }
+    }
+    Ok(result)
+}
 
-    // Need to refresh
-    crate::modules::logger::log_info(&format!(
-        "Token expiring soon for account {:?}, refreshing...",
-        account_id
-    ));
-    let response = refresh_access_token_with_client(
-        &current_token.refresh_token,
-        account_id,
-        current_token.oauth_client_key.as_deref(),
-    )
-    .await?;
-
-    let oauth_client_key =
-        normalize_refreshed_oauth_client_key(current_token, response.oauth_client_key.clone());
-
-    // Construct new TokenData
-    Ok(crate::models::TokenData::new(
-        response.access_token,
-        current_token.refresh_token.clone(), // refresh_token may not be returned on refresh
-        response.expires_in,
-        current_token.email.clone(),
-        current_token.project_id.clone(), // Keep original project_id
-        None,                             // session_id will be generated in token_manager
-        current_token.is_gcp_tos,
-        response.id_token.or(current_token.id_token.clone()), // Use new id_token or keep old one
-    )
-    .with_oauth_client_key(oauth_client_key))
+pub(crate) async fn refresh_for(
+    token: &TokenData,
+    id: Option<&str>,
+    scope: RefreshScope,
+) -> Result<TokenData, String> {
+    refresh_channels(token, scope, |rt, key| async move {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            refresh_access_token_with_client(&rt, id, key.as_deref()),
+        )
+        .await
+        .map_err(|_| "OAuth refresh timed out".to_string())?
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_channel_registry_distinguishes_unified_from_gcp() {
+        let unified = select_auth_client(Some(BUILTIN_UNIFIED_CLIENT_KEY)).unwrap();
+        let gcp = select_auth_client(Some(BUILTIN_GCP_CLIENT_KEY)).unwrap();
+        assert_eq!(unified.client_id, gcp.client_id);
+        assert!(!is_gcp_enterprise_client(Some(&unified.key)));
+        assert!(is_gcp_enterprise_client(Some(&gcp.key)));
+        assert_eq!(
+            get_candidate_clients(Some(&unified.key))[0].key,
+            unified.key
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_channel_single_grant_stays_single_and_forced_refresh_rotates() {
+        let token = TokenData::new(
+            "old".into(),
+            "rt".into(),
+            3600,
+            None,
+            Some("pid".into()),
+            Some("sid".into()),
+            false,
+            None,
+        );
+        let fresh = refresh_channels(&token, RefreshScope::Forced, |_, _| {
+            std::future::ready(Ok(TokenResponse {
+                access_token: "fresh".into(),
+                refresh_token: Some("new".into()),
+                expires_in: 3600,
+                token_type: "Bearer".into(),
+                id_token: None,
+                oauth_client_key: None,
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(fresh.refresh_token, "new");
+        assert_eq!(fresh.session_id, token.session_id);
+        assert_eq!(fresh.project_id, token.project_id);
+        assert!(serde_json::to_value(fresh)
+            .unwrap()
+            .get("channel_tokens")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn dual_channel_quota_rotates_each_grant_once() {
+        let legacy = TokenData::new("a".into(), "old".into(), 0, None, None, None, false, None)
+            .with_oauth_client_key(Some(BUILTIN_ENTERPRISE_CLIENT_KEY.into()));
+        let mut token = TokenData::new(
+            "b".into(),
+            "main".into(),
+            0,
+            None,
+            None,
+            None,
+            false,
+            Some("keep".into()),
+        )
+        .with_oauth_client_key(Some(BUILTIN_UNIFIED_CLIENT_KEY.into()));
+        token.merge_authorization(&legacy);
+        let mut calls = Vec::new();
+        let fresh = refresh_channels(&token, RefreshScope::Quota, |rt, key| {
+            calls.push((rt.clone(), key.clone()));
+            std::future::ready(Ok(TokenResponse {
+                access_token: format!("new-{rt}"),
+                refresh_token: Some(format!("rotated-{rt}")),
+                token_type: "Bearer".into(),
+                expires_in: 3600,
+                id_token: None,
+                oauth_client_key: key,
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1.as_deref(), Some(BUILTIN_UNIFIED_CLIENT_KEY));
+        assert_eq!(calls[1].1.as_deref(), Some(BUILTIN_ENTERPRISE_CLIENT_KEY));
+        assert_eq!(fresh.id_token.as_deref(), Some("keep"));
+        let map = fresh.channel_tokens.as_ref().unwrap();
+        assert_eq!(map[BUILTIN_UNIFIED_CLIENT_KEY], fresh.snapshot());
+        assert_eq!(
+            map[BUILTIN_ENTERPRISE_CLIENT_KEY].refresh_token,
+            "rotated-old"
+        );
+        assert!(!fresh.is_gcp_tos);
+        let mut expired = fresh.clone();
+        expired
+            .channel_tokens
+            .as_mut()
+            .unwrap()
+            .get_mut(BUILTIN_ENTERPRISE_CLIENT_KEY)
+            .unwrap()
+            .expiry_timestamp = 0;
+        let preserved = refresh_channels(&expired, RefreshScope::Quota, |_, _| {
+            std::future::ready(Err("invalid_grant".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(preserved, expired);
+    }
 
     #[test]
     fn test_get_auth_url_contains_state() {
@@ -941,8 +1192,26 @@ mod tests {
     }
 
     #[test]
-    fn test_get_auth_url_requests_aicode_scope() {
-        for client_key in [BUILTIN_ENTERPRISE_CLIENT_KEY, BUILTIN_GCP_CLIENT_KEY] {
+    fn test_get_auth_url_requests_aicode_scope_for_personal_client() {
+        let (auth_url, _) = get_auth_url_with_client(
+            "http://localhost:8080/callback",
+            "test-state",
+            Some(BUILTIN_ENTERPRISE_CLIENT_KEY),
+        )
+        .expect("OAuth authorization URL should be generated");
+
+        let scopes = parse_auth_scopes(&auth_url);
+        assert!(
+            scopes
+                .iter()
+                .any(|scope| scope == "https://www.googleapis.com/auth/aicode"),
+            "Personal client must request the aicode scope"
+        );
+    }
+
+    #[test]
+    fn test_884_clients_request_only_flexible_api_scope() {
+        for client_key in [BUILTIN_GCP_CLIENT_KEY, BUILTIN_UNIFIED_CLIENT_KEY] {
             let (auth_url, _) = get_auth_url_with_client(
                 "http://localhost:8080/callback",
                 "test-state",
@@ -951,19 +1220,28 @@ mod tests {
             .expect("OAuth authorization URL should be generated");
 
             let parsed_url = url::Url::parse(&auth_url).expect("OAuth URL should be valid");
-            let scopes = parsed_url
-                .query_pairs()
-                .find(|(name, _)| name == "scope")
-                .map(|(_, value)| value.into_owned())
-                .expect("OAuth authorization URL should include scopes");
-
+            let scopes = parse_auth_scopes(&auth_url);
+            assert_eq!(
+                scopes,
+                vec![FLEXIBLE_API_SCOPE.to_string()],
+                "OAuth client {client_key} must request only the flexible-api scope"
+            );
             assert!(
-                scopes
-                    .split_whitespace()
-                    .any(|scope| scope == "https://www.googleapis.com/auth/aicode"),
-                "OAuth client {client_key} must request the aicode scope"
+                !parsed_url
+                    .query_pairs()
+                    .any(|(name, _)| name == "include_granted_scopes"),
+                "OAuth client {client_key} should match native Unified flow without include_granted_scopes"
             );
         }
+    }
+
+    fn parse_auth_scopes(auth_url: &str) -> Vec<String> {
+        url::Url::parse(auth_url)
+            .expect("OAuth URL should be valid")
+            .query_pairs()
+            .find(|(name, _)| name == "scope")
+            .map(|(_, value)| value.split_whitespace().map(str::to_owned).collect())
+            .expect("OAuth authorization URL should include scopes")
     }
 
     #[test]
