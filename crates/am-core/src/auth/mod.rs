@@ -31,6 +31,14 @@ pub const OAUTH_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/aicode",
 ];
 
+pub const FLEXIBLE_API_SCOPE: &str = "https://www.googleapis.com/auth/flexible-api";
+
+fn uses_flexible_api_scope(resolved_client_key: &str, client_id: &str) -> bool {
+    resolved_client_key == BUILTIN_GCP_CLIENT_KEY
+        || resolved_client_key == BUILTIN_UNIFIED_CLIENT_KEY
+        || client_id == GCP_CLIENT_ID
+}
+
 #[derive(Debug, Deserialize)]
 struct GoogleTokenResponse {
     access_token: String,
@@ -123,14 +131,25 @@ impl OAuthClient {
         client_key: Option<&str>,
     ) -> (String, String) {
         let (resolved_key, client_id, _, _) = Self::resolve_client_credentials(client_key);
-        let scopes = OAUTH_SCOPES.join(" ");
+        let use_flexible_api = uses_flexible_api_scope(resolved_key, client_id);
+        let scopes = if use_flexible_api {
+            FLEXIBLE_API_SCOPE.to_string()
+        } else {
+            OAUTH_SCOPES.join(" ")
+        };
+        let granted_scopes_param = if use_flexible_api {
+            ""
+        } else {
+            "&include_granted_scopes=true"
+        };
         let url = format!(
-            "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&access_type=offline&prompt=consent&include_granted_scopes=true",
+            "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&access_type=offline&prompt=consent{}",
             GOOGLE_AUTH_URL,
             urlencoding::encode(client_id),
             urlencoding::encode(redirect_uri),
             urlencoding::encode(&scopes),
-            urlencoding::encode(state)
+            urlencoding::encode(state),
+            granted_scopes_param
         );
         (url, resolved_key.to_string())
     }
@@ -348,12 +367,74 @@ mod tests {
         );
         assert_eq!(resolved, BUILTIN_GCP_CLIENT_KEY);
         assert!(url_ent.contains(GCP_CLIENT_ID));
-        assert!(url_ent.contains("include_granted_scopes=true"));
+        assert!(
+            !url_ent.contains("include_granted_scopes"),
+            "884 clients must match native Unified flow without include_granted_scopes"
+        );
 
         let (key_uni, id_uni, _, gcp_uni) =
             OAuthClient::resolve_client_credentials(Some(BUILTIN_UNIFIED_CLIENT_KEY));
         assert_eq!(key_uni, BUILTIN_UNIFIED_CLIENT_KEY);
         assert_eq!(id_uni, GCP_CLIENT_ID);
         assert!(!gcp_uni);
+    }
+
+    #[test]
+    fn clients_884_request_only_flexible_api_scope() {
+        for client_key in [BUILTIN_GCP_CLIENT_KEY, BUILTIN_UNIFIED_CLIENT_KEY] {
+            let (auth_url, _) = OAuthClient::build_auth_url_with_client(
+                "http://localhost:1234/oauth-callback",
+                "st",
+                Some(client_key),
+            );
+
+            let parsed = url::Url::parse(&auth_url).expect("OAuth URL should be valid");
+            let scopes = parse_auth_scopes(&parsed);
+            assert_eq!(
+                scopes,
+                vec![FLEXIBLE_API_SCOPE.to_string()],
+                "OAuth client {client_key} must request only the flexible-api scope"
+            );
+            assert!(
+                !parsed
+                    .query_pairs()
+                    .any(|(name, _)| name == "include_granted_scopes"),
+                "OAuth client {client_key} should match native Unified flow without include_granted_scopes"
+            );
+        }
+    }
+
+    #[test]
+    fn personal_client_keeps_full_scopes_and_include_granted_scopes() {
+        for client_key in [None, Some(BUILTIN_STANDARD_CLIENT_KEY)] {
+            let (auth_url, resolved) = OAuthClient::build_auth_url_with_client(
+                "http://localhost:1234/oauth-callback",
+                "st",
+                client_key,
+            );
+            assert_eq!(resolved, BUILTIN_STANDARD_CLIENT_KEY);
+
+            let parsed = url::Url::parse(&auth_url).expect("OAuth URL should be valid");
+            let scopes = parse_auth_scopes(&parsed);
+            let expected: Vec<String> = OAUTH_SCOPES.iter().map(|s| s.to_string()).collect();
+            assert_eq!(scopes, expected);
+            assert!(scopes
+                .iter()
+                .any(|scope| scope == "https://www.googleapis.com/auth/aicode"));
+            assert!(
+                parsed
+                    .query_pairs()
+                    .any(|(name, value)| name == "include_granted_scopes" && value == "true"),
+                "Personal client must keep include_granted_scopes=true"
+            );
+        }
+    }
+
+    fn parse_auth_scopes(auth_url: &url::Url) -> Vec<String> {
+        auth_url
+            .query_pairs()
+            .find(|(name, _)| name == "scope")
+            .map(|(_, value)| value.split_whitespace().map(str::to_owned).collect())
+            .expect("OAuth authorization URL should include scopes")
     }
 }
