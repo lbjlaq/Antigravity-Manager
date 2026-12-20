@@ -45,6 +45,7 @@ import {
 } from '../components/common/QuotaMatrixBar';
 import { AddAccountDialog } from '../components/accounts/AddAccountDialog';
 import {
+  type AccountTier,
   getAccountTier,
   getValidationBlockedLabelKey,
   isAccountAbnormal,
@@ -70,7 +71,8 @@ export interface AccountItem {
   id: string;
   email: string;
   alias: string;
-  tier: 'PLUS' | 'PRO' | 'FREE' | 'ULTRA' | 'ENTERPRISE';
+  tier: AccountTier;
+  quotaGroups?: import('../api').QuotaGroup[];
   tags: string[];
   activeHosts: HostTarget[];
   geminiQuota?: ModelGroupQuota;
@@ -485,6 +487,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
             email: acc.email,
             alias: acc.name && acc.name.trim() ? acc.name : acc.email.split('@')[0],
             tier,
+            quotaGroups: acc.quota?.quota_groups,
             tags: acc.tags || [],
             activeHosts: activeHostsList,
             fingerprint:
@@ -1767,6 +1770,23 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                           >
                             {acc.email}
                           </span>
+
+                          {/* 复制账号 Refresh Token (RT) */}
+                          <button
+                            onClick={() => handleCopyRefreshToken(acc.id)}
+                            className="p-0.5 rounded hover:bg-gray-100 dark:hover:bg-zinc-800 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0 cursor-pointer ml-auto"
+                            title={tUi(lang, 'acc_copy_rt')}
+                          >
+                            {copiedId === acc.id ? (
+                              <CheckCircle2 className="w-3 h-3 text-emerald-500" />
+                            ) : (
+                              <BookCopy className="w-3 h-3" />
+                            )}
+                          </button>
+                        </div>
+
+                        {/* 第二行：订阅等级 + 通道徽章 + 应用激活状态标签 + 用户自定义标签（flex-wrap 自动折行） */}
+                        <div className="flex flex-wrap items-center gap-1 min-w-0">
                           <span
                             className={`px-1.5 py-0 text-[8.5px] font-extrabold tracking-wide rounded shrink-0 ${
                               acc.tier === 'PRO'
@@ -1775,6 +1795,8 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                                 ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white shadow-xs ring-1 ring-amber-400/30'
                                 : acc.tier === 'ENTERPRISE'
                                 ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white shadow-xs ring-1 ring-emerald-400/30'
+                                : acc.tier !== 'FREE' && acc.tier !== 'PLUS'
+                                ? 'bg-gradient-to-r from-violet-600 to-purple-500 text-white shadow-xs ring-1 ring-violet-400/30 whitespace-normal break-words leading-tight text-center'
                                 : 'bg-gray-200/80 text-gray-600 dark:bg-zinc-800 dark:text-zinc-400'
                             }`}
                           >
@@ -1808,23 +1830,6 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                               ? tUi(lang, 'channel_enterprise')
                               : tUi(lang, 'channel_personal')}
                           </button>
-
-                          {/* 复制账号 Refresh Token (RT) */}
-                          <button
-                            onClick={() => handleCopyRefreshToken(acc.id)}
-                            className="p-0.5 rounded hover:bg-gray-100 dark:hover:bg-zinc-800 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0 cursor-pointer ml-auto"
-                            title={tUi(lang, 'acc_copy_rt')}
-                          >
-                            {copiedId === acc.id ? (
-                              <CheckCircle2 className="w-3 h-3 text-emerald-500" />
-                            ) : (
-                              <BookCopy className="w-3 h-3" />
-                            )}
-                          </button>
-                        </div>
-
-                        {/* 第二行：应用激活状态标签 (放于此使第一行邮箱纯粹整齐) + 用户自定义标签 */}
-                        <div className="flex flex-wrap items-center gap-1 min-w-0">
                           {/* 状态徽章：已禁用 / 已封禁 / 403 受限 / 需验证（与 Antigravity Tools 严格分离） */}
                           {acc.isDisabled && (
                             <span className="px-1.5 py-0 text-[8.5px] font-bold rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 border border-rose-200/60 dark:border-rose-800/50 shrink-0">
@@ -1999,6 +2004,22 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                               {tUi(lang, 'view_reason')}
                             </button>
                           </div>
+                        </div>
+                      ) : acc.quotaGroups?.length &&
+                        acc.quotaGroups.every((g) => !g.buckets?.length && g.description) ? (
+                        <div
+                          className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/75 dark:border-white/[0.06] text-[11px] text-slate-600 dark:text-slate-300 w-full min-w-0"
+                          title={acc.quotaGroups
+                            .map((g) => `${g.display_name || 'Quota'}: ${g.description || ''}`)
+                            .join('\n\n')}
+                        >
+                          <span className="inline-block w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0" />
+                          <span className="truncate font-medium">
+                            {tUi(lang, 'team_quota_payg')}
+                          </span>
+                          <span className="ml-auto text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
+                            {tUi(lang, 'hover_for_details')}
+                          </span>
                         </div>
                       ) : (
                         <div className={`grid ${!hideClaudeQuota && acc.claudeQuota ? 'grid-cols-2' : 'grid-cols-1'} gap-2 w-full min-w-0 pr-1 items-stretch`}>
@@ -2192,6 +2213,8 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                             ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white ring-1 ring-amber-400/30'
                             : acc.tier === 'ENTERPRISE'
                             ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white ring-1 ring-emerald-400/30'
+                            : acc.tier !== 'FREE' && acc.tier !== 'PLUS'
+                            ? 'bg-gradient-to-r from-violet-600 to-purple-500 text-white ring-1 ring-violet-400/30 whitespace-normal break-words leading-tight text-center'
                             : 'bg-gray-200/80 text-gray-700 dark:bg-zinc-800 dark:text-zinc-300'
                         }`}
                       >
@@ -2336,10 +2359,27 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                     </div>
                   ) : (
                     <div className="flex-1 grid grid-rows-2 gap-1.5">
-                      <QuotaPoolDisplay pool="gemini" quota={acc.geminiQuota} lang={lang} />
-                      {!hideClaudeQuota && acc.claudeQuota && (
-                        <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} />
-                      )}
+                    {acc.quotaGroups?.length &&
+                    acc.quotaGroups.every((g) => !g.buckets?.length && g.description) ? (
+                      <div
+                        className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-50/90 dark:bg-white/[0.03] border border-slate-200/75 dark:border-white/[0.06] text-[11px] text-slate-600 dark:text-slate-300"
+                        title={acc.quotaGroups
+                          .map((g) => `${g.display_name || 'Quota'}: ${g.description || ''}`)
+                          .join('\n\n')}
+                      >
+                        <span className="inline-block w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0" />
+                        <span className="truncate font-medium">
+                          {tUi(lang, 'team_quota_payg')}
+                        </span>
+                      </div>
+                    ) : (
+                      <>
+                        <QuotaPoolDisplay pool="gemini" quota={acc.geminiQuota} lang={lang} />
+                        {!hideClaudeQuota && acc.claudeQuota && (
+                          <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} />
+                        )}
+                      </>
+                    )}
                     </div>
                   )}
                 </div>

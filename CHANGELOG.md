@@ -5,6 +5,28 @@
 
 ---
 
+## am-v0.0.22 (2026-12-20)
+
+### English
+
+- **Fix Windows / Linux Unified Keyring Rebuild & `antigravity_unified` Client Key** ([Issue #4354](https://github.com/lbjlaq/Antigravity-Manager/issues/4354)):
+  - Only encode reconstructed `gemini:antigravity-unified` credentials with `go-keyring-base64:` on macOS; write raw UTF-8 JSON on Windows and Linux to match `zalando/go-keyring`.
+  - Update `AddAccountDialog` to pass `antigravity_unified` (`is_gcp_tos: false`) instead of `antigravity_gcp` (`is_gcp_tos: true`), preventing personal accounts from being written with `lastLoginIsGcpTos: "true"`.
+- **Workspace / Teams Subscription Tier Extraction & Quota Display Fix**:
+  - Add `X-Aicode-Account-Track: consumer` header to `loadCodeAssist` requests so Workspace accounts (e.g. Gemini Teams Standard) accurately return `cloudaicompanionProject` and `paidTier` instead of falling back to `ENTERPRISE`.
+  - Dynamically extract readable tier labels from `ws-*` `paidTier.id` values (e.g. `ws-gemini-teams-standard-tier` → `TEAMS STANDARD`), falling back to `ENTERPRISE` only when no specific Workspace tier is available, and prioritize fresh `loadCodeAssist` tier values on quota refresh.
+  - Display a clean "Team Quota / Pay-as-you-go" pill with hover tooltips showing official `retrieveUserQuotaSummary` group descriptions for Workspace accounts without numeric per-model quota buckets, with full 12-language i18n support.
+
+### 中文
+
+- **修复 Windows / Linux 端 Unified 凭据重建格式与前端 `antigravity_unified` 通道键**（[Issue #4354](https://github.com/lbjlaq/Antigravity-Manager/issues/4354)）：
+  - `keyring.rs` 重建 `gemini:antigravity-unified` 槽位时按平台区分编码格式：仅 macOS 添加 `go-keyring-base64:` 前缀，Windows 与 Linux 直接写入原始 UTF-8 明文 JSON，解决 Windows/Linux 切号后无法保持登录态的问题。
+  - 修正 `AddAccountDialog` 传递的 OAuth 通道键为 `antigravity_unified`（`is_gcp_tos: false`），避免个人号通过 Unified 通道授权时被误标为 `antigravity_gcp`（`is_gcp_tos: true`）。
+- **修复 Workspace / Teams 订阅等级标签识别与团队配额显示**：
+  - 为 `loadCodeAssist` 请求补齐 `X-Aicode-Account-Track: consumer` 请求头，解决 Workspace 账号（如 Gemini Teams Standard）无法获取 `cloudaicompanionProject` 与 `paidTier` 而被兜底显示为 `ENTERPRISE` 的问题。
+  - 智能提取 `ws-*` 前缀的 `paidTier.id` 作为准确订阅标签（如 `ws-gemini-teams-standard-tier` → `TEAMS STANDARD`），仅在无法获取具体等级时以 `ENTERPRISE` 兜底；配额刷新时优先使用最新返回的订阅等级覆盖旧缓存，并支持长标签自动换行。
+  - 针对无个人数值配额桶的 Workspace 团队账号，列表与卡片视图不再显示虚假的 `100% 4h 59m` 进度条，改为展示「团队统一配额 / 按量计费 (PAYG)」状态胶囊并在悬停时显示官方完整配额说明（完整支持 12 国语言）。
+
 ## am-v0.0.21 (2026-12-20)
 
 ### English

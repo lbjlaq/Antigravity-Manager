@@ -517,7 +517,10 @@ impl AntigravityManager {
         if need_refresh_token {
             let refreshed_token = match self
                 .oauth
-                .refresh_access_token(&account.token.refresh_token)
+                .refresh_access_token_with_client(
+                    &account.token.refresh_token,
+                    account.token.oauth_client_key.as_deref(),
+                )
                 .await
             {
                 Ok(tok) => tok,
@@ -548,6 +551,39 @@ impl AntigravityManager {
             }
         }
 
+        // 1.5 双通道同步保活：若存在 channel_tokens 且子通道令牌即将过期，按各自对应的 Client ID 顺带刷新（失败不阻塞主流程）
+        if let Some(channels) = account.token.channel_tokens.as_mut() {
+            for (ch_key, ch_tok) in channels.iter_mut() {
+                if ch_tok.refresh_token.trim().is_empty() {
+                    continue;
+                }
+                let ch_need_refresh = match ch_tok.expiry_timestamp {
+                    Some(exp) => ch_tok.access_token.trim().is_empty() || (exp - now) < 300,
+                    None => true,
+                };
+                if ch_need_refresh {
+                    if let Ok(new_tok) = self
+                        .oauth
+                        .refresh_access_token_with_client(
+                            &ch_tok.refresh_token,
+                            Some(ch_key.as_str()),
+                        )
+                        .await
+                    {
+                        ch_tok.access_token = new_tok.access_token;
+                        ch_tok.expires_in = new_tok.expires_in;
+                        ch_tok.expiry_timestamp = new_tok.expiry_timestamp;
+                        if new_tok.id_token.is_some() {
+                            ch_tok.id_token = new_tok.id_token;
+                        }
+                        if !new_tok.refresh_token.trim().is_empty() {
+                            ch_tok.refresh_token = new_tok.refresh_token;
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. 通过 loadCodeAssist 拉取 Project ID 与权威订阅等级 (PRO / ULTRA / ENTERPRISE / FREE)
         let (fetched_pid, fetched_tier, fetched_raw_tier) = self
             .quota
@@ -571,17 +607,18 @@ impl AntigravityManager {
         match fetch_res {
             QuotaFetchResult::Success(mut quota) => {
                 // 回填订阅等级：优先使用本次 loadCodeAssist 返回值，其次保留已有值，避免刷配额时抹除 PRO/ULTRA 标签
-                if quota.subscription_tier.is_none() {
-                    quota.subscription_tier = fetched_tier.or_else(|| {
-                        account
-                            .quota
-                            .as_ref()
-                            .and_then(|q| q.subscription_tier.clone())
-                    });
+                if let Some(t) = fetched_tier {
+                    quota.subscription_tier = Some(t);
+                } else if quota.subscription_tier.is_none() {
+                    quota.subscription_tier = account
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.subscription_tier.clone());
                 }
-                if quota.raw_tier.is_none() {
-                    quota.raw_tier = fetched_raw_tier
-                        .or_else(|| account.quota.as_ref().and_then(|q| q.raw_tier.clone()));
+                if let Some(rt) = fetched_raw_tier {
+                    quota.raw_tier = Some(rt);
+                } else if quota.raw_tier.is_none() {
+                    quota.raw_tier = account.quota.as_ref().and_then(|q| q.raw_tier.clone());
                 }
                 account.quota = Some(quota.clone());
                 // 成功时解除以往的临时错误标记

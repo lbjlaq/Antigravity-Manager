@@ -445,9 +445,10 @@ impl CoreDaemonService {
                     }
                 };
             if let crate::quota::QuotaFetchResult::Success(mut summary) = result {
-                if summary.subscription_tier.is_none() {
-                    summary.subscription_tier = fetched_tier
-                        .or_else(|| acc.quota.as_ref().and_then(|q| q.subscription_tier.clone()));
+                if let Some(t) = fetched_tier {
+                    summary.subscription_tier = Some(t);
+                } else if summary.subscription_tier.is_none() {
+                    summary.subscription_tier = acc.quota.as_ref().and_then(|q| q.subscription_tier.clone());
                 }
                 if summary.raw_tier.is_none() {
                     summary.raw_tier = fetched_raw_tier

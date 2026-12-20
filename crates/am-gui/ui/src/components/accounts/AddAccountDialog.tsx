@@ -135,7 +135,7 @@ export function AddAccountDialog({
     if (!isOpen || !isTauri() || activeTab !== 'oauth') return;
 
     let cancelled = false;
-    const clientKey = accountType === 'enterprise' ? 'antigravity_gcp' : 'antigravity';
+    const clientKey = accountType === 'enterprise' ? 'antigravity_unified' : 'antigravity';
 
     api
       .prepareOAuthUrl(clientKey)
@@ -179,7 +179,7 @@ export function AddAccountDialog({
   }, [isOpen]);
   if (!isOpen) return null;
 
-  const clientKey = accountType === 'enterprise' ? 'antigravity_gcp' : 'antigravity';
+  const clientKey = accountType === 'enterprise' ? 'antigravity_unified' : 'antigravity';
 
   const handleClose = async () => {
     if (status === 'loading' && activeTab === 'oauth') {

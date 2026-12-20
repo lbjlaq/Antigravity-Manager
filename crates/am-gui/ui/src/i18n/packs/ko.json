@@ -596,5 +596,7 @@
   "notice_unified_badge": "중요",
   "notice_unified_p1": "Antigravity 2.40+부터 기업 / Unified 채널을 기본으로 사용합니다. 구형 개인 채널만 있는 계정도 전환은 가능하지만 약 1시간 후 자동 갱신 시 unauthorized_client로 로그아웃될 수 있습니다.",
   "notice_unified_p2": "계정 목록의 개인 채널 배지를 클릭하여 기업 / Unified 채널을 원클릭으로 추가 인증하세요 (동일 이메일로 자동 병합됩니다).",
-  "notice_unified_ack": "확인했습니다 (다시 보지 않기)"
+  "notice_unified_ack": "확인했습니다 (다시 보지 않기)",
+  "team_quota_payg": "팀 통합 할당량 / 종량제 (PAYG)",
+  "hover_for_details": "마우스를 올려 자세히 보기"
 }

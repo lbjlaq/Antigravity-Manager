@@ -883,7 +883,9 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
                         : activeTier === 'PRO'
                         ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
                         : activeTier === 'ENTERPRISE'
-                        ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400'
+                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                        : activeTier !== 'FREE' && activeTier !== 'PLUS'
+                        ? 'bg-violet-500/15 text-violet-600 dark:text-violet-400'
                         : 'bg-gray-200/70 dark:bg-white/10 text-gray-600 dark:text-zinc-400'
                     }`}
                   >
@@ -982,7 +984,9 @@ export const MiniPopover: React.FC<MiniPopoverProps> = ({ lang, theme, onToggleT
                               : tier === 'PRO'
                               ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
                               : tier === 'ENTERPRISE'
-                              ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400'
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                              : tier !== 'FREE' && tier !== 'PLUS'
+                              ? 'bg-violet-500/15 text-violet-600 dark:text-violet-400'
                               : 'bg-gray-200/80 dark:bg-white/10 text-gray-500 dark:text-zinc-400'
                           }`}
                         >

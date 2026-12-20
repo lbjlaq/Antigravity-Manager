@@ -596,5 +596,7 @@
   "notice_unified_badge": "Importante",
   "notice_unified_p1": "O Antigravity 2.40+ agora usa o canal Empresa / Unified. Contas apenas com credenciais pessoais antigas ainda podem alternar, mas podem desconectar com unauthorized_client após ~1 hora.",
   "notice_unified_p2": "Clique no selo do canal pessoal ao lado da conta para autorizar o canal Empresa / Unified em um clique (mesclado automaticamente no mesmo e-mail).",
-  "notice_unified_ack": "Entendi (Não mostrar novamente)"
+  "notice_unified_ack": "Entendi (Não mostrar novamente)",
+  "team_quota_payg": "Cota de equipe / Pagamento conforme o uso (PAYG)",
+  "hover_for_details": "Passe o mouse para ver detalhes"
 }

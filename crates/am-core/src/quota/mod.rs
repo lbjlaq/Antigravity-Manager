@@ -59,6 +59,7 @@ impl QuotaClient {
                 .bearer_auth(access_token)
                 .header(reqwest::header::USER_AGENT, &self.ua)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header("X-Aicode-Account-Track", "consumer")
                 .json(&meta)
                 .send()
                 .await
@@ -69,14 +70,22 @@ impl QuotaClient {
                             .get("cloudaicompanionProject")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string());
+                        let is_workspace_user = val
+                            .get("isWorkspaceUser")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let raw_tier = val
                             .get("paidTier")
                             .and_then(|t| t.get("id"))
                             .and_then(|v| v.as_str())
                             .or_else(|| {
-                                val.get("currentTier")
-                                    .and_then(|t| t.get("id"))
-                                    .and_then(|v| v.as_str())
+                                if is_workspace_user {
+                                    Some("ENTERPRISE")
+                                } else {
+                                    val.get("currentTier")
+                                        .and_then(|t| t.get("id"))
+                                        .and_then(|v| v.as_str())
+                                }
                             })
                             .map(|s| s.to_string());
                         let norm_tier = raw_tier.as_deref().map(Self::normalize_subscription_tier);
@@ -93,9 +102,25 @@ impl QuotaClient {
         self.fetch_project_and_tier(access_token).await.0
     }
 
-    /// 将上游 paidTier/currentTier 原始 ID 归一化为 FREE / PRO / ULTRA / ENTERPRISE
+    /// 将上游 paidTier/currentTier 原始 ID 归一化为 FREE / PRO / ULTRA / ENTERPRISE 或智能提取 ws-* 订阅等级
     pub fn normalize_subscription_tier(raw: &str) -> String {
-        let upper = raw.trim().to_ascii_uppercase();
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("ws-") {
+            let cleaned = rest
+                .strip_suffix("-tier")
+                .unwrap_or(rest)
+                .strip_prefix("gemini-")
+                .unwrap_or_else(|| rest.strip_suffix("-tier").unwrap_or(rest))
+                .replace(['-', '_'], " ")
+                .trim()
+                .to_ascii_uppercase();
+            if cleaned.is_empty() {
+                return "ENTERPRISE".to_string();
+            }
+            return cleaned;
+        }
+        let upper = trimmed.to_ascii_uppercase();
         if upper.contains("ULTRA") || upper.contains("HELIUM") {
             "ULTRA".to_string()
         } else if upper.contains("ENTERPRISE") || upper.contains("PAYGO") {

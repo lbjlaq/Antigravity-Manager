@@ -1,6 +1,6 @@
 import type { BackendAccount, QuotaSummary } from '../api';
 
-export type AccountTier = 'ULTRA' | 'ENTERPRISE' | 'PRO' | 'PLUS' | 'FREE';
+export type AccountTier = 'ULTRA' | 'ENTERPRISE' | 'PRO' | 'PLUS' | 'FREE' | (string & {});
 
 /**
  * 复用 Antigravity Tools (`src/types/account.ts#getAccountTier`) 的权威订阅等级判定逻辑：
@@ -40,12 +40,18 @@ export function getAccountTier(account: {
     return 'PRO';
   }
 
-  return 'FREE';
+  // 智能保留后端提取的 Workspace 订阅等级（如 TEAMS STANDARD）
+  if (account.quota?.subscription_tier?.trim()) {
+    return account.quota.subscription_tier.trim().toUpperCase();
+  }
+
+  return isEnterpriseClient ? 'ENTERPRISE' : 'FREE';
 }
 
 export function tierSortWeight(tier: string): number {
   const t = tier.toUpperCase();
   if (t === 'ENTERPRISE') return 4;
+  if (t.includes('TEAMS')) return 3.5;
   if (t === 'ULTRA') return 3;
   if (t === 'PRO') return 2;
   if (t === 'PLUS') return 1.5;

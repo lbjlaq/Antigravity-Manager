@@ -772,7 +772,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
                         : currentHostAcc.tag === 'ULTRA' || currentHostAcc.tag.includes('ULTRA')
                         ? 'bg-purple-500/20 text-purple-300 border-purple-400/25'
                         : currentHostAcc.tag === 'ENTERPRISE'
-                        ? 'bg-amber-500/20 text-amber-300 border-amber-400/25'
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/25'
+                        : currentHostAcc.tag !== 'FREE' && currentHostAcc.tag !== 'PLUS'
+                        ? 'bg-violet-500/20 text-violet-300 border-violet-400/25'
                         : 'bg-zinc-700/30 text-zinc-300 border-zinc-600/30'
                     }`}
                   >
@@ -862,7 +864,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
                                   : acc.tier === 'PRO'
                                   ? 'bg-blue-500/15 text-blue-600 dark:text-blue-300 border-blue-400/30'
                                   : acc.tier === 'ENTERPRISE'
-                                  ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-400/30'
+                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border-emerald-400/30'
+                                  : acc.tier !== 'FREE' && acc.tier !== 'PLUS'
+                                  ? 'bg-violet-500/15 text-violet-600 dark:text-violet-300 border-violet-400/30'
                                   : 'bg-gray-500/10 text-gray-500 dark:text-zinc-400 border-gray-400/25'
                               }`}
                             >
@@ -1158,7 +1162,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ lang }) => {
                                 : acc.tier === 'PRO'
                                 ? 'bg-blue-500/15 text-blue-600 dark:text-blue-300 border-blue-400/30'
                                 : acc.tier === 'ENTERPRISE'
-                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-400/30'
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border-emerald-400/30'
+                                : acc.tier !== 'FREE' && acc.tier !== 'PLUS'
+                                ? 'bg-violet-500/15 text-violet-600 dark:text-violet-300 border-violet-400/30'
                                 : 'bg-gray-500/10 text-gray-500 dark:text-zinc-400 border-gray-400/25'
                             }`}
                           >

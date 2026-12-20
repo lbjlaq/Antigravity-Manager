@@ -210,7 +210,6 @@ where
             if !marker_exists {
                 return Ok(());
             }
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
             let template = serde_json::json!({
                 "auth_method": "consumer",
                 "unified": true,
@@ -218,7 +217,15 @@ where
                 "token": {}
             })
             .to_string();
-            format!("go-keyring-base64:{}", STANDARD.encode(template))
+            #[cfg(target_os = "macos")]
+            {
+                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                format!("go-keyring-base64:{}", STANDARD.encode(template))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                template
+            }
         }
     };
     let updated =
