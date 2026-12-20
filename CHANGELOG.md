@@ -5,6 +5,24 @@
 
 ---
 
+## am-v0.0.23 (2026-12-20)
+
+### English
+
+- **Align 884 OAuth Clients with Native `flexible-api` Scope** ([Issue #4351](https://github.com/lbjlaq/Antigravity-Manager/issues/4351), [Issue #4354](https://github.com/lbjlaq/Antigravity-Manager/issues/4354)):
+  - Enterprise / Unified authorization links (`antigravity_gcp`, `antigravity_unified`, client `884354919052-...`) now request only `https://www.googleapis.com/auth/flexible-api` and omit `include_granted_scopes`, matching the native Antigravity 884 login flow (Google still expands the grant to the enterprise base scopes, `aicode`, and userinfo).
+  - The legacy personal client (`10710...`) keeps its full scope set unchanged; `oauth_client_key`, `channel_tokens` keys and refresh parameters are untouched, so existing Enterprise grants need neither re-login nor migration.
+- **Account Row Channel Badge Layout Refinement**:
+  - Move the clickable OAuth channel badge (`Dual` / `Ent` / `Per`) to the account email row, right-aligned next to the Refresh Token copy button, leaving the second row for tier, status and custom tags while keeping the email readable.
+
+### 中文
+
+- **对齐原生 884 客户端的 `flexible-api` 授权范围**（[Issue #4351](https://github.com/lbjlaq/Antigravity-Manager/issues/4351)、[Issue #4354](https://github.com/lbjlaq/Antigravity-Manager/issues/4354)）：
+  - 企业 / Unified 授权链接（`antigravity_gcp`、`antigravity_unified`，客户端 `884354919052-...`）改为仅请求 `https://www.googleapis.com/auth/flexible-api` 并移除 `include_granted_scopes`，与原生 Antigravity 884 默认登录流程一致（Google 展开后仍包含企业基础 scope、`aicode` 与 userinfo 权限）。
+  - 旧个人客户端（`10710...`）授权范围保持不变；JSON 中的 `oauth_client_key`、`channel_tokens` 键与刷新参数不变，已有企业授权无需重新登录或迁移。
+- **账号列表通道徽章布局优化**：
+  - 将可点击的 OAuth 通道徽章（`双通道` / `企` / `个`）上移至账号邮箱行并靠右紧邻复制 Refresh Token 按钮，第二行专注展示订阅等级、状态与自定义标签，同时保留邮箱可读宽度。
+
 ## am-v0.0.22 (2026-12-20)
 
 ### English
