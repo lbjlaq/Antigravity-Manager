@@ -444,13 +444,57 @@ pub(crate) async fn get_all_dynamic_models_with_options(
         }
     }
 
-    // 5. 应用官方基准线过滤，彻底剔除已淘汰的旧版模型与内部虚拟 ID
+    // 5. 应用官方基准线过滤，彻底剔除已淘汰的旧版模型与内部虚拟 ID，
+    //    并统一应用 #4358 模型策略过滤（hide_unlisted_official_models / blocked_models）。
     let mut sorted_ids: Vec<_> = model_ids
         .into_iter()
-        .filter(|id| custom_keys.contains(id) || is_model_compliant_with_baseline(id))
+        .filter(|id| {
+            (custom_keys.contains(id) || is_model_compliant_with_baseline(id))
+                && !is_model_blocked_by_policy(id)
+        })
         .collect();
     sorted_ids.sort();
     sorted_ids
+}
+
+/// [Issue #4358] 官方客户端 UI 未展示、仅后台/占位用途的已知模型前缀/ID 集合。
+pub(crate) fn is_unlisted_official_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let lower = lower.strip_prefix("models/").unwrap_or(&lower);
+    lower == "gemini-3.5-flash-lite" || lower.starts_with("model_placeholder_")
+}
+
+/// [Issue #4358] 纯函数策略判定，便于单测与多处复用。
+pub fn is_model_blocked_by_config(
+    model_id: &str,
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
+) -> bool {
+    if hide_unlisted_official_models && is_unlisted_official_model(model_id) {
+        return true;
+    }
+    if blocked_models.is_empty() {
+        return false;
+    }
+    let normalized = model_id.trim().to_ascii_lowercase();
+    let normalized = normalized.strip_prefix("models/").unwrap_or(&normalized);
+    blocked_models.iter().any(|entry| {
+        let e = entry.trim().to_ascii_lowercase();
+        let e = e.strip_prefix("models/").unwrap_or(&e);
+        !e.is_empty() && e == normalized
+    })
+}
+
+/// [Issue #4358] 读取当前配置并判定模型是否被策略隐藏/禁止调用。
+pub fn is_model_blocked_by_policy(model_id: &str) -> bool {
+    let Some(cfg) = crate::modules::config::load_app_config().ok() else {
+        return false;
+    };
+    is_model_blocked_by_config(
+        model_id,
+        cfg.proxy.hide_unlisted_official_models,
+        &cfg.proxy.blocked_models,
+    )
 }
 
 /// 生图模型族变体归一化：剔除尺寸/分辨率/预览后缀，得到基底生图模型 ID。

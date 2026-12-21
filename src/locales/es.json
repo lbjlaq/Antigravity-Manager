@@ -1609,6 +1609,8 @@
             "subtitle_simple": "Personalice el enrutamiento de modelos con comodines o mapeos exactos",
             "only_raw_quota_models": "Exponer solo modelos con cuota",
             "only_raw_quota_models_tooltip": "Cuando está habilitado, /v1/models solo muestra los modelos de cuota activos obtenidos de las cuentas conectadas, ocultando los modelos de alias integrados (como gpt-4o) y las variantes de proporción de imagen.",
+            "hide_unlisted_official_models": "Ocultar modelos oficiales no listados",
+            "hide_unlisted_official_models_tooltip": "Cuando está habilitado, oculta y bloquea los modelos que no aparecen en la interfaz oficial del cliente (como gemini-3.5-flash-lite) en /v1/models, enrutamiento proxy y precalentamiento.",
             "background_task_title": "Modelo de Tarea en Segundo Plano",
             "background_task_desc": "Modelo usado para tareas en segundo plano y auxiliares de CLI como generación de títulos y resúmenes. Si no se especifica, usa automáticamente el modelo ligero por niveles oficial.",
             "use_default": "Usar Predeterminado del Sistema",

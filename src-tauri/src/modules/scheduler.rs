@@ -328,7 +328,8 @@ pub fn start_scheduler(
                         }
                     }
                 } else {
-                    // Fallback to models if quota_groups is not populated
+                    // Fallback to models if quota_groups is not populated:
+                    // only warm up a single representative, policy-allowed model per account.
                     for model in &fresh_quota.models {
                         if model.percentage == 100 {
                             if !app_config
@@ -336,6 +337,13 @@ pub fn start_scheduler(
                                 .monitored_models
                                 .contains(&model.name)
                             {
+                                continue;
+                            }
+                            if crate::proxy::common::model_mapping::is_model_blocked_by_config(
+                                &model.name,
+                                app_config.proxy.hide_unlisted_official_models,
+                                &app_config.proxy.blocked_models,
+                            ) {
                                 continue;
                             }
                             if let Some(reset_ts) = parse_reset_time_ts(&model.reset_time) {
@@ -351,6 +359,7 @@ pub fn start_scheduler(
                                             pid.clone(),
                                             history_key,
                                         ));
+                                        break;
                                     }
                                 }
                             }

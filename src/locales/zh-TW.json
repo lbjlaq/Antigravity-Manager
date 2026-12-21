@@ -1684,6 +1684,8 @@
             "wildcard_only_gemini_3x": "僅允許內建通配符 gemini-3.x-flash（x 必須大於 8），其他請填寫具體模型 ID",
             "only_raw_quota_models": "Only Expose Quota Models",
             "only_raw_quota_models_tooltip": "When enabled, /v1/models only lists active quota models fetched from connected accounts, hiding built-in alias models (like gpt-4o) and image ratio variants.",
+            "hide_unlisted_official_models": "隱藏官方未展示模型",
+            "hide_unlisted_official_models_tooltip": "開啟後在 /v1/models、反代路由與自動預熱中統一隱藏並禁止呼叫官方客戶端未展示的後台/佔位模型（如 gemini-3.5-flash-lite）",
             "gemini3_group_label": "Gemini 3 (Recommended)",
             "gemini3_option_high": "gemini-3.1-pro-high (High Quality)",
             "gemini3_option_low": "gemini-3.1-pro-low (Balanced)",

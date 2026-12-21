@@ -1609,6 +1609,8 @@
             "subtitle_simple": "ワイルドカードまたは完全一致マッピングでモデルルーティングをカスタマイズ",
             "only_raw_quota_models": "Only Expose Quota Models",
             "only_raw_quota_models_tooltip": "When enabled, /v1/models only lists active quota models fetched from connected accounts, hiding built-in alias models (like gpt-4o) and image ratio variants.",
+            "hide_unlisted_official_models": "公式未表示モデルを非表示",
+            "hide_unlisted_official_models_tooltip": "有効にすると、公式クライアントUIに表示されないバックグラウンド/プレースホルダーモデル（例: gemini-3.5-flash-lite）を /v1/models、プロキシ経路、ウォームアップから統一的に非表示・ブロックします。",
             "background_task_title": "バックグラウンドタスク用モデル",
             "background_task_desc": "タイトル生成や要約などのCLIバックグラウンド・補助タスク用モデル。未設定時は公式の軽量階層モデルを自動的に使用します。",
             "use_default": "システムデフォルトを使用",

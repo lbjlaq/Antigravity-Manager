@@ -1622,6 +1622,8 @@
             "subtitle_simple": "Personalizar roteamento de modelos com curingas ou mapeamentos exatos",
             "only_raw_quota_models": "Apenas Modelos com Cota Bruta",
             "only_raw_quota_models_tooltip": "Filtra e exibe somente modelos que reportam cotas brutas diretas da API",
+            "hide_unlisted_official_models": "Ocultar Modelos Oficiais Não Listados",
+            "hide_unlisted_official_models_tooltip": "Quando ativado, oculta e bloqueia modelos não exibidos na interface oficial do cliente (como gemini-3.5-flash-lite) em /v1/models, roteamento proxy e aquecimento.",
             "background_task_title": "Modelo de Tarefa em Segundo Plano",
             "background_task_desc": "Modelo usado para tarefas em segundo plano e auxiliares de CLI, como geração de títulos e resumos. Quando não definido, usa automaticamente o modelo leve em camadas oficial.",
             "use_default": "Usar Padrão do Sistema",

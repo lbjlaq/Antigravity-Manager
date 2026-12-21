@@ -1655,6 +1655,8 @@
             "original_placeholder": "Gốc (ví dụ: gpt-4 hoặc gpt-4*)",
             "only_raw_quota_models": "Only Expose Quota Models",
             "only_raw_quota_models_tooltip": "When enabled, /v1/models only lists active quota models fetched from connected accounts, hiding built-in alias models (like gpt-4o) and image ratio variants.",
+            "hide_unlisted_official_models": "Ẩn các mô hình chính thức không hiển thị",
+            "hide_unlisted_official_models_tooltip": "Khi bật, ẩn và chặn các mô hình không hiển thị trên giao diện client chính thức (như gemini-3.5-flash-lite) trên /v1/models, định tuyến proxy và làm nóng.",
             "preset_default": "Default Preset",
             "preset_default_desc": "GPT-4 → Gemini Pro, Claude → Opus",
             "preset_performance": "Performance First",

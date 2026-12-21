@@ -1373,6 +1373,22 @@ print(response.choices[0].message.content)`;
                                 />
                             </label>
 
+                            {/* 隐藏官方客户端未展示模型开关 (Issue #4358) */}
+                            <label
+                                className="flex items-center gap-2 px-3 py-1 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-base-200 cursor-pointer hover:bg-gray-100 dark:hover:bg-base-300 transition-colors h-9 select-none"
+                                title={t('proxy.router.hide_unlisted_official_models_tooltip')}
+                            >
+                                <span className="text-xs font-medium text-gray-700 dark:text-gray-300 whitespace-nowrap">
+                                    {t('proxy.router.hide_unlisted_official_models')}
+                                </span>
+                                <input
+                                    type="checkbox"
+                                    className="toggle toggle-sm bg-gray-300 dark:bg-gray-700 border-gray-400 dark:border-gray-600 checked:bg-blue-600 checked:border-blue-600 cursor-pointer"
+                                    checked={appConfig.proxy.hide_unlisted_official_models ?? false}
+                                    onChange={(e) => updateProxyConfig({ hide_unlisted_official_models: e.target.checked })}
+                                />
+                            </label>
+
                             {/* 预设选择下拉框 */}
                             <div className="relative min-w-[140px]">
                                 <select

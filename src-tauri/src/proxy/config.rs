@@ -1754,6 +1754,16 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub only_raw_quota_models: bool,
 
+    /// [Issue #4358] 是否隐藏/禁止调用官方客户端未展示的后台或占位模型（如 gemini-3.5-flash-lite）。
+    /// 开启后统一作用于 /v1/models 展示、入站反代门禁与自动预热。
+    #[serde(default)]
+    pub hide_unlisted_official_models: bool,
+
+    /// [Issue #4358] 自定义隐藏/禁止调用的模型 ID 黑名单（大小写不敏感）。
+    /// 统一作用于 /v1/models 展示、入站反代门禁与自动预热。
+    #[serde(default)]
+    pub blocked_models: Vec<String>,
+
     /// 自定义 User-Agent 请求头 (可选覆盖)
     #[serde(default)]
     pub user_agent_override: Option<String>,
@@ -2001,6 +2011,8 @@ impl Default for ProxyConfig {
             debug_logging: DebugLoggingConfig::default(),
             upstream_proxy: UpstreamProxyConfig::default(),
             only_raw_quota_models: false,
+            hide_unlisted_official_models: false,
+            blocked_models: Vec::new(),
             scheduling: crate::proxy::sticky_config::StickySessionConfig::default(),
             experimental: ExperimentalConfig::default(),
             security_monitor: SecurityMonitorConfig::default(),

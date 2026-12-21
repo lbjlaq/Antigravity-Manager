@@ -45,6 +45,8 @@ export interface ProxyConfig {
     prompt_rewrite?: PromptRewriteConfig;
     image_thinking_mode?: 'enabled' | 'disabled'; // [NEW] 图像思维模式开关
     only_raw_quota_models?: boolean; // [NEW] 是否只暴露真实配额模型
+    hide_unlisted_official_models?: boolean; // [Issue #4358] 隐藏/禁止调用官方客户端未展示模型
+    blocked_models?: string[]; // [Issue #4358] 自定义隐藏/禁止调用模型黑名单
     proxy_pool?: ProxyPoolConfig;
     multimodal?: MultimodalConfig;
     stream_timeouts?: StreamTimeoutConfig;

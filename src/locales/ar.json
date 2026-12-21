@@ -1652,6 +1652,8 @@
             "original_placeholder": "الأصلي (مثل gpt-4 أو gpt-4*)",
             "only_raw_quota_models": "Only Expose Quota Models",
             "only_raw_quota_models_tooltip": "When enabled, /v1/models only lists active quota models fetched from connected accounts, hiding built-in alias models (like gpt-4o) and image ratio variants.",
+            "hide_unlisted_official_models": "Hide Unlisted Official Models",
+            "hide_unlisted_official_models_tooltip": "When enabled, hides and blocks models not shown in the official client UI (such as gemini-3.5-flash-lite) across /v1/models, proxy routing, and warmup.",
             "preset_default": "Default Preset",
             "preset_default_desc": "GPT-4 → Gemini Pro, Claude → Opus",
             "preset_performance": "Performance First",
