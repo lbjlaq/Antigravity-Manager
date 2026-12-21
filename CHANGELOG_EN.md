@@ -3,6 +3,15 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.8-beta.4 (2026-12-21)**:
+        -   **[Proxy & Quota] Send Consumer Account Track Header for Unified Dual-Channel Accounts (Fixes #4357; PR #4359, Thanks to @koeria)**:
+            -   **Unified Header Injection**: Attach `X-Aicode-Account-Track: consumer` for consumer accounts (`project == "aicode-consumers"`) at the unified upstream egress point (covering all four protocol adapters and warmup) and in `probe_account_ban`, fixing 403 `PERMISSION_DENIED` and false ban cascades after adding Unified(884) dual-channel authorization; reused the existing `with_consumer_track` helper to avoid redundant header map allocations.
+            -   **Legacy Personal Channel Compatibility**: Verified that legacy personal channel (`antigravity_enterprise` / 10710) accounts also accept this track header, so no channel branching is needed; enterprise/GCP accounts remain unchanged.
+        -   **[Model Filtering & Warmup] Add Unified Toggle for Unlisted Official Models and Single-Model Fallback Warmup (Fixes #4358)**:
+            -   **Unified Policy Filter**: Added `hide_unlisted_official_models` (default `false`) and `blocked_models` (default empty) to `ProxyConfig`, applied uniformly across `/v1/models`, inbound proxy gating, and scheduled warmup to hide and block unlisted/placeholder models such as `gemini-3.5-flash-lite` and `model_placeholder_*`.
+            -   **UI Toggle & Localization**: Added the "Hide Unlisted Official Models" toggle under API Proxy → Model Router with translations across all 12 locales.
+            -   **Warmup Convergence**: In the fallback warmup path when `quota_groups` is unpopulated, skip policy-blocked models and warm up only one representative model per account.
+
     *   **v5.0.8-beta.3 (2026-12-20)**:
         -   **[Accounts & Dual-Channel Authorization] Support Coexisting Legacy Personal and 2.40+ Unified Grants with Independent Refresh (Fixes #4351)**:
             -   **Dual-Channel Credential Storage and Merging**: Store `channel_tokens` per OAuth slot and merge different channel grants when the same account is authorized again without mixing access/refresh/expiry/id_token fields; the top-level token remains a compatibility mirror.

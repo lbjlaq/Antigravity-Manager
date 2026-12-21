@@ -3,6 +3,15 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.8-beta.4 (2026-12-21)**:
+        -   **[反代与配额] Unified 双通道消费级账号出站与探针补传轨道头 (Fixes #4357; PR #4359, Thanks to @koeria)**:
+            -   **统一轨道头注入**: 对消费级账号（`project == "aicode-consumers"`）在反代统一出站点（覆盖四协议适配器与预热）及 `probe_account_ban` 封禁探针中统一携带 `X-Aicode-Account-Track: consumer`，修复补充 Unified(884) 双通道授权后的全量 403 与批量误禁问题；并复用 `with_consumer_track` helper 去除冗余分配。
+            -   **兼容个人通道**: 实测个人通道（`antigravity_enterprise` / 10710）同样支持该轨道头，因此无需区分 `884` 与 `10710` 通道；企业/GCP 账号保持不带该头。
+        -   **[模型管理与预热] 新增官方未展示模型统一过滤开关与单模型回退预热 (Fixes #4358)**:
+            -   **统一过滤策略**: 在 `ProxyConfig` 新增 `hide_unlisted_official_models`（默认 `false`）与 `blocked_models`（默认空），统一作用于 `/v1/models` 展示、入站反代门禁与自动预热，可一键隐藏并禁止调用 `gemini-3.5-flash-lite` 及 `model_placeholder_*` 等官方未展示模型。
+            -   **前端开关与多语言**: 在「API 反代 → 模型配置」新增「隐藏官方未展示模型」开关，并补齐全部 12 种语言文案。
+            -   **预热收敛**: `quota_groups` 未填充的回退预热路径跳过被策略隐藏的模型，且每账号仅预热 1 个代表模型，降低冗余请求。
+
     *   **v5.0.8-beta.3 (2026-12-20)**:
         -   **[账号与双通道授权] 支持旧版个人与 2.40+ Unified 授权并存及独立刷新 (Fixes #4351)**:
             -   **双通道凭据存储与合并**: 按 OAuth 槽位保存 `channel_tokens`，同一账号重复授权时合并不同通道授权，不混合 access/refresh/expiry/id_token；顶层 token 仅保留兼容镜像。
