@@ -1,6 +1,7 @@
 export interface UpstreamProxyConfig {
     enabled: boolean;
     url: string;
+    use_system_proxy?: boolean;
 }
 
 export type ModelBindingPolicy = 'exclusive' | 'priority';

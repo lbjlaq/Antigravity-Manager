@@ -1293,7 +1293,9 @@
                 "tip": "Supports HTTP, HTTPS and SOCKS5.",
                 "socks5h_hint": "To bypass upstream risk control and use Remote DNS resolution, manually change the protocol to socks5h://",
                 "validation_error": "Proxy URL is required when upstream proxy is enabled",
-                "restart_hint": "Proxy settings saved. Restart the app to apply changes."
+                "restart_hint": "Proxy settings saved. Restart the app to apply changes.",
+                "use_system_proxy": "Inherit System Proxy",
+                "use_system_proxy_desc": "Automatically detect OS and environment proxy settings when no manual upstream proxy is configured (no TUN mode required)"
             },
             "scheduling": {
                 "title": "Account Rotation & Scheduling",

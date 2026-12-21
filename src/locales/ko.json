@@ -1120,7 +1120,9 @@
                 "tip": "HTTP, HTTPS 및 SOCKS5 지원.",
                 "socks5h_hint": "업스트림 차단을 방지하고 원격 DNS (Remote DNS)를 유지하려면 프로토콜을 socks5h://로 수동 변경하십시오.",
                 "validation_error": "업스트림 프록시가 활성화된 경우 프록시 URL이 필요합니다",
-                "restart_hint": "프록시 설정이 저장되었습니다. 변경 사항을 적용하려면 앱을 다시 시작하세요."
+                "restart_hint": "프록시 설정이 저장되었습니다. 변경 사항을 적용하려면 앱을 다시 시작하세요.",
+                "use_system_proxy": "시스템 프록시 자동 상속",
+                "use_system_proxy_desc": "수동 업스트림 프록시가 설정되지 않은 경우 OS 및 환경 변수 프록시를 자동으로 감지합니다 (TUN 모드 불필요)"
             },
             "scheduling": {
                 "title": "계정 로테이션 및 스케줄링",

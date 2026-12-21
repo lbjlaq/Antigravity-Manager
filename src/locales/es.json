@@ -1120,7 +1120,9 @@
                 "tip": "Soporta HTTP, HTTPS y SOCKS5.",
                 "socks5h_hint": "Para evitar bloqueos y mantener la resolución DNS remota (Remote DNS), cambie manualmente el protocolo a socks5h://",
                 "validation_error": "Se requiere URL del Proxy cuando el proxy upstream está habilitado",
-                "restart_hint": "Configuración del proxy guardada. Reinicie la app para aplicar cambios."
+                "restart_hint": "Configuración del proxy guardada. Reinicie la app para aplicar cambios.",
+                "use_system_proxy": "Heredar proxy del sistema",
+                "use_system_proxy_desc": "Detectar automáticamente el proxy del sistema operativo y variables de entorno sin proxy manual (no requiere modo TUN)"
             },
             "scheduling": {
                 "title": "Rotación y Programación de Cuentas",

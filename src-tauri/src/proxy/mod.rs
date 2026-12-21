@@ -32,6 +32,7 @@ pub mod session_manager; // 会话指纹管理
 pub mod signature_cache; // Signature Cache (v3.3.16)
 pub mod stage_trace; // 请求阶段时间线（可观测性）
 pub mod sticky_config; // 粘性调度配置
+pub mod system_proxy; // 跨平台系统代理探测
 pub mod text_scheduler; // 文本请求账号级并发与 RPM 调度器
 pub mod thinking_store; // 服务端完整思考块存储
 pub mod upstream; // 上游客户端

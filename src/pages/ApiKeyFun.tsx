@@ -63,7 +63,20 @@ const DOUBLE11_2026_END_TIME = new Date('2026-11-11T23:59:59+08:00').getTime();
 const isDouble11Active = () => Date.now() <= DOUBLE11_2026_END_TIME;
 
 const STORAGE_KEY = 'apikey_fun_managed_keys_local';
-const DEFAULT_ENDPOINT = 'https://api.apikey.fan/v1';
+const DEFAULT_ENDPOINT = 'https://ai.api.tm/v1';
+const LEGACY_ENDPOINT_HOSTS = new Set(['api.apikey.fan', 'api.apikey.fun']);
+
+function migrateLegacyEndpoint(url: string): string {
+    try {
+        const parsed = new URL(url.trim());
+        if (LEGACY_ENDPOINT_HOSTS.has(parsed.hostname.toLowerCase())) {
+            return DEFAULT_ENDPOINT;
+        }
+    } catch {
+        // Keep non-URL values as-is.
+    }
+    return url;
+}
 
 function maskKey(value: string): string {
     const trimmed = value.trim();
@@ -114,7 +127,12 @@ export const ApiKeyFun: React.FC = () => {
     const [managedKeys, setManagedKeys] = useState<ManagedApiKey[]>(() => {
         try {
             const raw = localStorage.getItem(STORAGE_KEY);
-            return raw ? JSON.parse(raw) : [];
+            const parsed = raw ? JSON.parse(raw) : [];
+            return Array.isArray(parsed)
+                ? parsed.map((item: ManagedApiKey) => item?.baseUrl
+                    ? { ...item, baseUrl: migrateLegacyEndpoint(item.baseUrl) }
+                    : item)
+                : [];
         } catch {
             return [];
         }

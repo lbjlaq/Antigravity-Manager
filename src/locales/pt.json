@@ -1133,7 +1133,9 @@
                 "tip": "Suporta HTTP, HTTPS e SOCKS5.",
                 "socks5h_hint": "Para evitar bloqueos e manter a resolução DNS remota (Remote DNS), altere manualmente o protocolo para socks5h://",
                 "validation_error": "A URL do proxy é necessária quando o proxy de upstream está habilitado",
-                "restart_hint": "Configurações de proxy salvas. Reinicie o aplicativo para aplicar as alterações."
+                "restart_hint": "Configurações de proxy salvas. Reinicie o aplicativo para aplicar as alterações.",
+                "use_system_proxy": "Herdar Proxy do Sistema",
+                "use_system_proxy_desc": "Detectar automaticamente as configurações de proxy do sistema e variáveis de ambiente quando não houver proxy manual (sem modo TUN)"
             },
             "scheduling": {
                 "title": "Rotação de Conta e Agendamento",

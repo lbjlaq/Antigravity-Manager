@@ -1105,7 +1105,9 @@
                 "tip": "Menyokong HTTP, HTTPS dan SOCKS5.",
                 "socks5h_hint": "Untuk mengelakkan sekatan dan mengekalkan resolusi DNS jauh (Remote DNS), tukar protokol kepada socks5h:// secara manual.",
                 "validation_error": "URL Proksi diperlukan apabila proksi upstream diaktifkan",
-                "restart_hint": "Tetapan proksi disimpan. Mulakan semula aplikasi untuk menggunakan perubahan."
+                "restart_hint": "Tetapan proksi disimpan. Mulakan semula aplikasi untuk menggunakan perubahan.",
+                "use_system_proxy": "Warisi Proksi Sistem Secara Automatik",
+                "use_system_proxy_desc": "Kesan tetapan proksi OS dan persekitaran secara automatik apabila tiada proksi manual dikonfigurasikan (tidak perlu mod TUN)"
             },
             "scheduling": {
                 "title": "Putaran & Penjadualan Akaun",

@@ -1113,7 +1113,9 @@
                 "tip": "Hỗ trợ HTTP, HTTPS và SOCKS5.",
                 "socks5h_hint": "Để tránh bị chặn và duy trì việc phân giải DNS từ xa (Remote DNS), hãy thay đổi giao thức thành socks5h:// một cách thủ công.",
                 "validation_error": "URL proxy là bắt buộc khi bật upstream proxy",
-                "restart_hint": "Cài đặt proxy đã lưu. Khởi động lại ứng dụng để áp dụng thay đổi."
+                "restart_hint": "Cài đặt proxy đã lưu. Khởi động lại ứng dụng để áp dụng thay đổi.",
+                "use_system_proxy": "Tự động kế thừa Proxy hệ thống",
+                "use_system_proxy_desc": "Tự động phát hiện proxy hệ điều hành và biến môi trường khi chưa cấu hình proxy thủ công (không cần chế độ TUN)"
             },
             "scheduling": {
                 "title": "Điều phối & Xoay vòng Tài khoản",

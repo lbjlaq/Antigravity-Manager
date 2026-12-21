@@ -3,6 +3,13 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.8-beta.5 (2026-12-21)**:
+        -   **[Network & Proxy] Cross-Platform System Proxy Inheritance Without TUN Mode**:
+            -   **OS Proxy Detection**: Added `system_proxy` module to automatically detect OS-level and environment proxy settings when no manual upstream proxy is configured (macOS `scutil --proxy`, Windows Registry `Internet Settings`, Linux GNOME `gsettings`, and `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`).
+            -   **Enabled by Default & Localization**: Added `use_system_proxy` (default `true`) to `UpstreamProxyConfig` for out-of-the-box support after upgrading, with a UI toggle in Settings and translations across all 12 locales.
+        -   **[Egress Fingerprint] Update Built-in Antigravity Hub Fingerprint to `2.42.0`**:
+            -   **Version & CL Sync**: Updated `OFFICIAL_HUB_VERSION` to `2.42.0` and `OFFICIAL_HUB_CL` to `1047352452` (`antigravity/hub/2.42.0 (aidev_client; os_type=windows; arch=amd64; cl=1047352452)`).
+
     *   **v5.0.8-beta.4 (2026-12-21)**:
         -   **[Proxy & Quota] Send Consumer Account Track Header for Unified Dual-Channel Accounts (Fixes #4357; PR #4359, Thanks to @koeria)**:
             -   **Unified Header Injection**: Attach `X-Aicode-Account-Track: consumer` for consumer accounts (`project == "aicode-consumers"`) at the unified upstream egress point (covering all four protocol adapters and warmup) and in `probe_account_ban`, fixing 403 `PERMISSION_DENIED` and false ban cascades after adding Unified(884) dual-channel authorization; reused the existing `with_consumer_track` helper to avoid redundant header map allocations.

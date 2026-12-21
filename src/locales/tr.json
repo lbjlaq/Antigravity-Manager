@@ -1115,7 +1115,9 @@
                 "tip": "HTTP, HTTPS ve SOCKS5 desteği.",
                 "socks5h_hint": "Engellemeleri önlemek ve uzaktan DNS çözümlemesini (Remote DNS) korumak için protokolü manuel olarak socks5h:// şeklinde değiştirin.",
                 "validation_error": "Üst düzey proxy etkinleştirildiğinde proxy URL'si gereklidir",
-                "restart_hint": "Proxy ayarları kaydedildi. Değişiklikleri uygulamak için uygulamayı yeniden başlatın."
+                "restart_hint": "Proxy ayarları kaydedildi. Değişiklikleri uygulamak için uygulamayı yeniden başlatın.",
+                "use_system_proxy": "Sistem Proxy'sini Otomatik Devral",
+                "use_system_proxy_desc": "Manuel proxy yapılandırılmadığında işletim sistemi ve ortam proxy ayarlarını otomatik algılar (TUN modu gerekmez)"
             },
             "scheduling": {
                 "title": "Hesap Rotasyonu ve Zamanlama",

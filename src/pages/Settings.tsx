@@ -173,7 +173,7 @@ function Settings() {
     const { config, loadConfig, saveConfig, updateLanguage, updateTheme, mutateConfig } = useConfigStore();
     const { enable, disable, isEnabled } = useDebugConsole();
     const [activeTab, setActiveTab] = useState<'general' | 'account' | 'proxy' | 'advanced' | 'debug' | 'about'>('general');
-    const [appVersion, setAppVersion] = useState<string>('5.0.8-beta.4');
+    const [appVersion, setAppVersion] = useState<string>('5.0.8-beta.5');
     const appVersionRef = useRef<string>('5.0.6-beta.7');
     const [updateSettings, setUpdateSettings] = useState<UpdateSettingsState>(() =>
         resolveInitialUpdateSettings({}, '5.0.6-beta.7')
@@ -2425,6 +2425,35 @@ function Settings() {
                                         </div>
                                     </div>
                                 )}
+
+                                <div className="mt-4 pt-4 border-t border-gray-50 dark:border-base-300 flex items-center justify-between relative z-10">
+                                    <div>
+                                        <div className="font-medium text-gray-800 dark:text-gray-200 text-xs">
+                                            {t('proxy.config.upstream_proxy.use_system_proxy')}
+                                        </div>
+                                        <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5 leading-tight max-w-[320px]">
+                                            {t('proxy.config.upstream_proxy.use_system_proxy_desc')}
+                                        </p>
+                                    </div>
+                                    <label className="relative inline-flex items-center cursor-pointer scale-90">
+                                        <input
+                                            type="checkbox"
+                                            className="sr-only peer"
+                                            checked={formData.proxy?.upstream_proxy?.use_system_proxy ?? true}
+                                            onChange={(e) => setFormData({
+                                                ...formData,
+                                                proxy: {
+                                                    ...formData.proxy,
+                                                    upstream_proxy: {
+                                                        ...formData.proxy?.upstream_proxy,
+                                                        use_system_proxy: e.target.checked
+                                                    }
+                                                }
+                                            })}
+                                        />
+                                        <div className="w-11 h-6 bg-gray-200 dark:bg-base-300 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 dark:peer-focus-visible:ring-offset-base-100 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500 shadow-inner"></div>
+                                    </label>
+                                </div>
                             </div>
 
                             {/* 遇到限流账号自动进小黑屋 (QoS 降速熔断) 开关 */}

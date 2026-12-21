@@ -1292,7 +1292,9 @@
                 "tip": "支持 HTTP、HTTPS 和 SOCKS5 协议。",
                 "socks5h_hint": "若需避开上游风控并保留原始域名解析 (Remote DNS)，请手动将协议改为 socks5h://",
                 "validation_error": "启用上游代理时必须填写代理地址",
-                "restart_hint": "代理配置已保存，重启应用后生效"
+                "restart_hint": "代理配置已保存，重启应用后生效",
+                "use_system_proxy": "自动继承系统代理",
+                "use_system_proxy_desc": "未配置手动上游代理时，自动读取操作系统代理与环境变量（无需开启 TUN 模式）"
             },
             "scheduling": {
                 "title": "账号轮换与会话调度",

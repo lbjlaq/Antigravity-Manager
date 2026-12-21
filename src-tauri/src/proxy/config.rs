@@ -1948,13 +1948,30 @@ impl Default for InternalErrorLogRetentionConfig {
     }
 }
 
+fn default_use_system_proxy() -> bool {
+    true
+}
+
 /// 上游代理配置
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamProxyConfig {
     /// 是否启用
     pub enabled: bool,
     /// 代理地址 (http://, https://, socks5://)
     pub url: String,
+    /// 是否自动继承操作系统/环境变量系统代理（默认开启）
+    #[serde(default = "default_use_system_proxy")]
+    pub use_system_proxy: bool,
+}
+
+impl Default for UpstreamProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            use_system_proxy: true,
+        }
+    }
 }
 
 pub fn default_builtin_mapping_version() -> u32 {

@@ -1203,6 +1203,29 @@ pub fn sync_config(
     sync_config_unlocked(app, proxy_url, api_key, model)
 }
 
+fn is_apikey_fun_relay_url(proxy_url: &str) -> bool {
+    let normalized = proxy_url.trim().to_ascii_lowercase();
+    if normalized.contains("apikey.fun") || normalized.contains("apikey.fan") {
+        return true;
+    }
+
+    let without_scheme = normalized
+        .split_once("://")
+        .map_or(normalized.as_str(), |(_, rest)| rest);
+    let authority = without_scheme
+        .split(|c| matches!(c, '/' | '?' | '#'))
+        .next()
+        .unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim_end_matches('.');
+
+    host == "api.tm" || host.ends_with(".api.tm")
+}
+
 fn sync_config_unlocked(
     app: &CliApp,
     proxy_url: &str,
@@ -1278,8 +1301,7 @@ fn sync_config_unlocked(
                             Value::String(proxy_url.to_string()),
                         );
                         if !api_key.is_empty() {
-                            if proxy_url.contains("apikey.fun") || proxy_url.contains("apikey.fan")
-                            {
+                            if is_apikey_fun_relay_url(proxy_url) {
                                 env_obj.insert(
                                     "ANTHROPIC_AUTH_TOKEN".to_string(),
                                     Value::String(api_key.to_string()),
@@ -1332,7 +1354,7 @@ fn sync_config_unlocked(
                             "OPENAI_API_KEY".to_string(),
                             Value::String(api_key.to_string()),
                         );
-                        if proxy_url.contains("apikey.fun") || proxy_url.contains("apikey.fan") {
+                        if is_apikey_fun_relay_url(proxy_url) {
                             obj.remove("OPENAI_BASE_URL");
                         } else {
                             // Codex 的 auth.json 似乎也支持 OPENAI_BASE_URL，但 ccs 没写，我们也同步写一下
@@ -1351,8 +1373,7 @@ fn sync_config_unlocked(
 
                     // 必须使用 custom 提供商，Codex 不支持原生的 codex provider
                     let provider_key = "custom";
-                    let is_apikey_fun =
-                        proxy_url.contains("apikey.fun") || proxy_url.contains("apikey.fan");
+                    let is_apikey_fun = is_apikey_fun_relay_url(proxy_url);
                     let display_name = if is_apikey_fun {
                         "APIKEY.FUN"
                     } else {
@@ -2821,5 +2842,21 @@ refs:
         assert!(agy_sh.contains("export GEMINI_API_KEY='sk-\"$(touch /tmp/pwn)\"`id`'\\''q'\\'''"));
         assert!(agy_sh.contains("MODEL_ARG=(--model 'gemini-4-neon-high')"));
         assert!(agy_sh.contains(url));
+    }
+
+    #[test]
+    fn test_is_apikey_fun_relay_url() {
+        assert!(is_apikey_fun_relay_url("https://api.apikey.fan/v1"));
+        assert!(is_apikey_fun_relay_url("https://api.apikey.fun"));
+        assert!(is_apikey_fun_relay_url("https://ai.api.tm"));
+        assert!(is_apikey_fun_relay_url("https://ai.api.tm/v1"));
+        assert!(is_apikey_fun_relay_url("  HTTPS://SLB.API.TM/v1/  "));
+        assert!(is_apikey_fun_relay_url("https://ai.api.tm:443/v1"));
+        assert!(is_apikey_fun_relay_url("https://ai.api.tm./v1"));
+
+        assert!(!is_apikey_fun_relay_url("http://127.0.0.1:8045"));
+        assert!(!is_apikey_fun_relay_url("https://notapi.tm/v1"));
+        assert!(!is_apikey_fun_relay_url("https://api.tm.evil.com/v1"));
+        assert!(!is_apikey_fun_relay_url("https://ai.api.tm.evil.com/v1"));
     }
 }

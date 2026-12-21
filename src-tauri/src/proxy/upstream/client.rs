@@ -1130,19 +1130,18 @@ impl UpstreamClient {
     ) -> Result<Arc<ShardedClientPool>, rquest::Error> {
         let mut resolved_proxy: Option<rquest::Proxy> = None;
 
-        if let Some(config) = proxy_config {
-            if config.enabled && !config.url.is_empty() {
-                let url = crate::proxy::config::normalize_proxy_url(&config.url);
-                if let Ok(proxy) = rquest::Proxy::all(&url) {
-                    let redacted =
-                        crate::proxy::proxy_pool::ProxyPoolManager::redact_proxy_url(&url);
-                    tracing::info!(
-                        shards = shard_count,
-                        "UpstreamClient enabled proxy: {}",
-                        redacted
-                    );
-                    resolved_proxy = Some(proxy);
-                }
+        if let Some(url) =
+            crate::proxy::system_proxy::resolve_effective_upstream_proxy_url(proxy_config.as_ref())
+        {
+            if let Ok(proxy) = rquest::Proxy::all(&url) {
+                let redacted =
+                    crate::proxy::proxy_pool::ProxyPoolManager::redact_proxy_url(&url);
+                tracing::info!(
+                    shards = shard_count,
+                    "UpstreamClient enabled proxy: {}",
+                    redacted
+                );
+                resolved_proxy = Some(proxy);
             }
         }
 

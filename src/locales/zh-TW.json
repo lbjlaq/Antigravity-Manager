@@ -1117,7 +1117,9 @@
                 "tip": "支援 HTTP、HTTPS 和 SOCKS5 協定。",
                 "socks5h_hint": "若需避開上游風控並保留原始功能變數名稱解析 (Remote DNS)，請手動將協定改為 socks5h://",
                 "validation_error": "啟用上游代理時必須填寫代理地址",
-                "restart_hint": "代理設定已儲存，重新啟動應用程式後生效"
+                "restart_hint": "代理設定已儲存，重新啟動應用程式後生效",
+                "use_system_proxy": "自動繼承系統代理",
+                "use_system_proxy_desc": "未設定手動上游代理時，自動讀取作業系統代理與環境變數（無需開啟 TUN 模式）"
             },
             "scheduling": {
                 "title": "帳號輪換與會話排程",

@@ -2277,6 +2277,7 @@ mod tests {
         let upstream = crate::proxy::config::UpstreamProxyConfig {
             enabled: true,
             url: "socks5://127.0.0.1:1080/".to_string(),
+            use_system_proxy: true,
         };
         let via_upstream = resolve_outbound_proxy_for_account_with_config(
             Some("acc_any"),

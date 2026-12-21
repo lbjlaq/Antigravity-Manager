@@ -3,6 +3,13 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.8-beta.5 (2026-12-21)**:
+        -   **[网络与代理] 支持跨平台自动继承系统代理，无需开启 TUN 模式**:
+            -   **跨平台系统代理探测**: 新增 `system_proxy` 模块，支持在未配置手动上游代理时自动读取操作系统代理与环境变量（macOS `scutil --proxy`、Windows 注册表 `Internet Settings`、Linux GNOME `gsettings` 及 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`），本地启动即可直接连通上游。
+            -   **默认开启与多语言开关**: 在 `UpstreamProxyConfig` 新增 `use_system_proxy`（默认 `true`），升级后开箱即用；在设置页上游代理卡片新增对应开关并补齐全部 12 种语言文案。
+        -   **[出站指纹] 更新内置 Antigravity Hub 指纹至 `2.42.0`**:
+            -   **版本与 CL 同步**: 将内置 `OFFICIAL_HUB_VERSION` 更新为 `2.42.0`、`OFFICIAL_HUB_CL` 更新为 `1047352452`（`antigravity/hub/2.42.0 (aidev_client; os_type=windows; arch=amd64; cl=1047352452)`）。
+
     *   **v5.0.8-beta.4 (2026-12-21)**:
         -   **[反代与配额] Unified 双通道消费级账号出站与探针补传轨道头 (Fixes #4357; PR #4359, Thanks to @koeria)**:
             -   **统一轨道头注入**: 对消费级账号（`project == "aicode-consumers"`）在反代统一出站点（覆盖四协议适配器与预热）及 `probe_account_ban` 封禁探针中统一携带 `X-Aicode-Account-Track: consumer`，修复补充 Unified(884) 双通道授权后的全量 403 与批量误禁问题；并复用 `with_consumer_track` helper 去除冗余分配。
