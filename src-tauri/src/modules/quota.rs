@@ -257,7 +257,7 @@ pub async fn probe_account_ban(
     let mut last_outcome = BanProbeOutcome::Unknown;
 
     for ep_url in BAN_PROBE_ENDPOINTS {
-        let response = client
+        let request = client
             .post(ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .bearer_auth(access_token)
@@ -265,22 +265,13 @@ pub async fn probe_account_ban(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
             )
-            // [Issue #4357] 消费级账号（aicode-consumers）探针请求同样必须携带轨道头，
-            // 否则 Unified(884) 双通道账号会被误判为 403 封禁；企业/GCP 账号保持原样。
-            .headers({
-                let mut hm = rquest::header::HeaderMap::new();
-                if project_id == Some("aicode-consumers") {
-                    hm.insert(
-                        rquest::header::HeaderName::from_static("x-aicode-account-track"),
-                        rquest::header::HeaderValue::from_static("consumer"),
-                    );
-                }
-                hm
-            })
             // 显式声明 Connection: close，禁止复用 Google 403 封号后被切断的 TCP 连接，
             // 彻底根除短时连续探测时的 UNEXPECTED_EOF / 假 Unknown 异常
             .header(rquest::header::CONNECTION, "close")
-            .json(&payload)
+            .json(&payload);
+        // [Issue #4357] 消费级账号（aicode-consumers）探针请求同样必须携带轨道头，
+        // 否则 Unified(884) 双通道账号会被误判为 403 封禁；企业/GCP 账号保持原样。
+        let response = with_consumer_track(request, project_id == Some("aicode-consumers"))
             .send()
             .await;
 
