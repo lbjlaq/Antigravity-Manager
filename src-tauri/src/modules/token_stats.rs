@@ -693,6 +693,21 @@ fn query_account_trend_hybrid(
     let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
         std::collections::BTreeMap::new();
 
+    let read_trend_row = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, u64>(2)?,
+        ))
+    };
+    let mut merge_trend = |period: String, account: String, total: u64| {
+        *trend_map
+            .entry(period)
+            .or_default()
+            .entry(account)
+            .or_insert(0) += total;
+    };
+
     if let Some((head_start, head_end)) = split.head_range {
         let raw_sql = format!(
             "SELECT {period} as period_bucket,
@@ -705,76 +720,40 @@ fn query_account_trend_hybrid(
         );
         let mut stmt = conn.prepare(&raw_sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![head_start, head_end], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
-                ))
-            })
+            .query_map(params![head_start, head_end], read_trend_row)
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (period, account, total) = row.map_err(|e| e.to_string())?;
-            *trend_map
-                .entry(period)
-                .or_default()
-                .entry(account)
-                .or_insert(0) += total;
+            merge_trend(period, account, total);
         }
     }
 
-    let hourly_sql = match &split.tail_bucket {
-        Some(_) => format!(
-            "SELECT {period} as period_bucket,
-                account_email,
-                SUM(total_tokens) as total
-             FROM token_stats_hourly
-             WHERE hour_bucket >= ?1
-             GROUP BY period_bucket, account_email",
-            period = hourly_period_expr
-        ),
-        None => format!(
-            "SELECT {period} as period_bucket,
-                account_email,
-                SUM(total_tokens) as total
-             FROM token_stats_hourly
-             GROUP BY period_bucket, account_email",
-            period = hourly_period_expr
-        ),
+    let where_clause = if split.tail_bucket.is_some() {
+        "WHERE hour_bucket >= ?1"
+    } else {
+        ""
     };
+    let hourly_sql = format!(
+        "SELECT {period} as period_bucket,
+            account_email,
+            SUM(total_tokens) as total
+         FROM token_stats_hourly
+         {where_clause}
+         GROUP BY period_bucket, account_email",
+        period = hourly_period_expr
+    );
     let mut stmt = conn.prepare(&hourly_sql).map_err(|e| e.to_string())?;
-    let map_row = |row: &rusqlite::Row<'_>| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, u64>(2)?,
-        ))
+    let rows = match &split.tail_bucket {
+        Some(bucket) => stmt
+            .query_map([bucket], read_trend_row)
+            .map_err(|e| e.to_string())?,
+        None => stmt
+            .query_map([], read_trend_row)
+            .map_err(|e| e.to_string())?,
     };
-    match &split.tail_bucket {
-        Some(bucket) => {
-            let rows = stmt
-                .query_map([bucket], map_row)
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                let (period, account, total) = row.map_err(|e| e.to_string())?;
-                *trend_map
-                    .entry(period)
-                    .or_default()
-                    .entry(account)
-                    .or_insert(0) += total;
-            }
-        }
-        None => {
-            let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
-            for row in rows {
-                let (period, account, total) = row.map_err(|e| e.to_string())?;
-                *trend_map
-                    .entry(period)
-                    .or_default()
-                    .entry(account)
-                    .or_insert(0) += total;
-            }
-        }
+    for row in rows {
+        let (period, account, total) = row.map_err(|e| e.to_string())?;
+        merge_trend(period, account, total);
     }
 
     Ok(trend_map
