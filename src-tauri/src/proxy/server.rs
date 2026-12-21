@@ -3080,22 +3080,7 @@ async fn admin_clear_signature_cache() -> impl IntoResponse {
 
 async fn admin_get_proxy_db_disk_size(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let res: Result<Result<u64, String>, tokio::task::JoinError> =
-        tokio::task::spawn_blocking(move || proxy_db::get_proxy_db_disk_bytes()).await;
-
-    match res {
-        Ok(Ok(bytes)) => Ok(Json(bytes)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    run_blocking_json(proxy_db::get_proxy_db_disk_bytes).await
 }
 
 async fn admin_get_proxy_log_detail(
