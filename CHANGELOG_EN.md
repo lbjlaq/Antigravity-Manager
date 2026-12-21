@@ -3,63 +3,35 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
-    *   **v5.0.8-beta.5 (2026-12-21)**:
+    *   **v5.0.8 (2026-12-21)**:
+        > v5.0.8 focuses on 2.40+ Unified dual-channel authorization and credential hardening, Workspace team quota alignment, cross-platform system proxy inheritance, unlisted official model filtering, and Hub `2.42.0` fingerprint alignment, along with stats query and log compression improvements.
+
         -   **[Network & Proxy] Cross-Platform System Proxy Inheritance Without TUN Mode**:
-            -   **OS Proxy Detection**: Added `system_proxy` module to automatically detect OS-level and environment proxy settings when no manual upstream proxy is configured (macOS `scutil --proxy`, Windows Registry `Internet Settings`, Linux GNOME `gsettings`, and `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`).
-            -   **Enabled by Default & Localization**: Added `use_system_proxy` (default `true`) to `UpstreamProxyConfig` for out-of-the-box support after upgrading, with a UI toggle in Settings and translations across all 12 locales.
+            -   **OS Proxy Detection**: Added `system_proxy` module to automatically detect OS and environment proxy settings when no manual upstream proxy is configured (macOS `scutil --proxy`, Windows Registry `Internet Settings`, Linux GNOME `gsettings`, and `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`), with `use_system_proxy` enabled by default and localized across all 12 locales.
+            -   **Proxy Credential Decoding**: Percent-decode username and password in `parse_and_clean_proxy_url` before constructing Basic auth credentials (Fixes #4333; PR #4347, Thanks to @koeria, @cubelikeplayDaniel).
         -   **[Egress Fingerprint] Update Built-in Antigravity Hub Fingerprint to `2.42.0`**:
-            -   **Version & CL Sync**: Updated `OFFICIAL_HUB_VERSION` to `2.42.0` and `OFFICIAL_HUB_CL` to `1047352452` (`antigravity/hub/2.42.0 (aidev_client; os_type=windows; arch=amd64; cl=1047352452)`).
+            -   Updated `OFFICIAL_HUB_VERSION` to `2.42.0` and `OFFICIAL_HUB_CL` to `1047352452`.
+        -   **[Accounts & Dual-Channel Authorization] Coexisting Legacy Personal & 2.40+ Unified Grants, Independent Refresh, and Track Header (Fixes #4351, #4354, #4357; PR #4359, Thanks to @koeria; Ref #4312, #4283, #4346; PR #4315, Thanks to @lbjlaq, @cubelikeplayDaniel)**:
+            -   Store `channel_tokens` per OAuth slot with serialized refresh; attach `X-Aicode-Account-Track: consumer` for consumer accounts; align 884 OAuth clients with `flexible-api`; harden 2.40+ unified credential writes with readback verification across Windows / macOS / Linux.
+        -   **[Workspace Subscription & Quota] Workspace Tier Detection & Team Quota Display**:
+            -   Support `isWorkspaceUser` and raw `ws-*` tiers from `loadCodeAssist`, preserving display labels while mapping runtime tier to `ENTERPRISE`.
+        -   **[Models & Warmup] Unlisted Official Model Filtering & Gemini Helium Dynamic Discovery (Fixes #4358; Ref #4343; PR #4344, Thanks to @cubelikeplayDaniel)**:
+            -   Added `hide_unlisted_official_models` toggle across `/v1/models`, inbound gating, and warmup; support versionless `gemini-helium` tier discovery, effort fallback, and per-account `tiered` fallback.
+        -   **[Security & Performance] JSON Schema Expansion Budget, Opt-in Log Compression & Stats Decoding (Fixes #4332; PR #4338, Thanks to @amazon-yu; Ref #2142, #4342; PR #4349, #4353, Thanks to @cubelikeplayDaniel)**:
+            -   Added `MAX_REF_EXPANSION_NODES = 10_000` budget for diamond `$ref` expansion; added `ABV_LOG_BODY_COMPRESSION=1` opt-in gzip compression for large log bodies and shared aggregate row decoding in hybrid stats queries.
 
-    *   **v5.0.8-beta.4 (2026-12-21)**:
-        -   **[Proxy & Quota] Send Consumer Account Track Header for Unified Dual-Channel Accounts (Fixes #4357; PR #4359, Thanks to @koeria)**:
-            -   **Unified Header Injection**: Attach `X-Aicode-Account-Track: consumer` for consumer accounts (`project == "aicode-consumers"`) at the unified upstream egress point (covering all four protocol adapters and warmup) and in `probe_account_ban`, fixing 403 `PERMISSION_DENIED` and false ban cascades after adding Unified(884) dual-channel authorization; reused the existing `with_consumer_track` helper to avoid redundant header map allocations.
-            -   **Legacy Personal Channel Compatibility**: Verified that legacy personal channel (`antigravity_enterprise` / 10710) accounts also accept this track header, so no channel branching is needed; enterprise/GCP accounts remain unchanged.
-        -   **[Model Filtering & Warmup] Add Unified Toggle for Unlisted Official Models and Single-Model Fallback Warmup (Fixes #4358)**:
-            -   **Unified Policy Filter**: Added `hide_unlisted_official_models` (default `false`) and `blocked_models` (default empty) to `ProxyConfig`, applied uniformly across `/v1/models`, inbound proxy gating, and scheduled warmup to hide and block unlisted/placeholder models such as `gemini-3.5-flash-lite` and `model_placeholder_*`.
-            -   **UI Toggle & Localization**: Added the "Hide Unlisted Official Models" toggle under API Proxy → Model Router with translations across all 12 locales.
-            -   **Warmup Convergence**: In the fallback warmup path when `quota_groups` is unpopulated, skip policy-blocked models and warm up only one representative model per account.
+    *   **v5.0.7 (2026-12-17)**:
+        -   On Windows, switching agy CLI accounts now syncs credentials to enabled WSL environments while preserving shared Classic credentials. (Fixes #4240, PR #4251, Thanks to @koeria)
 
-    *   **v5.0.8-beta.3 (2026-12-20)**:
-        -   **[Accounts & Dual-Channel Authorization] Support Coexisting Legacy Personal and 2.40+ Unified Grants with Independent Refresh (Fixes #4351)**:
-            -   **Dual-Channel Credential Storage and Merging**: Store `channel_tokens` per OAuth slot and merge different channel grants when the same account is authorized again without mixing access/refresh/expiry/id_token fields; the top-level token remains a compatibility mirror.
-            -   **Serialized Refresh and Race Protection**: Route quota, account-switch, and proxy refreshes through an account-level gate with credential snapshot checks before commit, preventing stale snapshots from overwriting a rotated refresh token; commit the primary grant first and keep other grants intact when an auxiliary channel refresh fails.
-            -   **Legacy Grant Renewal Warning**: Detect accounts that only have a legacy personal grant on 2.40+ clients, prompt for Unified authorization on the Accounts page, warn after switching that sign-out may occur, and add an announcement with an entry point for supplementing authorization with the same Google account.
-        -   **[Accounts & Dual-Channel Authorization] Align 884 OAuth Clients with Native `flexible-api` Scope**:
-            -   **Enterprise / Unified Scope Convergence**: New authorization URLs for the 884 clients (`antigravity_gcp`, `antigravity_unified`) now request only `flexible-api`, matching the native default sign-in and dropping `include_granted_scopes`; Google still expands the grant to the enterprise base scopes, `aicode`, and userinfo permissions.
-            -   **Compatibility Preserved**: The 10710 legacy personal client scope is unchanged; stored `oauth_client_key` / `channel_tokens` keys and refresh parameters remain the same, so existing enterprise grants need no re-login or migration.
-        -   **[Workspace Subscription & Quota] Align Workspace User Detection and Team Quota Display**:
-            -   **Authoritative Tier Resolution**: Support `isWorkspaceUser` and raw `ws-*` tiers from `loadCodeAssist`; preserve display labels such as `TEAMS STANDARD` and `BUSINESS PLUS` while mapping Workspace runtime tier to `ENTERPRISE`, without incorrectly granting ULTRA/PRO privileges, warmups, or model gates.
-            -   **Team Quota Summary and Request Track**: Preserve windowless team quota descriptions and show the shared team quota / PAYG badge; retry a quota summary once with the consumer track on `SUBSCRIPTION_REQUIRED` without changing validation or ban precedence.
-            -   **API Fields**: Return channel names only via `oauth_channels` and include `raw_tier` in account responses without serializing nested grants; sanitize cached frontend data to keep channel keys only.
-        -   **[Account Switching & Desktop Integration] Harden 2.40+ Unified Credential Writes (Fixes #4354)**:
-            -   **Write Verification and Failure Protection**: Verify unified credentials with readback and only create the session marker after verification succeeds; when the credential store is locked or denied, do not activate the session or close a healthy client, and write again after restart to avoid host shutdown overwrites.
-            -   **Independent Grants and Cross-Platform Support**: Use one complete Unified grant for Classic unified credential payloads; add Linux Secret Service unified credential synchronization and handle timeouts and pipe draining consistently in credential utility calls.
-            -   **Switch View Isolation**: Isolate the Classic switch view from the gateway primary grant so temporary projections cannot overwrite stored primary or custom GCP authorization.
-        -   **[Account UI] Streamline Channel Badges, Priority Badges, and Add-Account Options**:
-            -   **Channel and Priority Display**: Show compact Ent / Dual / legacy personal supplement badges beside the account email; render priority as a colored numeric badge (default 50 in gray, custom overrides in blue, Pedal in amber) while retaining full details in tooltips.
-            -   **Add-Account Flow**: Add legacy personal and Enterprise / Unified 2.40+ channel selection with an optional Enterprise GCP / Vertex AI checkbox; move proxy settings into a collapsible section with strict proxy guidance.
-            -   **Localization and Page Updates**: Update all 12 locales, align dashboard tier weights and automatic account selection, and display shared team quota accounts with a team quota badge.
-        -   **[Stats & Performance] Share Account Token Stats Row Decoding in Hybrid Query (Ref #4342; PR #4353, Thanks to @cubelikeplayDaniel)**:
-            -   Extract shared aggregate row decoding for AccountTokenStats time buckets to remove duplicate logic while preserving query results.
+    *   **v5.0.6 (2026-12-06)**:
+        > v5.0.6 improves account ban-probe reliability, OAuth and account-switching flows, and Accounts-page accessibility; it also corrects partner pricing and English documentation navigation.
 
-    *   **v5.0.8-beta.2 (2026-12-19)**:
-        -   **[Model Routing] Support Bare Gemini Helium Routing, Effort Overrides, and Tiered Fallback (Ref #4343; PR #4348, #4352, Thanks to @cubelikeplayDaniel)**:
-            -   **Bare Alias & Effort Override**: Allow bare `gemini-helium` in alias derivation with a `low`/`medium`/`high`/`xhigh` fallback when the catalog has not yet synced, so `override_suffixed_models` switches explicit-tier requests to the requested effort.
-            -   **Per-Account Same-Effort Tiered Fallback**: When an account only exposes `gemini-helium-tiered-high` or `gemini-helium-tiered-xhigh` without the plain tier ID, fall back strictly to that account's matching `tiered` ID without promoting `low` or `medium`.
-        -   **[Proxy Logs] Opt-in Bounded Lossless Compression for Large Log Bodies (Ref #2142; PR #4349, Thanks to @cubelikeplayDaniel)**:
-            -   **Lower WAL Writes When Enabled**: Added `ABV_LOG_BODY_COMPRESSION=1` (disabled by default) to gzip-compress 8 KiB–16 MiB bodies outside the write lock when saving at least 12.5%, preserving mixed reads of legacy text rows, corruption checks, and bounded decompression. Export logs before downgrading to older builds that cannot render compressed blobs.
-
-    *   **v5.0.8-beta.1 (2026-12-19)**:
-        -   **[Account Switching] Sync Windows Antigravity 2.40+ Unified Credentials (Ref #4312, #4283, #4346; PR #4315, Thanks to @lbjlaq, @cubelikeplayDaniel)**:
-            -   **Windows Unified Credential Slot**: Enable `sync_unified_app_keyring` on Windows via `advapi32` targeting `gemini:antigravity-unified` (preserving `< 2.40.0` legacy fallback guards). Verified on real Windows host for Classic account switching.
-        -   **[Models & Quota] Retain Versionless Gemini Helium Live Tiers (Ref #4343; PR #4344, Thanks to @cubelikeplayDaniel)**:
-            -   **Versionless Tier Discovery**: Allow live upstream `gemini-helium-{low|medium|high|xhigh|tiered-high|tiered-xhigh}` tiers through baseline filtering, grouping quota under `helium` and normalizing to `gemini-helium`.
-        -   **[Proxy & Auth] Percent-Decode Proxy URL Credentials for Basic Auth (Fixes #4333; PR #4347, Thanks to @koeria, @cubelikeplayDaniel)**:
-            -   **Special Character Passwords**: Percent-decode username and password in `parse_and_clean_proxy_url` before constructing Basic auth credentials, fixing HTTP 407 failures when credentials contain encoded `@`, `:`, `/`, or `#` characters.
-        -   **[Security & Stability] Bound Diamond `$ref` Expansion in JSON Schema (Fixes #4332; PR #4338, Thanks to @amazon-yu)**:
-            -   **Prevent Exponential Blowup**: Add a per-conversion `MAX_REF_EXPANSION_NODES = 10_000` node budget with cached definition sizes in `clean_json_schema`, degrading oversized expansions safely to annotated `string` nodes.
-        -   **[Performance & Refactor] Proxy Log Retention I/O and Stats Row Decoding (Ref #2142, #4147; PR #4339, #4342)**:
-            -   Avoid idle log rebuilds and scan only the retention index; share aggregate row decoding across token stats time buckets.
+        -   **Account Ban-Probe Persistence and Model Resolution**: Persist the probe cooldown only after an authoritative `NotBanned` result; allow immediate retries after `Unknown` outcomes and resolve an available background probe model dynamically (Fixes #4201, Ref #4200, PR #4218, #4221, Thanks to @koeria).
+        -   **Hub Desktop Credential Fallback on Account Switch**: Sync the credential file in the Hub desktop data directory during account switching, so users are not left at the welcome page when the system keychain is unavailable (Fixes #4149, PR #4169, Thanks to @koeria).
+        -   **Configurable Request Types for Non-Network Calls**: Add experimental `request_type_mode` options `agent`, `standard`, and `none`; keep the existing behavior as the default (Fixes #4160, PR #4170, Thanks to @koeria).
+        -   **OAuth Code Resubmission State**: Report success when the OAuth callback has already saved the account before a later manual code submission (Fixes #4193, PR #4196, Thanks to @koeria).
+        -   **Accounts-Page Accessibility**: Give the page-size selector an accessible name and expose the selected state of list/grid view buttons (PR #4182, #4183, Thanks to @chenxiaokeng666-prog).
+        -   **Partner Details and Documentation**: Correct the displayed ProxyLane price to `$4.90` and fix English README section links (PR #4197, Thanks to @SwiftAdviser; PR #4179, Thanks to @chenxiaokeng666-prog).
 
     *   **v5.0.6-beta.11 (2026-12-17)**:
         -   **Debug logs**: View disk usage, set retention limits and clean up managed logs in one tab. Cleanup verifies the confirmed directory and file records. Fixed web confirmation, empty output paths, concurrent filename collisions and recovery after interrupted manifest writes. (#4303, PR #4311, #4313, #4314, #4316, #4317; thanks to @lbjlaq and @cubelikeplayDaniel)

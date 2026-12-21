@@ -3,63 +3,35 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
-    *   **v5.0.8-beta.5 (2026-12-21)**:
+    *   **v5.0.8 (2026-12-21)**:
+        > v5.0.8 聚焦 2.40+ Unified 双通道授权与统一凭据加固、Workspace 团队配额对齐、跨平台系统代理继承、官方未展示模型过滤与 Hub `2.42.0` 指纹同步，并优化了统计查询与日志压缩性能。
+
         -   **[网络与代理] 支持跨平台自动继承系统代理，无需开启 TUN 模式**:
-            -   **跨平台系统代理探测**: 新增 `system_proxy` 模块，支持在未配置手动上游代理时自动读取操作系统代理与环境变量（macOS `scutil --proxy`、Windows 注册表 `Internet Settings`、Linux GNOME `gsettings` 及 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`），本地启动即可直接连通上游。
-            -   **默认开启与多语言开关**: 在 `UpstreamProxyConfig` 新增 `use_system_proxy`（默认 `true`），升级后开箱即用；在设置页上游代理卡片新增对应开关并补齐全部 12 种语言文案。
+            -   **跨平台系统代理探测**: 新增 `system_proxy` 模块，在未配置手动上游代理时自动读取操作系统代理与环境变量（macOS `scutil --proxy`、Windows 注册表 `Internet Settings`、Linux GNOME `gsettings` 及 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`），`UpstreamProxyConfig.use_system_proxy` 默认开启，并在设置页提供 12 种语言开关。
+            -   **代理 URL 凭据解码**: 对 `parse_and_clean_proxy_url` 中的 username/password 执行百分号解码，修复特殊字符密码导致的 HTTP 407 认证失败 (Fixes #4333; PR #4347, Thanks to @koeria, @cubelikeplayDaniel)。
         -   **[出站指纹] 更新内置 Antigravity Hub 指纹至 `2.42.0`**:
-            -   **版本与 CL 同步**: 将内置 `OFFICIAL_HUB_VERSION` 更新为 `2.42.0`、`OFFICIAL_HUB_CL` 更新为 `1047352452`（`antigravity/hub/2.42.0 (aidev_client; os_type=windows; arch=amd64; cl=1047352452)`）。
-
-    *   **v5.0.8-beta.4 (2026-12-21)**:
-        -   **[反代与配额] Unified 双通道消费级账号出站与探针补传轨道头 (Fixes #4357; PR #4359, Thanks to @koeria)**:
-            -   **统一轨道头注入**: 对消费级账号（`project == "aicode-consumers"`）在反代统一出站点（覆盖四协议适配器与预热）及 `probe_account_ban` 封禁探针中统一携带 `X-Aicode-Account-Track: consumer`，修复补充 Unified(884) 双通道授权后的全量 403 与批量误禁问题；并复用 `with_consumer_track` helper 去除冗余分配。
-            -   **兼容个人通道**: 实测个人通道（`antigravity_enterprise` / 10710）同样支持该轨道头，因此无需区分 `884` 与 `10710` 通道；企业/GCP 账号保持不带该头。
-        -   **[模型管理与预热] 新增官方未展示模型统一过滤开关与单模型回退预热 (Fixes #4358)**:
-            -   **统一过滤策略**: 在 `ProxyConfig` 新增 `hide_unlisted_official_models`（默认 `false`）与 `blocked_models`（默认空），统一作用于 `/v1/models` 展示、入站反代门禁与自动预热，可一键隐藏并禁止调用 `gemini-3.5-flash-lite` 及 `model_placeholder_*` 等官方未展示模型。
-            -   **前端开关与多语言**: 在「API 反代 → 模型配置」新增「隐藏官方未展示模型」开关，并补齐全部 12 种语言文案。
-            -   **预热收敛**: `quota_groups` 未填充的回退预热路径跳过被策略隐藏的模型，且每账号仅预热 1 个代表模型，降低冗余请求。
-
-    *   **v5.0.8-beta.3 (2026-12-20)**:
-        -   **[账号与双通道授权] 支持旧版个人与 2.40+ Unified 授权并存及独立刷新 (Fixes #4351)**:
-            -   **双通道凭据存储与合并**: 按 OAuth 槽位保存 `channel_tokens`，同一账号重复授权时合并不同通道授权，不混合 access/refresh/expiry/id_token；顶层 token 仅保留兼容镜像。
-            -   **串行刷新与并发保护**: 配额、切号和代理刷新统一经过账号级刷新门禁，提交前校验凭据快照，避免轮转后的 refresh token 被旧快照覆盖；刷新优先提交主授权，单个辅助通道失败不破坏其他授权。
-            -   **旧版授权续期提醒**: 检测到 2.40+ 客户端且账号仅有旧版个人授权时，在账号页提示补充 Unified 授权，并在切号后给出可能退出的警告；新增系统公告与同账号补授权入口。
-        -   **[账号与双通道授权] 对齐原生 884 客户端的 flexible-api 授权范围**:
-            -   **企业 / Unified 授权收敛**: 884 客户端（`antigravity_gcp`、`antigravity_unified`）的新授权链接改为仅请求 `flexible-api`，与原生默认登录流程一致并移除 `include_granted_scopes`；Google 展开后仍包含企业基础 scope、`aicode` 与 userinfo 权限。
-            -   **兼容性保持**: 10710 旧个人客户端授权范围不变；JSON 中的 `oauth_client_key`、`channel_tokens` 键和刷新参数不变，已有企业授权无需重新登录或迁移。
+            -   将内置 `OFFICIAL_HUB_VERSION` 更新为 `2.42.0`、`OFFICIAL_HUB_CL` 更新为 `1047352452`。
+        -   **[账号与双通道授权] 支持旧版个人与 2.40+ Unified 授权并存、独立刷新及轨道头补传 (Fixes #4351, #4354, #4357; PR #4359, Thanks to @koeria; Ref #4312, #4283, #4346; PR #4315, Thanks to @lbjlaq, @cubelikeplayDaniel)**:
+            -   按 OAuth 槽位保存 `channel_tokens` 并串行刷新；消费级账号统一补传 `X-Aicode-Account-Track: consumer` 轨道头；对齐 884 客户端 `flexible-api` 授权范围；加固 Windows / macOS / Linux 2.40+ 统一凭据写入回读校验与失败保护。
         -   **[Workspace 订阅与配额] 对齐 Workspace 用户判定与团队配额展示**:
-            -   **权威档位解析**: 支持 `loadCodeAssist` 的 `isWorkspaceUser` 与 `ws-*` 原始档位；保留 `TEAMS STANDARD`、`BUSINESS PLUS` 等展示标签，同时将 Workspace 运行时档位固定为 `ENTERPRISE`，不错误授予 ULTRA/PRO 权限、预热或模型门槛。
-            -   **团队配额摘要与请求轨道**: 支持保留无窗口的团队配额描述并展示团队统一配额 / PAYG 标签；配额摘要遇到 `SUBSCRIPTION_REQUIRED` 时使用 consumer 轨道重试一次，且不影响验证/封禁优先级。
-            -   **接口字段补齐**: 账号接口返回只含通道名称的 `oauth_channels` 与 `raw_tier`，不序列化嵌套授权内容；前端缓存同步清理旧数据并仅保留通道键。
-        -   **[账号切换与桌面集成] 加固 2.40+ 统一凭据写入流程 (Fixes #4354)**:
-            -   **写入前校验与失败保护**: 统一凭据写入后回读验证，仅在验证成功后创建会话标记；凭据库锁定或被拒绝时不激活会话、不关闭健康客户端，重启后再次写入以避免宿主退出时覆盖。
-            -   **独立授权与跨平台支持**: Classic 统一凭据载荷使用同一套完整 Unified 授权；Linux 增加 Secret Service 统一凭据同步，凭据工具调用统一处理超时与管道排空，避免阻塞。
-            -   **切换视图隔离**: 经典客户端切号视图与网关主授权隔离，不因临时投影覆盖存储中的主授权或自定义 GCP 授权。
-        -   **[账号界面] 精简通道标签、优先级徽章与添加账号选项**:
-            -   **通道与优先级展示**: 在账号邮箱旁显示紧凑的企 / 双通道 / 旧版个人补充授权标签；优先级改为带颜色的数字徽章（默认 50 为灰色，自定义或覆盖为蓝色，Pedal 保持琥珀色），悬浮提示保留完整信息。
-            -   **添加账号流程**: 新增旧版个人与企业 / Unified 2.40+ 通道选择，企业 GCP / Vertex AI 作为可选勾选项；代理设置收纳为可折叠区域并保留严格代理说明。
-            -   **多语言与页面适配**: 同步更新 12 种语言文案、仪表盘档位权重与自动切号筛选，团队配额账号使用共享配额标签展示。
-        -   **[统计与性能] 统一账号 Token 混合聚合查询的行读取逻辑 (Ref #4342; PR #4353, Thanks to @cubelikeplayDaniel)**:
-            -   抽取账号 Token 统计时间桶共用的聚合行解码逻辑，减少重复实现并保持查询结果一致。
+            -   支持 `loadCodeAssist` 的 `isWorkspaceUser` 与 `ws-*` 原始档位，保留展示标签并将运行时档位固定为 `ENTERPRISE`。
+        -   **[模型管理与预热] 官方未展示模型过滤与 Gemini Helium 动态发现 (Fixes #4358; Ref #4343; PR #4344, Thanks to @cubelikeplayDaniel)**:
+            -   新增 `hide_unlisted_official_models` 开关统一过滤 `/v1/models`、入站门禁与预热；支持 `gemini-helium` 无版本号档位发现、四档回退及账号级同档 `tiered` 回退。
+        -   **[安全与性能] JSON Schema 展开预算、日志按需压缩与统计查询优化 (Fixes #4332; PR #4338, Thanks to @amazon-yu; Ref #2142, #4342; PR #4349, #4353, Thanks to @cubelikeplayDaniel)**:
+            -   为 `$ref` 菱形展开增加 `MAX_REF_EXPANSION_NODES = 10_000` 上限；支持 `ABV_LOG_BODY_COMPRESSION=1` 按需无损压缩大日志正文并复用统计聚合行解码逻辑。
 
-    *   **v5.0.8-beta.2 (2026-12-19)**:
-        -   **[模型路由] 补齐 Gemini Helium 裸名路由、显式档位覆盖与 tiered 回退 (Ref #4343; PR #4348, #4352, Thanks to @cubelikeplayDaniel)**:
-            -   **裸名派生与档位覆盖**: 放行裸名 `gemini-helium` 参与派生，并在模型目录尚未同步时提供 `low`、`medium`、`high`、`xhigh` 四档回退；开启 `override_suffixed_models` 后可将显式档位请求按 `effort` 正确切换。
-            -   **账号级同档 tiered 回退**: 当账号仅列出 `gemini-helium-tiered-high` 或 `gemini-helium-tiered-xhigh` 且普通档缺失时，优先匹配该账号实际列出的同档 `tiered` 模型，不提升 `low` 或 `medium`。
-        -   **[代理日志] 支持按需无损压缩大日志正文 (Ref #2142; PR #4349, Thanks to @cubelikeplayDaniel)**:
-            -   **可选压缩降低 WAL 写入**: 新增环境变量开关 `ABV_LOG_BODY_COMPRESSION=1`（默认关闭）；在写锁外对 8 KiB–16 MiB 正文执行有界 gzip 压缩，节省至少 12.5% 才以 BLOB 存储，保留旧文本格式混读、损坏校验和解压大小限制。注意降级至旧版前请先导出日志，旧版无法显示压缩正文。
+    *   **v5.0.7 (2026-12-17)**:
+        -   Windows 上切换 agy CLI 账号时，同步启用的 WSL 环境，并避免覆盖 Classic 共用凭据。 (Fixes #4240, PR #4251, Thanks to @koeria)
 
-    *   **v5.0.8-beta.1 (2026-12-19)**:
-        -   **[账号切换] 修复 Windows 2.40+ 统一凭据同步 (Ref #4312, #4283, #4346; PR #4315, Thanks to @lbjlaq, @cubelikeplayDaniel)**:
-            -   **Windows 统一凭据槽位同步**: 在 Windows 平台启用 `sync_unified_app_keyring`，通过 `advapi32` 写入 `gemini:antigravity-unified` 统一凭据槽位（保留 `< 2.40.0` 旧版本回退保护），已在 Windows 实机验证 Classic 切号正常生效。
-        -   **[模型与配额] 支持 Gemini Helium 动态发现与档位保留 (Ref #4343; PR #4344, Thanks to @cubelikeplayDaniel)**:
-            -   **无版本号档位识别**: 放行上游实时返回的 `gemini-helium-{low|medium|high|xhigh|tiered-high|tiered-xhigh}` 档位，配额分组归入 `helium` 并归一化为 `gemini-helium`。
-        -   **[代理与认证] 代理 URL 凭据百分号解码 (Fixes #4333; PR #4347, Thanks to @koeria, @cubelikeplayDaniel)**:
-            -   **特殊字符密码兼容**: 在 `parse_and_clean_proxy_url` 返回 Basic auth 凭据前对 username / password 执行百分号解码，修复密码包含 `@`、`:`、`/`、`#` 等编码字符时的 HTTP 407 认证失败问题。
-        -   **[安全与稳定性] 为 JSON Schema `$ref` 菱形展开增加节点预算上限 (Fixes #4332; PR #4338, Thanks to @amazon-yu)**:
-            -   **防止指数级膨胀**: 在单次 `clean_json_schema` 转换内增加 `MAX_REF_EXPANSION_NODES = 10_000` 展开预算并缓存定义节点数，超限时安全降级为带提示的 `string` 节点，避免病态菱形引用打爆内存。
-        -   **[性能与重构] 代理日志保留索引与统计行解码复用 (Ref #2142, #4147; PR #4339, #4342)**:
-            -   减少空闲时的日志重建 I/O 并仅扫描保留索引；抽取统计时间桶共用的聚合行解码逻辑。
+    *   **v5.0.6 (2026-12-06)**:
+        > v5.0.6 聚焦账号封禁探针可靠性、OAuth 与切号流程、账户页无障碍体验，并修正合作中转站价格和英文文档导航。
+
+        -   **账号封禁探针持久化与模型解析修复**: 仅在探针得到权威 `NotBanned` 结果后持久化冷却时间；遇到 `Unknown` 时允许后续刷新立即重试，并动态解析可用的后台探针模型 (Fixes #4201, Ref #4200, PR #4218, #4221, Thanks to @koeria)。
+        -   **Hub 桌面端切号凭据回退**: 切换账号时同步更新 Hub 桌面端的数据目录凭据文件，避免系统钥匙串不可用时仍停留在欢迎页 (Fixes #4149, PR #4169, Thanks to @koeria)。
+        -   **非联网请求类型配置**: 新增实验性 `request_type_mode` 配置，可为非联网请求选择 `agent`、`standard` 或 `none`；默认保持原有行为 (Fixes #4160, PR #4170, Thanks to @koeria)。
+        -   **OAuth 补交授权码状态修复**: 若 OAuth 回调已保存账号，之后补交授权码会正确显示成功 (Fixes #4193, PR #4196, Thanks to @koeria)。
+        -   **账户页无障碍改进**: 为每页条数选择器关联可访问名称，并向列表/网格视图按钮公开选中状态 (PR #4182, #4183, Thanks to @chenxiaokeng666-prog)。
+        -   **合作伙伴信息与文档修正**: 将 ProxyLane 展示价格更正为 `$4.90`，并修复英文 README 的章节导航链接 (PR #4197, Thanks to @SwiftAdviser; PR #4179, Thanks to @chenxiaokeng666-prog)。
 
     *   **v5.0.6-beta.11 (2026-12-17)**:
         -   **调试日志**：在统一的调试面板查看磁盘占用、设置保留上限和清理受管理的日志。清理前核对目录和文件记录，修正网页端目录确认、空路径解析、并发写入重名和清单写入中断后的记录问题。（#4303，PR #4311、#4313、#4314、#4316、#4317，感谢 @lbjlaq、@cubelikeplayDaniel）
