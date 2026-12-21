@@ -2135,6 +2135,20 @@ impl UpstreamClient {
             headers.remove("x-goog-user-project");
         }
 
+        // [Issue #4357] 消费级账号（project == aicode-consumers）出站必须携带
+        // X-Aicode-Account-Track: consumer：补充 Unified(884) 双通道授权后，上游要求
+        // 884 客户端在推理接口（v1internal:generateContent / streamGenerateContent）与
+        // 预热请求中携带该轨道头，否则一律 403 PERMISSION_DENIED，并连锁触发
+        // mark_account_forbidden_with_model 批量误禁双通道账号。与配额链路 quota.rs
+        // 中 with_consumer_track 的判定口径保持一致，在 Pipeline 统一出站点注入，
+        // 覆盖反代（四协议适配器）与预热全部流量。
+        if body.get("project").and_then(|v| v.as_str()) == Some("aicode-consumers") {
+            headers.insert(
+                header::HeaderName::from_static("x-aicode-account-track"),
+                header::HeaderValue::from_static("consumer"),
+            );
+        }
+
         // [PIPELINE ALIGNMENT] 统一对齐官方上游特权头：所有 Claude 系列模型出站统一注入 anthropic-beta 声明
         let target_model_str = body
             .get("model")
