@@ -47,7 +47,9 @@ pub fn detect_system_proxy() -> Option<SystemProxyInfo> {
 /// Priority:
 /// 1. Explicit `upstream_proxy.enabled && !upstream_proxy.url.is_empty()`
 /// 2. OS / environment system proxy when `use_system_proxy` is enabled (defaults to `true`)
-pub fn resolve_effective_upstream_proxy_url(config: Option<&UpstreamProxyConfig>) -> Option<String> {
+pub fn resolve_effective_upstream_proxy_url(
+    config: Option<&UpstreamProxyConfig>,
+) -> Option<String> {
     if let Some(cfg) = config {
         if cfg.enabled && !cfg.url.trim().is_empty() {
             return Some(normalize_proxy_url(&cfg.url));

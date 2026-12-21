@@ -1134,8 +1134,7 @@ impl UpstreamClient {
             crate::proxy::system_proxy::resolve_effective_upstream_proxy_url(proxy_config.as_ref())
         {
             if let Ok(proxy) = rquest::Proxy::all(&url) {
-                let redacted =
-                    crate::proxy::proxy_pool::ProxyPoolManager::redact_proxy_url(&url);
+                let redacted = crate::proxy::proxy_pool::ProxyPoolManager::redact_proxy_url(&url);
                 tracing::info!(
                     shards = shard_count,
                     "UpstreamClient enabled proxy: {}",
