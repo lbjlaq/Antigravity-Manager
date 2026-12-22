@@ -2189,15 +2189,84 @@ fn credential_command_output(
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod unified_linux_args {
+    // Do not conflate the legacy CLI item with the Unified desktop item.
+    pub(super) const ATTRIBUTES: [&str; 4] =
+        ["service", "gemini", "username", "antigravity-unified"];
+    // [FIX #4364] Align with legacy #3418: agy CLI reads unified tokens strictly from
+    // the `login` collection when both `login` and `Default` exist in Secret Service.
+    pub(super) const LOGIN_COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
+
+    pub(super) fn store_args(collection: Option<&str>) -> Vec<String> {
+        let mut args = vec!["store".to_string()];
+        if let Some(col) = collection {
+            args.push(format!("--collection={col}"));
+            args.push("--label=Password for 'antigravity-unified' on 'gemini'".to_string());
+        } else {
+            args.push("--label=Antigravity Unified".to_string());
+        }
+        args.extend(ATTRIBUTES.iter().map(|s| (*s).to_string()));
+        args
+    }
+
+    pub(super) fn lookup_args(collection: Option<&str>) -> Vec<String> {
+        let mut args = vec!["lookup".to_string()];
+        if let Some(col) = collection {
+            args.push(format!("--collection={col}"));
+        }
+        args.extend(ATTRIBUTES.iter().map(|s| (*s).to_string()));
+        args
+    }
+
+    pub(super) fn lookup_with_fallback<F>(mut read_collection: F) -> Result<Option<String>, String>
+    where
+        F: FnMut(Option<&str>) -> Result<Option<String>, String>,
+    {
+        // Prefer the `login` collection that agy reads; fall back to default only on a clean miss.
+        match read_collection(Some(LOGIN_COLLECTION)) {
+            Ok(Some(val)) => Ok(Some(val)),
+            Ok(None) => read_collection(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn store_with_fallback<F>(
+        value: &str,
+        mut write_collection: F,
+    ) -> Result<Option<String>, String>
+    where
+        F: FnMut(Option<&str>, &str) -> Result<(), String>,
+    {
+        let login_res = write_collection(Some(LOGIN_COLLECTION), value);
+        let default_res = write_collection(None, value);
+        if login_res.is_err() && default_res.is_err() {
+            return Err(login_res.unwrap_err());
+        }
+        Ok(login_res.err())
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod unified_linux {
-    use super::{credential_command_output, Command};
-    // Do not conflate the legacy CLI item with the Unified desktop item.
-    const ATTRIBUTES: [&str; 4] = ["service", "gemini", "username", "antigravity-unified"];
+    use super::{credential_command_output, unified_linux_args, Command};
 
-    pub(super) fn lookup() -> Result<Option<String>, String> {
+    fn store_in_collection(collection: Option<&str>, value: &str) -> Result<(), String> {
         let mut cmd = Command::new("secret-tool");
-        cmd.arg("lookup").args(ATTRIBUTES);
+        cmd.args(unified_linux_args::store_args(collection));
+        let out = credential_command_output(cmd, Some(value.as_bytes()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Unified Secret Service write failed ({:?})",
+                out.status.code()
+            ));
+        }
+        Ok(())
+    }
+
+    fn lookup_from_collection(collection: Option<&str>) -> Result<Option<String>, String> {
+        let mut cmd = Command::new("secret-tool");
+        cmd.args(unified_linux_args::lookup_args(collection));
         let out = credential_command_output(cmd, None)?;
         if out.status.success() {
             return String::from_utf8(out.stdout)
@@ -2214,15 +2283,14 @@ mod unified_linux {
         ))
     }
 
+    pub(super) fn lookup() -> Result<Option<String>, String> {
+        unified_linux_args::lookup_with_fallback(lookup_from_collection)
+    }
+
     pub(super) fn store(value: &str) -> Result<(), String> {
-        let mut cmd = Command::new("secret-tool");
-        cmd.args(["store", "--label=Antigravity Unified"])
-            .args(ATTRIBUTES);
-        let out = credential_command_output(cmd, Some(value.as_bytes()))?;
-        if !out.status.success() {
-            return Err(format!(
-                "Unified Secret Service write failed ({:?})",
-                out.status.code()
+        if let Some(err) = unified_linux_args::store_with_fallback(value, store_in_collection)? {
+            crate::modules::logger::log_warn(&format!(
+                "[Desktop] Failed to write unified credential to 'login' collection, wrote default collection: {err}"
             ));
         }
         Ok(())
@@ -5451,5 +5519,65 @@ mod tests {
         assert_eq!(parsed["id_token_email"], "new@example.com");
         assert_eq!(parsed["unified"], true);
         assert_eq!(parsed["writer_id"], "client");
+    }
+    #[test]
+    fn unified_linux_targets_login_collection_with_safe_fallback() {
+        let login = unified_linux_args::LOGIN_COLLECTION;
+        let store_login = unified_linux_args::store_args(Some(login));
+        assert!(store_login.contains(&format!("--collection={login}")));
+        assert!(store_login.contains(&"antigravity-unified".to_string()));
+        assert!(store_login.contains(&"store".to_string()));
+
+        let store_default = unified_linux_args::store_args(None);
+        assert!(!store_default.iter().any(|a| a.starts_with("--collection=")));
+
+        let lookup_login = unified_linux_args::lookup_args(Some(login));
+        assert!(lookup_login.contains(&format!("--collection={login}")));
+        assert!(lookup_login.contains(&"lookup".to_string()));
+
+        // Clean miss on login falls back to default.
+        let mut calls = Vec::new();
+        let val = unified_linux_args::lookup_with_fallback(|col| {
+            calls.push(col.map(str::to_string));
+            Ok(col.is_none().then(|| "default-token".to_string()))
+        })
+        .unwrap();
+        assert_eq!(val.as_deref(), Some("default-token"));
+        assert_eq!(calls, vec![Some(login.to_string()), None]);
+
+        // Operational error on login MUST NOT fall back and masquerade as missing.
+        let mut err_calls = Vec::new();
+        let err = unified_linux_args::lookup_with_fallback(|col| {
+            err_calls.push(col.map(str::to_string));
+            Err("dbus unavailable".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(err, "dbus unavailable");
+        assert_eq!(err_calls, vec![Some(login.to_string())]);
+
+        // Store writes both login and default; warn only if login failed while default succeeded.
+        let mut writes = Vec::new();
+        let warn = unified_linux_args::store_with_fallback("tok", |col, _| {
+            writes.push(col.map(str::to_string));
+            if col.is_some() {
+                Err("no login collection".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(warn.as_deref(), Some("no login collection"));
+        assert_eq!(writes, vec![Some(login.to_string()), None]);
+
+        let both_fail = unified_linux_args::store_with_fallback("tok", |col, _| {
+            Err(if col.is_some() {
+                "login fail"
+            } else {
+                "default fail"
+            }
+            .to_string())
+        })
+        .unwrap_err();
+        assert_eq!(both_fail, "login fail");
     }
 }
