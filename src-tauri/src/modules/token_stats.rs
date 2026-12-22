@@ -588,6 +588,18 @@ fn query_aggregated_hybrid(
     Ok(map.into_values().collect())
 }
 
+fn read_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountTokenStats> {
+    Ok(AccountTokenStats {
+        account_email: row.get(0)?,
+        total_input_tokens: row.get(1)?,
+        total_output_tokens: row.get(2)?,
+        total_cached_tokens: row.get(3)?,
+        total_reasoning_tokens: row.get(4)?,
+        total_tokens: row.get(5)?,
+        request_count: row.get(6)?,
+    })
+}
+
 fn merge_account_row(
     map: &mut std::collections::HashMap<String, AccountTokenStats>,
     item: AccountTokenStats,
@@ -609,18 +621,6 @@ fn query_account_stats_hybrid(
     split: &HourlyWindowSplit,
 ) -> Result<Vec<AccountTokenStats>, String> {
     let mut map = std::collections::HashMap::new();
-
-    let read_account_row = |row: &rusqlite::Row<'_>| {
-        Ok(AccountTokenStats {
-            account_email: row.get(0)?,
-            total_input_tokens: row.get(1)?,
-            total_output_tokens: row.get(2)?,
-            total_cached_tokens: row.get(3)?,
-            total_reasoning_tokens: row.get(4)?,
-            total_tokens: row.get(5)?,
-            request_count: row.get(6)?,
-        })
-    };
 
     if let Some((head_start, head_end)) = split.head_range {
         let mut stmt = conn
@@ -1019,17 +1019,7 @@ pub(crate) fn get_account_stats_with_conn(
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map([cutoff], |row| {
-            Ok(AccountTokenStats {
-                account_email: row.get(0)?,
-                total_input_tokens: row.get(1)?,
-                total_output_tokens: row.get(2)?,
-                total_cached_tokens: row.get(3)?,
-                total_reasoning_tokens: row.get(4)?,
-                total_tokens: row.get(5)?,
-                request_count: row.get(6)?,
-            })
-        })
+        .query_map([cutoff], read_account_row)
         .map_err(|e| e.to_string())?;
 
     let mut result = Vec::new();
