@@ -3,6 +3,17 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.8-beta.6 (2026-12-22)**:
+        -   **[Linux Credentials & Desktop Sync] Sync Unified Credentials to Secret Service `login` Collection and Preserve Unreadable Onboarding State (Fixes #4364, PR #4365; Ref #4283)**:
+            -   **Linux `login` Collection Sync**: Aligned with the legacy fix (#3418), `unified_linux` now targets `/org/freedesktop/secrets/collection/login` first and also writes to the default collection; `lookup` falls back to default only on a clean miss (`Ok(None)`) while propagating D-Bus/Secret Service errors directly.
+            -   **Onboarding State Guard**: Preserve unreadable onboarding state during desktop sync to avoid overwriting existing state (Ref #4283).
+        -   **[Stats & Proxy Fixes] Atomic Usage Commits and Anthropic Image Block Counting (Ref #2142, #4334)**:
+            -   **Atomic Commit**: Commit usage rows and hourly totals together so partial failures cannot leave stats inconsistent (Ref #2142).
+            -   **Image Counting**: Count Anthropic image blocks even when no `system` prompt is present (Ref #4334).
+        -   **[Backend Refactoring & Tests] Shared Stats Helpers and Regression Coverage (Ref #4306, #4147, #4342, #4353, #4355, #3082, #3193, #4271)**:
+            -   **Deduplication**: Reuse trend row reading and merge loops in hybrid queries, share minute query defaults across trend endpoints, and reuse the blocking JSON response helper for log disk size.
+            -   **Tests & Formatting**: Add explicit text quota deadline and model isolation tests, update diagnostic fixtures to track the current Hub version, and apply `cargo fmt` to `system_proxy` and `upstream/client`.
+
     *   **v5.0.8-beta.5 (2026-12-21)**:
         -   **[Network & Proxy] Cross-Platform System Proxy Inheritance Without TUN Mode**:
             -   **OS Proxy Detection**: Added `system_proxy` module to automatically detect OS-level and environment proxy settings when no manual upstream proxy is configured (macOS `scutil --proxy`, Windows Registry `Internet Settings`, Linux GNOME `gsettings`, and `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`).

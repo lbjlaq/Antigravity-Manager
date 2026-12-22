@@ -3,6 +3,17 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.8-beta.6 (2026-12-22)**:
+        -   **[Linux 凭据与桌面同步] Unified 凭据优先写入 Secret Service `login` 集合并保留不可读引导状态 (Fixes #4364, PR #4365; Ref #4283)**:
+            -   **Linux `login` 集合同步**: 对齐 legacy 路径（#3418），`unified_linux` 优先读写 `/org/freedesktop/secrets/collection/login` 并同步写入默认集合；`lookup` 仅在明确未找到（`Ok(None)`）时回退默认集合，D-Bus/Secret Service 错误直接透传。
+            -   **引导状态保护**: 同步桌面状态时保留不可读的 onboarding 状态，避免误覆盖用户数据（Ref #4283）。
+        -   **[统计与反代修复] 原子化提交统计聚合、修复无 system prompt 图片计数 (Ref #2142, #4334)**:
+            -   **原子提交**: 将用量明细与小时汇总置于同一事务提交，避免部分写入导致统计不一致（Ref #2142）。
+            -   **Anthropic 图片块计数**: 修复请求缺少 `system` prompt 时未统计 Anthropic 图片块的问题（Ref #4334）。
+        -   **[后端维护与测试] 共享统计查询辅助逻辑并补充回归测试 (Ref #4306, #4147, #4342, #4353, #4355, #3082, #3193, #4271)**:
+            -   **去臃肿重构**: 复用混合趋势查询的行读取与合并逻辑、趋势接口分钟级默认参数，以及日志磁盘占用只读接口的阻塞 JSON 响应辅助函数。
+            -   **测试与格式**: 补充文本配额截止时间与模型隔离测试，同步诊断测试夹具中的内置 Hub 版本，并修复 `system_proxy` 与 `upstream/client` 的 `cargo fmt` 格式。
+
     *   **v5.0.8-beta.5 (2026-12-21)**:
         -   **[网络与代理] 支持跨平台自动继承系统代理，无需开启 TUN 模式**:
             -   **跨平台系统代理探测**: 新增 `system_proxy` 模块，支持在未配置手动上游代理时自动读取操作系统代理与环境变量（macOS `scutil --proxy`、Windows 注册表 `Internet Settings`、Linux GNOME `gsettings` 及 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`），本地启动即可直接连通上游。
