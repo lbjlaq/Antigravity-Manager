@@ -2154,8 +2154,18 @@ async fn admin_switch_account(
     }
 }
 
-async fn admin_refresh_all_quotas() -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)>
-{
+async fn admin_refresh_all_quotas(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _guard = crate::modules::auto_refresh::try_acquire_refresh_lock().ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "A quota refresh task is already in progress, please wait.".to_string(),
+            }),
+        )
+    })?;
+
     logger::log_info("[API] Starting refresh of all account quotas");
     let stats = account::refresh_all_quotas_logic().await.map_err(|e| {
         (
@@ -2163,6 +2173,15 @@ async fn admin_refresh_all_quotas() -> Result<impl IntoResponse, (StatusCode, Js
             Json(ErrorResponse { error: e }),
         )
     })?;
+
+    // 对齐桌面端 refresh_all_quotas_internal：刷新完成后重置后台定时刷新锚点并同步反代内存账号池
+    crate::modules::auto_refresh::record_refresh_timestamp(chrono::Utc::now().timestamp());
+    if let Err(e) = state.token_manager.reload_all_accounts().await {
+        logger::log_warn(&format!(
+            "[API] Failed to reload proxy token pool after quota refresh: {}",
+            e
+        ));
+    }
 
     Ok(Json(stats))
 }
@@ -7642,6 +7661,107 @@ pub(crate) mod admin_parity_tests {
                 .unwrap()
                 .proxy
                 .capture_health_logs
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_refresh_all_quotas_enforces_refresh_lock_and_syncs_timer_and_pool() {
+        use axum::response::IntoResponse;
+
+        let guard = crate::modules::config::TestDataDirGuard::new("admin_refresh_all_lock");
+        let state = build_test_app_state(guard.dir.clone());
+
+        let accounts_dir = guard.dir.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let account_json = serde_json::json!({
+            "id": "acc-admin-refresh",
+            "email": "admin-refresh@example.com",
+            "token": {
+                "access_token": "atk-test",
+                "refresh_token": "rtk-test",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            accounts_dir.join("acc-admin-refresh.json"),
+            serde_json::to_string_pretty(&account_json).unwrap(),
+        )
+        .unwrap();
+        let seeded_index = serde_json::json!({
+            "version": "2.0",
+            "accounts": [{
+                "id": "acc-admin-refresh",
+                "email": "admin-refresh@example.com",
+                "disabled": false,
+                "proxy_disabled": false,
+                "created_at": now,
+                "last_used": now
+            }],
+            "current_account_id": "acc-admin-refresh"
+        });
+        std::fs::write(
+            guard.dir.join("accounts.json"),
+            serde_json::to_string_pretty(&seeded_index).unwrap(),
+        )
+        .unwrap();
+        state.token_manager.load_accounts().await.unwrap();
+        assert_eq!(state.token_manager.len(), 1);
+
+        // Clear accounts.json so refresh_all_quotas_logic stays offline while token_manager holds stale state.
+        std::fs::write(
+            guard.dir.join("accounts.json"),
+            r#"{"version":"2.0","accounts":[],"current_account_id":null}"#,
+        )
+        .unwrap();
+
+        let prior_ts = 1_700_000_000_i64;
+        crate::modules::auto_refresh::record_refresh_timestamp(prior_ts);
+
+        // 1. Reject concurrent invocation with 409 Conflict when another refresh holds the global lock.
+        let held = crate::modules::auto_refresh::try_acquire_refresh_lock()
+            .expect("refresh lock should be free");
+        let rejected =
+            match super::admin_refresh_all_quotas(axum::extract::State(state.clone())).await {
+                Ok(_) => panic!("admin_refresh_all_quotas must reject concurrent refresh"),
+                Err(err) => err,
+            };
+        assert_eq!(rejected.0, axum::http::StatusCode::CONFLICT);
+        assert!(
+            rejected.1 .0.error.contains("already in progress"),
+            "unexpected conflict error message: {}",
+            rejected.1 .0.error
+        );
+        assert_eq!(
+            crate::modules::auto_refresh::get_last_refresh_timestamp(),
+            prior_ts
+        );
+        assert_eq!(state.token_manager.len(), 1);
+        drop(held);
+
+        // 2. When unlocked, admin_refresh_all_quotas succeeds, updates refresh timestamp, reloads pool, and releases lock.
+        let response = super::admin_refresh_all_quotas(axum::extract::State(state.clone()))
+            .await
+            .expect("unlocked admin_refresh_all_quotas should succeed")
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(
+            !crate::modules::auto_refresh::is_refreshing(),
+            "refresh lock must be released after completion"
+        );
+        assert!(
+            crate::modules::auto_refresh::get_last_refresh_timestamp() > prior_ts,
+            "admin_refresh_all_quotas must update auto_refresh timestamp"
+        );
+        assert_eq!(
+            state.token_manager.len(),
+            0,
+            "admin_refresh_all_quotas must reload token_manager pool"
         );
     }
 }

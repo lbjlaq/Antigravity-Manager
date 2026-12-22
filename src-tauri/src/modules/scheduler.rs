@@ -411,11 +411,7 @@ pub fn start_scheduler(
 
                     // Refresh UI
                     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    let _ = crate::commands::refresh_all_quotas_background_internal(
-                        &state_for_warmup,
-                        handle_for_warmup,
-                    )
-                    .await;
+                    let _ = refresh_quotas_after_warmup(&state_for_warmup, handle_for_warmup).await;
                 });
             }
 
@@ -428,6 +424,21 @@ pub fn start_scheduler(
             }
         }
     });
+}
+
+/// 预热结束后在全局配额刷新互斥锁保护下触发全量刷新；若已有刷新任务在运行中则跳过并返回 `false`。
+async fn refresh_quotas_after_warmup(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+) -> bool {
+    let Some(_guard) = crate::modules::auto_refresh::try_acquire_refresh_lock() else {
+        logger::log_info(
+            "[Scheduler] A quota refresh task is already in progress after weekly warmup, skipping duplicate refresh",
+        );
+        return false;
+    };
+    let _ = crate::commands::refresh_all_quotas_background_internal(proxy_state, app_handle).await;
+    true
 }
 
 /// Trigger immediate smart warmup check for a single account (e.g. on manual trigger / recovered event)
@@ -704,5 +715,19 @@ mod tests {
         // Non-empty malformed strings must never trigger premature cold-start warmups
         assert_eq!(weekly_warmup_cycle_id("2026/99/99 invalid", reset_ts), None);
         assert_eq!(weekly_warmup_cycle_id("pending", reset_ts), None);
+    }
+
+    #[tokio::test]
+    async fn refresh_quotas_after_warmup_skips_when_refresh_lock_is_already_held() {
+        let held = crate::modules::auto_refresh::try_acquire_refresh_lock()
+            .expect("refresh lock should be available in test");
+        let proxy_state = crate::commands::proxy::ProxyServiceState::new();
+        let ran = refresh_quotas_after_warmup(&proxy_state, None).await;
+        assert!(
+            !ran,
+            "post-warmup refresh must skip when another refresh already holds the global lock"
+        );
+        drop(held);
+        assert!(!crate::modules::auto_refresh::is_refreshing());
     }
 }
