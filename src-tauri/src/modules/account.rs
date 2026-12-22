@@ -288,6 +288,142 @@ mod tests {
         std::env::remove_var("ABV_DATA_DIR");
     }
 
+    #[test]
+    fn test_fetch_quota_with_retry_forces_refresh_and_retries_on_401() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let mut account = create_probe_test_account("quota-401-retry");
+        account.token.access_token = "stale-token".to_string();
+        account.token.expiry_timestamp = chrono::Utc::now().timestamp() + 3600;
+        account.last_ban_probed_at = Some(chrono::Utc::now().timestamp());
+        save_account(&account).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let account_id_srv = account.id.clone();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let app = Router::new()
+                .route(
+                    "/models",
+                    post(move |headers: HeaderMap| {
+                        let calls = calls_srv.clone();
+                        let account_id = account_id_srv.clone();
+                        async move {
+                            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                            let auth = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default();
+                            if attempt == 0 {
+                                assert_eq!(auth, "Bearer stale-token");
+                                // Simulate a newer access token becoming available on disk before forced refresh reads it.
+                                let mut latest = load_account(&account_id).unwrap();
+                                latest.token.access_token = "fresh-token".to_string();
+                                save_account(&latest).unwrap();
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    r#"{"error":{"code":401,"status":"UNAUTHENTICATED"}}"#,
+                                )
+                                    .into_response();
+                            }
+                            assert_eq!(auth, "Bearer fresh-token");
+                            axum::Json(serde_json::json!({
+                                "models": {
+                                    "gemini-3.8-flash": {
+                                        "quotaInfo": { "remainingFraction": 0.75 }
+                                    }
+                                }
+                            }))
+                            .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/summary",
+                    post(|| async { axum::Json(serde_json::json!({"groups": []})) }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = rquest::Client::builder().no_proxy().build().unwrap();
+            let health = Arc::new(crate::proxy::upstream::client::EndpointHealthTracker::new(
+                Duration::from_secs(60),
+            ));
+            let models_url = format!("http://{address}/models");
+            let summary_url = format!("http://{address}/summary");
+
+            let quota = tokio::time::timeout(
+                Duration::from_secs(5),
+                fetch_quota_with_retry_ext_with(
+                    &mut account,
+                    false,
+                    |_, _, _, _| {
+                        Box::pin(async { crate::modules::quota::BanProbeOutcome::Healthy })
+                    },
+                    move |access_token, email, project_id, account_id| {
+                        let client = client.clone();
+                        let health = health.clone();
+                        let models_url = models_url.clone();
+                        let summary_url = summary_url.clone();
+                        Box::pin(async move {
+                            crate::modules::quota::fetch_quota_from_endpoints(
+                                &client,
+                                &health,
+                                &[models_url.as_str()],
+                                &[summary_url.as_str()],
+                                &access_token,
+                                &email,
+                                account_id.as_deref(),
+                                project_id,
+                                None,
+                                None,
+                            )
+                            .await
+                        })
+                    },
+                ),
+            )
+            .await
+            .expect("401 retry timed out")
+            .expect("401 must trigger forced refresh and succeed on retry");
+
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(account.token.access_token, "fresh-token");
+            assert_eq!(quota.models.len(), 1);
+            assert_eq!(quota.models[0].percentage, 75);
+
+            server.abort();
+        });
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
+
     #[tokio::test]
     async fn test_unknown_probe_preserves_validation_lock_and_cooldown_does_not_recover() {
         let _guard = SHARED_TEST_ENV_LOCK

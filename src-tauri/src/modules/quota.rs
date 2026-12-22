@@ -625,7 +625,7 @@ fn with_consumer_track(request: rquest::RequestBuilder, enabled: bool) -> rquest
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_quota_from_endpoints(
+pub(crate) async fn fetch_quota_from_endpoints(
     client: &rquest::Client,
     health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
     quota_endpoints: &[&str],
@@ -723,15 +723,18 @@ async fn fetch_quota_from_endpoints(
                             "Quota API {} returned {}, falling back to next endpoint",
                             ep_url, status
                         ));
-                        last_error = Some(AppError::Unknown(format!("HTTP {} - {}", status, text)));
+                        last_error = Some(AppError::Network(
+                            format!("HTTP {} - {}", status, text),
+                            Some(status.as_u16()),
+                        ));
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         continue; // 换下一个 endpoint
                     }
 
-                    return Err(AppError::Unknown(format!(
-                        "API Error: {} - {}",
-                        status, text
-                    )));
+                    return Err(AppError::Network(
+                        format!("API Error: {} - {}", status, text),
+                        Some(status.as_u16()),
+                    ));
                 }
 
                 health_tracker.mark_success(ep_url);
@@ -2856,6 +2859,105 @@ mod tests {
                 "an HTML 403 with no fallback must fail the refresh, got {result:?}",
             );
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_quota_preserves_http_status_on_401_and_429() {
+        use axum::{http::StatusCode, routing::post, Router};
+        use std::time::Duration;
+
+        let app = Router::new()
+            .route(
+                "/models-401",
+                post(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":{"code":401,"message":"Invalid credentials","status":"UNAUTHENTICATED"}}"#,
+                    )
+                }),
+            )
+            .route(
+                "/models-429",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        r#"{"error":{"code":429,"message":"Rate limited","status":"RESOURCE_EXHAUSTED"}}"#,
+                    )
+                }),
+            )
+            .route(
+                "/models-500",
+                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "upstream error") }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+
+        let url_401 = format!("http://{address}/models-401");
+        let err_401 = fetch_quota_from_endpoints(
+            &client,
+            &health,
+            &[url_401.as_str()],
+            &[],
+            "stale-token",
+            "user@example.invalid",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("401 response must return error");
+        assert!(
+            matches!(err_401, crate::error::AppError::Network(ref msg, Some(401)) if msg.contains("UNAUTHENTICATED")),
+            "401 response must return AppError::Network(_, Some(401)) so callers trigger forced refresh, got: {err_401:?}"
+        );
+
+        let url_429 = format!("http://{address}/models-429");
+        let err_429 = fetch_quota_from_endpoints(
+            &client,
+            &health,
+            &[url_429.as_str()],
+            &[],
+            "token",
+            "user@example.invalid",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("429 response must return error");
+        assert!(
+            matches!(err_429, crate::error::AppError::Network(ref msg, Some(429)) if msg.contains("RESOURCE_EXHAUSTED")),
+            "429 response must return AppError::Network(_, Some(429)), got: {err_429:?}"
+        );
+
+        let url_500 = format!("http://{address}/models-500");
+        let err_500 = fetch_quota_from_endpoints(
+            &client,
+            &health,
+            &[url_500.as_str()],
+            &[],
+            "token",
+            "user@example.invalid",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("500 response must return error");
+        assert!(
+            matches!(err_500, crate::error::AppError::Network(_, Some(500))),
+            "500 response must preserve HTTP status code, got: {err_500:?}"
+        );
 
         server.abort();
     }
