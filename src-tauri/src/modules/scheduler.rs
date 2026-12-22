@@ -411,7 +411,7 @@ pub fn start_scheduler(
 
                     // Refresh UI
                     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    let _ = crate::commands::refresh_all_quotas_internal(
+                    let _ = crate::commands::refresh_all_quotas_background_internal(
                         &state_for_warmup,
                         handle_for_warmup,
                     )

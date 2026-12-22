@@ -3252,6 +3252,147 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_refresh_all_quotas_background_logic_skips_disabled_accounts() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        create_account_file(dir.path(), "disabled-acc", "disabled@example.com");
+        let mut account = load_account("disabled-acc").unwrap();
+        account.disabled = true;
+        account.disabled_at = Some(1_700_000_000);
+        account.disabled_reason = Some("invalid_grant: Bad Request".to_string());
+        save_account(&account).unwrap();
+
+        let index = AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![AccountSummary {
+                id: account.id.clone(),
+                email: account.email.clone(),
+                name: None,
+                disabled: true,
+                proxy_disabled: false,
+                protected_models: HashSet::new(),
+                created_at: account.created_at,
+                last_used: account.last_used,
+            }],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: None,
+        };
+        save_account_index(&index).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stats = rt
+            .block_on(super::refresh_all_quotas_background_logic())
+            .unwrap();
+        assert_eq!(
+            stats.total, 0,
+            "background quota refresh must skip permanently disabled accounts"
+        );
+        assert_eq!(stats.failed, 0);
+
+        let reloaded = load_account("disabled-acc").unwrap();
+        assert_eq!(
+            reloaded.disabled_at,
+            Some(1_700_000_000),
+            "background refresh must not touch disabled_at on skipped disabled account"
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
+
+    #[test]
+    fn test_mark_account_disabled_for_invalid_grant_is_idempotent_and_syncs_index() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        create_account_file(dir.path(), "revoked-acc", "revoked@example.com");
+        let mut account = load_account("revoked-acc").unwrap();
+        let index = AccountIndex {
+            version: "2.0".to_string(),
+            accounts: vec![AccountSummary {
+                id: account.id.clone(),
+                email: account.email.clone(),
+                name: None,
+                disabled: false,
+                proxy_disabled: false,
+                protected_models: HashSet::new(),
+                created_at: account.created_at,
+                last_used: account.last_used,
+            }],
+            current_account_id: None,
+            current_target_ide: None,
+            current_classic_account_id: None,
+            current_ide_account_id: None,
+            current_agy_account_id: None,
+            current_acp_account_id: None,
+        };
+        save_account_index(&index).unwrap();
+
+        let err_msg = "Refresh failed: {\"error\": \"invalid_grant\"}";
+        assert!(
+            super::mark_account_disabled_for_invalid_grant(
+                &mut account,
+                err_msg,
+                "token refresh (quota check)"
+            ),
+            "first invalid_grant must disable account and persist"
+        );
+        let original_disabled_at = account.disabled_at.expect("disabled_at must be set");
+        assert!(account.disabled);
+        assert_eq!(
+            account.disabled_reason.as_deref(),
+            Some("invalid_grant: Refresh failed: {\"error\": \"invalid_grant\"}")
+        );
+
+        let synced_index = load_account_index().unwrap();
+        assert!(
+            synced_index.accounts[0].disabled,
+            "accounts.json index must immediately sync disabled=true"
+        );
+
+        // Second call with same invalid_grant reason must be a no-op and keep original disabled_at.
+        account.disabled_at = Some(original_disabled_at - 3600);
+        save_account(&account).unwrap();
+        assert!(
+            !super::mark_account_disabled_for_invalid_grant(
+                &mut account,
+                err_msg,
+                "token refresh (quota check)"
+            ),
+            "repeated invalid_grant with identical reason must skip redundant write"
+        );
+        let reloaded = load_account("revoked-acc").unwrap();
+        assert_eq!(
+            reloaded.disabled_at,
+            Some(original_disabled_at - 3600),
+            "original disabled_at must not be overwritten on repeat invalid_grant"
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
 }
 
 /// Global account write lock to prevent corruption during concurrent operations
@@ -5783,11 +5924,11 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
             Ok(t) => t,
             Err(e) => {
                 if e.contains("invalid_grant") && !account.token.has_independent_channel() {
-                    account.disabled = true;
-                    account.disabled_at = Some(chrono::Utc::now().timestamp());
-                    account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                    let _ = save_account(&account);
-                    crate::proxy::server::trigger_account_reload(&account.id);
+                    mark_account_disabled_for_invalid_grant(
+                        &mut account,
+                        &e,
+                        "token refresh (CLI preflight)",
+                    );
                 }
                 return Err(AppError::OAuth(e));
             }
@@ -5810,11 +5951,11 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
                 .await
                 .map_err(|e| {
                     if e.contains("invalid_grant") && !account.token.has_independent_channel() {
-                        account.disabled = true;
-                        account.disabled_at = Some(chrono::Utc::now().timestamp());
-                        account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                        let _ = save_account(&account);
-                        crate::proxy::server::trigger_account_reload(&account.id);
+                        mark_account_disabled_for_invalid_grant(
+                            &mut account,
+                            &e,
+                            "forced refresh (CLI preflight)",
+                        );
                     }
                     AppError::OAuth(e)
                 })?;
@@ -7618,6 +7759,49 @@ pub async fn fetch_quota_with_retry_ext(
     fetch_quota_with_retry_ext_with(account, force_probe, probe_transport, quota_transport).await
 }
 
+/// 幂等地将遭遇 OAuth `invalid_grant` 的账号标记为停用并同步 `accounts.json` 索引。
+///
+/// 若账号此前已因同一原因处于 `disabled` 状态，则保留原始 `disabled_at`、跳过重复写盘与重载，
+/// 避免错误日志刷屏和无意义的磁盘 I/O。返回 `true` 表示本次写入了状态变更。
+fn mark_account_disabled_for_invalid_grant(account: &mut Account, err: &str, phase: &str) -> bool {
+    let reason = format!("invalid_grant: {}", err);
+    if account.disabled && account.disabled_reason.as_deref() == Some(reason.as_str()) {
+        modules::logger::log_warn(&format!(
+            "Account {} remains disabled due to invalid_grant during {} (skipping redundant write)",
+            account.email, phase
+        ));
+        return false;
+    }
+
+    modules::logger::log_error(&format!(
+        "Disabling account {} due to invalid_grant during {}",
+        account.email, phase
+    ));
+    let was_disabled = account.disabled;
+    account.disabled = true;
+    if !was_disabled || account.disabled_at.is_none() {
+        account.disabled_at = Some(chrono::Utc::now().timestamp());
+    }
+    account.disabled_reason = Some(reason);
+
+    {
+        // 与 commit_refresh / save_quota_metadata 保持一致的锁序：ACCOUNT_INDEX_LOCK -> get_account_lock
+        let _index_lock = lock_account_file_updates().ok();
+        let _ = save_account(account);
+        if let Ok(mut index) = load_account_index() {
+            if let Some(summary) = index.accounts.iter_mut().find(|a| a.id == account.id) {
+                if !summary.disabled {
+                    summary.disabled = true;
+                    let _ = save_account_index(&index);
+                }
+            }
+        }
+    }
+
+    crate::proxy::server::trigger_account_reload(&account.id);
+    true
+}
+
 async fn fetch_quota_with_retry_ext_with<P, FQ>(
     account: &mut Account,
     force_probe: bool,
@@ -7636,15 +7820,7 @@ where
         Ok(t) => t,
         Err(e) => {
             if e.contains("invalid_grant") && !account.token.has_independent_channel() {
-                modules::logger::log_error(&format!(
-                    "Disabling account {} due to invalid_grant during token refresh (quota check)",
-                    account.email
-                ));
-                account.disabled = true;
-                account.disabled_at = Some(chrono::Utc::now().timestamp());
-                account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                let _ = save_account(account);
-                crate::proxy::server::trigger_account_reload(&account.id);
+                mark_account_disabled_for_invalid_grant(account, &e, "token refresh (quota check)");
             }
             return Err(AppError::OAuth(e));
         }
@@ -7797,15 +7973,11 @@ where
                     Ok(t) => t,
                     Err(e) => {
                         if e.contains("invalid_grant") && !account.token.has_independent_channel() {
-                            modules::logger::log_error(&format!(
-                                "Disabling account {} due to invalid_grant during forced refresh (quota check)",
-                                account.email
-                            ));
-                            account.disabled = true;
-                            account.disabled_at = Some(chrono::Utc::now().timestamp());
-                            account.disabled_reason = Some(format!("invalid_grant: {}", e));
-                            let _ = save_account(account);
-                            crate::proxy::server::trigger_account_reload(&account.id);
+                            mark_account_disabled_for_invalid_grant(
+                                account,
+                                &e,
+                                "forced refresh (quota check)",
+                            );
                         }
                         return Err(AppError::OAuth(e));
                     }
@@ -7946,19 +8118,27 @@ pub(crate) fn compute_refresh_slot_delays_ms(
     (initial_ms, post_ms)
 }
 
-/// Core logic to batch refresh all account quotas (decoupled from Tauri status)
+/// Core logic to batch refresh all account quotas (manual forced re-sync, includes disabled accounts)
 pub async fn refresh_all_quotas_logic() -> Result<RefreshStats, String> {
-    refresh_quotas_internal(None).await
+    refresh_quotas_internal(None, true).await
+}
+
+/// Background batch quota refresh (skips permanently disabled accounts such as OAuth `invalid_grant`)
+pub async fn refresh_all_quotas_background_logic() -> Result<RefreshStats, String> {
+    refresh_quotas_internal(None, false).await
 }
 
 /// Refresh quota only for the explicitly specified account IDs (never touches other pool accounts)
 pub async fn refresh_accounts_quotas_by_ids(
     account_ids: &[String],
 ) -> Result<RefreshStats, String> {
-    refresh_quotas_internal(Some(account_ids)).await
+    refresh_quotas_internal(Some(account_ids), true).await
 }
 
-async fn refresh_quotas_internal(target_ids: Option<&[String]>) -> Result<RefreshStats, String> {
+async fn refresh_quotas_internal(
+    target_ids: Option<&[String]>,
+    include_disabled: bool,
+) -> Result<RefreshStats, String> {
     use futures::stream::{self, StreamExt};
     let start = std::time::Instant::now();
 
@@ -8014,9 +8194,17 @@ async fn refresh_quotas_internal(target_ids: Option<&[String]>) -> Result<Refres
                 }
             }
 
-            // [MOD] Now we allow refreshing disabled and proxy_disabled accounts
-            // to support forced re-sync from UI.
-            //
+            // 后台自动刷新/启动刷新/定时任务跳过已停用账号（例如 OAuth invalid_grant，
+            // 未重新授权前不可能自愈，避免每周期反复请求 Google OAuth、覆写 disabled_at 与刷屏日志）；
+            // 手动全量刷新与按 ID 显式刷新仍保留 include_disabled = true 以支持 UI 强制重同步。
+            if !include_disabled && account.disabled {
+                crate::modules::logger::log_info(&format!(
+                    "  - Skipping {} (disabled account in background refresh)",
+                    account.email
+                ));
+                return false;
+            }
+
             // 验证锁在冷却期内不重复探测；冷却到期后必须重新探测，
             // 但不会仅因时间到期就解除锁或放行账号。
             if account.validation_blocked {

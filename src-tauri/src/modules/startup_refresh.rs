@@ -91,7 +91,9 @@ pub fn spawn_startup_quota_refresh(
             account_count
         ));
 
-        match crate::commands::refresh_all_quotas_internal(&proxy_state, app_handle).await {
+        match crate::commands::refresh_all_quotas_background_internal(&proxy_state, app_handle)
+            .await
+        {
             Ok(stats) => logger::log_info(&format!(
                 "[StartupRefresh] Startup quota refresh completed: {}/{} success, {} failed",
                 stats.success, stats.total, stats.failed

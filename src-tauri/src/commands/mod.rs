@@ -426,7 +426,27 @@ pub async fn refresh_all_quotas_internal(
     proxy_state: &crate::commands::proxy::ProxyServiceState,
     app_handle: Option<tauri::AppHandle>,
 ) -> Result<RefreshStats, String> {
-    let stats = modules::account::refresh_all_quotas_logic().await?;
+    refresh_all_quotas_with_options(proxy_state, app_handle, true).await
+}
+
+/// 后台自动/启动/调度刷新全部配额（跳过已因 invalid_grant 等停用的账号）
+pub async fn refresh_all_quotas_background_internal(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+) -> Result<RefreshStats, String> {
+    refresh_all_quotas_with_options(proxy_state, app_handle, false).await
+}
+
+async fn refresh_all_quotas_with_options(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    include_disabled: bool,
+) -> Result<RefreshStats, String> {
+    let stats = if include_disabled {
+        modules::account::refresh_all_quotas_logic().await?
+    } else {
+        modules::account::refresh_all_quotas_background_logic().await?
+    };
 
     // 记录刷新完成时间戳，供后台自动刷新调度器对齐周期 (Fixes #3958)
     modules::auto_refresh::record_refresh_timestamp(chrono::Utc::now().timestamp());
