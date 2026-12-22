@@ -506,8 +506,9 @@ export function getGroupQuotaSummaries(
             };
         }
 
-        // 企业账号走 Vertex AI 组织资源池，没有个人 5H/Weekly 滑动窗口约束，统一展示为 100% 满额可用
-        if (isEnterpriseTier && matchedForSummary.length > 0) {
+        // 企业账号（如传统 Vertex AI 组织资源池）在未下发具体 5H/Weekly 滑动窗口数值时，展示为 100% 满额可用；
+        // 但若上游明确下发了数值配额（如 Gemini Team Standard/Premium 的独立 5H/Weekly 桶），则优先展示真实配额与重置时间。
+        if (isEnterpriseTier && raw5h === undefined && effectiveWeekly === undefined && matchedForSummary.length > 0) {
             return {
                 key,
                 labelKey,
