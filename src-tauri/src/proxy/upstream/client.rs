@@ -2096,16 +2096,14 @@ impl UpstreamClient {
         // - 企业 / 自费 GCP 账号: 必须保留 x-goog-user-project: <project_id>，否则 Google Cloud 校验项目归属失败并返回 403 PERMISSION_DENIED
         let is_content_request = matches!(method, "generateContent" | "streamGenerateContent");
         let mut retain_user_project = false;
-        if let Some(proj) = body.get("project").and_then(|v| v.as_str()) {
-            if !proj.is_empty()
-                && proj != "aicode-consumers"
-                && proj != "test-project"
-                && proj != "project-id"
-            {
-                if let Ok(hv) = header::HeaderValue::from_str(proj) {
-                    headers.insert("x-goog-user-project", hv);
-                    retain_user_project = true;
-                }
+        if let Some(proj) = body
+            .get("project")
+            .and_then(|v| v.as_str())
+            .filter(|p| crate::modules::credential_contract::is_custom_gcp_project(Some(p)))
+        {
+            if let Ok(hv) = header::HeaderValue::from_str(proj) {
+                headers.insert("x-goog-user-project", hv);
+                retain_user_project = true;
             }
         }
 
@@ -2140,10 +2138,14 @@ impl UpstreamClient {
         // mark_account_forbidden_with_model 批量误禁双通道账号。与配额链路 quota.rs
         // 中 with_consumer_track 的判定口径保持一致，在 Pipeline 统一出站点注入，
         // 覆盖反代（四协议适配器）与预热全部流量。
-        if body.get("project").and_then(|v| v.as_str()) == Some("aicode-consumers") {
+        if let Some(track) = crate::modules::credential_contract::account_track_header_value(
+            body.get("project").and_then(|v| v.as_str()),
+        ) {
             headers.insert(
-                header::HeaderName::from_static("x-aicode-account-track"),
-                header::HeaderValue::from_static("consumer"),
+                header::HeaderName::from_static(
+                    crate::modules::credential_contract::ACCOUNT_TRACK_HEADER_LOWER,
+                ),
+                header::HeaderValue::from_static(track),
             );
         }
 

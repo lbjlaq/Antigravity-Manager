@@ -271,9 +271,12 @@ pub async fn probe_account_ban(
             .json(&payload);
         // [Issue #4357] 消费级账号（aicode-consumers）探针请求同样必须携带轨道头，
         // 否则 Unified(884) 双通道账号会被误判为 403 封禁；企业/GCP 账号保持原样。
-        let response = with_consumer_track(request, project_id == Some("aicode-consumers"))
-            .send()
-            .await;
+        let response = with_consumer_track(
+            request,
+            crate::modules::credential_contract::is_consumer_project(project_id),
+        )
+        .send()
+        .await;
 
         match response {
             Ok(response) => {
@@ -406,7 +409,7 @@ async fn fetch_project_id(
     let consumer = account_id
         .and_then(|id| crate::modules::load_account(id).ok())
         .is_some_and(|a| {
-            a.token.project_id.as_deref() == Some("aicode-consumers")
+            crate::modules::credential_contract::is_consumer_project(a.token.project_id.as_deref())
                 || (!a.token.is_gcp_tos
                     && (a.token.key() == crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY
                         || a.quota
@@ -618,7 +621,10 @@ pub async fn fetch_quota_with_cache(
 
 fn with_consumer_track(request: rquest::RequestBuilder, enabled: bool) -> rquest::RequestBuilder {
     if enabled {
-        request.header("X-Aicode-Account-Track", "consumer")
+        request.header(
+            crate::modules::credential_contract::ACCOUNT_TRACK_HEADER,
+            crate::modules::credential_contract::ACCOUNT_TRACK_CONSUMER,
+        )
     } else {
         request
     }
@@ -658,10 +664,13 @@ async fn fetch_quota_from_endpoints(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
             );
-        match with_consumer_track(request, project_id.as_deref() == Some("aicode-consumers"))
-            .json(&payload)
-            .send()
-            .await
+        match with_consumer_track(
+            request,
+            crate::modules::credential_contract::is_consumer_project(project_id.as_deref()),
+        )
+        .json(&payload)
+        .send()
+        .await
         {
             Ok(response) => {
                 // Convert HTTP error status to AppError
@@ -1433,7 +1442,8 @@ async fn fetch_quota_summary(
     let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
 
     let mut denied = false;
-    let mut consumer = payload["project"].as_str() == Some("aicode-consumers");
+    let mut consumer =
+        crate::modules::credential_contract::is_consumer_project(payload["project"].as_str());
     let mut endpoints = candidate_endpoints.iter().enumerate();
     let mut retry = None;
     while let Some((ep_idx, ep_url)) = retry.take().or_else(|| endpoints.next()) {

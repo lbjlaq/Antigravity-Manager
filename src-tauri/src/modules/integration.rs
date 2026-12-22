@@ -2048,18 +2048,8 @@ fn unified_app_payload(
     account: &crate::models::Account,
     macos: bool,
 ) -> Result<String, String> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let raw = raw.trim();
-    let encoded = macos && raw.starts_with("go-keyring-base64:");
-    let decoded = if let Some(value) = raw.strip_prefix("go-keyring-base64:") {
-        let bytes = STANDARD
-            .decode(value.trim())
-            .map_err(|e| format!("Failed to decode unified credential base64: {}", e))?;
-        String::from_utf8(bytes)
-            .map_err(|e| format!("Unified credential is not valid UTF-8: {}", e))?
-    } else {
-        raw.to_owned()
-    };
+    let (decoded, was_wrapped) = crate::modules::credential_contract::decode_keyring_payload(raw)?;
+    let encoded = macos && was_wrapped;
     let mut value: serde_json::Value = serde_json::from_str(&decoded)
         .map_err(|e| format!("Unified credential is not valid JSON: {}", e))?;
     let object = value
@@ -2106,11 +2096,9 @@ fn unified_app_payload(
     );
     let json = serde_json::to_string(&value)
         .map_err(|e| format!("Failed to serialize unified credential: {}", e))?;
-    Ok(if encoded {
-        format!("go-keyring-base64:{}", STANDARD.encode(json))
-    } else {
-        json
-    })
+    Ok(crate::modules::credential_contract::encode_keyring_payload(
+        &json, encoded,
+    ))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2196,27 +2184,20 @@ mod unified_linux_args {
         ["service", "gemini", "username", "antigravity-unified"];
     // [FIX #4364] Align with legacy #3418: agy CLI reads unified tokens strictly from
     // the `login` collection when both `login` and `Default` exist in Secret Service.
-    pub(super) const LOGIN_COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
+    pub(super) const LOGIN_COLLECTION: &str =
+        crate::modules::credential_contract::LINUX_LOGIN_COLLECTION;
 
     pub(super) fn store_args(collection: Option<&str>) -> Vec<String> {
-        let mut args = vec!["store".to_string()];
-        if let Some(col) = collection {
-            args.push(format!("--collection={col}"));
-            args.push("--label=Password for 'antigravity-unified' on 'gemini'".to_string());
-        } else {
-            args.push("--label=Antigravity Unified".to_string());
-        }
-        args.extend(ATTRIBUTES.iter().map(|s| (*s).to_string()));
-        args
+        crate::modules::credential_contract::linux_secret_tool_store_args(
+            collection,
+            "Password for 'antigravity-unified' on 'gemini'",
+            "Antigravity Unified",
+            &ATTRIBUTES,
+        )
     }
 
     pub(super) fn lookup_args(collection: Option<&str>) -> Vec<String> {
-        let mut args = vec!["lookup".to_string()];
-        if let Some(col) = collection {
-            args.push(format!("--collection={col}"));
-        }
-        args.extend(ATTRIBUTES.iter().map(|s| (*s).to_string()));
-        args
+        crate::modules::credential_contract::linux_secret_tool_lookup_args(collection, &ATTRIBUTES)
     }
 
     pub(super) fn lookup_with_fallback<F>(mut read_collection: F) -> Result<Option<String>, String>
@@ -2319,12 +2300,7 @@ where
             "token": {}
         })
         .to_string();
-        if macos {
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
-            format!("go-keyring-base64:{}", STANDARD.encode(template))
-        } else {
-            template
-        }
+        crate::modules::credential_contract::encode_keyring_payload(&template, macos)
     });
     let updated = unified_app_payload(&old, account, macos)
         .map_err(|e| format!("Unsupported unified credential format: {}", e))?;
@@ -2599,9 +2575,8 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
     // 2. 跨平台凭据注入
     #[cfg(target_os = "macos")]
     {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let encoded_payload = STANDARD.encode(&payload_json);
-        let full_keyring_value = format!("go-keyring-base64:{}", encoded_payload);
+        let full_keyring_value =
+            crate::modules::credential_contract::encode_keyring_payload(&payload_json, true);
 
         // 2.1 macOS Keychain Access (via native Security.framework FFI so tokens never hit argv or 4KB stdin limits)
         write_macos_keychain_generic_password("gemini", "antigravity", &full_keyring_value)?;
@@ -2699,14 +2674,14 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
                                    payload: &[u8]|
          -> Result<(), String> {
             let mut cmd = Command::new("secret-tool");
-            cmd.arg("store");
-            if let Some(col) = collection_opt {
-                cmd.arg(format!("--collection={}", col));
-                cmd.arg("--label=Password for 'antigravity' on 'gemini'");
-            } else {
-                cmd.arg("--label=gemini");
-            }
-            cmd.args(["service", "gemini", "username", "antigravity"]);
+            cmd.args(
+                crate::modules::credential_contract::linux_secret_tool_store_args(
+                    collection_opt,
+                    "Password for 'antigravity' on 'gemini'",
+                    "gemini",
+                    &["service", "gemini", "username", "antigravity"],
+                ),
+            );
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
@@ -2768,7 +2743,7 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
 
         // 1. 优先尝试写入 'login' 集合（agy CLI 所需）
         let login_res = store_to_collection(
-            Some("/org/freedesktop/secrets/collection/login"),
+            Some(crate::modules::credential_contract::LINUX_LOGIN_COLLECTION),
             payload_json.as_bytes(),
         );
 
@@ -3233,7 +3208,6 @@ fn read_system_credentials(
 
     #[cfg(target_os = "macos")]
     {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
         let secret_str =
             match read_macos_keychain_generic_password("gemini", "antigravity", bypass_cache) {
                 KeychainLookupOutcome::Found(secret) => secret,
@@ -3247,15 +3221,8 @@ fn read_system_credentials(
                 }
             };
 
-        let payload_str = if secret_str.starts_with("go-keyring-base64:") {
-            let b64_part = &secret_str["go-keyring-base64:".len()..];
-            let decoded = STANDARD
-                .decode(b64_part)
-                .map_err(|e| format!("Base64 decode failed: {}", e))?;
-            String::from_utf8(decoded).map_err(|e| format!("UTF-8 decode failed: {}", e))?
-        } else {
-            secret_str
-        };
+        let (payload_str, _) =
+            crate::modules::credential_contract::decode_keyring_payload(&secret_str)?;
 
         return parse_keyring_payload(&payload_str);
     }
