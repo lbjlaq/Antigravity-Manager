@@ -588,6 +588,7 @@ pub fn is_non_account_endpoint_forbidden(error_text: &str) -> bool {
         || lower.contains("sandbox service lockdown")
         || lower.contains("go/service-lockdown")
         || lower.contains("columbo403.corp.google.com")
+        || lower.contains("columbo403-link")
         || lower.contains("acl_name=uberproxy")
         || (lower.contains("error code 69") && lower.contains("sandbox"))
     {
@@ -676,6 +677,56 @@ pub(crate) fn clean_model_token(token: &str) -> Option<String> {
         return Some(token.to_string());
     }
     None
+}
+
+/// 校验持久化或待保留的 `forbidden_models` scope 是否为合法模型标识/家族名。
+///
+/// PR #4259 之前的旧版本可能将 ÜberProxy HTML ID（如 `"columbo403-link"`）或报错文本中的邮箱
+/// （如 `"gemini-code-assist-user-feedback@google.com"`）持久化写入 `forbidden_models`。
+/// 该守卫仅识别并剔除绝对不可能是合法模型/家族的脏数据，真实模型级 403（如 `gemini-4-hydrogen`、
+/// `claude-3-5-sonnet`、`claude`、`o4-mini`、`gpt-oss-120b`、`imagen` 等）保持完整不受影响。
+pub(crate) fn is_valid_forbidden_model_scope(scope: &str) -> bool {
+    let trimmed = scope.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    clean_model_token(trimmed).is_some_and(|cleaned| cleaned.eq_ignore_ascii_case(trimmed))
+}
+
+/// 原地清理账号 JSON 对象中的无效 `forbidden_models` 条目，仅修改 `forbidden_models` 字段以保留并发更新。
+/// 返回 `true` 表示字段发生了实际清理。
+pub(crate) fn sanitize_forbidden_models_in_json(doc: &mut serde_json::Value) -> bool {
+    let Some(obj) = doc.as_object_mut() else {
+        return false;
+    };
+    let Some(arr) = obj.get("forbidden_models").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    let original_len = arr.len();
+    let mut seen = HashSet::new();
+    let cleaned: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|s| is_valid_forbidden_model_scope(s))
+        .filter(|s| seen.insert((*s).to_string()))
+        .map(str::to_string)
+        .collect();
+    if cleaned.len() == original_len {
+        return false;
+    }
+    if cleaned.is_empty() {
+        obj.remove("forbidden_models");
+    } else {
+        obj.insert("forbidden_models".to_string(), serde_json::json!(cleaned));
+    }
+    true
 }
 
 /// 从 403/禁用原因中提取可冻结的具体模型 scope。
@@ -1043,6 +1094,22 @@ impl Account {
 
     pub fn is_model_forbidden(&self, model: &str) -> bool {
         is_model_forbidden_by_scopes(model, &self.forbidden_models)
+    }
+
+    /// 清理 `forbidden_models` 中绝对无效的非模型垃圾条目（如旧版本遗留的 `"columbo403-link"`），
+    /// 保留所有合法模型与家族级 403 锁定。返回被移除的条目列表（已排序）。
+    pub(crate) fn sanitize_forbidden_models(&mut self) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.forbidden_models.retain(|scope| {
+            if is_valid_forbidden_model_scope(scope) {
+                true
+            } else {
+                removed.push(scope.clone());
+                false
+            }
+        });
+        removed.sort();
+        removed
     }
 
     /// 验证锁是否生效。
@@ -2108,6 +2175,9 @@ mod tests {
         assert!(is_non_account_endpoint_forbidden(
             "See go/service-lockdown or https://columbo403.corp.google.com/up403?acl_name=uberproxy"
         ));
+        assert!(is_non_account_endpoint_forbidden(
+            "let columbo403 = document.getElementById('columbo403-link');"
+        ));
         assert!(is_non_account_403_error("User location is not supported"));
 
         // 绝不误放行真实账号级 / 模型级 403
@@ -2186,6 +2256,94 @@ mod tests {
             forbidden_model_scope("Forbidden (403): o3 access denied"),
             Some("o3".to_string())
         );
+    }
+
+    #[test]
+    fn sanitize_forbidden_models_removes_only_invalid_non_model_scopes() {
+        assert!(!is_valid_forbidden_model_scope("columbo403-link"));
+        assert!(!is_valid_forbidden_model_scope("foo4-bar"));
+        assert!(!is_valid_forbidden_model_scope(
+            "gemini-code-assist-user-feedback@google.com"
+        ));
+        assert!(!is_valid_forbidden_model_scope(
+            "https://columbo403.corp.google.com/up403"
+        ));
+        assert!(!is_valid_forbidden_model_scope(""));
+        assert!(!is_valid_forbidden_model_scope("   "));
+        assert!(!is_valid_forbidden_model_scope("gemini 3 pro"));
+
+        for valid in [
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.1-pro",
+            "claude-3-5-sonnet",
+            "claude-opus-4-6-thinking",
+            "claude",
+            "gemini",
+            "gpt-oss-120b",
+            "o1-preview",
+            "o3-mini",
+            "o4-mini",
+            "imagen-3.0-generate-001",
+            "Gemini-3-Pro",
+        ] {
+            assert!(
+                is_valid_forbidden_model_scope(valid),
+                "expected valid forbidden model scope to be preserved: {valid}"
+            );
+        }
+
+        let token = TokenData::new(
+            "test".into(),
+            "test".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new("test".into(), "test@test.invalid".into(), token);
+        account.forbidden_models.insert("columbo403-link".into());
+        account
+            .forbidden_models
+            .insert("gemini-code-assist-user-feedback@google.com".into());
+        account.forbidden_models.insert("gemini-4-hydrogen".into());
+        account.forbidden_models.insert("claude-3-5-sonnet".into());
+
+        let removed = account.sanitize_forbidden_models();
+        assert_eq!(
+            removed,
+            vec![
+                "columbo403-link".to_string(),
+                "gemini-code-assist-user-feedback@google.com".to_string()
+            ]
+        );
+        assert!(!account.forbidden_models.contains("columbo403-link"));
+        assert!(account.forbidden_models.contains("gemini-4-hydrogen"));
+        assert!(account.forbidden_models.contains("claude-3-5-sonnet"));
+
+        // JSON in-place sanitization removes key when only garbage remains, and preserves valid scopes + sibling fields.
+        let mut pure_garbage = serde_json::json!({
+            "id": "acc-1",
+            "token": { "access_token": "fresh-token" },
+            "forbidden_models": ["columbo403-link"]
+        });
+        assert!(sanitize_forbidden_models_in_json(&mut pure_garbage));
+        assert!(pure_garbage.get("forbidden_models").is_none());
+        assert_eq!(pure_garbage["token"]["access_token"], "fresh-token");
+        assert!(!sanitize_forbidden_models_in_json(&mut pure_garbage));
+
+        let mut mixed = serde_json::json!({
+            "id": "acc-2",
+            "forbidden_models": ["columbo403-link", "gemini-4-hydrogen"]
+        });
+        assert!(sanitize_forbidden_models_in_json(&mut mixed));
+        assert_eq!(
+            mixed["forbidden_models"],
+            serde_json::json!(["gemini-4-hydrogen"])
+        );
+        assert!(!sanitize_forbidden_models_in_json(&mut mixed));
     }
 
     #[test]

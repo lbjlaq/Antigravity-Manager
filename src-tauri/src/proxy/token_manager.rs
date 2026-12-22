@@ -2359,7 +2359,7 @@ impl TokenManager {
             })
             .unwrap_or_default();
 
-        let forbidden_models: HashSet<String> = account
+        let raw_forbidden_models: Vec<String> = account
             .get("forbidden_models")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -2369,6 +2369,34 @@ impl TokenManager {
                     .collect()
             })
             .unwrap_or_default();
+        let mut forbidden_models: HashSet<String> = HashSet::new();
+        let mut removed_invalid_forbidden: Vec<String> = Vec::new();
+        for scope in raw_forbidden_models {
+            if crate::models::account::is_valid_forbidden_model_scope(&scope) {
+                forbidden_models.insert(scope);
+            } else {
+                removed_invalid_forbidden.push(scope);
+            }
+        }
+        if !removed_invalid_forbidden.is_empty() {
+            removed_invalid_forbidden.sort();
+            tracing::info!(
+                "TokenManager: Self-healing invalid forbidden_models for account {} (removed {:?})",
+                email,
+                removed_invalid_forbidden
+            );
+            if let Err(e) = update_account_json(path, |latest| {
+                crate::models::account::sanitize_forbidden_models_in_json(latest);
+            })
+            .await
+            {
+                tracing::warn!(
+                    "TokenManager: Failed to persist sanitized forbidden_models for {}: {}",
+                    email,
+                    e
+                );
+            }
+        }
 
         // [NEW] 提取最近的配额刷新时间（用于排序优化：刷新时间越近优先级越高）
         let reset_time = self.extract_earliest_reset_time(&account);
@@ -9503,6 +9531,99 @@ mod tests {
             matches!(gate, crate::proxy::common::model_gate::ModelGate::Allow(_)),
             "subsequent model_gate check must allow request instead of returning 503, got: {:?}",
             gate
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn load_accounts_self_heals_legacy_columbo403_and_preserves_valid_forbidden_models() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "antigravity-token-manager-test-heal-columbo403-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let accounts_dir = tmp_root.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        let only_garbage_path = accounts_dir.join("acc-columbo.json");
+        let only_garbage_json = serde_json::json!({
+            "id": "acc-columbo",
+            "email": "columbo@example.com",
+            "token": {
+                "access_token": "atk-1",
+                "refresh_token": "rtk-1",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "forbidden_models": ["columbo403-link"],
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            &only_garbage_path,
+            serde_json::to_string_pretty(&only_garbage_json).unwrap(),
+        )
+        .unwrap();
+
+        let mixed_path = accounts_dir.join("acc-mixed.json");
+        let mixed_json = serde_json::json!({
+            "id": "acc-mixed",
+            "email": "mixed@example.com",
+            "token": {
+                "access_token": "atk-2",
+                "refresh_token": "rtk-2",
+                "expires_in": 3600,
+                "expiry_timestamp": now + 3600
+            },
+            "forbidden_models": ["columbo403-link", "claude-3-5-sonnet"],
+            "disabled": false,
+            "proxy_disabled": false,
+            "created_at": now,
+            "last_used": now
+        });
+        std::fs::write(
+            &mixed_path,
+            serde_json::to_string_pretty(&mixed_json).unwrap(),
+        )
+        .unwrap();
+
+        let manager = TokenManager::new(tmp_root.clone());
+        manager.load_accounts().await.unwrap();
+
+        let t1 = manager
+            .tokens
+            .get("acc-columbo")
+            .expect("acc-columbo loaded");
+        assert!(
+            t1.forbidden_models.is_empty(),
+            "columbo403-link must be stripped from in-memory token: {:?}",
+            t1.forbidden_models
+        );
+        drop(t1);
+
+        let t2 = manager.tokens.get("acc-mixed").expect("acc-mixed loaded");
+        assert_eq!(
+            t2.forbidden_models,
+            HashSet::from(["claude-3-5-sonnet".to_string()])
+        );
+        drop(t2);
+
+        let disk_1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&only_garbage_path).unwrap()).unwrap();
+        assert!(
+            disk_1.get("forbidden_models").is_none(),
+            "acc-columbo disk JSON must have invalid forbidden_models removed: {}",
+            disk_1
+        );
+
+        let disk_2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mixed_path).unwrap()).unwrap();
+        assert_eq!(
+            disk_2["forbidden_models"],
+            serde_json::json!(["claude-3-5-sonnet"])
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);

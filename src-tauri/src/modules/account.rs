@@ -1473,6 +1473,76 @@ mod tests {
     }
 
     #[test]
+    fn test_load_account_self_heals_legacy_columbo403_and_preserves_real_model_locks() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        // Case 1: healthy account polluted only with legacy HTML ID "columbo403-link"
+        create_account_file(dir.path(), "columbo-only-acc", "columbo@example.com");
+        let only_path = dir.path().join("accounts").join("columbo-only-acc.json");
+        let mut only_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&only_path).unwrap()).unwrap();
+        only_json["forbidden_models"] = serde_json::json!(["columbo403-link"]);
+        fs::write(
+            &only_path,
+            serde_json::to_string_pretty(&only_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded_only = load_account("columbo-only-acc").expect("load should succeed");
+        assert!(
+            loaded_only.forbidden_models.is_empty(),
+            "legacy columbo403-link must be purged on load: {:?}",
+            loaded_only.forbidden_models
+        );
+        let persisted_only: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&only_path).unwrap()).unwrap();
+        assert!(
+            persisted_only.get("forbidden_models").is_none(),
+            "empty forbidden_models key should be removed from disk: {}",
+            persisted_only
+        );
+
+        // Case 2: disabled account with mixed invalid garbage + legitimate model restriction
+        create_account_file(dir.path(), "columbo-mixed-acc", "mixed@example.com");
+        let mixed_path = dir.path().join("accounts").join("columbo-mixed-acc.json");
+        let mut mixed_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mixed_path).unwrap()).unwrap();
+        mixed_json["disabled"] = serde_json::json!(true);
+        mixed_json["forbidden_models"] = serde_json::json!([
+            "columbo403-link",
+            "gemini-code-assist-user-feedback@google.com",
+            "claude-3-5-sonnet"
+        ]);
+        fs::write(
+            &mixed_path,
+            serde_json::to_string_pretty(&mixed_json).unwrap(),
+        )
+        .unwrap();
+
+        // Also verify calling load_account while holding ACCOUNT_INDEX_LOCK does not deadlock.
+        let loaded_mixed = {
+            let _index_lock = lock_account_file_updates().unwrap();
+            load_account("columbo-mixed-acc").expect("load under index lock must not deadlock")
+        };
+        assert_eq!(
+            loaded_mixed.forbidden_models,
+            HashSet::from(["claude-3-5-sonnet".to_string()])
+        );
+        assert!(loaded_mixed.disabled);
+        let persisted_mixed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mixed_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted_mixed["forbidden_models"],
+            serde_json::json!(["claude-3-5-sonnet"])
+        );
+        assert_eq!(persisted_mixed["disabled"], serde_json::json!(true));
+    }
+
+    #[test]
     fn task_quota_refresh_keeps_unexpired_live_model_limits() {
         let _guard = SHARED_TEST_ENV_LOCK
             .lock()
@@ -3890,6 +3960,24 @@ fn rebuild_index_from_accounts_in_dir(data_dir: &PathBuf) -> Result<AccountIndex
     })
 }
 
+/// 仅在单账号文件锁内重读最新 JSON 并原地清理 `forbidden_models`，
+/// 避免覆盖并发 OAuth 刷新写入的新凭据，同时不获取 `ACCOUNT_INDEX_LOCK` 以杜绝重入死锁。
+fn persist_sanitized_forbidden_models(account_path: &Path, account_id: &str) -> Result<(), String> {
+    let lock = get_account_lock(account_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = fs::read_to_string(account_path)
+        .map_err(|e| format!("failed_to_read_account_data: {}", e))?;
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("failed_to_parse_account_data: {}", e))?;
+    if !crate::models::account::sanitize_forbidden_models_in_json(&mut doc) {
+        return Ok(());
+    }
+    let content = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("failed_to_serialize_account_data: {}", e))?;
+    crate::utils::fs::write_atomic(account_path, content.as_bytes())
+        .map_err(|e| format!("failed_to_save_account_file: {}", e))
+}
+
 /// Load account from a specific path with self-healing support for trailing characters/corrupted suffixes
 fn load_account_at_path(account_path: &PathBuf) -> Result<Account, String> {
     let content = fs::read_to_string(account_path)
@@ -3905,7 +3993,14 @@ fn load_account_at_path(account_path: &PathBuf) -> Result<Account, String> {
                 || err_msg.contains("trailing")
             {
                 let mut de = serde_json::Deserializer::from_str(&content);
-                if let Ok(account) = serde::Deserialize::deserialize(&mut de) {
+                if let Ok(mut account) = <Account as serde::Deserialize>::deserialize(&mut de) {
+                    let removed_forbidden = account.sanitize_forbidden_models();
+                    if !removed_forbidden.is_empty() {
+                        crate::modules::logger::log_info(&format!(
+                            "Self-healing invalid forbidden_models for account {} during trailing-data recovery (removed {:?})",
+                            account.email, removed_forbidden
+                        ));
+                    }
                     crate::modules::logger::log_warn(&format!(
                         "Self-healing account JSON at {:?}: recovered valid account data from trailing characters, saving clean file",
                         account_path
@@ -3917,6 +4012,22 @@ fn load_account_at_path(account_path: &PathBuf) -> Result<Account, String> {
             return Err(format!("failed_to_parse_account_data: {}", err_msg));
         }
     };
+
+    // Self-healing: purge provably invalid non-model tokens (e.g. legacy HTML ID "columbo403-link")
+    // from forbidden_models while preserving all legitimate model/family 403 locks.
+    let removed_forbidden = account.sanitize_forbidden_models();
+    if !removed_forbidden.is_empty() {
+        crate::modules::logger::log_info(&format!(
+            "Self-healing invalid forbidden_models for account {} (removed {:?})",
+            account.email, removed_forbidden
+        ));
+        if let Err(e) = persist_sanitized_forbidden_models(account_path, &account.id) {
+            crate::modules::logger::log_warn(&format!(
+                "Failed to persist sanitized forbidden_models for {}: {}",
+                account.email, e
+            ));
+        }
+    }
 
     // Self-healing: if subscription_tier is missing or unnormalized, heal it and persist to disk
     if let Some(ref mut quota) = account.quota {
