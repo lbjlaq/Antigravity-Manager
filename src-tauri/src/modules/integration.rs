@@ -2196,20 +2196,8 @@ mod unified_linux_args {
         )
     }
 
-    pub(super) fn lookup_args(collection: Option<&str>) -> Vec<String> {
-        crate::modules::credential_contract::linux_secret_tool_lookup_args(collection, &ATTRIBUTES)
-    }
-
-    pub(super) fn lookup_with_fallback<F>(mut read_collection: F) -> Result<Option<String>, String>
-    where
-        F: FnMut(Option<&str>) -> Result<Option<String>, String>,
-    {
-        // Prefer the `login` collection that agy reads; fall back to default only on a clean miss.
-        match read_collection(Some(LOGIN_COLLECTION)) {
-            Ok(Some(val)) => Ok(Some(val)),
-            Ok(None) => read_collection(None),
-            Err(err) => Err(err),
-        }
+    pub(super) fn lookup_args() -> Vec<String> {
+        crate::modules::credential_contract::linux_secret_tool_lookup_args(&ATTRIBUTES)
     }
 
     pub(super) fn store_with_fallback<F>(
@@ -2245,9 +2233,9 @@ mod unified_linux {
         Ok(())
     }
 
-    fn lookup_from_collection(collection: Option<&str>) -> Result<Option<String>, String> {
+    pub(super) fn lookup() -> Result<Option<String>, String> {
         let mut cmd = Command::new("secret-tool");
-        cmd.args(unified_linux_args::lookup_args(collection));
+        cmd.args(unified_linux_args::lookup_args());
         let out = credential_command_output(cmd, None)?;
         if out.status.success() {
             return String::from_utf8(out.stdout)
@@ -2262,10 +2250,6 @@ mod unified_linux {
             "Unified lookup failed ({:?}); check Secret Service and D-Bus",
             out.status.code()
         ))
-    }
-
-    pub(super) fn lookup() -> Result<Option<String>, String> {
-        unified_linux_args::lookup_with_fallback(lookup_from_collection)
     }
 
     pub(super) fn store(value: &str) -> Result<(), String> {
@@ -5504,29 +5488,18 @@ mod tests {
         let store_default = unified_linux_args::store_args(None);
         assert!(!store_default.iter().any(|a| a.starts_with("--collection=")));
 
-        let lookup_login = unified_linux_args::lookup_args(Some(login));
-        assert!(lookup_login.contains(&format!("--collection={login}")));
-        assert!(lookup_login.contains(&"lookup".to_string()));
-
-        // Clean miss on login falls back to default.
-        let mut calls = Vec::new();
-        let val = unified_linux_args::lookup_with_fallback(|col| {
-            calls.push(col.map(str::to_string));
-            Ok(col.is_none().then(|| "default-token".to_string()))
-        })
-        .unwrap();
-        assert_eq!(val.as_deref(), Some("default-token"));
-        assert_eq!(calls, vec![Some(login.to_string()), None]);
-
-        // Operational error on login MUST NOT fall back and masquerade as missing.
-        let mut err_calls = Vec::new();
-        let err = unified_linux_args::lookup_with_fallback(|col| {
-            err_calls.push(col.map(str::to_string));
-            Err("dbus unavailable".to_string())
-        })
-        .unwrap_err();
-        assert_eq!(err, "dbus unavailable");
-        assert_eq!(err_calls, vec![Some(login.to_string())]);
+        let lookup = unified_linux_args::lookup_args();
+        assert_eq!(
+            lookup,
+            vec![
+                "lookup",
+                "service",
+                "gemini",
+                "username",
+                "antigravity-unified"
+            ]
+        );
+        assert!(!lookup.iter().any(|a| a.starts_with("--collection")));
 
         // Store writes both login and default; warn only if login failed while default succeeded.
         let mut writes = Vec::new();
