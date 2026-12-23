@@ -7953,7 +7953,7 @@ impl TokenManager {
                 token_info.oauth_client_key.as_deref(),
             );
 
-            let token_data = crate::models::TokenData::new(
+            let mut token_data = crate::models::TokenData::new(
                 token_info.access_token,
                 refresh_token_clone,
                 token_info.expires_in,
@@ -7964,6 +7964,7 @@ impl TokenManager {
                 token_info.id_token,
             )
             .with_oauth_client_key(token_info.oauth_client_key.clone());
+            token_data.normalize_consumer_unified_client();
 
             crate::modules::account::upsert_account(email_clone, None, token_data)
         })

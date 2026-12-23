@@ -597,6 +597,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_fetch_quota_with_retry_heals_misclassified_gcp_consumer_account() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let mut token = TokenData::new(
+            "fixture-access".into(),
+            "rt-unified-fixture".into(),
+            3600,
+            Some("unified@example.invalid".into()),
+            Some("bamboo-precept-lgxtn".into()),
+            None,
+            true,
+            None,
+        )
+        .with_oauth_client_key(Some(crate::modules::oauth::BUILTIN_GCP_CLIENT_KEY.into()));
+        let legacy = TokenData::new(
+            "fixture-legacy-access".into(),
+            "rt-legacy-fixture".into(),
+            3600,
+            Some("unified@example.invalid".into()),
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(
+            crate::modules::oauth::BUILTIN_ENTERPRISE_CLIENT_KEY.into(),
+        ));
+        token.merge_authorization(&legacy);
+        let mut account = upsert_account("unified@example.invalid".into(), None, token).unwrap();
+
+        let quota = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut account,
+                false,
+                |_, _, _, _| Box::pin(async { crate::modules::quota::BanProbeOutcome::Unknown }),
+                |_, _, _, _| {
+                    Box::pin(async {
+                        Ok((
+                            healthy_test_quota(),
+                            Some(crate::proxy::project_resolver::CONSUMER_PROJECT_ID.to_string()),
+                        ))
+                    })
+                },
+            ),
+        )
+        .await
+        .expect("refresh must not deadlock")
+        .unwrap();
+
+        assert!(!quota.is_forbidden);
+        assert_eq!(
+            account.token.project_id.as_deref(),
+            Some("aicode-consumers")
+        );
+        assert_eq!(
+            account.token.oauth_client_key.as_deref(),
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY)
+        );
+        assert!(!account.token.is_gcp_tos);
+
+        let saved = load_account(&account.id).unwrap();
+        assert_eq!(saved.token.project_id.as_deref(), Some("aicode-consumers"));
+        assert_eq!(
+            saved.token.oauth_client_key.as_deref(),
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY)
+        );
+        assert!(!saved.token.is_gcp_tos);
+        let channels = saved.token.channel_tokens.as_ref().unwrap();
+        assert!(!channels.contains_key(crate::modules::oauth::BUILTIN_GCP_CLIENT_KEY));
+        assert!(!channels[crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY].is_gcp_tos);
+        assert_eq!(
+            channels[crate::modules::oauth::BUILTIN_ENTERPRISE_CLIENT_KEY].refresh_token,
+            "rt-legacy-fixture"
+        );
+
+        // Also heal when project_id is already aicode-consumers but client/flag remained stale.
+        let mut stale = saved;
+        stale.token.oauth_client_key = Some(crate::modules::oauth::BUILTIN_GCP_CLIENT_KEY.into());
+        stale.token.is_gcp_tos = true;
+        save_account(&stale).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_quota_with_retry_ext_with(
+                &mut stale,
+                false,
+                |_, _, _, _| Box::pin(async { crate::modules::quota::BanProbeOutcome::Unknown }),
+                |_, _, _, _| {
+                    Box::pin(async {
+                        Ok((
+                            healthy_test_quota(),
+                            Some(crate::proxy::project_resolver::CONSUMER_PROJECT_ID.to_string()),
+                        ))
+                    })
+                },
+            ),
+        )
+        .await
+        .expect("idempotent heal must not deadlock")
+        .unwrap();
+        let rehealed = load_account(&stale.id).unwrap();
+        assert_eq!(
+            rehealed.token.oauth_client_key.as_deref(),
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY)
+        );
+        assert!(!rehealed.token.is_gcp_tos);
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
+    #[tokio::test]
     async fn test_stale_healthy_result_cannot_overwrite_same_second_validation_probe() {
         let _guard = SHARED_TEST_ENV_LOCK
             .lock()
@@ -4514,6 +4628,7 @@ fn save_quota_metadata(account: &Account, project: bool) -> Result<(), String> {
             .token
             .project_id
             .clone_from(&account.token.project_id);
+        latest.token.normalize_consumer_unified_client();
     } else {
         latest.name.clone_from(&account.name);
         let mut index = load_account_index()?;
@@ -5288,6 +5403,7 @@ async fn ensure_enterprise_project_ready(account: &mut Account) -> Result<(), St
                 account.email, project_id
             ));
             account.token.project_id = Some(project_id);
+            account.token.normalize_consumer_unified_client();
             save_account(account)?;
             Ok(())
         }
@@ -8049,6 +8165,23 @@ fn mark_account_disabled_for_invalid_grant(account: &mut Account, err: &str, pha
     true
 }
 
+fn sync_quota_project_metadata(account: &mut Account, project_id: &Option<String>, context: &str) {
+    let project_changed = project_id.is_some() && *project_id != account.token.project_id;
+    if project_changed {
+        account.token.project_id = project_id.clone();
+    }
+    let client_healed = account.token.normalize_consumer_unified_client();
+    if project_changed || client_healed {
+        modules::logger::log_info(&format!(
+            "Detected {} ({}, client_healed={}), saving...",
+            context, account.email, client_healed
+        ));
+        if let Err(e) = save_quota_metadata(account, true) {
+            modules::logger::log_warn(&format!("Failed to sync project_id: {}", e));
+        }
+    }
+}
+
 async fn fetch_quota_with_retry_ext_with<P, FQ>(
     account: &mut Account,
     force_probe: bool,
@@ -8192,18 +8325,9 @@ where
     )
     .await;
 
-    // Capture potentially updated project_id and save
+    // Capture potentially updated project_id and heal misclassified 884 consumer accounts
     if let Ok((ref _q, ref project_id)) = result {
-        if project_id.is_some() && *project_id != account.token.project_id {
-            modules::logger::log_info(&format!(
-                "Detected project_id update ({}), saving...",
-                account.email
-            ));
-            account.token.project_id = project_id.clone();
-            if let Err(e) = save_quota_metadata(account, true) {
-                modules::logger::log_warn(&format!("Failed to sync project_id: {}", e));
-            }
-        }
+        sync_quota_project_metadata(account, project_id, "project_id update");
     }
 
     // 3. Handle 401 error
@@ -8241,16 +8365,13 @@ where
                     )
                     .await;
 
-                // Also handle project_id saving during retry
+                // Also handle project_id saving and consumer-track healing during retry
                 if let Ok((ref _q, ref project_id)) = retry_result {
-                    if project_id.is_some() && *project_id != account.token.project_id {
-                        modules::logger::log_info(&format!(
-                            "Detected update of project_id after retry ({}), saving...",
-                            account.email
-                        ));
-                        account.token.project_id = project_id.clone();
-                        let _ = save_quota_metadata(account, true);
-                    }
+                    sync_quota_project_metadata(
+                        account,
+                        project_id,
+                        "update of project_id after retry",
+                    );
                 }
 
                 if let Err(AppError::Network(_, status)) = retry_result {
@@ -8849,7 +8970,7 @@ pub async fn batch_import_accounts_logic(
 
                     // 4. 构造 TokenData 与 Account（若为既有账号，保留原有偏好与配额数据原地更新，杜绝重复凭据文件！）
                     let mut account = if let Ok(mut existing_acc) = load_account(&account_id) {
-                        existing_acc.token = crate::models::TokenData::new(
+                        let mut token_data = crate::models::TokenData::new(
                             token_res.access_token,
                             rt,
                             token_res.expires_in,
@@ -8860,12 +8981,14 @@ pub async fn batch_import_accounts_logic(
                             token_res.id_token,
                         )
                         .with_oauth_client_key(token_res.oauth_client_key);
+                        token_data.normalize_consumer_unified_client();
+                        existing_acc.token = token_data;
                         existing_acc.name = user_info.get_display_name();
                         existing_acc.email = real_email.clone();
                         existing_acc.update_last_used();
                         existing_acc
                     } else {
-                        let token_data = crate::models::TokenData::new(
+                        let mut token_data = crate::models::TokenData::new(
                             token_res.access_token,
                             rt,
                             token_res.expires_in,
@@ -8876,6 +8999,7 @@ pub async fn batch_import_accounts_logic(
                             token_res.id_token,
                         )
                         .with_oauth_client_key(token_res.oauth_client_key);
+                        token_data.normalize_consumer_unified_client();
                         let mut new_acc = crate::models::Account::new(
                             account_id.clone(),
                             real_email.clone(),
