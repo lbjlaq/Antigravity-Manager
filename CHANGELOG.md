@@ -3,6 +3,18 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.8-beta.8 (2026-12-23)**:
+        -   **[账号导入与配额修复] 恢复无绑定 `884` Unified 消费级账号的 `consumer` 轨道并自愈存量误标账号 (Ref #4353, #4357; PR #4374)**:
+            -   **`loadCodeAssist` 轨道头自动重试**: 在 `project_resolver` 与 `modules::quota` 中共享 `should_retry_load_project_with_consumer_track()` / `is_consumer_load_project_response()`；当未携带轨道头的 `loadCodeAssist` 返回空项目且命中 `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT`（或无活跃档位且 `allowedTiers` 全为 `usesGcpTos: true`）时，同端点携带 `X-Aicode-Account-Track: consumer` 重试一次，仅在返回真实消费级 / Workspace-on-consumer 项目时采纳，确保显式 GCP/Vertex 企业账号与未分配项目账号不受影响。
+            -   **误标归一化与存量自愈**: 新增 `TokenData::normalize_consumer_unified_client()`，仅在 `project_id == "aicode-consumers"` 时将误标的内置 `antigravity_gcp` 修正为 `antigravity_unified` + `is_gcp_tos = false`，并同步迁移同 grant 的 `channel_tokens["antigravity_gcp"]` 槽位（保留独立通道、自定义 OAuth client 与显式 GCP 项目）；已接入批量导入、单号添加、Headless `TokenManager::add_account`、本地迁移与配额刷新持久化链路，存量卡死账号点一次刷新即可自动恢复。
+            -   **聚合组防御**: `extractDedicatedG4GroupCodename` 排除 `All Models` 聚合组与混装 3P 的分组，避免误渲染虚假旗舰空配额卡片。
+        -   **[Web / Docker UI 修复] 修复局域网 HTTP 下弹窗内复制链接失效与 Toast 被遮挡 (PR #4375)**:
+            -   **剪贴板回退修复**: `copyToClipboard()` 的 `execCommand('copy')` 兜底优先将临时 `<textarea>` 挂载到 `document.activeElement?.closest('dialog[open]')` 或最顶层 `dialog[open]` 内（无弹窗再回退 `document.body`），并补充 `readonly`、`setSelectionRange(0, text.length)` 与 `try/finally` 清理及焦点恢复，解决 `dialog.showModal()` 将 `document.body` 标为 `inert` 导致的复制静默失败。
+            -   **Toast 顶层显示与内联反馈**: `ToastContainer` 通过 `popover="manual"` 在新 Toast 到达时提升至 Top Layer 覆盖原生 `<dialog>`（不支持时回退 `fixed z-[200]`）；`AccountErrorDialog` 的验证/申诉链接及终端命令复制按钮增加 2 秒内联成功/失败反馈，并补充离线单测 `clipboard.test.ts`。
+        -   **[CI 与代码格式] 复用预编译测试二进制消除重复重编并修复 `integration.rs` 格式 (Ref #4345, #4374; PR #4373, #4376, Thanks to @cubelikeplayDaniel)**:
+            -   **CI 提速与稳定性修复**: `ci.yml` 解析 `cargo test --lib --no-run --message-format=json-render-diagnostics` 导出 `LIB_TEST_BIN`，后续 5 个 `lib` 测试步骤直接执行预编译二进制，彻底消除 `tauri-codegen` 生成文件 mtime 触发的二次全量重编译与 macOS 5 分钟假超时（Ubuntu 提速约 `2m18s`、Windows 提速约 `4m21s`、macOS 提速约 `4m19s`）（PR #4376）。
+            -   **测试格式修复**: 修复 `src-tauri/src/modules/integration.rs` 测试代码 `cargo fmt` 格式漂移（PR #4373, Thanks to @cubelikeplayDaniel）。
+
     *   **v5.0.8-beta.7 (2026-12-23)**:
         -   **[配额与账号显示] 保留 Workspace Team 账号的真实 5H/Weekly 配额桶 (PR #4366, Thanks to @qianxunslimg)**:
             -   **配额展示修复**: 收窄 `getGroupQuotaSummaries` 中 `enterprise` 档位兜底短路条件，仅在未下发真实 5H/周数值桶（如传统 Vertex AI 组织资源池）时展示 `100%` 满额兜底；`ws-gemini-teams-standard-tier` 等包含真实数值桶的 Workspace Team 账号正常展示 5H/周配额余量、重置时间及周配额耗尽联动。
