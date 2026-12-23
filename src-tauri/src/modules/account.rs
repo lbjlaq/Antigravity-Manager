@@ -424,6 +424,114 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_quota_429_rate_limit_returns_cached_quota_without_validation_lock() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let mut account = create_probe_test_account("quota-429-fallback");
+        let mut cached_quota = healthy_test_quota();
+        cached_quota.models[0].percentage = 80;
+        account.quota = Some(cached_quota);
+        account.last_ban_probed_at = Some(chrono::Utc::now().timestamp());
+        account.probe_state = Some(crate::models::AccountProbeState::Healthy);
+        save_account(&account).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for rate_limit_err in [
+                crate::error::AppError::Network(
+                    "API Error: 429 Too Many Requests - RESOURCE_EXHAUSTED".to_string(),
+                    Some(429),
+                ),
+                crate::error::AppError::Unknown(
+                    "API Error: 429 Too Many Requests - RESOURCE_EXHAUSTED".to_string(),
+                ),
+            ] {
+                let err_slot = std::sync::Mutex::new(Some(rate_limit_err));
+                let quota = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    fetch_quota_with_retry_ext_with(
+                        &mut account,
+                        false,
+                        |_, _, _, _| {
+                            Box::pin(async { crate::modules::quota::BanProbeOutcome::Healthy })
+                        },
+                        move |_, _, _, _| {
+                            let err = err_slot.lock().unwrap().take().unwrap();
+                            Box::pin(async move { Err(err) })
+                        },
+                    ),
+                )
+                .await
+                .expect("429 quota refresh timed out")
+                .expect("429 rate-limit must fall back to cached quota");
+
+                assert!(!quota.is_forbidden);
+                assert_eq!(quota.models.len(), 1);
+                assert_eq!(quota.models[0].percentage, 80);
+
+                update_account_quota(&account.id, quota).unwrap();
+                let saved = load_account(&account.id).unwrap();
+                assert!(
+                    !saved.validation_blocked,
+                    "429 rate-limit on quota API must never set permanent validation_blocked"
+                );
+                assert!(
+                    !saved.proxy_disabled,
+                    "429 rate-limit on quota API must never disable proxy for a healthy account"
+                );
+                assert_eq!(saved.proxy_disabled_reason, None);
+                assert_eq!(saved.validation_blocked_reason, None);
+                assert_eq!(
+                    saved.probe_state,
+                    Some(crate::models::AccountProbeState::Healthy)
+                );
+                let persisted_quota = saved.quota.as_ref().unwrap();
+                assert!(!persisted_quota.is_forbidden);
+                assert_eq!(persisted_quota.models[0].percentage, 80);
+            }
+
+            // Explicit validation challenge must still persist validation_blocked and fail (not return cached quota).
+            let validation_res = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                fetch_quota_with_retry_ext_with(
+                    &mut account,
+                    false,
+                    |_, _, _, _| {
+                        Box::pin(async { crate::modules::quota::BanProbeOutcome::Healthy })
+                    },
+                    |_, _, _, _| {
+                        Box::pin(async {
+                            Err(crate::error::AppError::Unknown(
+                                "HTTP 429: VALIDATION_REQUIRED - please verify your account"
+                                    .to_string(),
+                            ))
+                        })
+                    },
+                ),
+            )
+            .await
+            .expect("validation refresh timed out");
+            assert!(validation_res.is_err());
+            let blocked = load_account(&account.id).unwrap();
+            assert!(blocked.validation_blocked);
+            assert!(blocked.proxy_disabled);
+        });
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
+
     #[tokio::test]
     async fn test_unknown_probe_preserves_validation_lock_and_cooldown_does_not_recover() {
         let _guard = SHARED_TEST_ENV_LOCK
@@ -5580,13 +5688,6 @@ fn format_switch_refresh_error(message: &str) -> String {
     format!("Token refresh failed: {}", message)
 }
 
-fn format_rate_limit_block_reason(err: &crate::error::AppError) -> String {
-    format!(
-        "Account is temporarily rate-limited or risk-controlled (RESOURCE_EXHAUSTED). Please cool down and retry later. Raw error: {}",
-        err
-    )
-}
-
 fn bump_system_lock_revision(account: &mut Account) {
     account.system_lock_revision = account.system_lock_revision.saturating_add(1);
 }
@@ -8400,13 +8501,13 @@ where
                             persist_validation_block(account, &e.to_string())
                                 .await
                                 .map_err(crate::error::AppError::Account)?;
+                            return Err(e);
                         }
+                        // 配额接口 429 / RESOURCE_EXHAUSTED 属于上游临时限流，绝不能写入持久化的
+                        // validation_blocked 系统锁或将账号踢出反代池；有旧快照时直接回退缓存。
                         if let Some(cached) = recover_cached_quota_on_rate_limit(account, &e) {
-                            persist_validation_block(account, &format_rate_limit_block_reason(&e))
-                                .await
-                                .map_err(crate::error::AppError::Account)?;
                             modules::logger::log_warn(&format!(
-                                "Quota API rate-limited for {}, using cached model list as fallback",
+                                "Quota API rate-limited for {}, using cached model list as fallback without setting validation lock",
                                 account.email
                             ));
                             return Ok(cached);
@@ -8432,13 +8533,13 @@ where
                 persist_validation_block(account, &e.to_string())
                     .await
                     .map_err(crate::error::AppError::Account)?;
+                return Err(e);
             }
+            // 配额接口 429 / RESOURCE_EXHAUSTED 属于上游临时限流，绝不能写入持久化的
+            // validation_blocked 系统锁或将账号踢出反代池；有旧快照时直接回退缓存。
             if let Some(cached) = recover_cached_quota_on_rate_limit(account, &e) {
-                persist_validation_block(account, &format_rate_limit_block_reason(&e))
-                    .await
-                    .map_err(crate::error::AppError::Account)?;
                 modules::logger::log_warn(&format!(
-                    "Quota API rate-limited for {}, using cached model list as fallback",
+                    "Quota API rate-limited for {}, using cached model list as fallback without setting validation lock",
                     account.email
                 ));
                 return Ok(cached);
