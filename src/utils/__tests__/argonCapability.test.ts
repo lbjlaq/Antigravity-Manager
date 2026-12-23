@@ -449,6 +449,82 @@ test('antigravity_gcp OAuth client follows authoritative quota tier and genuine 
     );
 });
 
+// 12. Enterprise / Workspace Team Standard accounts with real 5H/Weekly quota buckets vs pooled Enterprise without buckets
+test('Enterprise/Workspace Team accounts preserve real 5H/Weekly quota buckets while pooled Enterprise without buckets stays 100%', () => {
+    const teamStandardAccount = {
+        quota: {
+            last_updated: Date.now(),
+            subscription_tier: 'TEAMS STANDARD',
+            raw_tier: 'ws-gemini-teams-standard-tier',
+            quota_groups: [
+                {
+                    display_name: 'Gemini Models',
+                    buckets: [
+                        { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.646, reset_time: '2026-12-29T02:07:37Z' },
+                        { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.683, reset_time: '2026-12-22T12:44:57Z' },
+                    ]
+                },
+                {
+                    display_name: 'Third-Party Models',
+                    description: 'Not included in base quota.',
+                    buckets: []
+                }
+            ],
+            models: [
+                { name: 'gemini-4-neon-high', percentage: 65, reset_time: '2026-12-29T02:07:37Z' },
+                { name: 'gemini-4-carbon-medium', percentage: 65, reset_time: '2026-12-29T02:07:37Z' },
+            ]
+        } as QuotaData
+    };
+
+    const teamTier = getAccountTier(teamStandardAccount);
+    assertEqual(teamTier, 'enterprise', 'Workspace Team Standard resolves to enterprise tier');
+    const teamSummaries = getGroupQuotaSummaries(
+        teamStandardAccount.quota.quota_groups,
+        teamStandardAccount.quota.models,
+        teamTier
+    );
+    const teamGemini = teamSummaries.find(s => s.key === 'gemini');
+    const teamClaude = teamSummaries.find(s => s.key === 'claude');
+    assertEqual(teamGemini?.fiveHour?.percentage, 68, 'Team Standard preserves real 5H percentage');
+    assertEqual(teamGemini?.fiveHour?.resetTime, '2026-12-22T12:44:57Z', 'Team Standard preserves real 5H reset time');
+    assertEqual(teamGemini?.weekly?.percentage, 65, 'Team Standard preserves real weekly percentage');
+    assertEqual(teamGemini?.weekly?.resetTime, '2026-12-29T02:07:37Z', 'Team Standard preserves real weekly reset time');
+    assertEqual(teamClaude?.fiveHour, undefined, 'Team Standard without 3P models leaves Claude 5H undefined');
+    assertEqual(teamClaude?.weekly, undefined, 'Team Standard without 3P models leaves Claude weekly undefined');
+
+    // Weekly exhaustion must still zero out 5H percentage on Team Standard
+    const exhaustedTeamSummaries = getGroupQuotaSummaries(
+        [
+            {
+                display_name: 'Gemini Models',
+                buckets: [
+                    { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.01, reset_time: '2026-12-29T02:07:37Z' },
+                    { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.5, reset_time: '2026-12-22T12:44:57Z' },
+                ]
+            }
+        ],
+        teamStandardAccount.quota.models,
+        'enterprise'
+    );
+    const exhaustedGemini = exhaustedTeamSummaries.find(s => s.key === 'gemini');
+    assertEqual(exhaustedGemini?.isWeeklyExhausted, true, 'Exhausted Team Standard marks weekly exhausted');
+    assertEqual(exhaustedGemini?.fiveHour?.percentage, 0, 'Exhausted Team Standard zeros 5H percentage');
+    assertEqual(exhaustedGemini?.fiveHour?.resetTime, '2026-12-29T02:07:37Z', 'Exhausted Team Standard shows weekly reset time');
+
+    // Traditional Vertex AI Enterprise account with no numeric buckets still defaults to 100% / undefined resetTime
+    const pooledEnterpriseSummaries = getGroupQuotaSummaries(
+        [{ display_name: 'Gemini Models', buckets: [] }],
+        [{ name: 'gemini-4-neon-high', percentage: 100, reset_time: '' }],
+        'enterprise'
+    );
+    const pooledGemini = pooledEnterpriseSummaries.find(s => s.key === 'gemini');
+    assertEqual(pooledGemini?.fiveHour?.percentage, 100, 'Pooled Enterprise without buckets keeps 100% 5H fallback');
+    assertEqual(pooledGemini?.fiveHour?.resetTime, undefined, 'Pooled Enterprise without buckets keeps undefined 5H resetTime');
+    assertEqual(pooledGemini?.weekly?.percentage, 100, 'Pooled Enterprise without buckets keeps 100% weekly fallback');
+    assertEqual(pooledGemini?.weekly?.resetTime, undefined, 'Pooled Enterprise without buckets keeps undefined weekly resetTime');
+});
+
 console.log(`Passed: ${passed}, Failed: ${failed}`);
 if (failed > 0) {
     throw new Error(`Argon capability tests failed: ${failed}`);
