@@ -6,6 +6,7 @@ pub mod cache;
 pub mod cli_handler;
 pub mod cloudflared;
 pub mod config;
+pub mod credential_contract;
 pub mod db;
 pub mod device;
 pub mod hub_version;
