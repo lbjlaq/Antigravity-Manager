@@ -100,13 +100,13 @@ pub fn linux_secret_tool_store_args(
     args
 }
 
-/// Builds `secret-tool lookup` arguments for either the `login` collection or
-/// the default collection.
-pub fn linux_secret_tool_lookup_args(collection: Option<&str>, attributes: &[&str]) -> Vec<String> {
+/// Builds `secret-tool lookup` arguments.
+///
+/// `libsecret-tools`'s `secret-tool lookup` does not accept `-c`/`--collection`
+/// (only `store` and `lock` support it); passing it fails with exit code 2
+/// ("Unknown option").
+pub fn linux_secret_tool_lookup_args(attributes: &[&str]) -> Vec<String> {
     let mut args = vec!["lookup".to_string()];
-    if let Some(col) = collection {
-        args.push(format!("--collection={col}"));
-    }
     args.extend(attributes.iter().map(|s| (*s).to_string()));
     args
 }
@@ -182,9 +182,9 @@ mod tests {
         assert!(!store_default.iter().any(|a| a.starts_with("--collection=")));
         assert!(store_default.contains(&"--label=Antigravity Unified".to_string()));
 
-        let lookup_login = linux_secret_tool_lookup_args(Some(LINUX_LOGIN_COLLECTION), &attrs);
-        assert_eq!(lookup_login[0], "lookup");
-        assert!(lookup_login.contains(&format!("--collection={LINUX_LOGIN_COLLECTION}")));
-        assert_eq!(&lookup_login[lookup_login.len() - 4..], &attrs);
+        let lookup = linux_secret_tool_lookup_args(&attrs);
+        assert_eq!(lookup[0], "lookup");
+        assert!(!lookup.iter().any(|a| a.starts_with("--collection")));
+        assert_eq!(&lookup[1..], &attrs);
     }
 }
