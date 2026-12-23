@@ -5,6 +5,7 @@ import { cn } from '../../utils/cn';
 import { getQuotaColor, formatTimeRemaining, getTimeRemainingColor } from '../../utils/format';
 import type { LiveLimitStatus } from '../../types/account';
 import { formatCompactDuration, getLiveLimitState } from '../../utils/liveLimit';
+import { useNowTick } from '../../hooks/useNowTick';
 
 interface QuotaItemProps {
     label: string;
@@ -21,12 +22,13 @@ interface QuotaItemProps {
 
 export function QuotaItem({ label, percentage, resetTime, isProtected, liveLimit, isWeeklyConstrained, weeklyResetTime, weeklyTokens, className, Icon }: QuotaItemProps) {
     const { t } = useTranslation();
+    const nowMs = useNowTick();
     const liveState = getLiveLimitState(liveLimit);
     const showLiveIssue = liveState.shouldShow || isWeeklyConstrained;
     const isUnavailable = liveState.isActive || isWeeklyConstrained;
     const liveStatus = isWeeklyConstrained ? t('accounts.quota_window_weekly_short', 'Weekly') : liveLimit?.status || 'ERR';
     const liveLimitTitle = isWeeklyConstrained
-        ? `${label}: ${t('accounts.weekly_exhausted_tooltip', 'Weekly quota exhausted (0%); waiting for weekly reset')} (${weeklyResetTime ? formatTimeRemaining(weeklyResetTime) || weeklyResetTime : ''})`
+        ? `${label}: ${t('accounts.weekly_exhausted_tooltip', 'Weekly quota exhausted (0%); waiting for weekly reset')} (${weeklyResetTime ? formatTimeRemaining(weeklyResetTime, nowMs) || weeklyResetTime : ''})`
         : liveLimit
         ? [
             liveState.isActive

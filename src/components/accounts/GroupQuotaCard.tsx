@@ -6,6 +6,7 @@ import { getQuotaColor, formatTimeRemaining, getTimeRemainingColor, getWeeklyRes
 import type { GroupQuotaSummary } from '../../utils/quotaDisplay';
 import type { LiveLimitStatus } from '../../types/account';
 import { getLiveLimitState } from '../../utils/liveLimit';
+import { useNowTick } from '../../hooks/useNowTick';
 
 interface GroupQuotaCardProps {
     summary: GroupQuotaSummary;
@@ -17,6 +18,7 @@ interface GroupQuotaCardProps {
 
 export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: GroupQuotaCardProps) {
     const { t } = useTranslation();
+    const nowMs = useNowTick();
     const liveState = getLiveLimitState(liveLimit);
     const isUnavailable = liveState.isActive || summary.isWeeklyExhausted;
 
@@ -45,7 +47,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
         const pctLine = t('accounts.remaining_quota', '剩余配额: {{percentage}}%', { percentage: currentPercentage });
         const resetTime = windowType === '5h' ? fiveHour?.resetTime : weekly?.resetTime;
         const timeLine = resetTime
-            ? t('accounts.reset_in', '重置: {{time}}', { time: formatTimeRemaining(resetTime) })
+            ? t('accounts.reset_in', '重置: {{time}}', { time: formatTimeRemaining(resetTime, nowMs) })
             : '';
         const models = summary.supportedModels && summary.supportedModels.length > 0
             ? `\n${t('accounts.supported_official_models', '支持官方模型 ({{count}}个):', { count: summary.supportedModels.length })}\n• ${summary.supportedModels.join('\n• ')}`
