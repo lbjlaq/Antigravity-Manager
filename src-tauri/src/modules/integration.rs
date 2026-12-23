@@ -474,9 +474,7 @@ mod macos_keychain_ffi {
         unsafe { CfGuard::from_create(dict) }.ok_or_else(|| "CFDictionaryCreate failed".to_string())
     }
 
-    /// Build a permissive `SecAccessRef` (equivalent to `security add-generic-password -A`)
-    /// so external signed binaries (`agy`, `Antigravity.app`, `agy_acp_server`) can read
-    /// the credential without triggering macOS Keychain password prompts.
+    #[allow(dead_code)] // Retained only for legacy compatibility; not used for writes
     fn create_unrestricted_access(
         descriptor: &CfGuard,
         include_partition_acl: bool,
@@ -727,30 +725,8 @@ mod macos_keychain_ffi {
             );
         }
 
-        // 1. Prefer explicit PartitionID ACL for cross-app interop without prompts
-        if let Ok(access_cf) = create_unrestricted_access(&service_cf, true) {
-            if try_add_generic_password(&service_cf, &account_cf, &secret_cf, Some(&access_cf))
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
-
-        // 2. Fall back to unrestricted decrypt ACL without partition
-        if let Ok(fallback_access) = create_unrestricted_access(&service_cf, false) {
-            if try_add_generic_password(
-                &service_cf,
-                &account_cf,
-                &secret_cf,
-                Some(&fallback_access),
-            )
-            .is_ok()
-            {
-                return Ok(());
-            }
-        }
-
-        // 3. Fall back to standard item without custom SecAccessRef (default ACL, completely non-prompting)
+        // Use default OS Keychain ACL so arbitrary processes running under the user
+        // cannot silently read stored OAuth credentials without macOS consent.
         try_add_generic_password(&service_cf, &account_cf, &secret_cf, None).map_err(|(_, msg)| msg)
     }
 
@@ -1092,7 +1068,7 @@ fn try_write_macos_keychain_via_security_stdin(service: &str, account: &str, sec
 
     let cmd_line = if is_safe_security_arg(secret) {
         format!(
-            "add-generic-password -s {} -a {} -w {} -A\n",
+            "add-generic-password -s {} -a {} -w {}\n",
             service, account, secret
         )
     } else if secret.len() <= 1900 {
@@ -1101,7 +1077,7 @@ fn try_write_macos_keychain_via_security_stdin(service: &str, account: &str, sec
             let _ = write!(&mut hex_secret, "{:02x}", b);
         }
         format!(
-            "add-generic-password -s {} -a {} -X {} -A\n",
+            "add-generic-password -s {} -a {} -X {}\n",
             service, account, hex_secret
         )
     } else {

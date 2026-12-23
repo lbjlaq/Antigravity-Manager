@@ -424,8 +424,12 @@ pub async fn stage_trace_middleware(request: Request, next: Next) -> Response {
     let budget_ctx = crate::proxy::pipeline::budget::RequestContext::new(
         crate::proxy::pipeline::budget::deadline_now(),
     );
+    let allow_local_files_env = std::env::var("ABV_ALLOW_LOCAL_FILES")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
     budget_ctx.set_allow_local_files(
-        crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback(&request),
+        allow_local_files_env
+            && crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback(&request),
     );
 
     let response = StageTrace::scope(

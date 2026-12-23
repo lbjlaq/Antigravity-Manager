@@ -881,8 +881,8 @@ pub async fn handle_generate(
                                         fallback_overhead_ms,
                                         "",
                                     ))
-                                    .body(Body::from(serde_json::to_string(&unwrapped).unwrap()))
-                                    .unwrap()
+                                    .body(Body::from(serde_json::to_string(&unwrapped).unwrap_or_default()))
+                                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                                     .into_response());
                             }
 
@@ -907,8 +907,8 @@ pub async fn handle_generate(
                                     fallback_overhead_ms,
                                     "",
                                 ))
-                                .body(Body::from(serde_json::to_string(&unwrapped).unwrap()))
-                                .unwrap()
+                                .body(Body::from(serde_json::to_string(&unwrapped).unwrap_or_default()))
+                                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                                 .into_response());
                         }
                         Err(e) => {
@@ -928,8 +928,8 @@ pub async fn handle_generate(
                                 .header("X-Upstream-Model", config.final_model.as_str())
                                 .header("X-Session-Id", &client_session_id)
                                 .header("X-Antigravity-Session-Id", &client_session_id)
-                                .body(Body::from(serde_json::to_string(&error_json).unwrap()))
-                                .unwrap()
+                                .body(Body::from(serde_json::to_string(&error_json).unwrap_or_default()))
+                                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                                 .into_response());
                         }
                     }
@@ -1010,8 +1010,8 @@ pub async fn handle_generate(
                     fallback_overhead_ms,
                     attempts_b64.as_deref().unwrap_or(""),
                 ))
-                .body(Body::from(serde_json::to_string(&unwrapped).unwrap()))
-                .unwrap()
+                .body(Body::from(serde_json::to_string(&unwrapped).unwrap_or_default()))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                 .into_response());
         }
 

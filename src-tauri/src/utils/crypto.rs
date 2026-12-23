@@ -11,7 +11,7 @@ const LEGACY_FIXED_NONCE: &[u8; 12] = b"antigravsalt";
 const ENCRYPTED_PREFIX: &str = "ag_enc_";
 const ENCRYPTED_V2_PREFIX: &str = "ag_enc_v2_";
 
-fn get_encryption_key() -> [u8; 32] {
+fn get_legacy_encryption_key() -> [u8; 32] {
     #[cfg(not(target_os = "android"))]
     let device_id = machine_uid::get().unwrap_or_else(|_| "default".to_string());
 
@@ -22,6 +22,34 @@ fn get_encryption_key() -> [u8; 32] {
     let hash = sha2::Sha256::digest(device_id.as_bytes());
     key.copy_from_slice(&hash);
     key
+}
+
+fn get_encryption_key() -> [u8; 32] {
+    use std::sync::OnceLock;
+    static MASTER_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    *MASTER_KEY.get_or_init(|| {
+        if let Ok(data_dir) = crate::modules::account::get_data_dir() {
+            let key_path = data_dir.join(".master_key");
+            if let Ok(raw) = std::fs::read_to_string(&key_path) {
+                if let Ok(bytes) = general_purpose::STANDARD_NO_PAD.decode(raw.trim()) {
+                    if bytes.len() == 32 {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(&bytes);
+                        return key;
+                    }
+                }
+            }
+            let mut key = [0u8; 32];
+            OsRng.fill_bytes(&mut key);
+            let encoded = general_purpose::STANDARD_NO_PAD.encode(key);
+            if crate::utils::fs::write_atomic_restricted(&key_path, encoded.as_bytes(), 0o600)
+                .is_ok()
+            {
+                return key;
+            }
+        }
+        get_legacy_encryption_key()
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -116,7 +144,7 @@ pub fn encrypt_string(password: &str) -> Result<String, String> {
 }
 
 fn decrypt_legacy(encrypted_base64: &str) -> Result<String, String> {
-    let key = get_encryption_key();
+    let key = get_legacy_encryption_key();
     let cipher = Aes256Gcm::new(&key.into());
     let nonce = Nonce::from_slice(LEGACY_FIXED_NONCE);
 
@@ -147,13 +175,15 @@ fn decrypt_string_v2(encrypted: &str) -> Result<String, String> {
         .decode(ciphertext_base64)
         .map_err(|e| format!("Ciphertext decode failed: {}", e))?;
 
-    let key = get_encryption_key();
-    let cipher = Aes256Gcm::new(&key.into());
-    let plaintext = cipher
-        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
-        .map_err(|e| format!("Decryption failed: {}", e))?;
+    let try_decrypt = |key: [u8; 32]| -> Result<String, String> {
+        let cipher = Aes256Gcm::new(&key.into());
+        let plaintext = cipher
+            .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+            .map_err(|e| format!("Decryption failed: {}", e))?;
+        String::from_utf8(plaintext).map_err(|e| format!("UTF-8 conversion failed: {}", e))
+    };
 
-    String::from_utf8(plaintext).map_err(|e| format!("UTF-8 conversion failed: {}", e))
+    try_decrypt(get_encryption_key()).or_else(|_| try_decrypt(get_legacy_encryption_key()))
 }
 
 pub fn decrypt_string(encrypted: &str) -> Result<String, String> {
@@ -196,7 +226,7 @@ mod tests {
     #[test]
     fn test_legacy_compatibility() {
         let password = "legacy_password";
-        let key = get_encryption_key();
+        let key = get_legacy_encryption_key();
         let cipher = Aes256Gcm::new(&key.into());
         let nonce = Nonce::from_slice(LEGACY_FIXED_NONCE);
         let ciphertext = cipher.encrypt(nonce, password.as_bytes()).unwrap();

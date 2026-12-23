@@ -34,6 +34,7 @@ fn max_turns_per_session() -> usize {
     crate::proxy::config::get_thinking_max_memory_turns()
 }
 const MAX_BYTES_PER_SESSION: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 /// Persist last_accessed at most this often. Fill/hydrate is memory-only between writes.
 const TOUCH_PERSIST_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
@@ -189,22 +190,25 @@ impl ThinkingStore {
         self.compaction_events
             .retain(|_, (_, t)| t.elapsed() < Duration::from_secs(60));
 
-        if self.sessions.len() <= MAX_SESSIONS {
-            return;
-        }
         self.sessions
             .retain(|_, e| e.last_access.elapsed() < idle_ttl());
-        if self.sessions.len() <= MAX_SESSIONS {
-            return;
-        }
-        if let Some(oldest_key) = self
-            .sessions
-            .iter()
-            .min_by_key(|e| e.last_access)
-            .map(|e| e.key().clone())
+        let mut total_bytes: usize = self.sessions.iter().map(|e| e.total_bytes).sum();
+        while (self.sessions.len() > MAX_SESSIONS || total_bytes > MAX_TOTAL_BYTES)
+            && self.sessions.len() > 1
         {
-            if oldest_key != keep_key {
-                self.sessions.remove(&oldest_key);
+            let Some(oldest_key) = self
+                .sessions
+                .iter()
+                .filter(|e| e.key().as_str() != keep_key)
+                .min_by_key(|e| e.last_access)
+                .map(|e| e.key().clone())
+            else {
+                break;
+            };
+            if let Some((_, removed)) = self.sessions.remove(&oldest_key) {
+                total_bytes = total_bytes.saturating_sub(removed.total_bytes);
+            } else {
+                break;
             }
         }
     }

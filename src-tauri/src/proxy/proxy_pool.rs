@@ -1448,10 +1448,25 @@ impl ProxyPoolManager {
         const DEFAULT_HEALTH_CHECK_URL: &str = "https://cp.cloudflare.com/generate_204";
 
         let check_url = if let Some(url) = &entry.health_check_url {
-            if url.trim().is_empty() {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
                 DEFAULT_HEALTH_CHECK_URL
             } else {
-                url.as_str()
+                let parsed = match url::Url::parse(trimmed) {
+                    Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => u,
+                    _ => {
+                        tracing::warn!("Proxy {} rejected invalid health_check_url scheme/host", Self::redact_proxy_url(&entry.url));
+                        return (false, None);
+                    }
+                };
+                if let Some(host) = parsed.host_str() {
+                    let h = host.to_ascii_lowercase();
+                    if matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]" | "169.254.169.254") {
+                        tracing::warn!("Proxy {} rejected loopback/metadata health_check_url", Self::redact_proxy_url(&entry.url));
+                        return (false, None);
+                    }
+                }
+                trimmed
             }
         } else {
             DEFAULT_HEALTH_CHECK_URL

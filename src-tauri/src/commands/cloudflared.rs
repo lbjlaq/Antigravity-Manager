@@ -60,21 +60,6 @@ pub async fn cloudflared_check(
     }
 }
 
-/// 安装cloudflared
-#[tauri::command]
-pub async fn cloudflared_install(
-    state: State<'_, CloudflaredState>,
-) -> Result<CloudflaredStatus, String> {
-    state.ensure_manager().await?;
-
-    let lock = state.manager.read().await;
-    if let Some(manager) = lock.as_ref() {
-        manager.install().await
-    } else {
-        Err("Manager not initialized".to_string())
-    }
-}
-
 /// 启动cloudflared隧道
 #[tauri::command]
 pub async fn cloudflared_start(

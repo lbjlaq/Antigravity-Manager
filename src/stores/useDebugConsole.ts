@@ -1,8 +1,7 @@
 import { create } from 'zustand';
-import { request as invoke } from '../utils/request';
+import { request, request as invoke } from '../utils/request';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { isTauri } from '../utils/env';
-import { request } from '../utils/request';
 
 export interface LogEntry {
     id: number;

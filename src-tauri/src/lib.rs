@@ -677,7 +677,6 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
@@ -1135,9 +1134,8 @@ pub fn run() {
             commands::security::check_ip_in_whitelist,
             commands::security::get_security_config,
             commands::security::update_security_config,
-            // Cloudflared commands
+            // Cloudflared commands (system cloudflared only; built-in downloader removed)
             commands::cloudflared::cloudflared_check,
-            commands::cloudflared::cloudflared_install,
             commands::cloudflared::cloudflared_start,
             commands::cloudflared::cloudflared_stop,
             commands::cloudflared::cloudflared_get_status,
@@ -1158,15 +1156,6 @@ pub fn run() {
             commands::user_token::get_user_token_stats,
             commands::user_token::get_user_tokens_ranking,
             commands::query_transit_info,
-            // Patch commands
-            commands::patch_agy_binary,
-            commands::list_claude_installations,
-            commands::check_claude_cowork_patch,
-            commands::apply_claude_cowork_patch,
-            commands::revert_claude_cowork_patch,
-            commands::is_claude_desktop_running,
-            commands::close_claude_desktop,
-            commands::launch_claude_desktop,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

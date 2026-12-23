@@ -34,11 +34,22 @@ async fn ip_filter_with_security(
     let client_ip = extract_client_ip(&request);
 
     if let Some(ip) = &client_ip {
-        // 读取安全配置
-        let security_config = security.read().await;
+        // 读取安全配置并立即释放锁，避免长 SSE 流阻塞后续 write().await
+        let (whitelist_enabled, whitelist_priority, blacklist_enabled) = {
+            let security_config = security.read().await;
+            (
+                security_config.security_monitor.whitelist.enabled,
+                security_config
+                    .security_monitor
+                    .whitelist
+                    .whitelist_priority,
+                security_config.security_monitor.blacklist.enabled,
+            )
+        };
+        let _ = blacklist_enabled;
 
         // 1. 检查白名单 (如果启用白名单模式,只允许白名单 IP)
-        if security_config.security_monitor.whitelist.enabled {
+        if whitelist_enabled {
             match security_db::is_ip_in_whitelist(ip) {
                 Ok(true) => {
                     // 在白名单中,直接放行
@@ -59,11 +70,7 @@ async fn ip_filter_with_security(
             }
         } else {
             // 白名单优先模式: 如果在白名单中,跳过黑名单检查
-            if security_config
-                .security_monitor
-                .whitelist
-                .whitelist_priority
-            {
+            if whitelist_priority {
                 match security_db::is_ip_in_whitelist(ip) {
                     Ok(true) => {
                         tracing::debug!("[IP Filter] IP {} is in whitelist (priority mode), skipping blacklist check", ip);

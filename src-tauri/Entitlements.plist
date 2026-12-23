@@ -10,9 +10,5 @@
     <true/>
     <key>com.apple.security.network.server</key>
     <true/>
-    <key>com.apple.security.temporary-exception.shared-preference.read-only</key>
-    <array>
-        <string>kCFPreferencesAnyApplication</string>
-    </array>
 </dict>
 </plist>

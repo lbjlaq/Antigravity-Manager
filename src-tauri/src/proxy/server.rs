@@ -459,7 +459,7 @@ fn to_account_response(
 /// Axum 服务器实例
 /// 默认最大 HTTP 请求体限制（256 MB）：避免多份 PDF / 多模态长程工具调用（如 `agy_cli` read_file）触发 100MB 阈值截断，
 /// 同时仍保留 OOM 防线，可通过 `ABV_MAX_BODY_SIZE` 环境变量按需覆盖。
-pub const DEFAULT_MAX_BODY_SIZE: usize = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_BODY_SIZE: usize = 64 * 1024 * 1024;
 
 /// 解析服务端允许的最大请求体大小（字节），最低保护下限 1 MB
 pub fn resolve_max_body_size() -> usize {
@@ -1134,10 +1134,6 @@ impl AxumServer {
             .route(
                 "/proxy/cloudflared/status",
                 get(admin_cloudflared_get_status),
-            )
-            .route(
-                "/proxy/cloudflared/install",
-                post(admin_cloudflared_install),
             )
             .route("/proxy/cloudflared/start", post(admin_cloudflared_start))
             .route("/proxy/cloudflared/stop", post(admin_cloudflared_stop))
@@ -4346,39 +4342,6 @@ async fn admin_cloudflared_get_status(
     }
 }
 
-async fn admin_cloudflared_install(
-    State(state): State<AppState>,
-) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    state
-        .cloudflared_state
-        .ensure_manager()
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { error: e }),
-            )
-        })?;
-
-    let lock = state.cloudflared_state.manager.read().await;
-    if let Some(manager) = lock.as_ref() {
-        let status = manager.install().await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { error: e }),
-            )
-        })?;
-        Ok(Json(status))
-    } else {
-        Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "Manager not initialized".to_string(),
-            }),
-        ))
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CloudflaredStartRequest {
@@ -4661,7 +4624,7 @@ async fn admin_import_custom_db(
     Json(payload): Json<CustomDbRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     require_unproxied_loopback(peer, &headers)?;
-    // [SECURITY] 禁止目录遍历
+    // [SECURITY] 禁止目录遍历并规范化路径
     if payload.path.contains("..") {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -4670,8 +4633,25 @@ async fn admin_import_custom_db(
             }),
         ));
     }
+    let canonical_path = std::fs::canonicalize(&payload.path).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "非法路径: 目标文件不存在或无法解析".to_string(),
+            }),
+        )
+    })?;
+    if !canonical_path.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "非法路径: 目标不是普通文件".to_string(),
+            }),
+        ));
+    }
+    let path_str = canonical_path.to_string_lossy().to_string();
 
-    let account = migration::import_from_custom_db_path(payload.path)
+    let account = migration::import_from_custom_db_path(path_str)
         .await
         .map_err(|e| {
             (

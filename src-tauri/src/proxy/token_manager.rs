@@ -3209,12 +3209,18 @@ impl TokenManager {
         threshold: i32,
         model_name: &str,
     ) -> Result<bool, String> {
-        // 1. 初始化 protected_models 数组（如果不存在）
-        if account_json.get("protected_models").is_none() {
+        // 1. 初始化 protected_models 数组（如果不存在或不是数组）
+        if account_json
+            .get("protected_models")
+            .and_then(|value| value.as_array())
+            .is_none()
+        {
             account_json["protected_models"] = serde_json::Value::Array(Vec::new());
         }
 
-        let protected_models = account_json["protected_models"].as_array_mut().unwrap();
+        let Some(protected_models) = account_json["protected_models"].as_array_mut() else {
+            return Err("protected_models is not an array".to_string());
+        };
 
         // 2. 检查是否已存在
         if !protected_models

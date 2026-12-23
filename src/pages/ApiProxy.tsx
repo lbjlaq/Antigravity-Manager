@@ -497,22 +497,14 @@ export default function ApiProxy() {
         }
     };
 
-    // Cloudflared: 安装
+    // Cloudflared: 安装（已移除内置未校验下载器，请使用系统包管理器安装）
     const handleCfInstall = async () => {
-        console.log('[Cloudflared] Install button clicked');
-        setCfLoading(true);
-        try {
-            console.log('[Cloudflared] Calling cloudflared_install...');
-            const status = await invoke<typeof cfStatus>('cloudflared_install');
-            console.log('[Cloudflared] Install result:', status);
-            setCfStatus(status);
-            showToast(t('proxy.cloudflared.install_success', { defaultValue: 'Cloudflared installed successfully' }), 'success');
-        } catch (error) {
-            console.error('[Cloudflared] Install error:', error);
-            showToast(String(error), 'error');
-        } finally {
-            setCfLoading(false);
-        }
+        showToast(
+            t('proxy.cloudflared.install_manual', {
+                defaultValue: 'Built-in downloader disabled. Install system cloudflared (e.g. `brew install cloudflared`).',
+            }),
+            'warning'
+        );
     };
 
     // Cloudflared: 启动/停止
@@ -528,12 +520,9 @@ export default function ApiProxy() {
         try {
             if (enable) {
                 if (!cfStatus.installed) {
-                    const installStatus = await invoke<typeof cfStatus>('cloudflared_install');
-                    setCfStatus(installStatus);
-                    if (!installStatus.installed) {
-                        throw new Error('Cloudflared install failed');
-                    }
-                    showToast(t('proxy.cloudflared.install_success', { defaultValue: 'Cloudflared installed successfully' }), 'success');
+                    throw new Error(
+                        'System cloudflared not found. Install it via `brew install cloudflared`.'
+                    );
                 }
 
                 const config = {

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, startTransition } from 'react';
-import { Save, Github, User, MessageCircle, ExternalLink, RefreshCw, Trash2, Heart, Coffee, LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings as SettingsIcon, Lock, CheckCircle2, Globe, Send, KeyRound, Copy, Check, ShieldAlert, Terminal, BellOff } from 'lucide-react';
+import { Save, Github, User, MessageCircle, ExternalLink, RefreshCw, Trash2, LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings as SettingsIcon, Lock, CheckCircle2, Globe, Send, Copy, Check, ShieldAlert, Terminal, BellOff } from 'lucide-react';
 import { request as invoke } from '../utils/request';
 import { formatBytes } from '../utils/format';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -256,7 +256,6 @@ function Settings() {
     });
 
     // Dialog state
-    const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
     const [dataDirPath, setDataDirPath] = useState<string>('~/.antigravity_tools/');
     const [pendingDataDir, setPendingDataDir] = useState<string>('');
     const [isMigrateDataDirOpen, setIsMigrateDataDirOpen] = useState(false);
@@ -1261,7 +1260,6 @@ function Settings() {
                                             { path: '/', label: t('nav.dashboard'), icon: LayoutDashboard },
                                             { path: '/accounts', label: t('nav.accounts'), icon: Users },
                                             { path: '/api-proxy', label: t('nav.proxy'), icon: Network },
-                                            { path: '/apikey-fun', label: t('nav.apikey_fun', '中转站'), icon: KeyRound },
                                             { path: '/monitor', label: t('nav.call_records'), icon: Activity },
                                             { path: '/token-stats', label: t('nav.token_stats'), icon: BarChart3 },
                                             { path: '/user-token', label: t('nav.user_token', 'User Tokens'), icon: KeySquare },
@@ -1822,36 +1820,8 @@ function Settings() {
                                         )}
                                     </div>
                                     <p className="text-sm text-gray-500 dark:text-gray-400 mt-2">
-                                        {t('settings.advanced.antigravity_cli_path_desc', '设置您的命令行客户端 (agy) 的可执行文件路径，用于一键解除账号限制。')}
+                                        {t('settings.advanced.antigravity_cli_path_desc', 'Set the path to your CLI client (agy) executable.')}
                                     </p>
-                                    
-                                    {/* 新增：解密/修补准入限制一键修补按钮 */}
-                                    <div className={`mt-3 flex items-center gap-4 p-3 rounded-lg border ${formData.antigravity_cli_executable ? 'bg-blue-50 dark:bg-blue-950/20 border-blue-100 dark:border-blue-900/30' : 'bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700'}`}>
-                                        <div className="flex-1">
-                                            <h4 className={`text-sm font-semibold ${formData.antigravity_cli_executable ? 'text-blue-900 dark:text-blue-200' : 'text-gray-500 dark:text-gray-400'}`}>
-                                                {t('settings.advanced.patch_eligibility_title', '账号准入限制解除')}
-                                            </h4>
-                                            <p className={`text-xs mt-0.5 ${formData.antigravity_cli_executable ? 'text-blue-700 dark:text-blue-300/80' : 'text-gray-400 dark:text-gray-500'}`}>
-                                                {t('settings.advanced.patch_eligibility_desc', '新版 agy 二进制强制拦截未授权账号，此操作一键跳过本地准入拦截检查。')}
-                                                {!formData.antigravity_cli_executable && ` (${t('settings.advanced.cli_path_required_hint', { defaultValue: 'Set or detect path above first' })})`}
-                                            </p>
-                                        </div>
-                                        <button
-                                            className={`px-4 py-2 rounded-lg transition-colors font-medium text-sm shadow-sm ${formData.antigravity_cli_executable ? 'bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white' : 'bg-gray-200 dark:bg-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed'}`}
-                                            disabled={!formData.antigravity_cli_executable}
-                                            onClick={async () => {
-                                                if (!formData.antigravity_cli_executable) return;
-                                                try {
-                                                    const res = await invoke<string>('patch_agy_binary', { filePath: formData.antigravity_cli_executable });
-                                                    showToast(res, 'success');
-                                                } catch (err) {
-                                                    showToast(String(err), 'error');
-                                                }
-                                            }}
-                                        >
-                                            {t('settings.advanced.patch_btn', '一键解除')}
-                                        </button>
-                                    </div>
                                 </div>
 
                                 {/* Antigravity IDE 程序路径 */}
@@ -2507,7 +2477,7 @@ function Settings() {
                                     <div className="relative inline-block group">
                                         <div className="absolute inset-0 bg-blue-500/20 rounded-3xl blur-xl group-hover:blur-2xl transition-all duration-500"></div>
                                         <img
-                                            src="/icon.png"
+                                            src="./icon.png"
                                             alt="Antigravity Logo"
                                             className="relative w-24 h-24 rounded-3xl shadow-2xl transform group-hover:scale-105 transition-all duration-500 rotate-3 group-hover:rotate-6 object-cover bg-white dark:bg-black"
                                         />
@@ -2581,20 +2551,6 @@ function Settings() {
                                             </div>
                                         </div>
                                     </a>
-
-                                    {/* Support Card */}
-                                    <div
-                                        onClick={() => setIsSupportModalOpen(true)}
-                                        className="bg-white dark:bg-base-100 p-4 rounded-2xl border border-gray-100 dark:border-base-300 shadow-sm hover:shadow-md hover:border-pink-200 dark:hover:border-pink-800 transition-all group flex flex-col items-center text-center gap-3 cursor-pointer"
-                                    >
-                                        <div className="p-3 bg-pink-50 dark:bg-pink-900/20 rounded-xl group-hover:scale-110 transition-transform duration-300">
-                                            <Heart className="w-6 h-6 text-pink-500 fill-pink-500" />
-                                        </div>
-                                        <div>
-                                            <div className="text-xs text-gray-400 uppercase tracking-wider font-semibold mb-1">{t('settings.about.support_title')}</div>
-                                            <div className="font-bold text-gray-900 dark:text-base-content">{t('settings.about.support_btn')}</div>
-                                        </div>
-                                    </div>
                                 </div>
 
                                 {/* Tech Stack Badges */}
@@ -2936,58 +2892,6 @@ function Settings() {
                         </div>
                     </div>
                 </ModalDialog>
-
-                {/* Support Modal */}
-                <div className={`modal ${isSupportModalOpen ? 'modal-open' : ''} z-[100]`}>
-                    <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-8 z-[110]" />
-                    <div className="modal-box relative max-w-2xl bg-white dark:bg-base-100 shadow-2xl rounded-3xl p-0 overflow-hidden transform transition-all animate-in fade-in zoom-in-95 duration-300">
-                        <div className="flex flex-col items-center p-8">
-                            <div className="w-16 h-16 bg-pink-50 dark:bg-pink-900/20 rounded-2xl flex items-center justify-center mb-6 shadow-sm">
-                                <Coffee className="w-8 h-8 text-pink-500" />
-                            </div>
-
-                            <h3 className="text-2xl font-black text-gray-900 dark:text-base-content mb-3">{t('settings.about.support_title')}</h3>
-                            <p className="text-gray-500 dark:text-gray-400 text-sm text-center mb-8 max-w-md leading-relaxed">
-                                {t('settings.about.support_desc')}
-                            </p>
-
-                            {/* QR Codes Grid */}
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-6 w-full mb-8">
-                                {/* Alipay */}
-                                <div className="flex flex-col items-center gap-3 p-4 rounded-2xl bg-gray-50 dark:bg-base-200 border border-gray-100 dark:border-base-300">
-                                    <div className="w-full aspect-square relative bg-white rounded-xl overflow-hidden shadow-sm border border-gray-100">
-                                        <img src="/images/donate/alipay.png" alt="Alipay" className="w-full h-full object-contain" />
-                                    </div>
-                                    <span className="text-xs font-bold text-gray-700 dark:text-gray-300">{t('settings.about.support_alipay')}</span>
-                                </div>
-
-                                {/* WeChat */}
-                                <div className="flex flex-col items-center gap-3 p-4 rounded-2xl bg-gray-50 dark:bg-base-200 border border-gray-100 dark:border-base-300">
-                                    <div className="w-full aspect-square relative bg-white rounded-xl overflow-hidden shadow-sm border border-gray-100">
-                                        <img src="/images/donate/wechat.png" alt="WeChat" className="w-full h-full object-contain" />
-                                    </div>
-                                    <span className="text-xs font-bold text-gray-700 dark:text-gray-300">{t('settings.about.support_wechat')}</span>
-                                </div>
-
-                                {/* Buy Me a Coffee */}
-                                <div className="flex flex-col items-center gap-3 p-4 rounded-2xl bg-gray-50 dark:bg-base-200 border border-gray-100 dark:border-base-300">
-                                    <div className="w-full aspect-square relative bg-white rounded-xl overflow-hidden shadow-sm border border-gray-100">
-                                        <img src="/images/donate/coffee.png" alt="Buy Me A Coffee" className="w-full h-full object-contain" />
-                                    </div>
-                                    <span className="text-xs font-bold text-gray-700 dark:text-gray-300">{t('settings.about.support_buymeacoffee')}</span>
-                                </div>
-                            </div>
-
-                            <button
-                                onClick={() => setIsSupportModalOpen(false)}
-                                className="w-full md:w-auto px-12 py-3 bg-gray-100 dark:bg-base-300 text-gray-700 dark:text-gray-200 font-bold rounded-xl hover:bg-gray-200 dark:hover:bg-base-200 transition-all"
-                            >
-                                {t('common.close') || 'Close'}
-                            </button>
-                        </div>
-                    </div>
-                    <div className="modal-backdrop bg-black/60 backdrop-blur-md fixed inset-0 z-[-1]" onClick={() => setIsSupportModalOpen(false)}></div>
-                </div>
             </div>
         </motion.div>
     );

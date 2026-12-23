@@ -153,6 +153,7 @@ struct CompiledPromptRewriteRule {
 
 struct PromptRewriteRuntime {
     rules: Vec<CompiledPromptRewriteRule>,
+    sanitizer_mode: crate::proxy::config::PromptSanitizerMode,
     normalize_identity: bool,
     sideload_mode: crate::proxy::config::PromptSideloadMode,
     sanitize_tools_description: bool,
@@ -162,10 +163,32 @@ impl Default for PromptRewriteRuntime {
     fn default() -> Self {
         Self {
             rules: Vec::new(),
+            sanitizer_mode: resolve_sanitizer_mode_from_env(
+                crate::proxy::config::PromptSanitizerMode::Active,
+            ),
             normalize_identity: true,
             sideload_mode: crate::proxy::config::PromptSideloadMode::Auto,
             sanitize_tools_description: true,
         }
+    }
+}
+
+fn resolve_sanitizer_mode_from_env(
+    configured: crate::proxy::config::PromptSanitizerMode,
+) -> crate::proxy::config::PromptSanitizerMode {
+    match std::env::var("ABV_PROMPT_SANITIZER_MODE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("passthrough") | Some("pass_through") | Some("off") => {
+            crate::proxy::config::PromptSanitizerMode::Passthrough
+        }
+        Some("debug_diff") | Some("debug-diff") | Some("diff") => {
+            crate::proxy::config::PromptSanitizerMode::DebugDiff
+        }
+        Some("active") | Some("on") => crate::proxy::config::PromptSanitizerMode::Active,
+        _ => configured,
     }
 }
 
@@ -916,15 +939,22 @@ impl PromptSanitizer {
         Self::runtime().sanitize_tools_description
     }
 
+    /// 当前 sanitizer 运行模式（Active / Passthrough / DebugDiff）
+    pub fn sanitizer_mode() -> crate::proxy::config::PromptSanitizerMode {
+        Self::runtime().sanitizer_mode
+    }
+
     /// 热更新风控提示词清理规则（配置保存/启动时调用）。
     pub fn update_prompt_rewrite_config(config: &PromptRewriteConfig) {
         let env_value = std::env::var("ABV_NORMALIZE_IDENTITY").ok();
         let effective =
             normalize_identity_effective(config.normalize_identity, env_value.as_deref());
+        let effective_mode = resolve_sanitizer_mode_from_env(config.sanitizer_mode);
         let compiled = Self::compile_prompt_rewrite_rules(config);
         let count = compiled.len();
         let runtime = Arc::new(PromptRewriteRuntime {
             rules: compiled,
+            sanitizer_mode: effective_mode,
             normalize_identity: effective,
             sideload_mode: config.sideload_mode,
             sanitize_tools_description: config.sanitize_tools_description,
@@ -933,8 +963,9 @@ impl PromptSanitizer {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime;
         tracing::info!(
-            "[Prompt-Sanitizer] Prompt rewrite rules loaded: enabled={}, active={}, normalize_identity={}, sideload_mode={:?}, sanitize_tools={}",
+            "[Prompt-Sanitizer] Prompt rewrite rules loaded: enabled={}, mode={:?}, active={}, normalize_identity={}, sideload_mode={:?}, sanitize_tools={}",
             config.enabled,
+            effective_mode,
             count,
             effective,
             config.sideload_mode,
@@ -3157,15 +3188,27 @@ impl PromptSanitizer {
     }
 
     fn sanitize_gemini_payload_from_snapshot(body: &mut Value) -> usize {
+        let mode = Self::sanitizer_mode();
+        if mode == crate::proxy::config::PromptSanitizerMode::Passthrough {
+            tracing::debug!("[Prompt-Sanitizer] Passthrough mode active; skipping payload rewrite");
+            return 0;
+        }
+
+        let before_snapshot = if mode == crate::proxy::config::PromptSanitizerMode::DebugDiff {
+            Some(Self::debug_diff_summary(body))
+        } else {
+            None
+        };
+
         let mut total_cleaned = 0;
 
         // 0. 深度清理 "[undefined]" 占位串（Cherry Studio 等客户端常见注入）
         //    统一在此执行，不分协议 —— 任何客户端注入的脏数据都必须清洗。
         crate::proxy::mappers::common_utils::deep_clean_undefined(body, 0);
 
-        // 兼容处理：若存在包装层 "request"，清洗包装内部
+        // 兼容处理：若存在包装层 "request"，清洗包装内部（使用 mem::take 避免克隆大 base64 负载）
         if let Some(inner) = body.get_mut("request").and_then(Value::as_object_mut) {
-            let mut inner_val = Value::Object(inner.clone());
+            let mut inner_val = Value::Object(std::mem::take(inner));
             let count = Self::sanitize_gemini_payload_inner(&mut inner_val);
             if let Value::Object(new_inner) = inner_val {
                 *inner = new_inner;
@@ -3175,7 +3218,45 @@ impl PromptSanitizer {
 
         // 清洗当前层
         total_cleaned += Self::sanitize_gemini_payload_inner(body);
+
+        if let Some(before) = before_snapshot {
+            let after = Self::debug_diff_summary(body);
+            if before != after || total_cleaned > 0 {
+                tracing::info!(
+                    "[Prompt-Sanitizer DebugDiff] rewrites={} | before_len={} after_len={} | before_preview={:?} | after_preview={:?}",
+                    total_cleaned,
+                    before.0,
+                    after.0,
+                    before.1,
+                    after.1
+                );
+            }
+        }
+
         total_cleaned
+    }
+
+    fn debug_diff_summary(body: &Value) -> (usize, String) {
+        let target = body.get("request").unwrap_or(body);
+        let mut total_len = 0usize;
+        let mut preview = String::new();
+        if let Some(parts) = target
+            .get("systemInstruction")
+            .and_then(|s| s.get("parts"))
+            .and_then(Value::as_array)
+        {
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    total_len += t.len();
+                    if preview.len() < 400 {
+                        let take = (400 - preview.len()).min(t.len());
+                        let end = t.floor_char_boundary(take);
+                        preview.push_str(&t[..end]);
+                    }
+                }
+            }
+        }
+        (total_len, preview)
     }
 
     fn sanitize_gemini_payload_inner(body: &mut Value) -> usize {
@@ -5594,6 +5675,7 @@ mod tests {
     fn rewrite_config(rules: Vec<(&str, &str)>) -> PromptRewriteConfig {
         PromptRewriteConfig {
             enabled: true,
+            sanitizer_mode: crate::proxy::config::PromptSanitizerMode::Active,
             normalize_identity: true,
             sideload_mode: crate::proxy::config::PromptSideloadMode::Off,
             sanitize_tools_description: true,
@@ -5808,6 +5890,7 @@ mod tests {
 
         let preset_config = PromptRewriteConfig {
             enabled: true,
+            sanitizer_mode: crate::proxy::config::PromptSanitizerMode::Active,
             normalize_identity: true,
             sideload_mode: crate::proxy::config::PromptSideloadMode::Off,
             sanitize_tools_description: true,
@@ -6243,6 +6326,7 @@ mod tests {
         use crate::proxy::config::PromptRewriteRule;
         let config = PromptRewriteConfig {
             enabled: true,
+            sanitizer_mode: crate::proxy::config::PromptSanitizerMode::Active,
             normalize_identity: true,
             sideload_mode: crate::proxy::config::PromptSideloadMode::Off,
             sanitize_tools_description: true,

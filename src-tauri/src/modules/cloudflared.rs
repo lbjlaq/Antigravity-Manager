@@ -111,8 +111,29 @@ impl CloudflaredManager {
     }
 
     fn current_bin_path(&self) -> PathBuf {
+        let bin_name = Self::cloudflared_bin_name();
+        // Prefer system-installed cloudflared (e.g., via `brew install cloudflared` or PATH)
+        #[cfg(not(target_os = "windows"))]
+        for candidate in [
+            "/opt/homebrew/bin/cloudflared",
+            "/usr/local/bin/cloudflared",
+            "/usr/bin/cloudflared",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return p;
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(bin_name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
         crate::modules::account::get_data_dir()
-            .map(|dir| dir.join("bin").join(Self::cloudflared_bin_name()))
+            .map(|dir| dir.join("bin").join(bin_name))
             .unwrap_or_else(|_| self.bin_path.clone())
     }
 
@@ -199,83 +220,9 @@ impl CloudflaredManager {
         f(&mut status);
     }
 
-    /// 安装cloudflared
+    /// Built-in unverified downloader removed for security; install cloudflared via system package manager.
     pub async fn install(&self) -> Result<CloudflaredStatus, String> {
-        let bin_path = self.current_bin_path();
-        let bin_dir = bin_path.parent().unwrap();
-        if !bin_dir.exists() {
-            std::fs::create_dir_all(bin_dir)
-                .map_err(|e| format!("Failed to create bin directory: {}", e))?;
-        }
-
-        let download_url = get_download_url()?;
-        info!("[cloudflared] Downloading from: {}", download_url);
-
-        let response = reqwest::get(&download_url)
-            .await
-            .map_err(|e| format!("Download failed: {}", e))?;
-
-        if !response.status().is_success() {
-            return Err(format!(
-                "Download failed with status: {}",
-                response.status()
-            ));
-        }
-
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| format!("Failed to read response: {}", e))?;
-
-        let is_archive = download_url.ends_with(".tgz");
-        if is_archive {
-            let archive_path = bin_path.with_extension("tgz");
-            std::fs::write(&archive_path, &bytes)
-                .map_err(|e| format!("Failed to write archive: {}", e))?;
-
-            let status = {
-                let mut tar_cmd = Command::new("tar");
-                tar_cmd
-                    .arg("-xzf")
-                    .arg(&archive_path)
-                    .arg("-C")
-                    .arg(bin_dir);
-                #[cfg(target_os = "windows")]
-                tar_cmd.creation_flags(CREATE_NO_WINDOW);
-                tar_cmd.status().await
-            }
-            .map_err(|e| format!("Failed to extract archive: {}", e))?;
-
-            if !status.success() {
-                return Err("Failed to extract cloudflared archive".to_string());
-            }
-
-            let _ = std::fs::remove_file(&archive_path);
-        } else {
-            std::fs::write(&bin_path, &bytes)
-                .map_err(|e| format!("Failed to write binary: {}", e))?;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("Failed to set permissions: {}", e))?;
-        }
-
-        *self.version_cache.write().await = None;
-        let (installed, version) = self.check_installed().await;
-        self.update_status(|s| {
-            s.installed = installed;
-            s.version = version.clone();
-        })
-        .await;
-
-        info!(
-            "[cloudflared] Installed successfully, version: {:?}",
-            version
-        );
-        Ok(self.get_status().await)
+        Err("Built-in cloudflared downloader has been disabled. Please install system cloudflared (e.g., `brew install cloudflared` on macOS or your OS package manager).".to_string())
     }
 
     /// 启动隧道
@@ -460,26 +407,6 @@ impl CloudflaredManager {
 
         Ok(self.get_status().await)
     }
-}
-
-/// 获取下载URL
-fn get_download_url() -> Result<String, String> {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-
-    let (os_str, arch_str, ext) = match (os, arch) {
-        ("macos", "aarch64") => ("darwin", "arm64", ".tgz"),
-        ("macos", "x86_64") => ("darwin", "amd64", ".tgz"),
-        ("linux", "x86_64") => ("linux", "amd64", ""),
-        ("linux", "aarch64") => ("linux", "arm64", ""),
-        ("windows", "x86_64") => ("windows", "amd64", ".exe"),
-        _ => return Err(format!("Unsupported platform: {}-{}", os, arch)),
-    };
-
-    Ok(format!(
-        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-{}-{}{}",
-        os_str, arch_str, ext
-    ))
 }
 
 fn spawn_log_reader<R>(stream: R, status_ref: Arc<RwLock<CloudflaredStatus>>)

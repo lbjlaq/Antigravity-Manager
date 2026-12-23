@@ -202,7 +202,7 @@ async fn auth_middleware_internal(
     // 1. 本机直接 TCP 回环：免鉴权直接放行。
     // 2. 任何非回环来源：无论鉴权模式（即使 auth_mode=Off）或是否提供有效 API Key，一律直接拒绝 (403 Forbidden)。
     if is_internal_endpoint {
-        if crate::proxy::middleware::ip_filter::is_direct_loopback(&request) {
+        if crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback(&request) {
             tracing::debug!("Loopback internal endpoint bypassed auth: {}", path);
             return Ok(next.run(request).await);
         } else {

@@ -46,20 +46,7 @@ function Layout() {
         }
     }, [accounts, active, checkCandidates, checkAndAutoRecover, updateAccountPriority, toggleProxyStatus]);
 
-    // 蹬额度模式：每 60 秒定期心跳校验临期与重置倒计时
-    useEffect(() => {
-        const timer = setInterval(() => {
-            const currentAccounts = useAccountStore.getState().accounts;
-            if (!currentAccounts || currentAccounts.length === 0) return;
-            const pedal = usePedalModeStore.getState();
-            if (pedal.active) {
-                pedal.checkAndAutoRecover(currentAccounts, updateAccountPriority, toggleProxyStatus);
-            } else {
-                pedal.checkCandidates(currentAccounts);
-            }
-        }, 60000);
-        return () => clearInterval(timer);
-    }, [updateAccountPriority, toggleProxyStatus]);
+    // Pedal Mode: check once on account changes; 60s background auto-popup polling disabled per custom build config.
 
     // Ensure correct window state when in Full View (not Mini View)
     // This handles the case where the app was closed in Mini View (small size, no decorations)
@@ -95,7 +82,9 @@ function Layout() {
                 }}
                 data-tauri-drag-region
                 onMouseDown={() => {
-                    getCurrentWindow().startDragging();
+                    if (isTauri()) {
+                        getCurrentWindow().startDragging();
+                    }
                 }}
             />
             <BackgroundTaskRunner />

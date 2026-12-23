@@ -216,6 +216,8 @@ export interface PromptRewriteRule {
 /** 风控提示词清理方案 */
 export interface PromptRewriteConfig {
     enabled: boolean;
+    /** Sanitizer execution mode: 'active' (default) | 'passthrough' (no rewrite) | 'debug_diff' (rewrite + log diff) */
+    sanitizer_mode?: 'active' | 'passthrough' | 'debug_diff';
     /** 是否启用内置身份归一化（默认 true） */
     normalize_identity?: boolean;
     /** 系统提示词隐身侧载模式：'auto' (非官方身份自动侧载) | 'always' (总是侧载) | 'off' (关闭) */

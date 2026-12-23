@@ -9,6 +9,18 @@ export default defineConfig(async () => ({
   plugins: [react()],
   base: "./",
 
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          charts: ["recharts"],
+          icons: ["@lobehub/icons", "lucide-react"],
+          motion: ["framer-motion"],
+        },
+      },
+    },
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

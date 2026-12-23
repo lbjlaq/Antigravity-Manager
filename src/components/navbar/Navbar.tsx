@@ -1,5 +1,4 @@
-import { Announcements } from './Announcements';
-import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound } from 'lucide-react';
+import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { isTauri } from '../../utils/env';
@@ -23,7 +22,6 @@ function Navbar() {
         { path: '/', label: t('nav.dashboard'), icon: LayoutDashboard, priority: 'high' },
         { path: '/accounts', label: t('nav.accounts'), icon: Users, priority: 'high' },
         { path: '/api-proxy', label: t('nav.proxy'), icon: Network, priority: 'high' },
-        { path: '/apikey-fun', label: t('nav.apikey_fun', '中转站'), icon: KeyRound, priority: 'high' },
         { path: '/monitor', label: t('nav.call_records'), icon: Activity, priority: 'medium' },
         { path: '/token-stats', label: t('nav.token_stats', 'Token 统计'), icon: BarChart3, priority: 'low' },
         { path: '/user-token', label: t('nav.user_token', 'User Tokens'), icon: KeySquare, priority: 'low' },
@@ -35,7 +33,11 @@ function Navbar() {
     const toggleTheme = async () => {
         if (!config) return;
 
-        const newTheme = config.theme === 'light' ? 'dark' : 'light';
+        const currentIsDark =
+            config.theme === 'dark' ||
+            (config.theme === 'system' &&
+                window.matchMedia('(prefers-color-scheme: dark)').matches);
+        const newTheme = currentIsDark ? 'light' : 'dark';
 
         const root = document.documentElement;
         root.classList.add('theme-switching');
@@ -85,7 +87,6 @@ function Navbar() {
 
                     {/* 设置按钮 - 自己处理响应式 */}
                     <div className="flex items-center gap-2 shrink-0">
-                        <Announcements />
                         <NavSettings
                             theme={(config?.theme as 'light' | 'dark') || 'light'}
                             currentLanguage={config?.language || 'en'}

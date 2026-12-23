@@ -223,11 +223,14 @@ fn append_managed_record(root: &Path, record: &ManagedDebugRecord) {
                 return;
             }
         }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&manifest_path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&manifest_path) {
             let _ = file.write_all(line.as_bytes());
         }
     }
@@ -290,7 +293,7 @@ fn prune_manifest_entries(root: &Path, removed_keys: &HashSet<String>) {
     } else {
         let mut out = kept.join("\n");
         out.push('\n');
-        let _ = std::fs::write(&manifest_path, out);
+        let _ = crate::utils::fs::write_atomic(&manifest_path, out.as_bytes());
     }
 }
 
@@ -613,10 +616,14 @@ async fn write_new_payload(
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
         let create = |path: &std::path::Path| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(path)
         };
         let (final_path, mut file) = match create(&path) {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {

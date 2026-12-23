@@ -25,7 +25,7 @@ pub async fn service_status_middleware(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    let is_loopback = crate::proxy::middleware::ip_filter::is_direct_loopback(&request);
+    let is_loopback = crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback(&request);
 
     if is_service_status_bypassed(path, is_loopback) {
         return next.run(request).await;
