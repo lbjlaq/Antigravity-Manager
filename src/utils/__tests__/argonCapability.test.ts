@@ -525,6 +525,41 @@ test('Enterprise/Workspace Team accounts preserve real 5H/Weekly quota buckets w
     assertEqual(pooledGemini?.weekly?.resetTime, undefined, 'Pooled Enterprise without buckets keeps undefined weekly resetTime');
 });
 
+// 13. Aggregate "All Models" summary payloads must not be misclassified as dedicated Gemini 4 groups
+test('Aggregate All Models group with mixed model buckets does not create a fake dedicated flagship card', () => {
+    const untrackedAccount = {
+        quota: {
+            last_updated: Date.now(),
+            subscription_tier: 'FREE',
+            quota_groups: [
+                {
+                    display_name: 'All Models',
+                    buckets: [
+                        { bucket_id: 'gemini-4-carbon-medium', window: '', remaining_fraction: 1, reset_time: '' },
+                        { bucket_id: 'gemini-4-neon-high', window: '', remaining_fraction: 1, reset_time: '' },
+                        { bucket_id: 'gemini-4-argon-high', window: '', remaining_fraction: 1, reset_time: '' },
+                        { bucket_id: 'claude-opus-5-5-max', window: '', remaining_fraction: 1, reset_time: '' },
+                    ]
+                }
+            ],
+            models: [
+                { name: 'gemini-4-carbon-medium', percentage: 100, reset_time: '' },
+                { name: 'gemini-4-neon-high', percentage: 100, reset_time: '' },
+                { name: 'gemini-4-argon-high', percentage: 100, reset_time: '' },
+                { name: 'claude-opus-5-5-max', percentage: 100, reset_time: '' },
+            ]
+        } as QuotaData
+    };
+
+    const summaries = getGroupQuotaSummaries(
+        untrackedAccount.quota.quota_groups,
+        untrackedAccount.quota.models,
+        'free'
+    );
+    assertEqual(Boolean(summaries.find(s => s.key === 'argon')), false, 'All Models aggregate group does not spawn a fake flagship card');
+    assertEqual(summaries.length, 2, 'Only standard Gemini and Claude group slots are emitted');
+});
+
 console.log(`Passed: ${passed}, Failed: ${failed}`);
 if (failed > 0) {
     throw new Error(`Argon capability tests failed: ${failed}`);

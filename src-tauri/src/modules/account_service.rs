@@ -95,7 +95,7 @@ impl AccountService {
         .ok();
 
         // 4. 构造 TokenData
-        let token = TokenData::new(
+        let mut token = TokenData::new(
             token_res.access_token.clone(),
             refresh_token.to_string(),
             token_res.expires_in,
@@ -106,6 +106,7 @@ impl AccountService {
             token_res.id_token.clone(),
         )
         .with_oauth_client_key(token_res.oauth_client_key.clone());
+        token.normalize_consumer_unified_client();
 
         // 5. 持久化
         let mut account =
@@ -297,7 +298,7 @@ impl AccountService {
         .await
         .ok();
 
-        let token_data = crate::models::TokenData::new(
+        let mut token_data = crate::models::TokenData::new(
             token_res.access_token,
             refresh_token,
             token_res.expires_in,
@@ -308,6 +309,7 @@ impl AccountService {
             token_res.id_token,
         )
         .with_oauth_client_key(token_res.oauth_client_key.clone());
+        token_data.normalize_consumer_unified_client();
 
         let account = modules::upsert_account(
             user_info.email.clone(),

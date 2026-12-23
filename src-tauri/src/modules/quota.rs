@@ -459,67 +459,130 @@ async fn fetch_project_from_endpoints(
                 let status = res.status();
                 if status.is_success() {
                     health_tracker.mark_success(ep_url);
-                    if let Ok(data) = res.json::<LoadProjectResponse>().await {
-                        let project_id = data.project_id.clone();
+                    if let Ok(mut raw_value) = res.json::<serde_json::Value>().await {
+                        // Unbound 884 Unified tokens are initially tagged `antigravity_gcp` +
+                        // `is_gcp_tos = true` and lack `project_id`, causing `loadCodeAssist`
+                        // without `X-Aicode-Account-Track: consumer` to return an empty project
+                        // and `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT`. Retry once on the consumer
+                        // track and adopt it only if the server returns a consumer/Workspace project.
+                        if !consumer
+                            && crate::proxy::project_resolver::should_retry_load_project_with_consumer_track(
+                                &raw_value,
+                            )
+                        {
+                            let retry_req = client
+                                .post(*ep_url)
+                                .timeout(std::time::Duration::from_secs(15))
+                                .header(
+                                    rquest::header::AUTHORIZATION,
+                                    format!("Bearer {}", access_token),
+                                )
+                                .header(rquest::header::CONTENT_TYPE, "application/json")
+                                .header(
+                                    rquest::header::USER_AGENT,
+                                    crate::constants::current_egress_user_agent().as_str(),
+                                );
+                            match with_consumer_track(retry_req, true)
+                                .json(&meta)
+                                .send()
+                                .await
+                            {
+                                Ok(retry_res) if retry_res.status().is_success() => {
+                                    if let Ok(retry_val) =
+                                        retry_res.json::<serde_json::Value>().await
+                                    {
+                                        if crate::proxy::project_resolver::is_consumer_load_project_response(
+                                            &retry_val,
+                                        ) {
+                                            crate::modules::logger::log_info(&format!(
+                                                "🔄 [{}] loadCodeAssist switched to consumer track at {}",
+                                                email, ep_url
+                                            ));
+                                            raw_value = retry_val;
+                                        }
+                                    }
+                                }
+                                Ok(retry_res) => {
+                                    tracing::debug!(
+                                        account = %email,
+                                        endpoint = ep_url,
+                                        status = %retry_res.status(),
+                                        "loadCodeAssist consumer-track retry returned non-2xx; keeping original response"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        account = %email,
+                                        endpoint = ep_url,
+                                        error = %e,
+                                        "loadCodeAssist consumer-track retry failed; keeping original response"
+                                    );
+                                }
+                            }
+                        }
 
-                        // paidTier 优先；Workspace 缺少付费等级时不能被 currentTier 降为个人免费档。
-                        let raw_tier = data
-                            .paid_tier
-                            .as_ref()
-                            .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
-                            .filter(|tier| !tier.trim().is_empty())
-                            .or_else(|| {
-                                (data.is_workspace_user == Some(true))
-                                    .then(|| "ENTERPRISE".to_string())
-                            })
-                            .or_else(|| {
-                                data.current_tier
-                                    .as_ref()
-                                    .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
-                            })
-                            .or_else(|| {
-                                data.allowed_tiers.as_ref().and_then(|allowed| {
-                                    allowed
-                                        .iter()
-                                        .find(|t| {
-                                            t.id.as_deref() == Some("free-tier")
-                                                || t.is_default == Some(true)
-                                        })
+                        if let Ok(data) = serde_json::from_value::<LoadProjectResponse>(raw_value) {
+                            let project_id = data.project_id.clone();
+
+                            // paidTier 优先；Workspace 缺少付费等级时不能被 currentTier 降为个人免费档。
+                            let raw_tier = data
+                                .paid_tier
+                                .as_ref()
+                                .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
+                                .filter(|tier| !tier.trim().is_empty())
+                                .or_else(|| {
+                                    (data.is_workspace_user == Some(true))
+                                        .then(|| "ENTERPRISE".to_string())
+                                })
+                                .or_else(|| {
+                                    data.current_tier
+                                        .as_ref()
                                         .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
                                 })
-                            })
-                            .unwrap_or_else(|| "free-tier".to_string());
+                                .or_else(|| {
+                                    data.allowed_tiers.as_ref().and_then(|allowed| {
+                                        allowed
+                                            .iter()
+                                            .find(|t| {
+                                                t.id.as_deref() == Some("free-tier")
+                                                    || t.is_default == Some(true)
+                                            })
+                                            .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
+                                    })
+                                })
+                                .unwrap_or_else(|| "free-tier".to_string());
 
-                        let subscription_tier = {
-                            let normalized =
-                                crate::models::quota::normalize_subscription_tier(&raw_tier);
-                            if crate::models::quota::is_known_tier(&normalized)
-                                || crate::models::quota::workspace_subscription_tier(&raw_tier)
-                                    .is_some()
-                            {
-                                Some(normalized)
-                            } else {
-                                // standard-tier 或其他未知档位安全归入 FREE
-                                Some("FREE".to_string())
+                            let subscription_tier = {
+                                let normalized =
+                                    crate::models::quota::normalize_subscription_tier(&raw_tier);
+                                if crate::models::quota::is_known_tier(&normalized)
+                                    || crate::models::quota::workspace_subscription_tier(&raw_tier)
+                                        .is_some()
+                                {
+                                    Some(normalized)
+                                } else {
+                                    // standard-tier 或其他未知档位安全归入 FREE
+                                    Some("FREE".to_string())
+                                }
+                            };
+
+                            if let Some(ref tier) = subscription_tier {
+                                crate::modules::logger::log_info(&format!(
+                                    "📊 [{}] Subscription identified successfully: {} (raw: {})",
+                                    email, tier, raw_tier
+                                ));
                             }
-                        };
 
-                        if let Some(ref tier) = subscription_tier {
-                            crate::modules::logger::log_info(&format!(
-                                "📊 [{}] Subscription identified successfully: {} (raw: {})",
-                                email, tier, raw_tier
-                            ));
+                            if ep_idx > 0 {
+                                crate::modules::logger::log_info(&format!(
+                                    "loadCodeAssist fallback succeeded at endpoint #{} ({})",
+                                    ep_idx + 1,
+                                    ep_url
+                                ));
+                            }
+
+                            return (project_id, subscription_tier, Some(raw_tier));
                         }
-
-                        if ep_idx > 0 {
-                            crate::modules::logger::log_info(&format!(
-                                "loadCodeAssist fallback succeeded at endpoint #{} ({})",
-                                ep_idx + 1,
-                                ep_url
-                            ));
-                        }
-
-                        return (project_id, subscription_tier, Some(raw_tier));
                     }
                 } else {
                     if crate::proxy::upstream::client::should_try_next_endpoint_for_url(
@@ -3426,5 +3489,211 @@ mod tests {
         );
         assert_eq!(selected[0].1, "gemini-2.5-flash");
         assert_eq!(selected[1].1, "claude-sonnet-4-5");
+    }
+
+    #[tokio::test]
+    async fn load_code_assist_retries_consumer_track_and_preserves_gcp_accounts() {
+        use axum::{extract::Path, http::HeaderMap, routing::post, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let consumer_load_calls = Arc::new(AtomicUsize::new(0));
+        let consumer_load_calls_srv = consumer_load_calls.clone();
+        let app = Router::new()
+            .route(
+                "/load/:case",
+                post(move |Path(case): Path<String>, headers: HeaderMap| {
+                    let consumer_load_calls = consumer_load_calls_srv.clone();
+                    async move {
+                        let is_consumer = headers
+                            .get("x-aicode-account-track")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("consumer");
+                        if is_consumer {
+                            consumer_load_calls.fetch_add(1, Ordering::SeqCst);
+                        }
+                        match (case.as_str(), is_consumer) {
+                            ("unified", false)
+                            | ("workspace", false)
+                            | ("gcp-unassigned", false)
+                            | ("gcp-unassigned", true) => axum::Json(json!({
+                                "allowedTiers": [{ "id": "standard-tier", "isDefault": true, "usesGcpTos": true }],
+                                "ineligibleTiers": [{
+                                    "reasonCode": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+                                    "tierId": "free-tier"
+                                }],
+                                "isWorkspaceUser": false
+                            })),
+                            ("unified", true) => axum::Json(json!({
+                                "cloudaicompanionProject": "aicode-consumers",
+                                "currentTier": { "id": "free-tier", "name": "Antigravity" },
+                                "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                                "allowedTiers": [{ "id": "free-tier" }, { "id": "standard-tier" }],
+                                "isWorkspaceUser": false
+                            })),
+                            ("workspace", true) => axum::Json(json!({
+                                "cloudaicompanionProject": "aicode-consumers",
+                                "isWorkspaceUser": true,
+                                "paidTier": { "id": "ws-gemini-teams-standard-tier" },
+                                "currentTier": { "id": "free-tier" }
+                            })),
+                            ("corp", false) => axum::Json(json!({
+                                "cloudaicompanionProject": "corp-gcp-project",
+                                "currentTier": { "id": "standard-tier" }
+                            })),
+                            _ => panic!("unexpected loadCodeAssist call: {case}, consumer={is_consumer}"),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/models",
+                post(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get("x-aicode-account-track")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("consumer")
+                    );
+                    axum::Json(json!({
+                        "models": {
+                            "gemini-4-neon-high": {
+                                "model": "MODEL_PLACEHOLDER_M421",
+                                "quotaInfo": {
+                                    "remainingFraction": 0.96,
+                                    "resetTime": "2026-12-23T06:32:37Z"
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/summary",
+                post(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get("x-aicode-account-track")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("consumer")
+                    );
+                    axum::Json(json!({
+                        "groups": [{
+                            "displayName": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "bucketId": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remainingFraction": 0.52,
+                                    "resetTime": "2026-12-28T05:48:40Z"
+                                },
+                                {
+                                    "bucketId": "gemini-5h",
+                                    "window": "5h",
+                                    "remainingFraction": 0.96,
+                                    "resetTime": "2026-12-23T06:32:37Z"
+                                }
+                            ]
+                        }]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+
+        let result = tokio::time::timeout(Duration::from_secs(12), async {
+            let unified_url = format!("http://{addr}/load/unified");
+            let (project, tier, raw_tier) = fetch_project_from_endpoints(
+                &client,
+                &health,
+                &[&unified_url],
+                "fixture-token",
+                "unified@example.invalid",
+                false,
+            )
+            .await;
+            assert_eq!(project.as_deref(), Some("aicode-consumers"));
+            assert_eq!(tier.as_deref(), Some("PRO"));
+            assert_eq!(raw_tier.as_deref(), Some("g1-pro-tier"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 1);
+
+            let models_url = format!("http://{addr}/models");
+            let summary_url = format!("http://{addr}/summary");
+            let (quota, resolved_project) = fetch_quota_from_endpoints(
+                &client,
+                &health,
+                &[&models_url],
+                &[&summary_url],
+                "fixture-token",
+                "unified@example.invalid",
+                None,
+                project,
+                tier,
+                raw_tier,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resolved_project.as_deref(), Some("aicode-consumers"));
+            assert_eq!(quota.subscription_tier.as_deref(), Some("PRO"));
+            assert_eq!(quota.quota_groups.as_ref().unwrap().len(), 1);
+            assert_eq!(
+                quota.quota_groups.as_ref().unwrap()[0].display_name,
+                "Gemini Models"
+            );
+
+            let ws_url = format!("http://{addr}/load/workspace");
+            let (ws_project, ws_tier, ws_raw) = fetch_project_from_endpoints(
+                &client,
+                &health,
+                &[&ws_url],
+                "fixture-token",
+                "workspace@example.invalid",
+                false,
+            )
+            .await;
+            assert_eq!(ws_project.as_deref(), Some("aicode-consumers"));
+            assert_eq!(ws_tier.as_deref(), Some("TEAMS STANDARD"));
+            assert_eq!(ws_raw.as_deref(), Some("ws-gemini-teams-standard-tier"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 2);
+
+            let corp_url = format!("http://{addr}/load/corp");
+            let (corp_project, corp_tier, _) = fetch_project_from_endpoints(
+                &client,
+                &health,
+                &[&corp_url],
+                "fixture-token",
+                "corp@example.invalid",
+                false,
+            )
+            .await;
+            assert_eq!(corp_project.as_deref(), Some("corp-gcp-project"));
+            assert_eq!(corp_tier.as_deref(), Some("ENTERPRISE"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 2);
+
+            let unassigned_url = format!("http://{addr}/load/gcp-unassigned");
+            let (unassigned_project, unassigned_tier, _) = fetch_project_from_endpoints(
+                &client,
+                &health,
+                &[&unassigned_url],
+                "fixture-token",
+                "unassigned@example.invalid",
+                false,
+            )
+            .await;
+            assert_eq!(unassigned_project, None);
+            assert_eq!(unassigned_tier.as_deref(), Some("FREE"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 3);
+        })
+        .await;
+        server.abort();
+        result.expect("quota consumer-track regression test timed out");
     }
 }
