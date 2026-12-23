@@ -36,7 +36,8 @@
 
   <p>
     <strong>English</strong> | 
-    <a href="./README_ZH.md">简体中文</a>
+    <a href="./README_ZH.md">简体中文</a> | 
+    <a href="./README_RU.md">Русский</a>
   </p>
 </div>
 

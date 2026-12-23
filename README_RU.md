@@ -1,5 +1,13 @@
 # Antigravity Tools Local (`Antigravity-Manager`, форк `v5.0.8`)
 
+<div align="center">
+  <p>
+    <a href="./README.md">English</a> |
+    <a href="./README_ZH.md">简体中文</a> |
+    <strong>Русский</strong>
+  </p>
+</div>
+
 Локальное настольное приложение (Tauri v2 + Rust + React) и headless API-шлюз для управления аккаунтами Antigravity и проксирования запросов от совместимых AI-клиентов (OpenAI Chat Completions / Responses, Anthropic Claude, Google Gemini).
 
 > Эта ветка (`custom/hardened-slim`) основана на оригинальном [lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager) (`v5.0.8`, commit `0d7ccaf`), очищена от рекламы/блоата и усилена по безопасности для локального личного использования.
