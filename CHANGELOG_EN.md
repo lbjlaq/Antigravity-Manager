@@ -3,6 +3,21 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.8-beta.7 (2026-12-23)**:
+        -   **[Quota & Account Display] Preserve Real 5H/Weekly Quota Buckets for Workspace Team Accounts (PR #4366, Thanks to @qianxunslimg)**:
+            -   **Display Fix**: Narrowed the `enterprise` fallback short-circuit in `getGroupQuotaSummaries` so that only accounts without numeric 5H/weekly buckets (e.g., pooled Vertex AI enterprise accounts) default to `100%`; Workspace Team accounts such as `ws-gemini-teams-standard-tier` with real buckets now display accurate percentages, reset times, and weekly exhaustion linkage.
+        -   **[Quota Refresh & Concurrency] Skip Disabled Accounts in Background Refresh, Preserve HTTP Status, and Guard Refresh Endpoints (PR #4369, #4370, #4371, Thanks to @Maotechh)**:
+            -   **Skip Disabled & Idempotent Disable**: Background auto-refresh, startup refresh, and post-warmup refresh now skip `disabled == true` accounts; extracted `mark_account_disabled_for_invalid_grant()` to make `invalid_grant` disabling idempotent and keep `accounts.json` in sync without repeated logs or overwriting `disabled_at` (PR #4369).
+            -   **Preserve HTTP Status for 401 Retry**: `fetch_quota_from_endpoints()` now returns `AppError::Network(_, Some(status))` instead of `AppError::Unknown` for non-403 HTTP errors (`401`, `429`, `5xx`), restoring forced token refresh retries on `401` (PR #4370).
+            -   **Global Refresh Lock & Admin Parity**: Guarded startup refresh, post-warmup refresh, and Web/Headless `POST /api/accounts/refresh` with `try_acquire_refresh_lock()` (returning `409 Conflict` on concurrent admin calls), and synced `record_refresh_timestamp()` plus `reload_all_accounts()` after admin refresh (PR #4371).
+        -   **[Account Self-Healing] Remove Legacy Invalid `forbidden_models` Entries on Load (Ref #4257; PR #4368, Thanks to @Maotechh)**:
+            -   **In-Place Sanitization**: Added `columbo403-link` to `is_non_account_endpoint_forbidden()` and introduced `is_valid_forbidden_model_scope()` to automatically strip non-model garbage entries such as `columbo403-link` during `load_account_at_path()` and `TokenManager::load_single_account()` while preserving valid model/family 403 locks.
+        -   **[WSL / File Credentials & Live Countdown] Include `"unified": true` in Standalone File Credentials and Add Local Live Quota Countdown (Fixes #4345; Ref #4356)**:
+            -   **WSL Unified Flag**: Added `#[serde(skip_serializing_if = "Option::is_none")] unified: Option<bool>` to `AgyOAuthTokenFile`, emitting `"unified": true` in `~/.gemini/jetski-standalone-oauth-token` only for `antigravity_unified` (`884`) credentials to fix `ineligible` auth failures on WSL environments without a D-Bus keyring (Fixes #4345).
+            -   **Live Local Countdown**: Added shared clock hook `useNowTick()` (30s tick, pauses when hidden, resyncs on focus) and wired it into `GroupQuotaCard` and `QuotaItem` for zero-request live quota reset countdowns (Ref #4356).
+        -   **[Backend Refactoring] Reuse `read_account_row` in Account Stats Queries (Ref #4342, #4353, #4355, #4363; PR #4372)**:
+            -   **Deduplication**: Reused `read_account_row` across account stats query paths.
+
     *   **v5.0.8-beta.6 (2026-12-22)**:
         -   **[Linux Credentials & Desktop Sync] Sync Unified Credentials to Secret Service `login` Collection and Preserve Unreadable Onboarding State (Fixes #4364, PR #4365; Ref #4283)**:
             -   **Linux `login` Collection Sync**: Aligned with the legacy fix (#3418), `unified_linux` now targets `/org/freedesktop/secrets/collection/login` first and also writes to the default collection; `lookup` falls back to default only on a clean miss (`Ok(None)`) while propagating D-Bus/Secret Service errors directly.

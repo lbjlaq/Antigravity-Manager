@@ -3,6 +3,21 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.8-beta.7 (2026-12-23)**:
+        -   **[配额与账号显示] 保留 Workspace Team 账号的真实 5H/Weekly 配额桶 (PR #4366, Thanks to @qianxunslimg)**:
+            -   **配额展示修复**: 收窄 `getGroupQuotaSummaries` 中 `enterprise` 档位兜底短路条件，仅在未下发真实 5H/周数值桶（如传统 Vertex AI 组织资源池）时展示 `100%` 满额兜底；`ws-gemini-teams-standard-tier` 等包含真实数值桶的 Workspace Team 账号正常展示 5H/周配额余量、重置时间及周配额耗尽联动。
+        -   **[配额刷新与并发安全] 后台刷新跳过已停用账号、保留 HTTP 状态码并统一全量刷新互斥锁 (PR #4369, #4370, #4371, Thanks to @Maotechh)**:
+            -   **跳过已停用账号与幂等禁用**: 后台自动刷新、启动刷新与预热后刷新跳过 `disabled == true` 账号；抽取 `mark_account_disabled_for_invalid_grant()` 幂等化 `invalid_grant` 停用并同步 `accounts.json` 索引，避免重复 OAuth 请求、`error.log` 刷屏和覆写 `disabled_at`（PR #4369）。
+            -   **保留 HTTP 状态码恢复 401 强刷**: `fetch_quota_from_endpoints()` 将非 403 HTTP 错误（`401`、`429`、`5xx`）从 `AppError::Unknown` 改为携带状态码的 `AppError::Network(_, Some(status))`，恢复 `401` 强制刷新 Token 重试逻辑（PR #4370）。
+            -   **全局刷新互斥锁与管理端对齐**: 为启动刷新、周预热后刷新及 Web/Headless `POST /api/accounts/refresh` 补齐 `try_acquire_refresh_lock()` 互斥守卫（管理端并发冲突返回 `409 Conflict`），并在管理端刷新后调用 `record_refresh_timestamp()` 与 `reload_all_accounts()`（PR #4371）。
+        -   **[账号数据自愈] 加载期自动清理历史无效 `forbidden_models` 脏条目 (Ref #4257; PR #4368, Thanks to @Maotechh)**:
+            -   **脏条目清理与守卫**: `is_non_account_endpoint_forbidden()` 补充 `columbo403-link` 匹配；新增 `is_valid_forbidden_model_scope()` 并在 `load_account_at_path()` 与 `TokenManager::load_single_account()` 加载时原地清理 `columbo403-link` 等非模型垃圾条目，合法模型/家族级 403 锁定保持不变。
+        -   **[WSL / 文件凭据与前端倒计时] 修复 WSL 文件凭据缺少 `unified: true` 并上线本地实时倒计时 (Fixes #4345; Ref #4356)**:
+            -   **WSL Unified 凭据标志**: `AgyOAuthTokenFile` 新增 `#[serde(skip_serializing_if = "Option::is_none")] unified: Option<bool>`，仅在 `antigravity_unified`（`884`）客户端写入 `~/.gemini/jetski-standalone-oauth-token` 时输出 `"unified": true`，修复无 D-Bus keyring 的 WSL 环境下切换账号后被判定为 `ineligible` 的问题（Fixes #4345）。
+            -   **本地实时倒计时**: 新增共享时钟 Hook `useNowTick()`（30s tick、后台自动暂停、切回前台立即校准），接入 `GroupQuotaCard` 与 `QuotaItem`，实现零额外网络请求的实时额度重置倒计时（Ref #4356）。
+        -   **[后端维护] 复用统计查询行读取辅助函数 (Ref #4342, #4353, #4355, #4363; PR #4372)**:
+            -   **去臃肿重构**: 在账号统计查询中统一复用 `read_account_row`。
+
     *   **v5.0.8-beta.6 (2026-12-22)**:
         -   **[Linux 凭据与桌面同步] Unified 凭据优先写入 Secret Service `login` 集合并保留不可读引导状态 (Fixes #4364, PR #4365; Ref #4283)**:
             -   **Linux `login` 集合同步**: 对齐 legacy 路径（#3418），`unified_linux` 优先读写 `/org/freedesktop/secrets/collection/login` 并同步写入默认集合；`lookup` 仅在明确未找到（`Ok(None)`）时回退默认集合，D-Bus/Secret Service 错误直接透传。
