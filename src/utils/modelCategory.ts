@@ -242,7 +242,12 @@ export function extractDedicatedG4GroupCodename(
     group: { display_name?: string; buckets?: Array<{ bucket_id?: string; display_name?: string | null }> },
     knownCodenames: readonly string[] = []
 ): string | null {
-    const gname = (group.display_name || '').toLowerCase();
+    const gname = (group.display_name || '').trim().toLowerCase();
+    // Aggregate catch-all summaries (e.g. un-tracked "All Models" payloads mixing
+    // Gemini and 3P model buckets) are never dedicated Gemini 4 flagship groups.
+    if (gname === 'all models' || isThirdPartyQuotaGroup(group)) {
+        return null;
+    }
     const texts = [
         gname,
         ...(group.buckets || []).flatMap(b => [
