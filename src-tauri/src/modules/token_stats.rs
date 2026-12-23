@@ -684,6 +684,26 @@ fn query_account_stats_hybrid(
     Ok(result)
 }
 
+fn read_trend_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, u64)> {
+    Ok((
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, u64>(2)?,
+    ))
+}
+
+fn collect_account_trend_points(
+    trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>>,
+) -> Vec<AccountTrendPoint> {
+    trend_map
+        .into_iter()
+        .map(|(period, account_data)| AccountTrendPoint {
+            period,
+            account_data,
+        })
+        .collect()
+}
+
 fn query_account_trend_hybrid(
     conn: &Connection,
     split: &HourlyWindowSplit,
@@ -693,13 +713,6 @@ fn query_account_trend_hybrid(
     let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
         std::collections::BTreeMap::new();
 
-    let read_trend_row = |row: &rusqlite::Row<'_>| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, u64>(2)?,
-        ))
-    };
     let mut merge_trend = |period: String, account: String, total: u64| {
         *trend_map
             .entry(period)
@@ -756,13 +769,7 @@ fn query_account_trend_hybrid(
         merge_trend(period, account, total);
     }
 
-    Ok(trend_map
-        .into_iter()
-        .map(|(period, account_data)| AccountTrendPoint {
-            period,
-            account_data,
-        })
-        .collect())
+    Ok(collect_account_trend_points(trend_map))
 }
 
 /// Get minute-level aggregated stats for a time range
@@ -1399,13 +1406,7 @@ pub(crate) fn get_account_trend_minute_with_conn(
         std::collections::BTreeMap::new();
 
     let rows = stmt
-        .query_map(params![cutoff, step_secs], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })
+        .query_map(params![cutoff, step_secs], read_trend_row)
         .map_err(|e| e.to_string())?;
 
     for row in rows {
@@ -1413,13 +1414,7 @@ pub(crate) fn get_account_trend_minute_with_conn(
         trend_map.entry(period).or_default().insert(account, total);
     }
 
-    Ok(trend_map
-        .into_iter()
-        .map(|(period, account_data)| AccountTrendPoint {
-            period,
-            account_data,
-        })
-        .collect())
+    Ok(collect_account_trend_points(trend_map))
 }
 
 pub fn get_account_trend_hourly(
@@ -1464,13 +1459,7 @@ pub(crate) fn get_account_trend_hourly_with_conn(
         std::collections::BTreeMap::new();
 
     let rows = stmt
-        .query_map([cutoff], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })
+        .query_map([cutoff], read_trend_row)
         .map_err(|e| e.to_string())?;
 
     for row in rows {
@@ -1478,13 +1467,7 @@ pub(crate) fn get_account_trend_hourly_with_conn(
         trend_map.entry(period).or_default().insert(account, total);
     }
 
-    Ok(trend_map
-        .into_iter()
-        .map(|(period, account_data)| AccountTrendPoint {
-            period,
-            account_data,
-        })
-        .collect())
+    Ok(collect_account_trend_points(trend_map))
 }
 
 pub fn get_account_trend_daily(
@@ -1529,13 +1512,7 @@ pub(crate) fn get_account_trend_daily_with_conn(
         std::collections::BTreeMap::new();
 
     let rows = stmt
-        .query_map([cutoff], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })
+        .query_map([cutoff], read_trend_row)
         .map_err(|e| e.to_string())?;
 
     for row in rows {
@@ -1543,13 +1520,7 @@ pub(crate) fn get_account_trend_daily_with_conn(
         trend_map.entry(period).or_default().insert(account, total);
     }
 
-    Ok(trend_map
-        .into_iter()
-        .map(|(period, account_data)| AccountTrendPoint {
-            period,
-            account_data,
-        })
-        .collect())
+    Ok(collect_account_trend_points(trend_map))
 }
 
 #[cfg(test)]
