@@ -123,6 +123,8 @@ pub fn parse_endpoint_name(base_url: &str) -> &'static str {
         "Daily"
     } else if base_url.contains("cloudcode-pa.googleapis.com") {
         "Prod"
+    } else if base_url.contains("businessaicode.googleapis.com") {
+        "Enterprise"
     } else {
         "Custom"
     }
@@ -1984,8 +1986,24 @@ impl UpstreamClient {
         extra_headers: std::collections::HashMap<String, String>,
         account_id: Option<&str>, // [NEW] Account ID
     ) -> Result<UpstreamCallResult, String> {
+        // Gemini Enterprise 许可账号只能通过 businessaicode 推理；该端点没有 countTokens，
+        // 由调用方回退到本地估算。
+        let license = if matches!(method, "generateContent" | "streamGenerateContent") {
+            let client = self.try_get_client(account_id).await?;
+            super::business_ai_code::resolve_license(&client, account_id, access_token).await
+        } else {
+            None
+        };
+        let enterprise_endpoint = license.as_ref().map(|license| license.endpoint());
+        let enterprise_endpoints = enterprise_endpoint.as_deref().map(|endpoint| [endpoint]);
+        let endpoints: &[&str] = match &enterprise_endpoints {
+            Some(endpoints) => endpoints,
+            None => &V1_INTERNAL_BASE_URL_FALLBACKS,
+        };
+
         self.call_v1_internal_with_headers_on_endpoints(
-            &V1_INTERNAL_BASE_URL_FALLBACKS,
+            endpoints,
+            license.as_ref(),
             method,
             access_token,
             body,
@@ -2000,6 +2018,7 @@ impl UpstreamClient {
     async fn call_v1_internal_with_headers_on_endpoints(
         &self,
         default_endpoints: &[&str],
+        enterprise_license: Option<&super::business_ai_code::EnterpriseLicense>,
         method: &str,
         access_token: &str,
         mut body: Value,
@@ -2168,10 +2187,19 @@ impl UpstreamClient {
             );
         }
 
+        // 企业通道的计费与授权归属由 URL 中的项目和 entitlement 决定，不需要 quota project 头。
+        let wire_body = match enterprise_license {
+            Some(license) => {
+                headers.remove("x-goog-user-project");
+                std::borrow::Cow::Owned(license.build_request(&body))
+            }
+            None => std::borrow::Cow::Borrowed(&body),
+        };
+
         // [DEBUG] Log headers for verification
         tracing::debug!(?headers, "Final Upstream Request Headers");
 
-        Self::capture_upstream_request_snapshot(&headers, &body, account_id);
+        Self::capture_upstream_request_snapshot(&headers, &wire_body, account_id);
 
         let mut has_triggered_downgrade = false;
         let mut fallback_attempts: Vec<FallbackAttemptLog> = Vec::new();
@@ -2188,7 +2216,7 @@ impl UpstreamClient {
                 .and_then(|r| r.get("generationConfig"))
                 .and_then(|g| g.get("imageConfig"))
                 .is_some();
-        let body_bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        let body_bytes = serde_json::to_vec(wire_body.as_ref()).map_err(|e| e.to_string())?;
         // [Pipeline Replay Guard] 同一请求内对大 body 的上游调用次数封顶：
         // 429/5xx 轮换不再把同一份几百 KB 的报文体反复上传（带宽维度的笛卡尔积）。
         if let Err(call_no) =
@@ -4174,6 +4202,7 @@ mod tests {
         let first_err = match upstream
             .call_v1_internal_with_headers_on_endpoints(
                 &endpoints,
+                None,
                 "generateContent",
                 "test-token",
                 payload.clone(),
@@ -4213,6 +4242,7 @@ mod tests {
         let second_err = match upstream
             .call_v1_internal_with_headers_on_endpoints(
                 &endpoints,
+                None,
                 "generateContent",
                 "test-token",
                 payload,
@@ -4297,6 +4327,7 @@ mod tests {
         let result = upstream
             .call_v1_internal_with_headers_on_endpoints(
                 &endpoints,
+                None,
                 "generateContent",
                 "test-token",
                 payload,
@@ -4376,6 +4407,7 @@ mod tests {
         let err = match upstream
             .call_v1_internal_with_headers_on_endpoints(
                 &endpoints,
+                None,
                 "generateContent",
                 "test-token",
                 payload,
@@ -4477,6 +4509,7 @@ mod tests {
         let err = match upstream
             .call_v1_internal_with_headers_on_endpoints(
                 &endpoints,
+                None,
                 "generateContent",
                 "test-token",
                 payload,
@@ -4509,5 +4542,100 @@ mod tests {
 
         daily_server.abort();
         sandbox_server.abort();
+    }
+
+    #[tokio::test]
+    async fn enterprise_license_sends_converted_body_without_quota_project_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let expected: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if body.len() >= expected {
+                        break;
+                    }
+                }
+                assert!(n > 0, "client closed before sending the full request");
+            }
+            let payload = r#"{"candidates":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(raw).unwrap()
+        });
+
+        let upstream = UpstreamClient {
+            default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
+                Client::builder().no_proxy().build().unwrap(),
+            ]))),
+            proxy_pool: None,
+            client_cache: DashMap::new(),
+            shard_count: 1,
+            user_agent_override: RwLock::new(None),
+            endpoint_health: EndpointHealthTracker::new(Duration::from_secs(30)),
+        };
+        let license = crate::proxy::upstream::business_ai_code::EnterpriseLicense {
+            project_id: "corp-project".into(),
+            user_tier: "gcp-ge-plus-tier".into(),
+            location: "global".into(),
+        };
+        let endpoint = format!("http://{addr}/v1beta/projects/corp-project/locations/global");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            upstream.call_v1_internal_with_headers_on_endpoints(
+                &[endpoint.as_str()],
+                Some(&license),
+                "generateContent",
+                "test-token",
+                serde_json::json!({
+                    "project": "corp-project",
+                    "model": "gemini-4-carbon-medium",
+                    "request": {
+                        "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }],
+                        "sessionId": "s1"
+                    }
+                }),
+                None,
+                std::collections::HashMap::new(),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.response.status(), StatusCode::OK);
+
+        let raw = server.await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head
+            .starts_with("POST /v1beta/projects/corp-project/locations/global:generateContent "));
+        assert!(!head.to_ascii_lowercase().contains("x-goog-user-project"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["aicode"]["experience"], "gemini-4-carbon-medium");
+        assert_eq!(body["entitlement"]["userTier"], "gcp-ge-plus-tier");
+        for field in ["project", "model", "request", "sessionId", "requestId"] {
+            assert!(body.get(field).is_none(), "unexpected field {field}");
+        }
     }
 }
