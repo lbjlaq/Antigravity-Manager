@@ -1,4 +1,4 @@
-import { Ban, Lock, Clock, ExternalLink, Copy, FileText, Terminal, ChevronDown, ChevronRight, RefreshCw, CheckCircle2, Globe } from 'lucide-react';
+import { Ban, Lock, Clock, ExternalLink, Copy, Check, XCircle, FileText, Terminal, ChevronDown, ChevronRight, RefreshCw, CheckCircle2, Globe } from 'lucide-react';
 import { Account } from '../../types/account';
 import {
     canClearForbiddenLock,
@@ -10,7 +10,7 @@ import {
 import { formatDate } from '../../utils/format';
 import { useTranslation, Trans } from 'react-i18next';
 import ModalDialog from '../common/ModalDialog';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { showToast } from '../common/ToastContainer';
 import { copyToClipboard } from '../../utils/clipboard';
 import { useAccountStore } from '../../stores/useAccountStore';
@@ -26,8 +26,19 @@ export default function AccountErrorDialog({ account, onClose }: AccountErrorDia
     const [showRaw, setShowRaw] = useState(false);
     const [showGuide, setShowGuide] = useState(false);
     const [isClearing, setIsClearing] = useState(false);
+    const [copiedTarget, setCopiedTarget] = useState<'url' | 'url-failed' | 'cmd' | 'cmd-failed' | null>(null);
+    const copyFeedbackTimerRef = useRef<number | null>(null);
     const { t } = useTranslation();
     const { clearAccountForbidden, warmUpAccount } = useAccountStore();
+
+    useEffect(() => {
+        return () => {
+            if (copyFeedbackTimerRef.current !== null) {
+                window.clearTimeout(copyFeedbackTimerRef.current);
+            }
+        };
+    }, []);
+
     if (!account) return null;
 
     const isForbidden = !!account.quota?.is_forbidden;
@@ -202,9 +213,21 @@ export default function AccountErrorDialog({ account, onClose }: AccountErrorDia
         }
     };
 
+    const showCopyFeedback = (target: 'url' | 'url-failed' | 'cmd' | 'cmd-failed') => {
+        setCopiedTarget(target);
+        if (copyFeedbackTimerRef.current !== null) {
+            window.clearTimeout(copyFeedbackTimerRef.current);
+        }
+        copyFeedbackTimerRef.current = window.setTimeout(() => {
+            setCopiedTarget(null);
+            copyFeedbackTimerRef.current = null;
+        }, 2000);
+    };
+
     // 复制功能：使用带降级方案的 clipboard 工具，成功后才提示。
     const handleCopyUrl = async (url: string) => {
         const success = await copyToClipboard(url);
+        showCopyFeedback(success ? 'url' : 'url-failed');
         if (success) {
             showToast(
                 isViolation
@@ -219,6 +242,7 @@ export default function AccountErrorDialog({ account, onClose }: AccountErrorDia
 
     const handleCopyText = async (text: string, msg: string) => {
         const success = await copyToClipboard(text);
+        showCopyFeedback(success ? 'cmd' : 'cmd-failed');
         if (success) {
             showToast(msg, 'success');
         } else {
@@ -354,12 +378,27 @@ export default function AccountErrorDialog({ account, onClose }: AccountErrorDia
                                     {actionLabel || (isViolation ? t('accounts.go_to_appeal', '前往申诉') : t('accounts.click_to_verify', '点击去验证'))}
                                 </a>
                                 <button
+                                    type="button"
                                     onClick={() => handleCopyUrl(actionUrl)}
                                     className="flex-1 flex items-center justify-center gap-2 py-2 text-xs font-bold bg-gray-100 dark:bg-base-300 hover:bg-gray-200 dark:hover:bg-base-200 text-gray-700 dark:text-gray-300 rounded-lg transition-all active:scale-[0.98]"
                                     title={actionUrl}
                                 >
-                                    <Copy className="w-3 h-3" />
-                                    {isViolation || isFallbackAppealUrl ? t('accounts.copy_appeal_url', '复制申诉链接') : t('accounts.copy_validation_url', '复制验证链接')}
+                                    {copiedTarget === 'url' ? (
+                                        <>
+                                            <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                                            {t('common.copied', '已复制到剪贴板')}
+                                        </>
+                                    ) : copiedTarget === 'url-failed' ? (
+                                        <>
+                                            <XCircle className="w-3 h-3 text-red-500" />
+                                            {t('common.copy_failed', '复制失败')}
+                                        </>
+                                    ) : (
+                                        <>
+                                            <Copy className="w-3 h-3" />
+                                            {isViolation || isFallbackAppealUrl ? t('accounts.copy_appeal_url', '复制申诉链接') : t('accounts.copy_validation_url', '复制验证链接')}
+                                        </>
+                                    )}
                                 </button>
                             </div>
                             {/* 完整链接明文展示：即使剪贴板受限，也能手动选择完整链接 */}
@@ -414,11 +453,18 @@ export default function AccountErrorDialog({ account, onClose }: AccountErrorDia
                                         <div className="bg-gray-900 dark:bg-[#1e1e1e] text-green-400 p-2.5 rounded-lg font-mono text-[11px] flex justify-between items-center ring-1 ring-inset ring-gray-800">
                                             <code>gcloud auth login --update-adc</code>
                                             <button
+                                                type="button"
                                                 onClick={() => handleCopyText('gcloud auth login --update-adc', t('common.copied', '成功复制命令'))}
                                                 className="text-gray-400 hover:text-white transition-colors p-1"
                                                 title={t('common.copy', '复制')}
                                             >
-                                                <Copy className="w-3.5 h-3.5" />
+                                                {copiedTarget === 'cmd' ? (
+                                                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                                ) : copiedTarget === 'cmd-failed' ? (
+                                                    <XCircle className="w-3.5 h-3.5 text-red-400" />
+                                                ) : (
+                                                    <Copy className="w-3.5 h-3.5" />
+                                                )}
                                             </button>
                                         </div>
                                         <ul className="mt-2 text-[11px] text-gray-500 dark:text-gray-400 list-disc pl-4 marker:text-gray-300 dark:marker:text-gray-600">

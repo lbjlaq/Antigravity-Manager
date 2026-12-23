@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import Toast, { ToastAction, ToastType } from './Toast';
 
@@ -32,6 +32,8 @@ export const showToast = (
 
 const ToastContainer = () => {
     const [toasts, setToasts] = useState<ToastItem[]>([]);
+    const containerRef = useRef<HTMLDivElement>(null);
+    const latestToastId = toasts[toasts.length - 1]?.id;
 
     const addToast = useCallback((message: string, type: ToastType, duration?: number, options?: ShowToastOptions) => {
         const id = `toast-${Date.now()}-${toastCounter++}`;
@@ -49,8 +51,35 @@ const ToastContainer = () => {
         };
     }, [addToast]);
 
+    useEffect(() => {
+        const el = containerRef.current as (HTMLDivElement & {
+            showPopover?: () => void;
+            hidePopover?: () => void;
+        }) | null;
+        if (!el || typeof el.showPopover !== 'function' || toasts.length === 0) {
+            return;
+        }
+        // Re-promote the manual popover so it stays in the top layer above any modal <dialog>.
+        try {
+            if (el.matches(':popover-open')) {
+                el.hidePopover?.();
+            }
+            el.showPopover();
+        } catch {
+            // Fall back to fixed z-[200] stacking if the Popover API is rejected.
+        }
+    }, [latestToastId, toasts.length]);
+
+    if (toasts.length === 0) {
+        return null;
+    }
+
     return createPortal(
-        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[200] flex flex-col items-center gap-2.5 pointer-events-none max-w-[calc(100vw-2rem)]">
+        <div
+            ref={containerRef}
+            popover="manual"
+            className="fixed top-auto bottom-16 left-1/2 right-auto -translate-x-1/2 m-0 p-0 border-0 bg-transparent overflow-visible z-[200] pointer-events-none max-w-[calc(100vw-2rem)] w-max"
+        >
             <div className="flex flex-col items-center gap-2.5 pointer-events-auto">
                 {toasts.map(toast => (
                     <Toast
