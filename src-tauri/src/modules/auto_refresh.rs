@@ -245,7 +245,7 @@ pub fn start_auto_refresh(
 
                         tokio::spawn(async move {
                             let _task_guard = guard;
-                            match crate::commands::refresh_all_quotas_internal(
+                            match crate::commands::refresh_all_quotas_background_internal(
                                 &state_clone,
                                 handle_clone,
                             )
