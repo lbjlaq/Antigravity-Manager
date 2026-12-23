@@ -2859,7 +2859,12 @@ pub(crate) fn write_to_file_credentials_to_dir(
         id_token_email: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         id_token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unified: Option<bool>,
     }
+
+    let is_unified = account.token.oauth_client_key.as_deref()
+        == Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY);
 
     let agy_token = AgyOAuthTokenFile {
         token: AgyTokenDetails {
@@ -2872,6 +2877,7 @@ pub(crate) fn write_to_file_credentials_to_dir(
         auth_method: "consumer".to_string(),
         id_token_email: Some(account.email.clone()),
         id_token: account.token.id_token.clone(),
+        unified: is_unified.then_some(true),
     };
 
     // 1. 同步写入 Standalone / IDE 语言服务原生降级凭据: ~/.gemini/jetski-standalone-oauth-token
@@ -5579,5 +5585,66 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(both_fail, "login fail");
+    }
+
+    #[test]
+    fn file_credentials_set_unified_flag_only_for_unified_client() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let unified_token = crate::models::TokenData::new(
+            "acc-unified".into(),
+            "ref-unified".into(),
+            3600,
+            Some("u@example.com".into()),
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(
+            crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.into(),
+        ));
+        let unified_account = crate::models::Account::new(
+            "u-id".into(),
+            "u@example.com".into(),
+            unified_token,
+        );
+        write_to_file_credentials_to_dir(
+            dir.path(),
+            &unified_account,
+            FileCredentialTarget::AgyCli,
+        )
+        .unwrap();
+        let unified_raw =
+            std::fs::read_to_string(dir.path().join("jetski-standalone-oauth-token")).unwrap();
+        let unified_json: serde_json::Value = serde_json::from_str(&unified_raw).unwrap();
+        assert_eq!(unified_json.get("unified").and_then(|v| v.as_bool()), Some(true));
+
+        let legacy_token = crate::models::TokenData::new(
+            "acc-legacy".into(),
+            "ref-legacy".into(),
+            3600,
+            Some("l@example.com".into()),
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some("antigravity_desktop".into()));
+        let legacy_account = crate::models::Account::new(
+            "l-id".into(),
+            "l@example.com".into(),
+            legacy_token,
+        );
+        write_to_file_credentials_to_dir(
+            dir.path(),
+            &legacy_account,
+            FileCredentialTarget::AgyCli,
+        )
+        .unwrap();
+        let legacy_raw =
+            std::fs::read_to_string(dir.path().join("jetski-standalone-oauth-token")).unwrap();
+        let legacy_json: serde_json::Value = serde_json::from_str(&legacy_raw).unwrap();
+        assert!(legacy_json.get("unified").is_none());
     }
 }
