@@ -5604,11 +5604,8 @@ mod tests {
         .with_oauth_client_key(Some(
             crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.into(),
         ));
-        let unified_account = crate::models::Account::new(
-            "u-id".into(),
-            "u@example.com".into(),
-            unified_token,
-        );
+        let unified_account =
+            crate::models::Account::new("u-id".into(), "u@example.com".into(), unified_token);
         write_to_file_credentials_to_dir(
             dir.path(),
             &unified_account,
@@ -5618,7 +5615,10 @@ mod tests {
         let unified_raw =
             std::fs::read_to_string(dir.path().join("jetski-standalone-oauth-token")).unwrap();
         let unified_json: serde_json::Value = serde_json::from_str(&unified_raw).unwrap();
-        assert_eq!(unified_json.get("unified").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            unified_json.get("unified").and_then(|v| v.as_bool()),
+            Some(true)
+        );
 
         let legacy_token = crate::models::TokenData::new(
             "acc-legacy".into(),
@@ -5631,17 +5631,10 @@ mod tests {
             None,
         )
         .with_oauth_client_key(Some("antigravity_desktop".into()));
-        let legacy_account = crate::models::Account::new(
-            "l-id".into(),
-            "l@example.com".into(),
-            legacy_token,
-        );
-        write_to_file_credentials_to_dir(
-            dir.path(),
-            &legacy_account,
-            FileCredentialTarget::AgyCli,
-        )
-        .unwrap();
+        let legacy_account =
+            crate::models::Account::new("l-id".into(), "l@example.com".into(), legacy_token);
+        write_to_file_credentials_to_dir(dir.path(), &legacy_account, FileCredentialTarget::AgyCli)
+            .unwrap();
         let legacy_raw =
             std::fs::read_to_string(dir.path().join("jetski-standalone-oauth-token")).unwrap();
         let legacy_json: serde_json::Value = serde_json::from_str(&legacy_raw).unwrap();
