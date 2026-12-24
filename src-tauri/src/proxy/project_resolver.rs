@@ -97,9 +97,10 @@ pub async fn fetch_project_id_with_options(
     account_id: Option<&str>,
     proxy_options: Option<&AddAccountProxyOptions>,
 ) -> Result<String, String> {
+    // Align loadCodeAssist TLS/HTTP2 fingerprint and per-account pool with inference traffic.
     let (client, strict_proxy_label) = if let Some(opts) = proxy_options {
         let resolved =
-            crate::proxy::proxy_pool::resolve_client_for_add_account(opts, false, 15).await?;
+            crate::proxy::proxy_pool::resolve_client_for_add_account(opts, true, 15).await?;
         (
             resolved.client,
             if resolved.strict {
@@ -109,25 +110,35 @@ pub async fn fetch_project_id_with_options(
             },
         )
     } else if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
-        (
-            pool.try_get_effective_standard_client(account_id, 15)
-                .await?,
-            None,
-        )
+        (pool.try_get_effective_client(account_id, 15).await?, None)
     } else {
-        (crate::utils::http::get_standard_client(), None)
+        (crate::utils::http::get_client_for_account(account_id), None)
     };
+    let ide_type = account_id
+        .and_then(|id| crate::modules::load_account(id).ok())
+        .map(|acc| {
+            let consumer = crate::modules::credential_contract::is_consumer_project(
+                acc.token.project_id.as_deref(),
+            ) || !acc.token.is_gcp_tos;
+            crate::proxy::mappers::common_utils::resolve_official_fingerprint_for_account(
+                &acc.email, consumer,
+            )
+            .1
+        })
+        .unwrap_or("ANTIGRAVITY");
     let health_tracker = crate::proxy::upstream::client::get_global_endpoint_health();
-    fetch_project_id_from_endpoints(
+    fetch_project_id_from_endpoints_with_ide(
         &client,
         health_tracker,
         &LOAD_PROJECT_ENDPOINTS,
         access_token,
         strict_proxy_label.as_deref(),
+        ide_type,
     )
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch_project_id_from_endpoints(
     client: &rquest::Client,
     health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
@@ -135,7 +146,31 @@ pub(crate) async fn fetch_project_id_from_endpoints(
     access_token: &str,
     strict_proxy_label: Option<&str>,
 ) -> Result<String, String> {
+    fetch_project_id_from_endpoints_with_ide(
+        client,
+        health_tracker,
+        endpoints,
+        access_token,
+        strict_proxy_label,
+        "ANTIGRAVITY",
+    )
+    .await
+}
+
+pub(crate) async fn fetch_project_id_from_endpoints_with_ide(
+    client: &rquest::Client,
+    health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
+    endpoints: &[&str],
+    access_token: &str,
+    strict_proxy_label: Option<&str>,
+    ide_type: &str,
+) -> Result<String, String> {
     let request_body = serde_json::json!({
+        "metadata": {
+            "ideType": ide_type
+        }
+    });
+    let consumer_retry_body = serde_json::json!({
         "metadata": {
             "ideType": "ANTIGRAVITY"
         }
@@ -178,7 +213,7 @@ pub(crate) async fn fetch_project_id_from_endpoints(
                             )
                             .header("Content-Type", "application/json")
                             .header("X-Aicode-Account-Track", "consumer")
-                            .json(&request_body)
+                            .json(&consumer_retry_body)
                             .send()
                             .await;
                         match retry {

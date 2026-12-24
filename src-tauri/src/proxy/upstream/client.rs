@@ -977,10 +977,26 @@ impl ShardedClientPool {
     }
 }
 
+/// Upper bound on cached per-account upstream HTTP/2 client pools.
+const MAX_UPSTREAM_CLIENT_CACHE_ENTRIES: usize = 256;
+
+/// Cache identity for an isolated upstream HTTP/2 client pool.
+///
+/// Keying by `account_scope` ensures different Google accounts never multiplex
+/// onto the same TCP/TLS/HTTP2 socket or share TLS session tickets even when
+/// sharing a proxy node or direct egress.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClientCacheKey {
+    account_scope: String,
+    proxy_id: Option<String>,
+    skip_tls_verify: bool,
+}
+
 pub struct UpstreamClient {
     default_client: RwLock<Arc<ShardedClientPool>>,
+    default_proxy_config: RwLock<Option<crate::proxy::config::UpstreamProxyConfig>>,
     proxy_pool: Option<Arc<crate::proxy::proxy_pool::ProxyPoolManager>>,
-    client_cache: DashMap<(String, bool), Arc<ShardedClientPool>>, // (proxy_id, skip_tls_verify) -> sharded pool
+    client_cache: DashMap<ClientCacheKey, Arc<ShardedClientPool>>,
     /// Fixed at construction from `ANTIGRAVITY_UPSTREAM_CLIENT_SHARDS` (not hot-reloadable; restart required).
     shard_count: usize,
     user_agent_override: RwLock<Option<String>>,
@@ -1026,6 +1042,7 @@ impl UpstreamClient {
 
         Self {
             default_client: RwLock::new(default_client),
+            default_proxy_config: RwLock::new(proxy_config),
             proxy_pool,
             client_cache: DashMap::new(),
             shard_count,
@@ -1063,8 +1080,16 @@ impl UpstreamClient {
                 }
             }
         };
-        let mut guard = self.default_client.write().await;
-        *guard = new_pool;
+        {
+            let mut proxy_guard = self.default_proxy_config.write().await;
+            *proxy_guard = proxy_config;
+        }
+        {
+            let mut guard = self.default_client.write().await;
+            *guard = new_pool;
+        }
+        // Evict cached per-account pools built from the previous default upstream proxy.
+        self.client_cache.retain(|k, _| k.proxy_id.is_some());
         tracing::info!(
             shards = self.shard_count,
             "UpstreamClient default_client rebuilt (upstream proxy hot-reloaded)"
@@ -1213,6 +1238,26 @@ impl UpstreamClient {
         }
     }
 
+    fn evict_client_cache_if_full(&self) {
+        if self.client_cache.len() < MAX_UPSTREAM_CLIENT_CACHE_ENTRIES {
+            return;
+        }
+        let to_remove = self
+            .client_cache
+            .len()
+            .saturating_sub(MAX_UPSTREAM_CLIENT_CACHE_ENTRIES * 4 / 5)
+            .max(1);
+        let keys: Vec<ClientCacheKey> = self
+            .client_cache
+            .iter()
+            .take(to_remove)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in keys {
+            self.client_cache.remove(&key);
+        }
+    }
+
     /// Acquire a least-in-flight HTTP/2 client shard lease for a specific account
     /// and optional active proxy-pool in-flight guard (fallible: respects proxy
     /// pool strict mode).
@@ -1229,28 +1274,35 @@ impl UpstreamClient {
         ),
         String,
     > {
+        let normalized_account = account_id.map(str::trim).filter(|s| !s.is_empty());
+
         if let Some(pool) = &self.proxy_pool {
             let strict = pool.is_strict_mode().await;
-            if let Some(acc_id) = account_id {
+            if let Some(acc_id) = normalized_account {
                 // Try to get per-account proxy
                 match pool.get_proxy_for_account(acc_id).await {
                     Ok(Some(proxy_cfg)) => {
                         let in_flight_guard = proxy_cfg.in_flight_guard.clone();
-                        let cache_key = (proxy_cfg.entry_id.clone(), proxy_cfg.skip_tls_verify);
+                        let cache_key = ClientCacheKey {
+                            account_scope: acc_id.to_string(),
+                            proxy_id: Some(proxy_cfg.entry_id.clone()),
+                            skip_tls_verify: proxy_cfg.skip_tls_verify,
+                        };
                         // Check cache
                         if let Some(sharded) = self.client_cache.get(&cache_key) {
                             return Ok((sharded.acquire(), in_flight_guard));
                         }
-                        // Build new sharded pool and cache it atomically via entry API
+                        // Build new per-account isolated sharded pool and cache it atomically
                         let entry_id = proxy_cfg.entry_id.clone();
                         let skip_tls_verify = proxy_cfg.skip_tls_verify;
                         match self.build_client_pool_with_proxy(proxy_cfg.proxy, skip_tls_verify) {
                             Ok(sharded) => {
+                                self.evict_client_cache_if_full();
                                 let entry =
                                     self.client_cache.entry(cache_key).or_insert_with(|| {
                                         tracing::info!(
                                             shards = self.shard_count,
-                                            "Using ProxyPool proxy ID: {} for account: {}",
+                                            "Using isolated ProxyPool proxy ID: {} for account: {}",
                                             entry_id,
                                             acc_id
                                         );
@@ -1280,7 +1332,7 @@ impl UpstreamClient {
                                 acc_id
                             ));
                         }
-                        // No proxy found or required for this account, use default
+                        // No proxy found or required for this account, use per-account default pool
                     }
                     Err(e) => {
                         if strict {
@@ -1295,7 +1347,39 @@ impl UpstreamClient {
                 }
             }
         }
-        // Fallback to default sharded pool
+
+        // Per-account isolated pool even when sharing direct egress or a global upstream proxy,
+        // preventing distinct Bearer tokens from multiplexing onto the same HTTP/2 TLS socket.
+        if let Some(acc_id) = normalized_account {
+            let cache_key = ClientCacheKey {
+                account_scope: acc_id.to_string(),
+                proxy_id: None,
+                skip_tls_verify: false,
+            };
+            if let Some(sharded) = self.client_cache.get(&cache_key) {
+                return Ok((sharded.acquire(), None));
+            }
+            let proxy_cfg = self.default_proxy_config.read().await.clone();
+            match Self::build_client_pool_internal(proxy_cfg, self.shard_count) {
+                Ok(sharded) => {
+                    self.evict_client_cache_if_full();
+                    let entry = self
+                        .client_cache
+                        .entry(cache_key)
+                        .or_insert_with(|| Arc::clone(&sharded));
+                    return Ok((entry.value().acquire(), None));
+                }
+                Err(e) => {
+                    tracing::error!(
+                        account = acc_id,
+                        error = %e,
+                        "Failed to build isolated default client pool for account; falling back to shared default pool"
+                    );
+                }
+            }
+        }
+
+        // Fallback to default sharded pool (generic/unscoped requests)
         let default_pool = Arc::clone(&*self.default_client.read().await);
         Ok((default_pool.acquire(), None))
     }
@@ -4121,6 +4205,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_upstream_client_isolates_pools_per_account_and_hot_reloads() {
+        let upstream = UpstreamClient::new_with_shards(None, None, 2);
+
+        let (lease_a1, _) = upstream
+            .try_acquire_client_lease(Some("acct-alpha"))
+            .await
+            .expect("acct-alpha lease 1");
+        let (lease_b1, _) = upstream
+            .try_acquire_client_lease(Some("acct-beta"))
+            .await
+            .expect("acct-beta lease 1");
+        let (lease_a2, _) = upstream
+            .try_acquire_client_lease(Some("  acct-alpha  "))
+            .await
+            .expect("acct-alpha lease 2");
+
+        let pool_a = upstream
+            .client_cache
+            .get(&ClientCacheKey {
+                account_scope: "acct-alpha".to_string(),
+                proxy_id: None,
+                skip_tls_verify: false,
+            })
+            .expect("acct-alpha pool cached")
+            .clone();
+        let pool_b = upstream
+            .client_cache
+            .get(&ClientCacheKey {
+                account_scope: "acct-beta".to_string(),
+                proxy_id: None,
+                skip_tls_verify: false,
+            })
+            .expect("acct-beta pool cached")
+            .clone();
+
+        assert!(
+            !Arc::ptr_eq(&pool_a, &pool_b),
+            "distinct accounts must never share the same HTTP/2 client pool"
+        );
+        assert_eq!(upstream.client_cache.len(), 2);
+        // Second concurrent lease for acct-alpha spreads across shard 1 of acct-alpha's own pool.
+        assert_eq!(lease_a1.shard_index(), 0);
+        assert_eq!(lease_a2.shard_index(), 1);
+        assert_eq!(lease_b1.shard_index(), 0);
+        drop((lease_a1, lease_a2, lease_b1));
+
+        // Hot-reloading default upstream proxy must evict per-account default pools.
+        upstream.rebuild_default_client(None).await;
+        assert!(
+            upstream.client_cache.is_empty(),
+            "rebuild_default_client must evict cached per-account default pools"
+        );
+    }
+
+    #[tokio::test]
     async fn sandbox_uberproxy_403_marks_sandbox_unhealthy_and_preserves_primary_error() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4174,6 +4313,7 @@ mod tests {
             default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
                 http_client,
             ]))),
+            default_proxy_config: RwLock::new(None),
             proxy_pool: None,
             client_cache: DashMap::new(),
             shard_count: 1,
@@ -4303,6 +4443,7 @@ mod tests {
             default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
                 http_client,
             ]))),
+            default_proxy_config: RwLock::new(None),
             proxy_pool: None,
             client_cache: DashMap::new(),
             shard_count: 1,
@@ -4383,6 +4524,7 @@ mod tests {
             default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
                 http_client,
             ]))),
+            default_proxy_config: RwLock::new(None),
             proxy_pool: None,
             client_cache: DashMap::new(),
             shard_count: 1,
@@ -4481,6 +4623,7 @@ mod tests {
             default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
                 http_client,
             ]))),
+            default_proxy_config: RwLock::new(None),
             proxy_pool: None,
             client_cache: DashMap::new(),
             shard_count: 1,
@@ -4588,6 +4731,7 @@ mod tests {
             default_client: RwLock::new(Arc::new(ShardedClientPool::from_clients(vec![
                 Client::builder().no_proxy().build().unwrap(),
             ]))),
+            default_proxy_config: RwLock::new(None),
             proxy_pool: None,
             client_cache: DashMap::new(),
             shard_count: 1,

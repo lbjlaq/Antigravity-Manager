@@ -2424,6 +2424,28 @@ pub fn is_model_compatible(cached: &str, target: &str) -> bool {
     false
 }
 
+/// 根据邮箱与消费级轨道状态解析官方客户端指纹，返回 `(userAgent, ideType)`。
+///
+/// 消费级轨道（含 `@gmail.com` / `@googlemail.com` 或 `aicode-consumers`）返回
+/// `("antigravity", "ANTIGRAVITY")`；企业 / GCP 账号返回 `("jetski", "JETSKI")`。
+pub fn resolve_official_fingerprint_for_account(
+    email: &str,
+    consumer_track: bool,
+) -> (&'static str, &'static str) {
+    if consumer_track {
+        return ("antigravity", "ANTIGRAVITY");
+    }
+    let normalized = email.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.ends_with("@gmail.com")
+        || normalized.ends_with("@googlemail.com")
+    {
+        ("antigravity", "ANTIGRAVITY")
+    } else {
+        ("jetski", "JETSKI")
+    }
+}
+
 /// 解析官方客户端指纹，返回 `(userAgent, ideType)`。
 ///
 /// 官方 Go Worker 中**企业 / GCP 账号**（非 `@gmail.com` / `@googlemail.com` 邮箱）
@@ -3099,6 +3121,30 @@ mod defense_tests {
         assert_eq!(
             mapped["functionCallingConfig"]["allowedFunctionNames"][0],
             "query_db"
+        );
+    }
+
+    #[test]
+    fn test_resolve_official_fingerprint_for_account() {
+        assert_eq!(
+            resolve_official_fingerprint_for_account("user@gmail.com", false),
+            ("antigravity", "ANTIGRAVITY")
+        );
+        assert_eq!(
+            resolve_official_fingerprint_for_account("user@googlemail.com", false),
+            ("antigravity", "ANTIGRAVITY")
+        );
+        assert_eq!(
+            resolve_official_fingerprint_for_account("corp@company.com", true),
+            ("antigravity", "ANTIGRAVITY")
+        );
+        assert_eq!(
+            resolve_official_fingerprint_for_account("corp@company.com", false),
+            ("jetski", "JETSKI")
+        );
+        assert_eq!(
+            resolve_official_fingerprint_for_account("", false),
+            ("antigravity", "ANTIGRAVITY")
         );
     }
 }

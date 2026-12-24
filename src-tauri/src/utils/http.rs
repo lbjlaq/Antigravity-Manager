@@ -2,21 +2,31 @@ use crate::modules::config::load_app_config;
 use once_cell::sync::Lazy;
 use rquest::{Client, Proxy};
 use rquest_util::Emulation;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::RwLock;
 
-/// 共享客户端的身份：决定超时长度与是否启用 JA3/TLS 仿真。
+/// Bound per-account isolated HTTP client cache to prevent unbounded growth across many accounts.
+const MAX_SHARED_CLIENTS: usize = 256;
+
+/// 共享客户端的身份：决定账号隔离域、超时长度与是否启用 JA3/TLS 仿真。
 ///
-/// 每个组合只构建一次并长期复用（`Client` 自带连接池，clone 很轻且共享同一个池）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// 按 `account_scope` 严格隔离连接池，防止不同 Google 账号的 Bearer Token
+/// 复用同一条 TCP/TLS/HTTP2 连接或共享 TLS Session Ticket。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClientKey {
+    account_scope: Option<String>,
     timeout_secs: u64,
     emulated: bool,
 }
 
 impl ClientKey {
-    const fn new(timeout_secs: u64, emulated: bool) -> Self {
+    fn new(account_scope: Option<&str>, timeout_secs: u64, emulated: bool) -> Self {
+        let normalized_scope = account_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Self {
+            account_scope: normalized_scope,
             timeout_secs,
             emulated,
         }
@@ -25,12 +35,14 @@ impl ClientKey {
 
 struct SharedClients {
     built: HashMap<ClientKey, Client>,
+    order: VecDeque<ClientKey>,
 }
 
 impl SharedClients {
     fn new() -> Self {
         Self {
             built: HashMap::new(),
+            order: VecDeque::new(),
         }
     }
 
@@ -38,11 +50,19 @@ impl SharedClients {
         if let Some(client) = self.built.get(&key) {
             return client.clone();
         }
+        while self.built.len() >= MAX_SHARED_CLIENTS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.built.remove(&oldest);
+            } else {
+                break;
+            }
+        }
         let client = if key.emulated {
             create_base_client(key.timeout_secs)
         } else {
             create_standard_client(key.timeout_secs)
         };
+        self.order.push_back(key.clone());
         self.built.insert(key, client.clone());
         client
     }
@@ -76,6 +96,7 @@ pub fn invalidate_shared_clients() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dropped = guard.built.len();
     guard.built.clear();
+    guard.order.clear();
     if dropped > 0 {
         tracing::info!(
             dropped,
@@ -90,22 +111,43 @@ fn shared_client_keys() -> Vec<ClientKey> {
     let guard = SHARED_CLIENTS
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.built.keys().copied().collect()
+    guard.built.keys().cloned().collect()
 }
 
-/// 统一的 HTTP 客户端（15s 超时，带 JA3 仿真）
+/// 统一的 HTTP 客户端（15s 超时，带 JA3 仿真，无账号归属的通用场景）
 pub fn get_client() -> Client {
-    acquire(ClientKey::new(15, true))
+    get_client_for_account(None)
 }
 
-/// 标准 HTTP 客户端（15s 超时，**不带** JA3 仿真）
+/// 按账号隔离的 HTTP 客户端（15s 超时，带 JA3 仿真）
+pub fn get_client_for_account(account_id: Option<&str>) -> Client {
+    acquire(ClientKey::new(account_id, 15, true))
+}
+
+/// 标准 HTTP 客户端（15s 超时，**不带** JA3 仿真，无账号归属的通用场景）
 pub fn get_standard_client() -> Client {
-    acquire(ClientKey::new(15, false))
+    get_standard_client_for_account(None)
 }
 
-/// 长超时的标准客户端（60s，**不带** JA3 仿真）
+/// 按账号隔离的标准 HTTP 客户端（15s 超时，**不带** JA3 仿真）
+pub fn get_standard_client_for_account(account_id: Option<&str>) -> Client {
+    acquire(ClientKey::new(account_id, 15, false))
+}
+
+/// 长超时的标准客户端（60s，**不带** JA3 仿真，无账号归属的通用场景）
 pub fn get_long_standard_client() -> Client {
-    acquire(ClientKey::new(60, false))
+    get_long_standard_client_for_account(None)
+}
+
+/// 按账号隔离的长超时标准客户端（60s，**不带** JA3 仿真）
+pub fn get_long_standard_client_for_account(account_id: Option<&str>) -> Client {
+    acquire(ClientKey::new(account_id, 60, false))
+}
+
+/// 一次性隔离标准客户端（不进入共享缓存），适合新账号 OAuth 换票等一次性流程，
+/// 避免连续登录多个新账号时共享同一条 TCP/TLS 连接。
+pub fn build_ephemeral_standard_client(timeout_secs: u64) -> Client {
+    create_standard_client(timeout_secs)
 }
 
 /// 应用当前上游代理配置到 builder 上。
@@ -160,7 +202,7 @@ mod tests {
     use super::*;
 
     fn emulated_15_key() -> ClientKey {
-        ClientKey::new(15, true)
+        ClientKey::new(None, 15, true)
     }
 
     #[test]
@@ -210,5 +252,31 @@ mod tests {
         );
 
         invalidate_shared_clients();
+    }
+
+    #[test]
+    fn per_account_clients_are_isolated_by_account_id() {
+        let _guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        invalidate_shared_clients();
+
+        let _ = get_client_for_account(Some("acct-alpha"));
+        let _ = get_client_for_account(Some("acct-beta"));
+        let _ = get_client_for_account(Some("  acct-alpha  "));
+        let _ = get_long_standard_client_for_account(Some("acct-alpha"));
+
+        let keys = shared_client_keys();
+        assert!(keys.contains(&ClientKey::new(Some("acct-alpha"), 15, true)));
+        assert!(keys.contains(&ClientKey::new(Some("acct-beta"), 15, true)));
+        assert!(keys.contains(&ClientKey::new(Some("acct-alpha"), 60, false)));
+        assert_eq!(
+            keys.len(),
+            3,
+            "trimmed duplicate account key should reuse entry while distinct accounts stay isolated"
+        );
+
+        invalidate_shared_clients();
+        assert!(shared_client_keys().is_empty());
     }
 }

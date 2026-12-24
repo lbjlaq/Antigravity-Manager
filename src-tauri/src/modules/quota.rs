@@ -46,7 +46,7 @@ const QUOTA_SUMMARY_ENDPOINTS: [&str; 2] = [
 const NEAR_READY_THRESHOLD: i32 = 95;
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY_SECS: u64 = 30;
-const DEFAULT_PROJECT_ID: &str = "bamboo-precept-lgxtn";
+const DEFAULT_PROJECT_ID: &str = crate::modules::credential_contract::CONSUMER_PROJECT_ID;
 
 fn active_persisted_model_limit<'a>(
     limits: &'a std::collections::HashMap<String, crate::models::account::LiveLimitStatus>,
@@ -363,31 +363,32 @@ fn build_ban_probe_payload(
     ))
 }
 
-/// Get shared HTTP Client (15s timeout) with Chrome TLS/JA3 emulation for inference probes
+/// Get per-account isolated HTTP Client (15s timeout) with Chrome TLS/JA3 emulation
 async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_client(account_id, 15).await
     } else {
-        crate::utils::http::get_client()
+        crate::utils::http::get_client_for_account(account_id)
     }
 }
 
-/// Get shared HTTP Client (15s timeout) for pure info fetching (No JA3)
+/// Get per-account isolated HTTP Client (15s timeout) for pure info fetching (No JA3)
+#[allow(dead_code)]
 async fn create_standard_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_standard_client(account_id, 15).await
     } else {
-        crate::utils::http::get_standard_client()
+        crate::utils::http::get_standard_client_for_account(account_id)
     }
 }
 
-/// Get shared HTTP Client (60s timeout) for pure info fetching (No JA3)
+/// Get per-account isolated HTTP Client (60s timeout) for pure info fetching (No JA3)
 #[allow(dead_code)] // 预留给预热/后台任务调用
 async fn create_long_standard_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_standard_client(account_id, 60).await
     } else {
-        crate::utils::http::get_long_standard_client()
+        crate::utils::http::get_long_standard_client_for_account(account_id)
     }
 }
 
@@ -404,7 +405,9 @@ async fn fetch_project_id(
     email: &str,
     account_id: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let client = create_standard_client(account_id).await;
+    // Align control-plane TLS/HTTP2 fingerprint and per-account pool with inference traffic
+    // hitting the exact same daily-cloudcode-pa.googleapis.com host.
+    let client = create_chrome_client(account_id).await;
     // Explicit GCP projects keep their original business context.
     let consumer = account_id
         .and_then(|id| crate::modules::load_account(id).ok())
@@ -436,7 +439,12 @@ async fn fetch_project_from_endpoints(
     email: &str,
     consumer: bool,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let meta = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
+    let (_, ide_type) =
+        crate::proxy::mappers::common_utils::resolve_official_fingerprint_for_account(
+            email, consumer,
+        );
+    let meta = json!({"metadata": {"ideType": ide_type}});
+    let consumer_retry_meta = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
     let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
 
     for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
@@ -486,7 +494,7 @@ async fn fetch_project_from_endpoints(
                                     crate::constants::current_egress_user_agent().as_str(),
                                 );
                             match with_consumer_track(retry_req, true)
-                                .json(&meta)
+                                .json(&consumer_retry_meta)
                                 .send()
                                 .await
                             {
@@ -666,7 +674,8 @@ pub async fn fetch_quota_with_cache(
     let subscription_tier = fresh_tier.or(existing_tier);
     let raw_tier = fresh_raw_tier.or(existing_raw_tier);
 
-    let client = create_standard_client(account_id).await;
+    // Align control-plane TLS/HTTP2 fingerprint and per-account pool with inference traffic.
+    let client = create_chrome_client(account_id).await;
     fetch_quota_from_endpoints(
         &client,
         get_quota_endpoint_health(),
@@ -1667,7 +1676,7 @@ pub async fn get_valid_token_for_warmup(
     } else {
         let (project_id, _, _) =
             fetch_project_id(&token.access_token, &account.email, Some(&account.id)).await;
-        project_id.unwrap_or_else(|| "bamboo-precept-lgxtn".to_string())
+        project_id.unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string())
     };
 
     Ok((token.access_token, final_pid))

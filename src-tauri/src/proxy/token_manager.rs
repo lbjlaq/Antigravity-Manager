@@ -75,7 +75,7 @@ fn classify_rate_limit_reason(error_body: &str) -> crate::proxy::rate_limit::Rat
 
 const IMAGE_ACCOUNT_RESELECT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// project_id 探测失败/超时时的回退值
-const DEFAULT_PROJECT_ID: &str = "bamboo-precept-lgxtn";
+const DEFAULT_PROJECT_ID: &str = crate::modules::credential_contract::CONSUMER_PROJECT_ID;
 /// project_id 探测失败后的负缓存时长
 const PROJECT_ID_NEGATIVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -938,7 +938,10 @@ impl TokenManager {
                 token_access_token.clone()
             };
 
-            let fetch_fut = crate::proxy::project_resolver::fetch_project_id(&current_access_token);
+            let fetch_fut = crate::proxy::project_resolver::fetch_project_id_for_account(
+                &current_access_token,
+                Some(&acct_id),
+            );
             match fetch_fut.await {
                 Ok(pid) => {
                     let trimmed = pid.trim().to_string();
@@ -5832,7 +5835,7 @@ impl TokenManager {
         let project_id = token
             .project_id
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "bamboo-precept-lgxtn".to_string());
+            .unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string());
         Ok((
             token.access_token,
             project_id,
@@ -7939,10 +7942,11 @@ impl TokenManager {
             .await
             .map_err(|e| format!("Invalid refresh token: {}", e))?;
 
-        // 2. 获取项目 ID (Project ID)
+        // 2. 获取项目 ID (Project ID) — 解析失败时保持 None，避免持久化硬编码公共假项目 ID
         let project_id = crate::proxy::project_resolver::fetch_project_id(&token_info.access_token)
             .await
-            .unwrap_or_else(|_| "bamboo-precept-lgxtn".to_string()); // Fallback
+            .ok()
+            .filter(|p| !p.trim().is_empty());
 
         // 3. 委托给 modules::account::add_account 处理 (包含文件写入、索引更新、锁)
         let email_clone = email.to_string();
@@ -7958,7 +7962,7 @@ impl TokenManager {
                 refresh_token_clone,
                 token_info.expires_in,
                 Some(email_clone.clone()),
-                Some(project_id),
+                project_id,
                 None,       // session_id
                 is_gcp_tos, // 企业或 GCP 客户端自适应开启
                 token_info.id_token,
@@ -8343,11 +8347,18 @@ impl TokenManager {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .unwrap_or(DEFAULT_PROJECT_ID);
+        let is_consumer =
+            crate::modules::credential_contract::is_consumer_project(Some(project_id));
+        let (official_ua, _) =
+            crate::proxy::mappers::common_utils::resolve_official_fingerprint_for_account(
+                &token.email,
+                is_consumer,
+            );
 
         serde_json::json!({
             "project": project_id,
             "requestId": crate::proxy::mappers::common_utils::build_official_request_id(
-                &format!("qos-probe-{}", token.account_id),
+                &uuid::Uuid::new_v4().to_string(),
                 0,
             ),
             "request": {
@@ -8362,7 +8373,7 @@ impl TokenManager {
                 }
             },
             "model": model,
-            "userAgent": "antigravity"
+            "userAgent": official_ua
         })
     }
 
@@ -8370,11 +8381,15 @@ impl TokenManager {
         let model = Self::select_probe_model(token)
             .ok_or_else(|| format!("探针跳过：账号 {} 缺少可用模型元数据", token.email))?;
         let body = Self::build_probe_envelope(token, &model);
+        let is_consumer =
+            crate::modules::credential_contract::is_consumer_project(body["project"].as_str());
 
-        let client = rquest::Client::builder()
-            .timeout(std::time::Duration::from_millis(8000))
-            .build()
-            .map_err(|e| format!("Client builder error: {}", e))?;
+        let client = if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
+            pool.try_get_effective_client(Some(&token.account_id), 8)
+                .await?
+        } else {
+            crate::utils::http::get_client_for_account(Some(&token.account_id))
+        };
         let hub_ua = crate::modules::hub_version::get_current_hub_user_agent();
 
         // 与主链路共用端点优先级：Daily 主力 → Sandbox 灾备
@@ -8383,15 +8398,20 @@ impl TokenManager {
             let endpoint = format!("{}:streamGenerateContent?alt=sse", base);
             let start = std::time::Instant::now();
 
-            let resp = match client
+            let mut req_builder = client
                 .post(endpoint.as_str())
+                .timeout(std::time::Duration::from_millis(8000))
                 .header("Authorization", format!("Bearer {}", token.access_token))
                 .header("Content-Type", "application/json")
-                .header("User-Agent", hub_ua.clone())
-                .json(&body)
-                .send()
-                .await
-            {
+                .header("User-Agent", hub_ua.clone());
+            if is_consumer {
+                req_builder = req_builder.header(
+                    crate::modules::credential_contract::ACCOUNT_TRACK_HEADER,
+                    crate::modules::credential_contract::ACCOUNT_TRACK_CONSUMER,
+                );
+            }
+
+            let resp = match req_builder.json(&body).send().await {
                 Ok(resp) => resp,
                 Err(e) => {
                     // 网络层故障属于端点级问题，换下一个候选端点继续探
@@ -14232,6 +14252,18 @@ mod tests {
 
         let body = TokenManager::build_probe_envelope(&token, "gemini-3-flash");
         assert_eq!(body["project"], DEFAULT_PROJECT_ID);
+        assert_eq!(body["project"], "aicode-consumers");
+        assert_eq!(body["userAgent"], "antigravity");
+    }
+
+    #[test]
+    fn test_build_probe_envelope_uses_jetski_for_enterprise_gcp_project() {
+        let mut token = create_test_token("dev@corp.example", Some("PRO"), 1.0, None, Some(100));
+        token.project_id = Some("corp-gcp-project".to_string());
+
+        let body = TokenManager::build_probe_envelope(&token, "gemini-3-flash");
+        assert_eq!(body["project"], "corp-gcp-project");
+        assert_eq!(body["userAgent"], "jetski");
     }
 
     /// 账号模型清单缓存必须以「长度 + mtime」失效，避免门禁热路径每请求 read+parse。
