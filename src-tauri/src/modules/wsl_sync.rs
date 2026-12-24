@@ -151,20 +151,29 @@ pub(crate) fn run_command_bounded_observing_pid(
         let _ = stdout_tx.send(res);
     });
 
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(bytes) {
-                drop(stdin);
-                cleanup_bounded_child(&mut child, stdout_rx, stdout_handle);
-                return Err(format!("failed to write command stdin: {}", e));
-            }
-        }
-    }
+    let stdin_rx = stdin_bytes.and_then(|bytes| {
+        child.stdin.take().map(|mut stdin| {
+            let bytes = bytes.to_vec();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(stdin.write_all(&bytes));
+            });
+            rx
+        })
+    });
 
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                if let Some(rx) = &stdin_rx {
+                    if status.success()
+                        && !matches!(rx.recv_timeout(Duration::from_millis(100)), Ok(Ok(())))
+                    {
+                        cleanup_bounded_child(&mut child, stdout_rx, stdout_handle);
+                        return Err("failed to deliver command stdin".to_string());
+                    }
+                }
                 let stdout = match stdout_rx.recv_timeout(Duration::from_millis(500)) {
                     Ok(Ok(bytes)) => {
                         let _ = stdout_handle.join();
@@ -479,34 +488,159 @@ pub fn resolve_wsl_home_dirs(custom_home: Option<&str>) -> Vec<PathBuf> {
     candidates
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn collect_unique_wsl_distros(homes: &[PathBuf]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut distros = Vec::new();
-    for home in homes {
-        if let Some(distro) = extract_wsl_distro(&home.to_string_lossy()) {
-            if seen.insert(distro.to_ascii_lowercase()) {
-                distros.push(distro);
-            }
-        }
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const WSL_HOT_SWITCH_SCRIPT: &str = include_str!("wsl_hot_switch.py");
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn wsl_home_identity(home: &std::path::Path) -> Result<(String, String, String), String> {
+    let raw = home.to_string_lossy().replace('/', "\\");
+    let distro = extract_wsl_distro(&raw).ok_or("not a WSL home")?;
+    let normalized = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|p| format!(r"\\{}", p))
+        .unwrap_or(raw);
+    let parts: Vec<_> = normalized.split('\\').filter(|s| !s.is_empty()).collect();
+    let (user, linux_home) = match parts.as_slice() {
+        [_, _, "home", user] => (*user, format!("/home/{user}")),
+        [_, _, "root"] => ("root", "/root".to_string()),
+        _ => return Err("WSL target must be a user home".to_string()),
+    };
+    if user.is_empty()
+        || matches!(user, "." | "..")
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err("invalid WSL user name".to_string());
     }
-    distros
+    Ok((distro, user.to_string(), linux_home))
 }
 
-/// 构造 WSL 内重启 Antigravity 语言服务子进程的 `wsl.exe` 参数。
-///
-/// 不依赖 `killall`（最小化 WSL 发行版常未预装 `psmisc`），改用 `procps` 标准 `pkill -TERM -f`，
-/// 仅精确匹配 Antigravity 安装/服务端（及 VS Code Remote 中的 Antigravity/Gemini 扩展）路径下的
-/// `language_server*` 与 `agy`，避免误杀宿主内其他 LSP。
-pub fn build_wsl_language_server_reload_args(distro: &str) -> Vec<String> {
-    vec![
-        "-d".to_string(),
-        distro.to_string(),
-        "--".to_string(),
-        "sh".to_string(),
-        "-c".to_string(),
-        "pkill -TERM -f '([Aa]ntigravity|\\.[a]ntigravity-server|\\.[v]scode-server.*([Aa]ntigravity|[Gg]emini)).*(language_server|[/ ]agy($|[[:space:]]))' 2>/dev/null || true".to_string(),
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn build_wsl_language_server_reload_args(distro: &str, user: &str, home: &str) -> Vec<String> {
+    let prefix = regex::escape(home);
+    let pattern = format!(
+        r"^{prefix}/(\.gemini/bin/agy([[:space:]].*)?[[:space:]](--hub([[:space:]].*)?[[:space:]]--app_data_dir(=|[[:space:]])antigravity|--app_data_dir(=|[[:space:]])antigravity([[:space:]].*)?[[:space:]]--hub)([[:space:]]|$)|((\.antigravity-server|\.config/Antigravity( IDE)?)/|\.vscode-server/.*([Aa]ntigravity|[Gg]eminicodeassist)).*/(language_server[^ /]*|agy)([[:space:]]|$))"
+    );
+    let script = r#"set -eu
+home=$1
+pattern=$2
+[ "$HOME" = "$home" ] && [ "$(id -u)" = "$(stat -c %u "$home")" ] || exit 2
+[ ! -L "$home/.gemini" ] || exit 2
+umask 077
+mkdir -p "$home/.gemini"
+[ ! -L "$home/.gemini/.antigravity-tools-wsl-sync.lock" ] || exit 2
+exec 9>"$home/.gemini/.antigravity-tools-wsl-sync.lock"
+flock -w 2 -x 9 || exit 3
+tmp=$(mktemp "$home/.gemini/.jetski-switch-XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat >"$tmp"
+chmod 600 "$tmp"
+uid=$(id -u)
+status=0
+pkill -TERM -u "$uid" -f "$pattern" || status=$?
+[ "$status" -le 1 ] || exit 4
+n=0
+while pgrep -u "$uid" -f "$pattern" >/dev/null; do
+  n=$((n+1))
+  [ "$n" -lt 40 ] || exit 5
+  sleep 0.05
+done
+mv -f "$tmp" "$home/.gemini/jetski-standalone-oauth-token"
+if [ "$status" -eq 0 ]; then
+  printf '%s\n' '{"method":"restart","reason":"python_unavailable"}'
+else
+  printf '%s\n' '{"method":"written","reason":"no_matching_process"}'
+fi"#;
+    [
+        "-d", distro, "--user", user, "--", "sh", "-c", script, "wsl-sync", home, &pattern,
     ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn sync_wsl_home_credentials(
+    account: &crate::models::Account,
+    home: &std::path::Path,
+) -> Result<(), String> {
+    if cfg!(target_os = "windows") && extract_wsl_distro(&home.to_string_lossy()).is_some() {
+        #[cfg(target_os = "windows")]
+        use std::os::windows::process::CommandExt;
+        let (distro, user, linux_home) = wsl_home_identity(home)?;
+        let payload = String::from_utf8(
+            crate::modules::integration::serialize_standalone_credentials(account)?,
+        )
+        .map_err(|e| e.to_string())?;
+        let request = serde_json::to_vec(&serde_json::json!({
+            "home": linux_home, "payload": payload, "email": account.email,
+        }))
+        .map_err(|e| e.to_string())?;
+        if request.len() >= 1_048_576 {
+            return Err("WSL credential payload is too large".to_string());
+        }
+        let mut cmd = std::process::Command::new("wsl.exe");
+        cmd.args([
+            "-d",
+            &distro,
+            "--user",
+            &user,
+            "--",
+            "sh",
+            "-c",
+            "command -v python3 >/dev/null 2>&1 || exit 127; exec python3 -c \"$1\"",
+            "wsl-sync",
+            WSL_HOT_SWITCH_SCRIPT,
+        ]);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(0x08000000);
+        let mut output = run_command_bounded(&mut cmd, Some(&request), Duration::from_secs(18))?;
+        if output.status.code() == Some(127) {
+            let mut fallback = std::process::Command::new("wsl.exe");
+            fallback.args(build_wsl_language_server_reload_args(
+                &distro,
+                &user,
+                &linux_home,
+            ));
+            #[cfg(target_os = "windows")]
+            fallback.creation_flags(0x08000000);
+            output = run_command_bounded(
+                &mut fallback,
+                Some(payload.as_bytes()),
+                Duration::from_secs(6),
+            )?;
+        }
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| "WSL helper returned no valid result".to_string())?;
+        let method = result["method"].as_str().unwrap_or("failed");
+        if !output.status.success() || !matches!(method, "hot" | "restart" | "written") {
+            return Err(format!(
+                "WSL credential sync failed: {}",
+                result["reason"].as_str().unwrap_or("unknown")
+            ));
+        }
+        let message = format!(
+            "[WSL Sync] method={} home={} reason={}",
+            method,
+            home.display(),
+            result["reason"].as_str().unwrap_or("verified_live_account")
+        );
+        if method == "hot" {
+            crate::modules::logger::log_info(&message);
+        } else {
+            crate::modules::logger::log_warn(&message);
+        }
+        return crate::modules::integration::write_to_file_credentials_to_dir(
+            &home.join(".gemini"),
+            account,
+            crate::modules::integration::FileCredentialTarget::WslCompanions,
+        );
+    }
+    crate::modules::integration::write_to_file_credentials_to_dir(
+        &home.join(".gemini"),
+        account,
+        crate::modules::integration::FileCredentialTarget::Shared,
+    )
 }
 
 /// 在确认 `target_homes` 不超出预检放行范围后，执行 WSL 凭据写入、DB 注入与进程重载。
@@ -515,6 +649,37 @@ pub(crate) fn sync_account_to_wsl_with_resolved_homes(
     target_homes: &[PathBuf],
     verified_scope: Option<&VerifiedWslSyncScope>,
 ) -> bool {
+    sync_account_to_wsl_with_writer(
+        account,
+        target_homes,
+        verified_scope,
+        sync_wsl_home_credentials,
+    )
+}
+
+fn sync_account_to_wsl_with_writer(
+    account: &crate::models::Account,
+    target_homes: &[PathBuf],
+    verified_scope: Option<&VerifiedWslSyncScope>,
+    mut sync_credentials: impl FnMut(&crate::models::Account, &std::path::Path) -> Result<(), String>,
+) -> bool {
+    static SYNC_IN_PROGRESS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    if SYNC_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        crate::modules::logger::log_warn("[WSL Sync] Another WSL switch is still running; refusing overlapping credential writes.");
+        return false;
+    }
+    struct SyncGuard;
+    impl Drop for SyncGuard {
+        fn drop(&mut self) {
+            SYNC_IN_PROGRESS.store(false, Ordering::Release);
+        }
+    }
+    let _guard = SyncGuard;
     if let Some(scope) = verified_scope {
         if let Err(reason) = validate_wsl_homes_against_verified_scope(target_homes, scope) {
             crate::modules::logger::log_warn(&format!(
@@ -532,6 +697,7 @@ pub(crate) fn sync_account_to_wsl_with_resolved_homes(
         return false;
     }
 
+    let mut succeeded = true;
     for wsl_home in target_homes {
         crate::modules::logger::log_info(&format!(
             "[WSL Sync] Syncing account credentials to WSL home: {}",
@@ -540,16 +706,14 @@ pub(crate) fn sync_account_to_wsl_with_resolved_homes(
 
         // 1. 同步写入 WSL 下的 .gemini 凭据
         let wsl_gemini_dir = wsl_home.join(".gemini");
-        if let Err(e) = crate::modules::integration::write_to_file_credentials_to_dir(
-            &wsl_gemini_dir,
-            account,
-            crate::modules::integration::FileCredentialTarget::Shared,
-        ) {
+        if let Err(e) = sync_credentials(account, wsl_home) {
+            succeeded = false;
             crate::modules::logger::log_warn(&format!(
                 "[WSL Sync] Failed to write file credentials to {}: {}",
                 wsl_gemini_dir.display(),
                 e
             ));
+            continue;
         } else {
             crate::modules::logger::log_info(&format!(
                 "[WSL Sync] Successfully synced .gemini credentials to {}",
@@ -582,6 +746,7 @@ pub(crate) fn sync_account_to_wsl_with_resolved_homes(
                     account.token.oauth_client_key.as_deref(),
                     Some("ide"),
                 ) {
+                    succeeded = false;
                     crate::modules::logger::log_warn(&format!(
                         "[WSL Sync] Failed to inject token into WSL database {}: {}",
                         db_path.display(),
@@ -597,29 +762,72 @@ pub(crate) fn sync_account_to_wsl_with_resolved_homes(
         }
     }
 
-    // 3. 全部主目录凭据落盘后，按分发版去重向 WSL 运行态中的 language_server 发送重载信号
-    #[cfg(target_os = "windows")]
-    for distro in collect_unique_wsl_distros(target_homes) {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let args = build_wsl_language_server_reload_args(&distro);
-        let mut cmd = std::process::Command::new("wsl.exe");
-        cmd.args(&args);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = run_command_with_timeout(&mut cmd, Duration::from_millis(1500));
-    }
-
-    true
+    succeeded
 }
 
-/// 将账号凭据同步至 WSL 环境的核心执行体
-fn sync_account_to_wsl_inner(
-    account: &crate::models::Account,
-    custom_home: Option<&str>,
-    verified_scope: Option<&VerifiedWslSyncScope>,
-) {
-    let target_homes = resolve_wsl_home_dirs(custom_home);
-    let _ = sync_account_to_wsl_with_resolved_homes(account, &target_homes, verified_scope);
+struct WslSyncJob {
+    sequence: u64,
+    account: crate::models::Account,
+    custom_home: Option<String>,
+    verified_scope: Option<VerifiedWslSyncScope>,
+}
+
+fn next_wsl_sync_sequence() -> u64 {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn enqueue_wsl_sync(job: WslSyncJob, mut execute: impl FnMut(WslSyncJob)) {
+    struct Queue {
+        running: bool,
+        latest: u64,
+        pending: Option<WslSyncJob>,
+    }
+    static QUEUE: std::sync::Mutex<Queue> = std::sync::Mutex::new(Queue {
+        running: false,
+        latest: 0,
+        pending: None,
+    });
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if job.sequence < queue.latest {
+            return;
+        }
+        queue.latest = job.sequence;
+        queue.pending = Some(job);
+        if queue.running {
+            drop(queue);
+            crate::modules::logger::log_warn(
+                "[WSL Sync] Queued the latest account until the current WSL switch finishes.",
+            );
+            return;
+        }
+        queue.running = true;
+    }
+    loop {
+        let job = {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            match queue.pending.take() {
+                Some(job) => job,
+                None => {
+                    queue.running = false;
+                    return;
+                }
+            }
+        };
+        execute(job);
+    }
+}
+
+fn sync_account_to_wsl_inner(job: WslSyncJob) {
+    enqueue_wsl_sync(job, |job| {
+        let target_homes = resolve_wsl_home_dirs(job.custom_home.as_deref());
+        let _ = sync_account_to_wsl_with_resolved_homes(
+            &job.account,
+            &target_homes,
+            job.verified_scope.as_ref(),
+        );
+    });
 }
 
 /// Loads current disk WSL sync settings and enforces automated caller opt-out (`Denied`) before
@@ -664,15 +872,16 @@ pub fn sync_account_to_wsl_blocking_with_scope(
         return;
     };
 
-    let account_clone = account.clone();
+    let job = WslSyncJob {
+        sequence: next_wsl_sync_sequence(),
+        account: account.clone(),
+        custom_home,
+        verified_scope,
+    };
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
-        sync_account_to_wsl_inner(
-            &account_clone,
-            custom_home.as_deref(),
-            verified_scope.as_ref(),
-        );
+        sync_account_to_wsl_inner(job);
         let _ = tx.send(());
     });
 
@@ -698,16 +907,13 @@ pub fn sync_account_to_wsl_with_scope(
         return;
     };
 
-    let account_clone = account.clone();
-
-    // 在独立后台线程中执行跨环境文件写入，彻底与宿主机主切号流程隔离
-    std::thread::spawn(move || {
-        sync_account_to_wsl_inner(
-            &account_clone,
-            custom_home.as_deref(),
-            verified_scope.as_ref(),
-        );
-    });
+    let job = WslSyncJob {
+        sequence: next_wsl_sync_sequence(),
+        account: account.clone(),
+        custom_home,
+        verified_scope,
+    };
+    std::thread::spawn(move || sync_account_to_wsl_inner(job));
 }
 
 #[cfg(test)]
@@ -771,21 +977,18 @@ mod tests {
 
     #[test]
     fn test_build_wsl_language_server_reload_args() {
-        let args = build_wsl_language_server_reload_args("Ubuntu-24.04");
-        assert_eq!(&args[..4], &["-d", "Ubuntu-24.04", "--", "sh"]);
-        assert_eq!(args[4], "-c");
-        let shell_cmd = &args[5];
-        assert!(shell_cmd.contains("pkill -TERM -f"));
-        assert!(shell_cmd.contains("[Aa]ntigravity"));
-        assert!(shell_cmd.contains("language_server"));
-        assert!(shell_cmd.contains("agy"));
+        let args = build_wsl_language_server_reload_args("Ubuntu-24.04", "u", "/home/u");
+        assert_eq!(
+            &args[..7],
+            &["-d", "Ubuntu-24.04", "--user", "u", "--", "sh", "-c"]
+        );
+        let shell_cmd = &args[7];
+        assert!(shell_cmd.contains("pkill -TERM -u"));
+        assert!(shell_cmd.contains("flock -w 2"));
+        assert!(shell_cmd.contains("mv -f"));
+        assert!(!shell_cmd.contains("|| true"));
         assert!(!shell_cmd.contains("killall"));
-        // Avoid matching the parent `sh -c ...` cmdline itself under procps `pkill -f`.
-        assert!(!shell_cmd.contains("(antigravity"));
-
-        let start = shell_cmd.find('\'').expect("opening quote") + 1;
-        let end = shell_cmd.rfind('\'').expect("closing quote");
-        let pattern = &shell_cmd[start..end];
+        let pattern = &args[10];
         let re = regex::Regex::new(pattern).expect("pkill ERE pattern should compile");
 
         assert!(re.is_match("/home/u/.antigravity-server/bin/1.0/language_server_linux_x64"));
@@ -796,6 +999,16 @@ mod tests {
             "/home/u/.vscode-server/extensions/google.geminicodeassist-2.0/language_server"
         ));
 
+        assert!(
+            re.is_match("/home/u/.gemini/bin/agy --hub --hub-port=123 --app_data_dir=antigravity")
+        );
+        assert!(
+            re.is_match("/home/u/.gemini/bin/agy --app_data_dir=antigravity --hub --hub-port=123")
+        );
+        assert!(!re.is_match("/home/other/.gemini/bin/agy --hub --app_data_dir=antigravity"));
+        assert!(!re.is_match("/home/u/.gemini/bin/agy --serve"));
+        assert!(!re.is_match("/home/u/.gemini/bin/agy --hub --app_data_dir=gemini"));
+        assert!(!re.is_match("/home/u/.gemini/bin/agy --hub --app_data_dir=antigravity-other"));
         assert!(!re.is_match(shell_cmd));
         assert!(!re.is_match("/home/u/.vscode-server/extensions/elixir-ls/language_server.sh"));
         assert!(!re.is_match("/home/u/antigravity-docs/pedagogy"));
@@ -823,17 +1036,37 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_unique_wsl_distros_deduplicates_case_insensitively() {
-        let homes = vec![
-            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice"),
-            PathBuf::from(r"\\wsl.localhost\ubuntu\home\bob"),
-            PathBuf::from(r"\\wsl$\Debian\home\carol"),
-            PathBuf::from(r"C:\Users\local"),
-        ];
+    fn test_wsl_home_identity_is_pinned_to_user_home() {
+        for path in [
+            r"\\wsl.localhost\Ubuntu\home\alice",
+            r"\\wsl$\Ubuntu\home\alice",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\alice",
+        ] {
+            assert_eq!(
+                wsl_home_identity(std::path::Path::new(path)).unwrap(),
+                (
+                    "Ubuntu".to_string(),
+                    "alice".to_string(),
+                    "/home/alice".to_string()
+                )
+            );
+        }
         assert_eq!(
-            collect_unique_wsl_distros(&homes),
-            vec!["Ubuntu".to_string(), "Debian".to_string()]
+            wsl_home_identity(std::path::Path::new(r"\\wsl$\Debian\root")).unwrap(),
+            (
+                "Debian".to_string(),
+                "root".to_string(),
+                "/root".to_string()
+            )
         );
+        for path in [
+            r"C:\Users\local",
+            r"\\wsl$\Ubuntu\home\..",
+            r"\\wsl$\Ubuntu\home\alice\project",
+            r"\\wsl$\Ubuntu\home\bad;name",
+        ] {
+            assert!(wsl_home_identity(std::path::Path::new(path)).is_err());
+        }
     }
 
     #[test]
@@ -989,6 +1222,208 @@ mod tests {
             &verified_set
         )
         .is_err());
+    }
+
+    fn test_account() -> crate::models::Account {
+        let token = crate::models::TokenData::new(
+            "offline_access".to_string(),
+            "offline_refresh".to_string(),
+            3600,
+            Some("offline@example.com".to_string()),
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(
+            crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.to_string(),
+        ));
+        crate::models::Account::new(
+            "offline".to_string(),
+            "offline@example.com".to_string(),
+            token,
+        )
+    }
+
+    #[test]
+    fn test_stateful_sync_rejects_scope_before_writer_and_reports_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let account = test_account();
+        let denied = VerifiedWslSyncScope::Denied {
+            reason: "offline denial".to_string(),
+        };
+        assert!(!sync_account_to_wsl_with_writer(
+            &account,
+            std::slice::from_ref(&home),
+            Some(&denied),
+            |_, _| panic!("scope rejection must precede RPC and disk writes")
+        ));
+        assert!(!sync_account_to_wsl_with_writer(
+            &account,
+            std::slice::from_ref(&home),
+            None,
+            |_, _| Err("restart failed".to_string())
+        ));
+        assert!(!home.join(".gemini").exists());
+    }
+
+    #[test]
+    fn test_stateful_sync_prevents_overlapping_writes_without_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let account = test_account();
+        let homes = vec![tmp.path().to_path_buf()];
+        let start = std::time::Instant::now();
+        assert!(sync_account_to_wsl_with_writer(
+            &account,
+            &homes,
+            None,
+            |_, _| {
+                assert!(!sync_account_to_wsl_with_writer(
+                    &account,
+                    &homes,
+                    None,
+                    |_, _| panic!("overlapping sync must not write credentials")
+                ));
+                Ok(())
+            }
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(sync_account_to_wsl_with_writer(
+            &account,
+            &homes,
+            None,
+            |_, _| Ok(())
+        ));
+    }
+
+    #[test]
+    fn test_stateful_wsl_queue_keeps_latest_request_and_rejects_late_old_workers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("latest-account");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let make_job = |sequence, id: &str| {
+            let mut account = test_account();
+            account.id = id.to_string();
+            WslSyncJob {
+                sequence,
+                account,
+                custom_home: None,
+                verified_scope: None,
+            }
+        };
+        let first_sequence = next_wsl_sync_sequence();
+        let older_sequence = next_wsl_sync_sequence();
+        let latest_sequence = next_wsl_sync_sequence();
+        let first = make_job(first_sequence, "first");
+        let output = path.clone();
+        let worker = std::thread::spawn(move || {
+            enqueue_wsl_sync(first, |job| {
+                if job.sequence == first_sequence {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                std::fs::write(&output, job.account.id).unwrap();
+            });
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        enqueue_wsl_sync(make_job(latest_sequence, "latest"), |_| {
+            panic!("queued work runs on the active worker")
+        });
+        enqueue_wsl_sync(make_job(older_sequence, "obsolete"), |_| {
+            panic!("old worker must not overwrite latest request")
+        });
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "latest");
+        enqueue_wsl_sync(make_job(first_sequence, "stale"), |_| {
+            panic!("completed newer request supersedes stale work")
+        });
+        enqueue_wsl_sync(make_job(next_wsl_sync_sequence(), "next"), |_| {});
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wsl_companions_preserve_token_aliases_and_serialization() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let gemini = tmp.path().join(".gemini");
+        std::fs::create_dir_all(&gemini).unwrap();
+        let account = test_account();
+        let payload =
+            crate::modules::integration::serialize_standalone_credentials(&account).unwrap();
+        let token_path = gemini.join("jetski-standalone-oauth-token");
+        std::fs::write(&token_path, &payload).unwrap();
+        for alias in [
+            "oauth_creds.json",
+            "google_accounts.json",
+            "plugin-secrets.json",
+        ] {
+            symlink("jetski-standalone-oauth-token", gemini.join(alias)).unwrap();
+        }
+        crate::modules::integration::write_to_file_credentials_to_dir(
+            &gemini,
+            &account,
+            crate::modules::integration::FileCredentialTarget::WslCompanions,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&token_path).unwrap(), payload);
+        for alias in [
+            "oauth_creds.json",
+            "google_accounts.json",
+            "plugin-secrets.json",
+        ] {
+            assert_eq!(
+                std::fs::read_link(gemini.join(alias)).unwrap(),
+                PathBuf::from("jetski-standalone-oauth-token")
+            );
+        }
+        let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(value["unified"], true);
+        assert!(value.get("id_token").is_none());
+        let mut legacy = account.clone();
+        legacy.token.oauth_client_key = None;
+        let legacy_value: serde_json::Value = serde_json::from_slice(
+            &crate::modules::integration::serialize_standalone_credentials(&legacy).unwrap(),
+        )
+        .unwrap();
+        assert!(legacy_value.get("unified").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bounded_command_times_out_when_child_never_reads_credentials() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 5"]);
+        let start = std::time::Instant::now();
+        assert!(run_command_bounded(
+            &mut cmd,
+            Some(&vec![b'x'; 1_048_576]),
+            Duration::from_millis(150)
+        )
+        .is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wsl_hot_switch_offline_python_regressions() {
+        let mut cmd = std::process::Command::new("python3");
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+        cmd.arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wsl_hot_switch_test.py"),
+        );
+        let output = run_command_bounded(&mut cmd, None, Duration::from_secs(30)).unwrap();
+        assert!(
+            output.status.success(),
+            "offline hot-switch tests failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     #[test]

@@ -2773,6 +2773,40 @@ pub(crate) enum FileCredentialTarget {
     Shared,
     HubDesktop,
     AgyCli,
+    WslCompanions,
+}
+
+pub(crate) fn serialize_standalone_credentials(
+    account: &crate::models::Account,
+) -> Result<Vec<u8>, String> {
+    let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
+        account.token.expiry_timestamp / 1000
+    } else {
+        account.token.expiry_timestamp
+    };
+    let expiry = chrono::DateTime::from_timestamp(expiry_secs, 0)
+        .unwrap_or_else(|| chrono::Utc::now())
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let mut payload = serde_json::json!({
+        "token": {
+            "access_token": account.token.access_token,
+            "token_type": "Bearer",
+            "refresh_token": account.token.refresh_token,
+            "expiry": expiry,
+            "expires_in": 3599,
+        },
+        "auth_method": "consumer",
+        "id_token_email": account.email,
+    });
+    if let Some(id_token) = &account.token.id_token {
+        payload["id_token"] = serde_json::Value::String(id_token.clone());
+    }
+    if account.token.oauth_client_key.as_deref()
+        == Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY)
+    {
+        payload["unified"] = serde_json::Value::Bool(true);
+    }
+    serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())
 }
 
 /// 辅助方法：向指定目录同步写入本地文件凭据
@@ -2791,59 +2825,13 @@ pub(crate) fn write_to_file_credentials_to_dir(
         }
     }
 
-    let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
-        account.token.expiry_timestamp / 1000
-    } else {
-        account.token.expiry_timestamp
-    };
-    let expiry_datetime =
-        chrono::DateTime::from_timestamp(expiry_secs, 0).unwrap_or_else(|| chrono::Utc::now());
-    let expiry_str = expiry_datetime.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-
-    #[derive(serde::Serialize)]
-    struct AgyTokenDetails {
-        access_token: String,
-        token_type: String,
-        refresh_token: String,
-        expiry: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        expires_in: Option<i64>,
-    }
-
-    #[derive(serde::Serialize)]
-    struct AgyOAuthTokenFile {
-        token: AgyTokenDetails,
-        auth_method: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id_token_email: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id_token: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        unified: Option<bool>,
-    }
-
-    let is_unified = account.token.oauth_client_key.as_deref()
-        == Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY);
-
-    let agy_token = AgyOAuthTokenFile {
-        token: AgyTokenDetails {
-            access_token: account.token.access_token.clone(),
-            token_type: "Bearer".to_string(),
-            refresh_token: account.token.refresh_token.clone(),
-            expiry: expiry_str,
-            expires_in: Some(3599),
-        },
-        auth_method: "consumer".to_string(),
-        id_token_email: Some(account.email.clone()),
-        id_token: account.token.id_token.clone(),
-        unified: is_unified.then_some(true),
-    };
+    let agy_payload = serialize_standalone_credentials(account)?;
 
     // 1. 同步写入 Standalone / IDE 语言服务原生降级凭据: ~/.gemini/jetski-standalone-oauth-token
     // 当系统 Keyring 不可用或超时时，agy 语言服务以此文件作为首要回退
     let standalone_token_path = gemini_dir.join("jetski-standalone-oauth-token");
-    if let Ok(standalone_json_str) = serde_json::to_string_pretty(&agy_token) {
-        if let Err(e) = std::fs::write(&standalone_token_path, &standalone_json_str) {
+    if target != FileCredentialTarget::WslCompanions {
+        if let Err(e) = std::fs::write(&standalone_token_path, &agy_payload) {
             crate::modules::logger::log_warn(&format!(
                 "[Desktop] Failed to write jetski-standalone-oauth-token: {}",
                 e
@@ -2869,10 +2857,9 @@ pub(crate) fn write_to_file_credentials_to_dir(
     // The shared keyring/WSL writer must not update a separate Hub profile.
     let hub_dir = gemini_dir.join("antigravity");
     if target == FileCredentialTarget::HubDesktop && hub_dir.is_dir() {
-        let payload = serde_json::to_vec_pretty(&agy_token).map_err(|e| e.to_string());
-        if let Err(error) = payload.and_then(|payload| {
-            crate::utils::fs::write_atomic(hub_dir.join("antigravity-oauth-token"), &payload)
-        }) {
+        if let Err(error) =
+            crate::utils::fs::write_atomic(hub_dir.join("antigravity-oauth-token"), &agy_payload)
+        {
             crate::modules::logger::log_warn(&format!(
                 "[Desktop] Failed to sync Hub fallback credentials: {}",
                 error
@@ -2895,8 +2882,8 @@ pub(crate) fn write_to_file_credentials_to_dir(
         }
 
         let agy_token_path = agy_cli_dir.join("antigravity-oauth-token");
-        if let Ok(agy_json_str) = serde_json::to_string_pretty(&agy_token) {
-            if let Err(e) = std::fs::write(&agy_token_path, agy_json_str) {
+        {
+            if let Err(e) = std::fs::write(&agy_token_path, &agy_payload) {
                 crate::modules::logger::log_warn(&format!(
                     "[Desktop] Failed to write antigravity-oauth-token: {}",
                     e
@@ -2949,18 +2936,16 @@ pub(crate) fn write_to_file_credentials_to_dir(
     let json_str = serde_json::to_string_pretty(&creds)
         .map_err(|e| format!("Failed to serialize oauth_creds JSON: {}", e))?;
 
-    if let Err(e) = std::fs::write(&creds_path, json_str) {
-        crate::modules::logger::log_warn(&format!(
-            "[Desktop] Failed to write oauth_creds.json: {}",
-            e
-        ));
-        return Err(format!("Failed to write oauth_creds.json: {}", e));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o600));
+    // WSL aliases can point to the standalone token; writing through them corrupts its schema.
+    if target != FileCredentialTarget::WslCompanions || !creds_path.is_symlink() {
+        if let Err(e) = std::fs::write(&creds_path, json_str) {
+            return Err(format!("Failed to write oauth_creds.json: {}", e));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o600));
+        }
     }
 
     #[derive(serde::Serialize)]
@@ -2975,13 +2960,17 @@ pub(crate) fn write_to_file_credentials_to_dir(
     };
 
     let accounts_path = gemini_dir.join("google_accounts.json");
-    if let Ok(accounts_json_str) = serde_json::to_string_pretty(&accounts_info) {
-        let _ = std::fs::write(&accounts_path, accounts_json_str);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&accounts_path, std::fs::Permissions::from_mode(0o600));
+    if target != FileCredentialTarget::WslCompanions || !accounts_path.is_symlink() {
+        if let Ok(accounts_json_str) = serde_json::to_string_pretty(&accounts_info) {
+            let _ = std::fs::write(&accounts_path, accounts_json_str);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &accounts_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
         }
     }
 
