@@ -236,18 +236,14 @@ pub async fn probe_account_ban(
     access_token: &str,
     project_id: Option<&str>,
     account_id: Option<&str>,
-    _account_email: Option<&str>,
+    account_email: Option<&str>,
 ) -> BanProbeOutcome {
-    // 使用官方 wrap_request 生成 100% 完整的 Antigravity 正式出站报文（含 sessionId,
-    // systemInstruction, generationConfig.thinkingConfig, 官方 requestId 与 userAgent），
-    // 彻底解决报文结构不完整被 Google WAF 判定为异常流量导致 429 RESOURCE_EXHAUSTED 的缺陷。
-    let session_id = format!(
-        "ban_probe_{}_{}",
-        chrono::Utc::now().timestamp_millis(),
-        &uuid::Uuid::new_v4().to_string()[..8]
-    );
+    // 使用随机 UUID 会话标识，避免暴露 `ban_probe_` 等自动化探针特征
+    let session_id = uuid::Uuid::new_v4().to_string();
 
-    let Some(payload) = build_ban_probe_payload(project_id, account_id, &session_id) else {
+    let Some(payload) =
+        build_ban_probe_payload_with_email(project_id, account_id, account_email, &session_id)
+    else {
         tracing::debug!("No active catalog model available for ban probe");
         return BanProbeOutcome::Unknown;
     };
@@ -316,12 +312,30 @@ pub async fn probe_account_ban(
     last_outcome
 }
 
+const BAN_PROBE_PROMPTS: &[&str] = &[
+    "Reply with OK if ready.",
+    "Confirm readiness in one short word.",
+    "Give a one-word greeting.",
+    "What is 2 + 2? Answer with just the number.",
+];
+
+#[cfg(test)]
 fn build_ban_probe_payload(
     project_id: Option<&str>,
     account_id: Option<&str>,
     session_id: &str,
 ) -> Option<serde_json::Value> {
+    build_ban_probe_payload_with_email(project_id, account_id, None, session_id)
+}
+
+fn build_ban_probe_payload_with_email(
+    project_id: Option<&str>,
+    account_id: Option<&str>,
+    account_email: Option<&str>,
+    session_id: &str,
+) -> Option<serde_json::Value> {
     use crate::models::OfficialModelCatalog;
+    use rand::seq::SliceRandom;
 
     // 目录可能返回标记为 Leaving Soon 的候选，其中包括原来的 3.8 Flash Medium。
     let probe_model = OfficialModelCatalog::background_model_candidates()
@@ -336,9 +350,14 @@ fn build_ban_probe_payload(
                             .is_some_and(|tag| tag.eq_ignore_ascii_case("Leaving Soon"))
                 })
         })?;
+    let mut rng = rand::thread_rng();
+    let prompt = BAN_PROBE_PROMPTS
+        .choose(&mut rng)
+        .copied()
+        .unwrap_or(BAN_PROBE_PROMPTS[0]);
     let base_request = json!({
         "model": &probe_model,
-        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
         "systemInstruction": {
             "role": "user",
             "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
@@ -349,18 +368,31 @@ fn build_ban_probe_payload(
                 "includeThoughts": true,
                 "thinkingLevel": "LOW"
             }
-        },
-        "session_id": session_id
+        }
     });
 
-    Some(crate::proxy::mappers::gemini::wrapper::wrap_request(
+    let mut wrapped = crate::proxy::mappers::gemini::wrapper::wrap_request(
         &base_request,
         project_id.unwrap_or(""),
         &probe_model,
         account_id,
         Some(session_id),
         None,
-    ))
+    );
+
+    if let Some(email) = account_email {
+        let is_consumer = crate::modules::credential_contract::is_consumer_project(project_id);
+        let normalized = email.trim().to_ascii_lowercase();
+        let is_enterprise = !is_consumer
+            && !normalized.is_empty()
+            && !normalized.ends_with("@gmail.com")
+            && !normalized.ends_with("@googlemail.com");
+        if is_enterprise {
+            wrapped["userAgent"] = json!("jetski");
+        }
+    }
+
+    Some(wrapped)
 }
 
 /// Get shared HTTP Client (15s timeout) with Chrome TLS/JA3 emulation for inference probes
@@ -1673,8 +1705,37 @@ pub async fn get_valid_token_for_warmup(
     Ok((token.access_token, final_pid))
 }
 
-/// Send warmup request via proxy internal API
-pub async fn warmup_model_directly(
+/// Result of a single warmup attempt so callers can circuit-break on risk signals (403/429).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmupAttemptOutcome {
+    Succeeded,
+    TransientFailure,
+    /// Upstream returned 403 or 429 (validation/ban/rate-limit); caller must stop warming up
+    /// remaining models for this account immediately.
+    CircuitBreak,
+}
+
+fn classify_warmup_failure_status(status: u16) -> WarmupAttemptOutcome {
+    if status == 403 || status == 429 {
+        WarmupAttemptOutcome::CircuitBreak
+    } else {
+        WarmupAttemptOutcome::TransientFailure
+    }
+}
+
+pub(crate) fn warmup_jitter_duration(min_ms: u64, max_ms: u64) -> std::time::Duration {
+    use rand::Rng;
+    let upper = max_ms.max(min_ms);
+    let ms = if min_ms == upper {
+        min_ms
+    } else {
+        rand::thread_rng().gen_range(min_ms..=upper)
+    };
+    std::time::Duration::from_millis(ms)
+}
+
+/// Send warmup request via proxy internal API and return structured outcome.
+pub async fn warmup_model_directly_with_outcome(
     access_token: &str,
     model_name: &str,
     project_id: &str,
@@ -1682,7 +1743,7 @@ pub async fn warmup_model_directly(
     percentage: i32,
     account_id: Option<&str>,
     probe_intent: bool,
-) -> bool {
+) -> WarmupAttemptOutcome {
     // Get currently configured proxy port
     let port = config::load_app_config()
         .map(|c| c.proxy.port)
@@ -1717,6 +1778,7 @@ pub async fn warmup_model_directly(
     match resp {
         Ok(response) => {
             let status = response.status();
+            let status_code = status.as_u16();
             let text = response.text().await.unwrap_or_default();
             if status.is_success() {
                 if let Ok(parsed) =
@@ -1728,20 +1790,23 @@ pub async fn warmup_model_directly(
                             "[Warmup] ✗ {} for {} (was {}%): {} (WarmupResponse.success=false)",
                             model_name, email, percentage, detail
                         ));
-                        return false;
+                        return parsed
+                            .status
+                            .map(classify_warmup_failure_status)
+                            .unwrap_or(WarmupAttemptOutcome::TransientFailure);
                     }
                 }
                 crate::modules::logger::log_info(&format!(
                     "[Warmup] ✓ Triggered {} for {} (was {}%)",
                     model_name, email, percentage
                 ));
-                true
+                WarmupAttemptOutcome::Succeeded
             } else {
                 crate::modules::logger::log_error(&format!(
                     "[Warmup] ✗ {} for {} (was {}%): HTTP {} - {} (非服务端故障)",
                     model_name, email, percentage, status, text
                 ));
-                false
+                classify_warmup_failure_status(status_code)
             }
         }
         Err(e) => {
@@ -1749,9 +1814,32 @@ pub async fn warmup_model_directly(
                 "[Warmup] ✗ {} for {} (was {}%): {} (网络请求异常，非服务端故障)",
                 model_name, email, percentage, e
             ));
-            false
+            WarmupAttemptOutcome::TransientFailure
         }
     }
+}
+
+/// Send warmup request via proxy internal API
+pub async fn warmup_model_directly(
+    access_token: &str,
+    model_name: &str,
+    project_id: &str,
+    email: &str,
+    percentage: i32,
+    account_id: Option<&str>,
+    probe_intent: bool,
+) -> bool {
+    warmup_model_directly_with_outcome(
+        access_token,
+        model_name,
+        project_id,
+        email,
+        percentage,
+        account_id,
+        probe_intent,
+    )
+    .await
+        == WarmupAttemptOutcome::Succeeded
 }
 
 pub(crate) fn is_account_eligible_for_warmup(
@@ -1908,9 +1996,11 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
         let mut warmup_items = Vec::new();
         let mut has_near_ready_models = false;
 
-        // Concurrently fetch quotas (batch size 5)
-        let batch_size = 5;
-        for batch in target_accounts.chunks(batch_size) {
+        // Screen quotas in smaller staggered batches (batch size 3) to avoid synchronized bursts
+        let batch_size = 3;
+        let batches: Vec<_> = target_accounts.chunks(batch_size).collect();
+        let total_batches = batches.len();
+        for (batch_idx, batch) in batches.into_iter().enumerate() {
             let mut handles = Vec::new();
             for account in batch {
                 let account = account.clone();
@@ -1987,6 +2077,10 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                     }
                 }
             }
+
+            if batch_idx + 1 < total_batches {
+                tokio::time::sleep(warmup_jitter_duration(300, 900)).await;
+            }
         }
 
         if !warmup_items.is_empty() {
@@ -2028,6 +2122,8 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             ));
 
             tokio::spawn(async move {
+                use rand::seq::SliceRandom;
+
                 let mut success = 0;
                 let now_ts = chrono::Utc::now().timestamp();
 
@@ -2039,27 +2135,33 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                     account_tasks.entry(item.1.clone()).or_default().push(item);
                 }
 
-                let mut account_handles = Vec::new();
-                for (_email, items) in account_tasks {
-                    let handle = tokio::spawn(async move {
-                        let mut local_success = 0;
-                        let mut warmed_account_id: Option<String> = None;
-                        let item_count = items.len();
-                        for (idx, (id, email, series_key, model, token, pid, pct)) in
-                            items.into_iter().enumerate()
+                // Serialize accounts in randomized order with jittered delays instead of firing
+                // synchronized multi-account bursts on the same millisecond.
+                let mut ordered_accounts: Vec<(String, Vec<WarmupTaskItem>)> =
+                    account_tasks.into_iter().collect();
+                ordered_accounts.shuffle(&mut rand::thread_rng());
+                let account_count = ordered_accounts.len();
+
+                let mut warmed_account_ids = Vec::new();
+                for (acc_idx, (email_key, items)) in ordered_accounts.into_iter().enumerate() {
+                    let mut warmed_account_id: Option<String> = None;
+                    let item_count = items.len();
+                    for (idx, (id, email, series_key, model, token, pid, pct)) in
+                        items.into_iter().enumerate()
+                    {
+                        match warmup_model_directly_with_outcome(
+                            &token,
+                            &model,
+                            &pid,
+                            &email,
+                            pct,
+                            Some(&id),
+                            false,
+                        )
+                        .await
                         {
-                            let ok = warmup_model_directly(
-                                &token,
-                                &model,
-                                &pid,
-                                &email,
-                                pct,
-                                Some(&id),
-                                false,
-                            )
-                            .await;
-                            if ok {
-                                local_success += 1;
+                            WarmupAttemptOutcome::Succeeded => {
+                                success += 1;
                                 if warmed_account_id.is_none() {
                                     warmed_account_id = Some(id);
                                 }
@@ -2072,24 +2174,28 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                                     now_ts,
                                 );
                             }
-                            if idx + 1 < item_count {
-                                tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
+                            WarmupAttemptOutcome::CircuitBreak => {
+                                crate::modules::logger::log_warn(&format!(
+                                    "[Warmup] Circuit-breaking remaining model warmups for {} after 403/429 on {}",
+                                    email_key, model
+                                ));
+                                break;
                             }
+                            WarmupAttemptOutcome::TransientFailure => {}
                         }
-                        (local_success, warmed_account_id)
-                    });
-                    account_handles.push(handle);
-                }
+                        if idx + 1 < item_count {
+                            tokio::time::sleep(warmup_jitter_duration(2000, 5000)).await;
+                        }
+                    }
 
-                let mut warmed_account_ids = Vec::new();
-                for handle in account_handles {
-                    if let Ok((count, acc_id_opt)) = handle.await {
-                        success += count;
-                        if let Some(acc_id) = acc_id_opt {
-                            if !warmed_account_ids.contains(&acc_id) {
-                                warmed_account_ids.push(acc_id);
-                            }
+                    if let Some(acc_id) = warmed_account_id {
+                        if !warmed_account_ids.contains(&acc_id) {
+                            warmed_account_ids.push(acc_id);
                         }
+                    }
+
+                    if acc_idx + 1 < account_count {
+                        tokio::time::sleep(warmup_jitter_duration(3000, 10000)).await;
                     }
                 }
 
@@ -2097,7 +2203,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                     "[Warmup] Warmup task completed: success {}/{}",
                     success, total
                 ));
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(warmup_jitter_duration(2000, 4000)).await;
                 if !warmed_account_ids.is_empty() {
                     let _ = crate::modules::account::refresh_accounts_quotas_by_ids(
                         &warmed_account_ids,
@@ -2189,20 +2295,40 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
     let mut succeeded = 0;
 
     for (idx, (series_key, name, pct)) in models_to_warm.into_iter().enumerate() {
-        if warmup_model_directly(&token, &name, &pid, &email, pct, Some(account_id), true).await {
-            succeeded += 1;
-            let now_ts = chrono::Utc::now().timestamp();
-            crate::modules::scheduler::record_warmup_history(
-                &format!("{}:{}:100", email, series_key),
-                now_ts,
-            );
-            crate::modules::scheduler::record_warmup_history(
-                &format!("{}:{}:100", email, name),
-                now_ts,
-            );
+        match warmup_model_directly_with_outcome(
+            &token,
+            &name,
+            &pid,
+            &email,
+            pct,
+            Some(account_id),
+            true,
+        )
+        .await
+        {
+            WarmupAttemptOutcome::Succeeded => {
+                succeeded += 1;
+                let now_ts = chrono::Utc::now().timestamp();
+                crate::modules::scheduler::record_warmup_history(
+                    &format!("{}:{}:100", email, series_key),
+                    now_ts,
+                );
+                crate::modules::scheduler::record_warmup_history(
+                    &format!("{}:{}:100", email, name),
+                    now_ts,
+                );
+            }
+            WarmupAttemptOutcome::CircuitBreak => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Warmup] Circuit-breaking remaining single-account warmups for {} after 403/429 on {}",
+                    email, name
+                ));
+                break;
+            }
+            WarmupAttemptOutcome::TransientFailure => {}
         }
         if idx + 1 < total {
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+            tokio::time::sleep(warmup_jitter_duration(2000, 5000)).await;
         }
     }
 
@@ -3136,6 +3262,27 @@ mod tests {
         assert!(payload["request"]["systemInstruction"].is_object());
         assert!(payload["request"]["generationConfig"]["thinkingConfig"].is_object());
         assert!(payload["request"]["sessionId"].is_string());
+        assert_ne!(payload["request"]["contents"][0]["parts"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn test_warmup_failure_status_circuit_breaks_on_403_and_429() {
+        assert_eq!(
+            classify_warmup_failure_status(403),
+            WarmupAttemptOutcome::CircuitBreak
+        );
+        assert_eq!(
+            classify_warmup_failure_status(429),
+            WarmupAttemptOutcome::CircuitBreak
+        );
+        assert_eq!(
+            classify_warmup_failure_status(502),
+            WarmupAttemptOutcome::TransientFailure
+        );
+        assert_eq!(
+            classify_warmup_failure_status(404),
+            WarmupAttemptOutcome::TransientFailure
+        );
     }
 
     #[test]

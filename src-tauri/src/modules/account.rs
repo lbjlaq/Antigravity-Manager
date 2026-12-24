@@ -818,6 +818,26 @@ mod tests {
         std::env::remove_var("ABV_DATA_DIR");
     }
 
+    #[test]
+    fn test_healthy_ban_probe_interval_is_staggered_and_deterministic() {
+        let a1 = healthy_ban_probe_interval_secs("acct-alpha");
+        let a2 = healthy_ban_probe_interval_secs("acct-alpha");
+        let b = healthy_ban_probe_interval_secs("acct-beta");
+        let c = healthy_ban_probe_interval_secs("acct-gamma");
+
+        assert_eq!(a1, a2);
+        for v in [a1, b, c] {
+            assert!(
+                (21_600..25_200).contains(&v),
+                "staggered interval must be in [6h, 7h): {v}"
+            );
+        }
+        assert!(
+            !(a1 == b && b == c),
+            "distinct accounts should stagger their ban probe cadence"
+        );
+    }
+
     #[tokio::test]
     async fn test_stale_healthy_result_cannot_overwrite_same_second_validation_probe() {
         let _guard = SHARED_TEST_ENV_LOCK
@@ -8216,6 +8236,19 @@ fn quota_transport(
     })
 }
 
+/// Deterministic per-account staggered ban-probe interval (6h + 0..60m offset)
+/// so healthy accounts refreshed together never synchronize their background ban probes.
+pub(crate) fn healthy_ban_probe_interval_secs(account_id: &str) -> i64 {
+    const BASE_SECS: i64 = 21_600;
+    const MAX_STAGGER_SECS: u64 = 3_600;
+    let mut hash: u64 = 14695981039346656037;
+    for byte in account_id.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    BASE_SECS + (hash % MAX_STAGGER_SECS) as i64
+}
+
 pub async fn fetch_quota_with_retry_ext(
     account: &mut Account,
     force_probe: bool,
@@ -8360,8 +8393,9 @@ where
     // - 强制探测（force_probe = true）：单账号手动刷新、添加新号、批量导入时无条件执行；
     // - 已封禁账号（account.banned）：冷却 1 小时（3600 秒），防止后台定时刷新每几分钟去轰炸 Google 导致 429；
     // - 正常健康账号（!account.banned）：日常后台自动定时刷新只拉轻量配额接口（retrieveUserQuotaSummary），
-    //   探针至少间隔 6 小时（21600 秒）才做一次常规确认。运行时若遭遇封禁，实际请求会当场返回 403 触发禁用，绝不漏判！
+    //   探针按账号错峰间隔 6~7 小时（21600 + 0~3600 秒）才做一次常规确认，避免多号同步齐发探针。
     let now = chrono::Utc::now().timestamp();
+    let staggered_healthy_interval = healthy_ban_probe_interval_secs(&account.id);
     let should_probe = if force_probe {
         true
     } else if account.banned {
@@ -8369,16 +8403,16 @@ where
             .last_ban_probed_at
             .map_or(true, |ts| now.saturating_sub(ts) >= 3600)
     } else if has_non_model_forbidden_lock(account) {
-        account
-            .last_ban_probed_at
-            .map_or(true, |ts| now.saturating_sub(ts) >= 21600)
+        account.last_ban_probed_at.map_or(true, |ts| {
+            now.saturating_sub(ts) >= staggered_healthy_interval
+        })
     } else if account.validation_blocked {
         // 验证锁不会因冷却到期自动解除，但到期后允许后台重新探测。
         account.is_validation_reprobe_due(now)
     } else if crate::proxy::config::get_auto_ban_probe_on_quota() {
-        account
-            .last_ban_probed_at
-            .map_or(true, |ts| now.saturating_sub(ts) >= 21600)
+        account.last_ban_probed_at.map_or(true, |ts| {
+            now.saturating_sub(ts) >= staggered_healthy_interval
+        })
     } else {
         false
     };
