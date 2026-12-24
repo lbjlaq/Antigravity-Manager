@@ -818,6 +818,68 @@ mod tests {
         std::env::remove_var("ABV_DATA_DIR");
     }
 
+    #[test]
+    fn test_upsert_account_initializes_isolated_device_profiles_without_polluting_baseline() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let tok_a = TokenData::new(
+            "at-a".into(),
+            "rt-a".into(),
+            3600,
+            Some("alpha@example.invalid".into()),
+            None,
+            None,
+            false,
+            None,
+        );
+        let tok_b = TokenData::new(
+            "at-b".into(),
+            "rt-b".into(),
+            3600,
+            Some("beta@example.invalid".into()),
+            None,
+            None,
+            false,
+            None,
+        );
+
+        let acc_a = upsert_account("alpha@example.invalid".into(), None, tok_a).unwrap();
+        let acc_b = upsert_account("beta@example.invalid".into(), None, tok_b).unwrap();
+
+        let prof_a = acc_a
+            .device_profile
+            .as_ref()
+            .expect("new account A must have auto-generated device profile");
+        let prof_b = acc_b
+            .device_profile
+            .as_ref()
+            .expect("new account B must have auto-generated device profile");
+        assert_ne!(prof_a.machine_id, prof_b.machine_id);
+        assert_ne!(prof_a.dev_device_id, prof_b.dev_device_id);
+        assert_eq!(prof_a.machine_id.len(), 64);
+
+        // Generating or binding a synthetic profile must never seed global device_original.json.
+        let generated = bind_device_profile(&acc_a.id, "generate").unwrap();
+        assert_ne!(generated.dev_device_id, prof_a.dev_device_id);
+        assert!(
+            crate::modules::device::load_global_original().is_none(),
+            "generate mode must not overwrite or seed global original baseline"
+        );
+
+        let custom = crate::modules::device::generate_profile();
+        bind_device_profile_with_profile(&acc_b.id, custom, Some("custom".into())).unwrap();
+        assert!(
+            crate::modules::device::load_global_original().is_none(),
+            "bind_device_profile_with_profile must not seed global original baseline"
+        );
+
+        std::env::remove_var("ABV_DATA_DIR");
+    }
+
     #[tokio::test]
     async fn test_stale_healthy_result_cannot_overwrite_same_second_validation_probe() {
         let _guard = SHARED_TEST_ENV_LOCK
@@ -5074,6 +5136,7 @@ pub fn upsert_account(
                 ));
                 let mut account = Account::new(account_id.clone(), email.clone(), token);
                 account.name = name.clone();
+                initialize_isolated_device_profile(&mut account);
                 save_account(&account)?;
 
                 if let Some(idx_summary) = index.accounts.iter_mut().find(|s| s.id == account_id) {
@@ -5087,10 +5150,11 @@ pub fn upsert_account(
         }
     }
 
-    // 账号确实不存在，创建新账号
+    // 账号确实不存在，创建新账号并立即分配独立设备指纹
     let account_id = Uuid::new_v4().to_string();
     let mut account = Account::new(account_id.clone(), email.clone(), token);
     account.name = name.clone();
+    initialize_isolated_device_profile(&mut account);
     save_account(&account)?;
 
     index.accounts.push(AccountSummary {
@@ -5832,6 +5896,22 @@ pub fn get_device_profiles(account_id: &str) -> Result<DeviceProfiles, String> {
     })
 }
 
+/// Assign a fresh isolated device profile to a newly created/recreated account.
+fn initialize_isolated_device_profile(account: &mut Account) {
+    if account.device_profile.is_some() {
+        return;
+    }
+    let profile = crate::modules::device::generate_profile();
+    account.device_profile = Some(profile.clone());
+    account.device_history.push(DeviceProfileVersion {
+        id: Uuid::new_v4().to_string(),
+        created_at: chrono::Utc::now().timestamp(),
+        label: "auto_generated".to_string(),
+        profile,
+        is_current: true,
+    });
+}
+
 /// Bind device profile and write to storage.json immediately
 pub fn bind_device_profile(account_id: &str, mode: &str) -> Result<DeviceProfile, String> {
     use crate::modules::device;
@@ -5843,7 +5923,11 @@ pub fn bind_device_profile(account_id: &str, mode: &str) -> Result<DeviceProfile
     };
 
     let mut account = load_account(account_id)?;
-    let _ = device::save_global_original(&profile);
+    // Only persist the real host storage profile as global original baseline;
+    // never seed device_original.json with a randomly generated per-account fingerprint.
+    if mode == "capture" {
+        let _ = device::save_global_original(&profile);
+    }
     apply_profile_to_account(&mut account, profile.clone(), Some(mode.to_string()), true)?;
 
     Ok(profile)
@@ -5856,7 +5940,6 @@ pub fn bind_device_profile_with_profile(
     label: Option<String>,
 ) -> Result<DeviceProfile, String> {
     let mut account = load_account(account_id)?;
-    let _ = crate::modules::device::save_global_original(&profile);
     apply_profile_to_account(&mut account, profile.clone(), label, true)?;
 
     Ok(profile)
@@ -9107,6 +9190,7 @@ pub async fn batch_import_accounts_logic(
                             token_data,
                         );
                         new_acc.name = user_info.get_display_name();
+                        initialize_isolated_device_profile(&mut new_acc);
                         new_acc
                     };
 
