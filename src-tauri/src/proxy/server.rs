@@ -1104,6 +1104,12 @@ impl AxumServer {
                 "/proxy/session-bindings/clear",
                 post(admin_clear_proxy_session_bindings),
             )
+            .route(
+                "/proxy/pedal-mode",
+                get(admin_get_pedal_mode_state)
+                    .post(admin_save_pedal_mode_state)
+                    .delete(admin_clear_pedal_mode_state),
+            )
             .route("/proxy/rate-limits", delete(admin_clear_all_rate_limits))
             .route(
                 "/proxy/rate-limits/:accountId",
@@ -2845,6 +2851,49 @@ async fn admin_clear_proxy_session_bindings(State(state): State<AppState>) -> im
     state.token_manager.clear_all_sessions();
     logger::log_info("[API] 已清除所有会话绑定");
     StatusCode::OK
+}
+
+async fn admin_get_pedal_mode_state() -> impl IntoResponse {
+    match crate::modules::pedal_mode::load_pedal_mode_state() {
+        Ok(state) => (StatusCode::OK, Json(state)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: e }),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavePedalModePayload {
+    Wrapped {
+        state: crate::modules::pedal_mode::PedalModeBackendState,
+    },
+    Direct(crate::modules::pedal_mode::PedalModeBackendState),
+}
+
+async fn admin_save_pedal_mode_state(
+    Json(payload): Json<SavePedalModePayload>,
+) -> impl IntoResponse {
+    let state = match payload {
+        SavePedalModePayload::Wrapped { state } | SavePedalModePayload::Direct(state) => state,
+    };
+    match crate::modules::pedal_mode::save_pedal_mode_state(state) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+async fn admin_clear_pedal_mode_state() -> impl IntoResponse {
+    match crate::modules::pedal_mode::clear_pedal_mode_state() {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: e }),
+        )
+            .into_response(),
+    }
 }
 
 async fn admin_clear_all_rate_limits(State(state): State<AppState>) -> impl IntoResponse {

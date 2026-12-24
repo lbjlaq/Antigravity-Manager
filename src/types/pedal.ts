@@ -22,6 +22,7 @@ export interface PedalModeState {
     originalModelPriorities?: Record<string, ModelPriorities>;
     snapshotDisabledIds: string[];
     temporarilyDisabledIds: string[];
+    backendSynced?: boolean;
     suppressNotice: {
         gemini: boolean;
         claude: boolean;

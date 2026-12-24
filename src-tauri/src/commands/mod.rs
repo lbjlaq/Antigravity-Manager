@@ -471,6 +471,10 @@ async fn refresh_all_quotas_with_options(
         modules::logger::log_error(&format!("[AutoSwitch] Post-refresh check failed: {}", e));
     }
 
+    // 后端蹬额度模式自动恢复检查（确保轻量模式关窗后仍能及时恢复优先级）
+    let _ =
+        crate::modules::pedal_mode::check_and_auto_recover(proxy_state, app_handle.as_ref()).await;
+
     Ok(stats)
 }
 
@@ -562,6 +566,9 @@ pub async fn refresh_active_quotas_internal(
     {
         modules::logger::log_error(&format!("[AutoSwitch] Active-refresh check failed: {}", e));
     }
+
+    let _ =
+        crate::modules::pedal_mode::check_and_auto_recover(proxy_state, app_handle.as_ref()).await;
 
     Ok(RefreshStats {
         total,
@@ -1918,6 +1925,27 @@ pub async fn update_account_priority(
         );
     }
     Ok(())
+}
+
+/// 获取后端持久化的蹬额度模式状态
+#[tauri::command]
+pub fn get_pedal_mode_state() -> Result<Option<modules::pedal_mode::PedalModeBackendState>, String>
+{
+    modules::pedal_mode::load_pedal_mode_state()
+}
+
+/// 持久化蹬额度模式状态供后端后台自动恢复
+#[tauri::command]
+pub fn save_pedal_mode_state(
+    state: modules::pedal_mode::PedalModeBackendState,
+) -> Result<(), String> {
+    modules::pedal_mode::save_pedal_mode_state(state)
+}
+
+/// 清除后端持久化的蹬额度模式状态
+#[tauri::command]
+pub fn clear_pedal_mode_state() -> Result<(), String> {
+    modules::pedal_mode::clear_pedal_mode_state()
 }
 
 #[tauri::command]
