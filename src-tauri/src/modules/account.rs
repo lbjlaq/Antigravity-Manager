@@ -8842,15 +8842,14 @@ async fn check_and_trigger_warmup_for_accounts(
         Err(_) => return,
     };
 
+    let now_ts = chrono::Utc::now().timestamp();
     let candidate_accounts: Vec<crate::models::Account> = accounts
         .into_iter()
         .filter(|account| {
             target_ids
                 .as_ref()
                 .is_none_or(|set| set.contains(&account.id))
-                && !account.disabled
-                && !account.proxy_disabled
-                && !account.banned
+                && crate::modules::quota::is_account_eligible_for_warmup(account, now_ts)
         })
         .collect();
 
