@@ -15,6 +15,7 @@ const packLoaders: Record<string, () => Promise<{ default: UiDictionary }>> = {
   ko: () => import('./packs/ko.json'),
   ru: () => import('./packs/ru.json'),
   es: () => import('./packs/es.json'),
+  fr: () => import('./packs/fr.json'),
   pt: () => import('./packs/pt.json'),
   tr: () => import('./packs/tr.json'),
   vi: () => import('./packs/vi.json'),
