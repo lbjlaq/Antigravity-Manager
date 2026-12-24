@@ -20,6 +20,7 @@ pub mod memory_stats;
 pub mod migration;
 pub mod oauth;
 pub mod oauth_server;
+pub mod pedal_mode;
 pub mod probe;
 pub mod process;
 pub mod proxy_db;

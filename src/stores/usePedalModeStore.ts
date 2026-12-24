@@ -22,6 +22,7 @@ interface PedalModeStore extends PedalModeState {
     pendingModal: PedalPendingModal | null;
 
     // Actions
+    syncFromBackend: () => Promise<void>;
     checkCandidates: (accounts: Account[]) => void;
     activatePedalMode: (
         model: PedalTargetModel,
@@ -65,6 +66,42 @@ async function safeClearSessionBindings() {
     try {
         await request('clear_proxy_session_bindings');
     } catch (_) {}
+}
+
+interface PedalModeBackendPayload {
+    active: boolean;
+    targetModel: PedalTargetModel;
+    targetAccountIds: string[];
+    originalPriorities: Record<string, number>;
+    originalModelPriorities: Record<string, ModelPriorities>;
+    temporarilyDisabledIds: string[];
+}
+
+async function safeSaveBackendPedalState(state: PedalModeBackendPayload): Promise<boolean> {
+    if (typeof window === 'undefined') return false;
+    try {
+        await request('save_pedal_mode_state', { state });
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function safeClearBackendPedalState(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    try {
+        await request('clear_pedal_mode_state');
+    } catch (_) {}
+}
+
+async function safeLoadBackendPedalState(): Promise<{ ok: true; state: PedalModeBackendPayload | null } | { ok: false }> {
+    if (typeof window === 'undefined') return { ok: false };
+    try {
+        const res = await request<PedalModeBackendPayload | null>('get_pedal_mode_state');
+        return { ok: true, state: res ?? null };
+    } catch (_) {
+        return { ok: false };
+    }
 }
 
 function extractCandidate(account: Account, model: PedalTargetModel): PedalCandidate | null {
@@ -118,8 +155,73 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
         originalModelPriorities: initialState.originalModelPriorities || {},
         snapshotDisabledIds: initialState.snapshotDisabledIds || [],
         temporarilyDisabledIds: initialState.temporarilyDisabledIds || [],
+        backendSynced: Boolean(initialState.backendSynced),
         suppressNotice: initialSuppress,
         pendingModal: null,
+
+        syncFromBackend: async () => {
+            const loaded = await safeLoadBackendPedalState();
+            if (!loaded.ok) return;
+
+            const current = get();
+            const backend = loaded.state;
+
+            if (backend && backend.active && backend.targetAccountIds.length > 0) {
+                const syncedState: PedalModeState = {
+                    active: true,
+                    targetModel: backend.targetModel,
+                    targetAccountIds: backend.targetAccountIds,
+                    originalPriorities: backend.originalPriorities || {},
+                    originalModelPriorities: backend.originalModelPriorities || {},
+                    snapshotDisabledIds: [],
+                    temporarilyDisabledIds: backend.temporarilyDisabledIds || [],
+                    backendSynced: true,
+                    suppressNotice: current.suppressNotice,
+                };
+                try {
+                    localStorage.setItem(STORAGE_KEY, JSON.stringify(syncedState));
+                } catch (_) {}
+                set(syncedState);
+                return;
+            }
+
+            if (current.active) {
+                if (current.backendSynced) {
+                    // 后端已在轻量模式关窗期间自动退出蹬额度模式，同步清理本地陈旧状态
+                    const clearedState = {
+                        active: false,
+                        targetModel: null,
+                        targetAccountIds: [],
+                        originalPriorities: {},
+                        originalModelPriorities: {},
+                        snapshotDisabledIds: [],
+                        temporarilyDisabledIds: [],
+                        backendSynced: false,
+                    };
+                    try {
+                        localStorage.removeItem(STORAGE_KEY);
+                    } catch (_) {}
+                    set(clearedState);
+                } else if (current.targetModel && current.targetAccountIds.length > 0) {
+                    // 升级前遗留的本地激活态：补同步到后端持久化
+                    const ok = await safeSaveBackendPedalState({
+                        active: true,
+                        targetModel: current.targetModel,
+                        targetAccountIds: current.targetAccountIds,
+                        originalPriorities: current.originalPriorities,
+                        originalModelPriorities: current.originalModelPriorities || {},
+                        temporarilyDisabledIds: current.temporarilyDisabledIds,
+                    });
+                    if (ok) {
+                        const updated = { ...current, backendSynced: true };
+                        try {
+                            localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+                        } catch (_) {}
+                        set({ backendSynced: true });
+                    }
+                }
+            }
+        },
 
         checkCandidates: (accounts: Account[]) => {
             const state = get();
@@ -206,6 +308,15 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
             // 自动清除既有会话粘性映射，使正在进行的旧对话在下一次发消息时立即切换至待蹬账号
             await safeClearSessionBindings();
 
+            const backendSynced = await safeSaveBackendPedalState({
+                active: true,
+                targetModel: model,
+                targetAccountIds: targetIds,
+                originalPriorities,
+                originalModelPriorities,
+                temporarilyDisabledIds: [],
+            });
+
             const newState: PedalModeState = {
                 active: true,
                 targetModel: model,
@@ -214,6 +325,7 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
                 originalModelPriorities,
                 snapshotDisabledIds: [],
                 temporarilyDisabledIds: [],
+                backendSynced,
                 suppressNotice: get().suppressNotice,
             };
 
@@ -253,12 +365,14 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
                         originalModelPriorities: {},
                         snapshotDisabledIds: [],
                         temporarilyDisabledIds: [],
+                        backendSynced: false,
                     };
                     try {
                         localStorage.removeItem(STORAGE_KEY);
                     } catch (_) {}
                     // 立即重置 Store 状态，防止中间任何异步刷新将自身误判为激活态而重入
                     set(clearedState);
+                    await safeClearBackendPedalState();
 
                     // 异常保底：若所有目标账号已被用户删除或移除，立即退出并恢复默认优先级
                     for (const id of state.targetAccountIds) {
@@ -339,6 +453,7 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
                         originalModelPriorities: {},
                         snapshotDisabledIds: [],
                         temporarilyDisabledIds: [],
+                        backendSynced: false,
                     };
 
                     try {
@@ -347,6 +462,7 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
 
                     // 立即更新 Store 状态，防止中间任何异步事件并发重入
                     set(clearedState);
+                    await safeClearBackendPedalState();
 
                     // 恢复目标账号的原始调度优先级
                     for (const id of state.targetAccountIds) {
@@ -392,6 +508,7 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
                     originalModelPriorities: {},
                     snapshotDisabledIds: [],
                     temporarilyDisabledIds: [],
+                    backendSynced: false,
                 };
 
                 try {
@@ -400,6 +517,7 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
 
                 // 立即退出，避免退出期间任何外部刷新事件引发竞态
                 set(clearedState);
+                await safeClearBackendPedalState();
 
                 const currentAccounts = useAccountStore.getState().accounts || [];
                 const priorityUpdater = updatePriority || (async (id: string, p: number, mp?: ModelPriorities) => {
@@ -439,6 +557,7 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
             try {
                 localStorage.removeItem(STORAGE_KEY);
             } catch (_) {}
+            void safeClearBackendPedalState();
             set({
                 active: false,
                 targetModel: null,
@@ -447,6 +566,7 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
                 originalModelPriorities: {},
                 snapshotDisabledIds: [],
                 temporarilyDisabledIds: [],
+                backendSynced: false,
                 pendingModal: null,
             });
             showToast('已重置蹬额度模式状态');

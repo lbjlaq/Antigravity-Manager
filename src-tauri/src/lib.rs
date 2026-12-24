@@ -360,6 +360,10 @@ pub async fn run_headless_server(
     modules::auto_refresh::start_auto_refresh(None, proxy_state.clone());
     info!("Background auto-refresh scheduler started in headless mode.");
 
+    // Start background pedal mode auto-recovery watcher in headless mode
+    modules::pedal_mode::start_pedal_recovery_watcher(None, proxy_state.clone());
+    info!("Background pedal mode auto-recovery watcher started in headless mode.");
+
     // 账号在 internal_start_proxy_service 中已完成加载，异步刷新一次全量配额
     modules::startup_refresh::spawn_startup_quota_refresh(None, proxy_state.clone());
 
@@ -836,6 +840,10 @@ pub fn run() {
             modules::auto_refresh::start_auto_refresh(Some(app.handle().clone()), scheduler_state.inner().clone());
             info!("Background auto-refresh scheduler initialized.");
 
+            // Start background pedal mode auto-recovery watcher (keeps recovery working when main WebView is destroyed in lightweight mode)
+            modules::pedal_mode::start_pedal_recovery_watcher(Some(app.handle().clone()), scheduler_state.inner().clone());
+            info!("Background pedal mode auto-recovery watcher initialized.");
+
             // [PHASE 1] 已整合至 Axum 端口 (8045)，不再单独启动 19527 端口
             info!("Management API integrated into main proxy server (port 8045)");
 
@@ -1074,6 +1082,9 @@ pub fn run() {
             commands::update_account_label,
             commands::update_account_model_access,
             commands::update_account_priority,
+            commands::get_pedal_mode_state,
+            commands::save_pedal_mode_state,
+            commands::clear_pedal_mode_state,
             commands::update_account_project_id,
             commands::auto_fetch_account_project_id,
             // Token 统计命令
