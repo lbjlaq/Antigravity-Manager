@@ -571,6 +571,37 @@ pub async fn refresh_active_quotas_internal(
     })
 }
 
+/// 仅定向刷新指定账号集合的配额（用于倒计时归零后的单账号补刷，不重置全量/活跃定时锚点）
+pub async fn refresh_accounts_quotas_targeted_internal(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    account_ids: &[String],
+) -> Result<RefreshStats, String> {
+    let stats = modules::account::refresh_accounts_quotas_by_ids(account_ids).await?;
+
+    for tm in proxy_state.active_token_managers().await {
+        let _ = tm.reload_all_accounts().await;
+    }
+
+    if let Some(handle) = app_handle.as_ref() {
+        use tauri::Emitter;
+        let _ = handle.emit("accounts://refreshed", ());
+        crate::modules::tray::update_tray_menus(handle);
+    }
+
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
+    {
+        modules::logger::log_error(&format!(
+            "[AutoSwitch] Targeted-refresh check failed: {}",
+            e
+        ));
+    }
+
+    Ok(stats)
+}
+
 /// 刷新所有账号配额 (Tauri Command)
 #[tauri::command]
 pub async fn refresh_all_quotas(
