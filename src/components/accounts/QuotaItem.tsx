@@ -23,7 +23,7 @@ interface QuotaItemProps {
 export function QuotaItem({ label, percentage, resetTime, isProtected, liveLimit, isWeeklyConstrained, weeklyResetTime, weeklyTokens, className, Icon }: QuotaItemProps) {
     const { t } = useTranslation();
     const nowMs = useNowTick();
-    const liveState = getLiveLimitState(liveLimit);
+    const liveState = getLiveLimitState(liveLimit, nowMs);
     const showLiveIssue = liveState.shouldShow || isWeeklyConstrained;
     const isUnavailable = liveState.isActive || isWeeklyConstrained;
     const liveStatus = isWeeklyConstrained ? t('accounts.quota_window_weekly_short', 'Weekly') : liveLimit?.status || 'ERR';
@@ -61,7 +61,7 @@ export function QuotaItem({ label, percentage, resetTime, isProtected, liveLimit
 
     const getTimeColorClass = (time?: string) => {
         if (!time) return 'text-gray-300 dark:text-gray-600';
-        const color = getTimeRemainingColor(time);
+        const color = getTimeRemainingColor(time, nowMs);
         switch (color) {
             case 'success': return 'text-emerald-600 dark:text-emerald-400';
             case 'warning': return 'text-amber-600 dark:text-amber-400';
@@ -114,7 +114,7 @@ export function QuotaItem({ label, percentage, resetTime, isProtected, liveLimit
                     {resetTime ? (
                         <span className={cn("flex items-center gap-0.5 font-medium transition-colors truncate", getTimeColorClass(resetTime))}>
                             <Clock className="w-2.5 h-2.5 shrink-0" />
-                            {formatTimeRemaining(resetTime)}
+                            {formatTimeRemaining(resetTime, nowMs)}
                         </span>
                     ) : (
                         <span className="text-gray-300 dark:text-gray-600 italic scale-90">N/A</span>
@@ -149,7 +149,7 @@ export function QuotaItem({ label, percentage, resetTime, isProtected, liveLimit
         {weeklyTokens !== undefined && (
             <div className="px-1.5 pt-0.5 text-[10px] text-gray-500 dark:text-gray-400 truncate"
                 title={t('accounts.weekly_tokens_tooltip', 'Tokens recorded by this instance in this quota cycle (input + output)')}>
-                {t('accounts.weekly_tokens', 'Cycle tokens')}: {weeklyTokens !== null && resetTime && Date.parse(resetTime) > Date.now()
+                {t('accounts.weekly_tokens', 'Cycle tokens')}: {weeklyTokens !== null && resetTime && Date.parse(resetTime) > nowMs
                     ? weeklyTokens.toLocaleString('en-US', { notation: 'compact', maximumFractionDigits: 2 }) : 'N/A'}
             </div>
         )}

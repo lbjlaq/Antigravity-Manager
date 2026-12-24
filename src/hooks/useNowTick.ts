@@ -2,13 +2,17 @@ import { useEffect, useState } from 'react';
 
 const DEFAULT_TICK_MS = 30_000;
 
+type TickListener = (now: number) => void;
+
 let sharedNow = Date.now();
 let sharedTimer: ReturnType<typeof setInterval> | null = null;
-const listeners = new Set<(now: number) => void>();
+let activeIntervalMs: number | null = null;
+let listenersBound = false;
+const subscriberIntervals = new Map<TickListener, number>();
 
 function notifyListeners() {
     sharedNow = Date.now();
-    listeners.forEach((listener) => listener(sharedNow));
+    subscriberIntervals.forEach((_interval, listener) => listener(sharedNow));
 }
 
 function handleVisibilityChange() {
@@ -17,46 +21,94 @@ function handleVisibilityChange() {
     }
 }
 
-function startSharedClock(intervalMs: number) {
-    if (sharedTimer !== null) return;
+function handleWindowFocus() {
+    notifyListeners();
+}
+
+function computeEffectiveIntervalMs(): number {
+    let minInterval = DEFAULT_TICK_MS;
+    let first = true;
+    subscriberIntervals.forEach((ms) => {
+        const safeMs = Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_TICK_MS;
+        if (first || safeMs < minInterval) {
+            minInterval = safeMs;
+            first = false;
+        }
+    });
+    return minInterval;
+}
+
+function bindGlobalResyncListeners() {
+    if (listenersBound) return;
+    listenersBound = true;
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+        window.addEventListener('focus', handleWindowFocus);
+    }
+}
+
+function unbindGlobalResyncListeners() {
+    if (!listenersBound) return;
+    listenersBound = false;
+    if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleWindowFocus);
+    }
+}
+
+function syncSharedClock() {
+    if (subscriberIntervals.size === 0) {
+        if (sharedTimer !== null) {
+            clearInterval(sharedTimer);
+            sharedTimer = null;
+            activeIntervalMs = null;
+        }
+        unbindGlobalResyncListeners();
+        return;
+    }
+
+    const desiredIntervalMs = computeEffectiveIntervalMs();
+    bindGlobalResyncListeners();
+
+    if (sharedTimer !== null && activeIntervalMs === desiredIntervalMs) {
+        return;
+    }
+
+    if (sharedTimer !== null) {
+        clearInterval(sharedTimer);
+    }
     sharedNow = Date.now();
+    activeIntervalMs = desiredIntervalMs;
     sharedTimer = setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) {
             return;
         }
         notifyListeners();
-    }, intervalMs);
-
-    if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
-}
-
-function stopSharedClockIfIdle() {
-    if (listeners.size > 0 || sharedTimer === null) return;
-    clearInterval(sharedTimer);
-    sharedTimer = null;
-    if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
-    }
+    }, desiredIntervalMs);
 }
 
 /**
  * Shared local clock hook for live quota reset countdowns (Issue #4356).
- * Uses a single module-level interval across all mounted subscribers and
- * pauses ticks while the page is hidden, immediately resyncing on return.
+ * Uses a single module-level interval across all mounted subscribers,
+ * pauses ticks while the page is hidden, and immediately resyncs on
+ * visibility return or window focus (critical for desktop/MiniView panes).
  */
 export function useNowTick(intervalMs: number = DEFAULT_TICK_MS): number {
     const [now, setNow] = useState<number>(() => Date.now());
 
     useEffect(() => {
-        listeners.add(setNow);
-        startSharedClock(intervalMs);
+        subscriberIntervals.set(setNow, intervalMs);
+        syncSharedClock();
+        sharedNow = Date.now();
         setNow(sharedNow);
 
         return () => {
-            listeners.delete(setNow);
-            stopSharedClockIfIdle();
+            subscriberIntervals.delete(setNow);
+            syncSharedClock();
         };
     }, [intervalMs]);
 

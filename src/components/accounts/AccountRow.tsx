@@ -5,6 +5,7 @@ import { getQuotaColor, formatTimeRemaining, getTimeRemainingColor } from '../..
 import { cn } from '../../utils/cn';
 import { useTranslation } from 'react-i18next';
 import { formatCompactDuration, getLiveLimitForModel, getLiveLimitState } from '../../utils/liveLimit';
+import { useNowTick } from '../../hooks/useNowTick';
 import { getModelProtectionKey, findQuotaModel, findImageQuotaModel } from '../../config/modelConfig';
 import { QoSStatusBadge } from './QoSStatusBadge';
 import SelectionCheckbox from './SelectionCheckbox';
@@ -29,6 +30,7 @@ interface AccountRowProps {
 
 function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSwitching = false, onSwitch, onRefresh, onViewDetails, onExport, onDelete, onToggleProxy, onViewDevice }: AccountRowProps) {
     const { t } = useTranslation();
+    const nowMs = useNowTick();
     // [重构] 按优先级查找配额模型
     const geminiProModel = findQuotaModel(account.quota?.models, 'gemini-pro');
     const geminiFlashModel = findQuotaModel(account.quota?.models, 'gemini-flash');
@@ -36,7 +38,7 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
     const geminiImageModel = findImageQuotaModel(account.quota?.models);
     const imageProtectionKey = getModelProtectionKey(geminiImageModel?.name || '');
     const liveImageLimit = getLiveLimitForModel(account, geminiImageModel?.name, imageProtectionKey ?? undefined);
-    const liveImageState = getLiveLimitState(liveImageLimit);
+    const liveImageState = getLiveLimitState(liveImageLimit, nowMs);
     const isImageLiveLimited = liveImageState.shouldShow;
     const imageLimitTitle = liveImageLimit
         ? [
@@ -65,7 +67,7 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
     };
 
     const getTimeColorClass = (resetTime: string | undefined) => {
-        const color = getTimeRemainingColor(resetTime);
+        const color = getTimeRemainingColor(resetTime, nowMs);
         switch (color) {
             case 'success': return 'text-emerald-500 dark:text-emerald-400';
             case 'warning': return 'text-amber-500 dark:text-amber-400';
@@ -238,7 +240,7 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
                                     {geminiProModel?.reset_time ? (
                                         <span className={cn("flex items-center gap-0.5 font-medium transition-colors", getTimeColorClass(geminiProModel.reset_time))}>
                                             <Clock className="w-2.5 h-2.5" />
-                                            {formatTimeRemaining(geminiProModel.reset_time)}
+                                            {formatTimeRemaining(geminiProModel.reset_time, nowMs)}
                                         </span>
                                     ) : (
                                         <span className="text-gray-300 dark:text-gray-600 italic scale-90">N/A</span>
@@ -270,7 +272,7 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
                                     {geminiFlashModel?.reset_time ? (
                                         <span className={cn("flex items-center gap-0.5 font-medium transition-colors", getTimeColorClass(geminiFlashModel.reset_time))}>
                                             <Clock className="w-2.5 h-2.5" />
-                                            {formatTimeRemaining(geminiFlashModel.reset_time)}
+                                            {formatTimeRemaining(geminiFlashModel.reset_time, nowMs)}
                                         </span>
                                     ) : (
                                         <span className="text-gray-300 dark:text-gray-600 italic scale-90">N/A</span>
@@ -303,7 +305,7 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
                                     {geminiImageModel?.reset_time ? (
                                         <span className={cn("flex items-center gap-0.5 font-medium transition-colors", getTimeColorClass(geminiImageModel.reset_time))}>
                                             <Clock className="w-2.5 h-2.5" />
-                                            {formatTimeRemaining(geminiImageModel.reset_time)}
+                                            {formatTimeRemaining(geminiImageModel.reset_time, nowMs)}
                                         </span>
                                     ) : (
                                         <span className="text-gray-300 dark:text-gray-600 italic scale-90">N/A</span>
@@ -336,7 +338,7 @@ function AccountRow({ account, selected, onSelect, isCurrent, isRefreshing, isSw
                                     {claudeModel?.reset_time ? (
                                         <span className={cn("flex items-center gap-0.5 font-medium transition-colors", getTimeColorClass(claudeModel.reset_time))}>
                                             <Clock className="w-2.5 h-2.5" />
-                                            {formatTimeRemaining(claudeModel.reset_time)}
+                                            {formatTimeRemaining(claudeModel.reset_time, nowMs)}
                                         </span>
                                     ) : (
                                         <span className="text-gray-300 dark:text-gray-600 italic scale-90">N/A</span>

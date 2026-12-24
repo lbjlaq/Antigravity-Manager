@@ -19,14 +19,14 @@ interface GroupQuotaCardProps {
 export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: GroupQuotaCardProps) {
     const { t } = useTranslation();
     const nowMs = useNowTick();
-    const liveState = getLiveLimitState(liveLimit);
+    const liveState = getLiveLimitState(liveLimit, nowMs);
     const isUnavailable = liveState.isActive || summary.isWeeklyExhausted;
 
     const fiveHour = summary.fiveHour;
     const weekly = summary.weekly;
     const fiveHourPercentage = fiveHour?.percentage ?? 0;
     const weeklyPercentage = weekly?.percentage ?? 0;
-    const weeklyHighlight = weekly ? getWeeklyResetHighlight(weekly.resetTime, weeklyPercentage) : 'none';
+    const weeklyHighlight = weekly ? getWeeklyResetHighlight(weekly.resetTime, weeklyPercentage, nowMs) : 'none';
 
     const label =
         summary.key === 'gemini'
@@ -78,7 +78,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
 
     const getTimeColorClass = (time?: string) => {
         if (!time) return 'text-gray-300 dark:text-gray-600';
-        const color = getTimeRemainingColor(time);
+        const color = getTimeRemainingColor(time, nowMs);
         switch (color) {
             case 'success': return 'text-emerald-600 dark:text-emerald-400';
             case 'warning': return 'text-amber-600 dark:text-amber-400';
@@ -125,7 +125,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                             {fiveHour.resetTime ? (
                                 <span className={cn("flex items-center gap-0.5 font-medium transition-colors whitespace-nowrap", getTimeColorClass(fiveHour.resetTime))}>
                                     <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                                    {formatTimeRemaining(fiveHour.resetTime)}
+                                    {formatTimeRemaining(fiveHour.resetTime, nowMs)}
                                 </span>
                             ) : (
                                 <span className="text-gray-600 dark:text-gray-400 italic">N/A</span>
@@ -210,7 +210,7 @@ export function GroupQuotaCard({ summary, liveLimit, isProtected, fullWidth }: G
                                     )}
                                 >
                                     <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                                    {formatTimeRemaining(weekly.resetTime)}
+                                    {formatTimeRemaining(weekly.resetTime, nowMs)}
                                 </span>
                             ) : (
                                 <span className="text-gray-600 dark:text-gray-400 italic">N/A</span>

@@ -26,6 +26,7 @@ import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { isArgonModel } from '../../utils/modelCategory';
 import { GroupQuotaCard } from '../accounts/GroupQuotaCard';
 import { useConfigStore } from '../../stores/useConfigStore';
+import { useNowTick } from '../../hooks/useNowTick';
 
 type MiniTab = 'classic' | 'ide' | 'agy' | 'acp' | 'pool';
 
@@ -125,6 +126,7 @@ export default function MiniView() {
     } = useAccountStore();
     const { config, saveConfig, loadConfig } = useConfigStore();
     const { t } = useTranslation();
+    const nowMs = useNowTick();
 
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [isSwitching, setIsSwitching] = useState(false);
@@ -482,7 +484,7 @@ export default function MiniView() {
 
                 if (candResetTime) {
                     const ms = new Date(candResetTime).getTime();
-                    if (!isNaN(ms) && ms > Date.now()) {
+                    if (!isNaN(ms) && ms > nowMs) {
                         if (nearestResetMs === null || ms < nearestResetMs) {
                             nearestResetMs = ms;
                         }
@@ -518,7 +520,7 @@ export default function MiniView() {
             claude: calculateGroupMetrics('claude'),
             argon: calculateGroupMetrics('argon'),
         };
-    }, [activePool, quotaView]);
+    }, [activePool, quotaView, nowMs]);
 
     const renderPoolMetricRow = (
         displayName: string,
@@ -574,7 +576,7 @@ export default function MiniView() {
                 icon={icon}
                 subtitle={subtitle}
                 isWeeklyExhausted={metric.isWeeklyExhausted && metric.percentage <= 0}
-                resetText={metric.nearestReset ? `R: ${formatTimeRemaining(metric.nearestReset)}` : undefined}
+                resetText={metric.nearestReset ? `R: ${formatTimeRemaining(metric.nearestReset, nowMs)}` : undefined}
                 resetTooltip={metric.nearestReset ? `${t('dashboard.nearest_reset', '最近重置')}: ${new Date(metric.nearestReset).toLocaleTimeString()}` : undefined}
             />
         );

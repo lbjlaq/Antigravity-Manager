@@ -7,6 +7,7 @@ import {
     getTimeRemainingColor,
     getWeeklyResetHighlight,
 } from '../format';
+import { getLiveLimitState } from '../liveLimit';
 
 let passed = 0;
 let failed = 0;
@@ -85,6 +86,46 @@ test('getWeeklyResetHighlight supports numeric Unix timestamp strings', () => {
 test('formatTimeRemaining and getTimeRemainingColor keep expected formatting', () => {
     assertEqual(formatTimeRemaining('invalid'), '0h 0m', 'invalid time fallback');
     assertEqual(getTimeRemainingColor(undefined), 'gray', 'undefined time color');
+});
+
+test('formatTimeRemaining and getTimeRemainingColor advance smoothly with explicit nowMs', () => {
+    const targetIso = isoAfter(65 * 60 * 1000); // 1h 5m after nowMs
+    assertEqual(formatTimeRemaining(targetIso, nowMs), '1h 5m', 'initial 1h 5m');
+    assertEqual(getTimeRemainingColor(targetIso, nowMs), 'warning', '1-6h is warning');
+
+    // Advance 10 minutes -> 55m left (< 1h becomes success)
+    const laterMs = nowMs + 10 * 60 * 1000;
+    assertEqual(formatTimeRemaining(targetIso, laterMs), '0h 55m', '55m left');
+    assertEqual(getTimeRemainingColor(targetIso, laterMs), 'success', '<1h is success');
+
+    // Advance past reset -> clamps to 0h 0m
+    const expiredMs = nowMs + 70 * 60 * 1000;
+    assertEqual(formatTimeRemaining(targetIso, expiredMs), '0h 0m', 'expired clamps to 0h 0m');
+    assertEqual(getTimeRemainingColor(targetIso, expiredMs), 'success', 'expired stays success');
+});
+
+test('getLiveLimitState advances remaining seconds with explicit nowMs', () => {
+    const baseSec = Math.floor(nowMs / 1000);
+    const status = {
+        model: 'gemini-3.1-flash-image',
+        status: 429,
+        reason: 'QuotaExhausted',
+        until: baseSec + 120,
+        detected_at: baseSec - 30,
+    };
+
+    const s0 = getLiveLimitState(status, nowMs);
+    assertEqual(s0.isActive, true, 'active at t0');
+    assertEqual(s0.secondsRemaining, 120, '120s remaining at t0');
+
+    const s1 = getLiveLimitState(status, nowMs + 60 * 1000);
+    assertEqual(s1.isActive, true, 'still active after 60s');
+    assertEqual(s1.secondsRemaining, 60, '60s remaining after 60s');
+
+    const s2 = getLiveLimitState(status, nowMs + 130 * 1000);
+    assertEqual(s2.isActive, false, 'inactive after expiry');
+    assertEqual(s2.secondsRemaining, 0, '0s remaining after expiry');
+    assertEqual(s2.shouldShow, true, 'still shown within 10m grace after detection');
 });
 
 console.log(`\nFormat tests: ${passed} passed, ${failed} failed`);

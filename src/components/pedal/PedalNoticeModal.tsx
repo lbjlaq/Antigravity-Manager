@@ -5,9 +5,11 @@ import { Zap, Clock, ShieldAlert, Sparkles, Info, Check } from 'lucide-react';
 import { usePedalModeStore } from '../../stores/usePedalModeStore';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { formatTimeRemaining } from '../../utils/format';
+import { useNowTick } from '../../hooks/useNowTick';
 
 export const PedalNoticeModal: React.FC = () => {
     const { t } = useTranslation();
+    const nowMs = useNowTick();
     const { pendingModal, dismissModal, suppressModel, activatePedalMode } = usePedalModeStore();
     const { accounts, updateAccountPriority } = useAccountStore();
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -152,7 +154,7 @@ export const PedalNoticeModal: React.FC = () => {
                                         <span className="text-amber-600 dark:text-amber-400 font-bold">{candidate.percentage}%</span>
                                         <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1 text-[11px]">
                                             <Clock className="w-3 h-3 text-slate-400 dark:text-slate-500" />
-                                            {formatTimeRemaining(candidate.resetTime)}
+                                            {formatTimeRemaining(candidate.resetTime, nowMs)}
                                         </span>
                                     </div>
                                 </div>
