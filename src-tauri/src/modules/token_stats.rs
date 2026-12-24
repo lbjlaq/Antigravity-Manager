@@ -1181,6 +1181,15 @@ pub(crate) fn get_model_stats_with_conn(
     Ok(result)
 }
 
+fn collect_model_trend_points(
+    trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>>,
+) -> Vec<ModelTrendPoint> {
+    trend_map
+        .into_iter()
+        .map(|(period, model_data)| ModelTrendPoint { period, model_data })
+        .collect()
+}
+
 pub fn get_model_trend_minute(
     minutes: i64,
     step_minutes: i64,
@@ -1227,13 +1236,7 @@ pub(crate) fn get_model_trend_minute_with_conn(
         std::collections::BTreeMap::new();
 
     let rows = stmt
-        .query_map(params![cutoff, step_secs], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })
+        .query_map(params![cutoff, step_secs], read_trend_row)
         .map_err(|e| e.to_string())?;
 
     for row in rows {
@@ -1241,10 +1244,7 @@ pub(crate) fn get_model_trend_minute_with_conn(
         trend_map.entry(period).or_default().insert(model, total);
     }
 
-    Ok(trend_map
-        .into_iter()
-        .map(|(period, model_data)| ModelTrendPoint { period, model_data })
-        .collect())
+    Ok(collect_model_trend_points(trend_map))
 }
 
 pub fn get_model_trend_hourly(
@@ -1289,13 +1289,7 @@ pub(crate) fn get_model_trend_hourly_with_conn(
         std::collections::BTreeMap::new();
 
     let rows = stmt
-        .query_map([cutoff], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })
+        .query_map([cutoff], read_trend_row)
         .map_err(|e| e.to_string())?;
 
     for row in rows {
@@ -1303,10 +1297,7 @@ pub(crate) fn get_model_trend_hourly_with_conn(
         trend_map.entry(period).or_default().insert(model, total);
     }
 
-    Ok(trend_map
-        .into_iter()
-        .map(|(period, model_data)| ModelTrendPoint { period, model_data })
-        .collect())
+    Ok(collect_model_trend_points(trend_map))
 }
 
 pub fn get_model_trend_daily(
@@ -1345,13 +1336,7 @@ pub(crate) fn get_model_trend_daily_with_conn(
         std::collections::BTreeMap::new();
 
     let rows = stmt
-        .query_map([cutoff], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })
+        .query_map([cutoff], read_trend_row)
         .map_err(|e| e.to_string())?;
 
     for row in rows {
@@ -1359,10 +1344,7 @@ pub(crate) fn get_model_trend_daily_with_conn(
         trend_map.entry(period).or_default().insert(model, total);
     }
 
-    Ok(trend_map
-        .into_iter()
-        .map(|(period, model_data)| ModelTrendPoint { period, model_data })
-        .collect())
+    Ok(collect_model_trend_points(trend_map))
 }
 
 pub fn get_account_trend_minute(
