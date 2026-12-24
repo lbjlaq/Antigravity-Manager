@@ -3,6 +3,24 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.8-beta.9 (2026-12-24)**:
+        -   **[反代上游与企业版路由] 将 Gemini Enterprise 许可账号路由至 `businessaicode` (Ref #4380; PR #4382, Thanks to @seaperson999)**:
+            -   **许可探测与专属端点转发**: 新增 `proxy::upstream::business_ai_code` 模块，通过 `fetchLicenses` 解析账号的 Gemini Enterprise 许可；持有许可的账号将 `generateContent` / `streamGenerateContent` 请求以严格白名单正文路由至 `businessaicode`，解决 `cloudcode-pa` 推理端点全量返回 `403` 的问题；无许可账号继续走 `cloudcode-pa`。
+            -   **查询失败保底**: 当许可查询失败时复用最近一次已知许可状态，避免错误回落到 `cloudcode-pa` 触发账号级 `403` 误停用。
+        -   **[配额刷新修复] 瞬态 `429` 限流回退时不再持久化 `validation_blocked` 验证锁 (PR #4378, #4383, Thanks to @Maotechh)**:
+            -   **限流与验证解耦**: 修复配额刷新遇到瞬态 `429 Too Many Requests` / `RESOURCE_EXHAUSTED` 并回退缓存配额时错误写入 `validation_blocked` 锁与停用反代的问题，并补充回归测试确保健康账号不会因临时限流被永久锁死。
+        -   **[Linux 凭据修复] 移除 `secret-tool lookup` 不支持的 `--collection` 参数 (Ref #4364; PR #4381, #4384, Thanks to @Jeff-Yao)**:
+            -   **对齐 `libsecret-tools` 行为**: 在 `credential_contract::linux_secret_tool_lookup_args` 与 `unified_linux::lookup` 中移除 `secret-tool lookup` 不支持的 `--collection` 选项，修复 Linux 下调用 `secret-tool lookup` 因 `Unknown option` 退出码 `2` 导致的凭据读取失败。
+        -   **[WSL 热切号修复] 使用 Hub `AuthLogout` 清除旧账号缓存并保留精准重启回退 (Ref #4345)**:
+            -   **运行态账号验证**: 在目标 WSL 用户环境中校验 Hub 元数据、进程与本地监听端口归属，暂存 `0600` 凭据后调用 `AuthLogout`，等待旧令牌异步删除，再原子替换并通过 `HasAuthToken` / `GetAuthStatus` / `GetUserStatus` 确认实际账号；保留 Unified 标志与关联凭据符号链接。
+            -   **有界回退与范围保护**: RPC、元数据、实际账号验证失败或多个 Hub 共用令牌文件时，仅重启目标用户主目录下的 Antigravity 语言服务；Python 不可用时使用同范围 shell 回退。先确认旧进程退出再发布凭据，保留自动切号预检作用域，串行写入并保留最新待执行切号请求，并补充离线回归测试；Windows + WSL 真机验收仍待报告者验证。
+        -   **[账号管理 UI 优化] 不可读账号警告改为可关闭单行提示条与复用详情弹窗 (Fixes #4377)**:
+            -   **非遮挡单行提示与可恢复入口**: 账号管理页顶部的不可读账号警告由全量平铺列表改为单行紧凑摘要条，支持按当前损坏账号集合记住关闭状态（`sessionStorage`）；关闭后在工具栏筛选区保留紧凑的琥珀色计数胶囊，随时可重新查看详情而不挤压账号列表。
+            -   **复用 `ModalDialog` 与全语言适配**: 为通用组件 `ModalDialog` 扩展 `type="warning"`、可选 `maxWidthClass`、深色模式阴影/描边细节以及焦点与 Esc/遮罩关闭控制；弹窗内展示分组限高可滚动的账号清单与一键复制功能，并补齐全部 12 种语言包文案。
+        -   **[后端维护与重构] 集中凭据轨道/密钥环契约并复用账号趋势统计辅助函数 (Ref #4342, #4353, #4355, #4357, #4363, #4364, #4372; PR #4367, #4385, Thanks to @cubelikeplayDaniel)**:
+            -   **统一凭据契约**: 新增 `modules::credential_contract` 集中管理消费级轨道头判断、各平台 keyring 编解码以及 Linux Secret Service 参数构造，在 `quota`、`upstream/client` 与 `integration` 中统一复用（PR #4367）。
+            -   **统计辅助函数复用**: 提取 `read_trend_row` 与 `collect_account_trend_points` 统一账号分钟/小时/日趋势及混合查询的解码逻辑，查询行为保持不变（PR #4385）。
+
     *   **v5.0.8-beta.8 (2026-12-23)**:
         -   **[账号导入与配额修复] 恢复无绑定 `884` Unified 消费级账号的 `consumer` 轨道并自愈存量误标账号 (Ref #4353, #4357; PR #4374)**:
             -   **`loadCodeAssist` 轨道头自动重试**: 在 `project_resolver` 与 `modules::quota` 中共享 `should_retry_load_project_with_consumer_track()` / `is_consumer_load_project_response()`；当未携带轨道头的 `loadCodeAssist` 返回空项目且命中 `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT`（或无活跃档位且 `allowedTiers` 全为 `usesGcpTos: true`）时，同端点携带 `X-Aicode-Account-Track: consumer` 重试一次，仅在返回真实消费级 / Workspace-on-consumer 项目时采纳，确保显式 GCP/Vertex 企业账号与未分配项目账号不受影响。
