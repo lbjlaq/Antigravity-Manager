@@ -16,8 +16,15 @@ pub async fn ip_filter_middleware(
     ip_filter_with_security(&state.security, request, next).await
 }
 
-fn is_ip_filter_bypassed(method: &axum::http::Method, path: &str) -> bool {
-    method == axum::http::Method::OPTIONS || matches!(path, "/health" | "/healthz" | "/api/health")
+fn is_ip_filter_bypassed(
+    method: &axum::http::Method,
+    path: &str,
+    is_unproxied_loopback: bool,
+) -> bool {
+    // 放行 CORS 预检、显式健康探针，以及本机直连未转发的 /internal/* 内部端点（如本地预热）
+    method == axum::http::Method::OPTIONS
+        || matches!(path, "/health" | "/healthz" | "/api/health")
+        || (path.starts_with("/internal/") && is_unproxied_loopback)
 }
 
 async fn ip_filter_with_security(
@@ -25,8 +32,12 @@ async fn ip_filter_with_security(
     request: Request,
     next: Next,
 ) -> Response {
-    // 放行 CORS 预检与显式健康探针，避免拦截管理端预检与容器探活
-    if is_ip_filter_bypassed(request.method(), request.uri().path()) {
+    // 放行 CORS 预检、显式健康探针与本机直连内部端点，避免白名单拦截管理端预检、容器探活和本地预热
+    if is_ip_filter_bypassed(
+        request.method(),
+        request.uri().path(),
+        is_unproxied_direct_loopback(&request),
+    ) {
         return next.run(request).await;
     }
 
@@ -510,5 +521,83 @@ mod tests {
 
         let remote = request_from("192.168.1.50".parse().unwrap(), None);
         assert!(!is_unproxied_direct_loopback(&remote));
+    }
+
+    #[tokio::test]
+    async fn ip_filter_whitelist_bypasses_unproxied_loopback_internal_warmup_only() {
+        use axum::{routing::post, Router};
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+        use tower::ServiceExt;
+
+        let _ = security_db::init_db();
+
+        let mut sec = crate::proxy::ProxySecurityConfig::from_proxy_config(
+            &crate::proxy::ProxyConfig::default(),
+        );
+        sec.security_monitor.whitelist.enabled = true;
+        let security = Arc::new(RwLock::new(sec));
+
+        let app = Router::new()
+            .route("/internal/warmup", post(|| async { StatusCode::OK }))
+            .route("/v1/chat/completions", post(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                let sec = Arc::clone(&security);
+                async move { ip_filter_with_security(&sec, req, next).await }
+            }));
+
+        let build_post = |uri: &str, ip: &str, xff: Option<&str>| {
+            let mut req = request_from(ip.parse().unwrap(), xff);
+            *req.method_mut() = axum::http::Method::POST;
+            *req.uri_mut() = uri.parse().unwrap();
+            req
+        };
+
+        // 1. Direct unproxied loopback /internal/warmup bypasses IP whitelist
+        let resp = app
+            .clone()
+            .oneshot(build_post("/internal/warmup", "127.0.0.1", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 2. IPv6 loopback direct /internal/warmup also bypasses IP whitelist
+        let resp = app
+            .clone()
+            .oneshot(build_post("/internal/warmup", "::1", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. Loopback with reverse-proxy forwarding header does NOT bypass whitelist
+        let resp = app
+            .clone()
+            .oneshot(build_post(
+                "/internal/warmup",
+                "127.0.0.1",
+                Some("203.0.113.55"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. Non-loopback peer spoofing X-Forwarded-For: 127.0.0.1 does NOT bypass whitelist
+        let resp = app
+            .clone()
+            .oneshot(build_post(
+                "/internal/warmup",
+                "198.51.100.77",
+                Some("127.0.0.1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. Regular proxy endpoints still obey whitelist even from loopback
+        let resp = app
+            .oneshot(build_post("/v1/chat/completions", "127.0.0.1", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }
