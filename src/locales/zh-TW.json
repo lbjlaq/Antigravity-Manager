@@ -244,6 +244,11 @@
     "accounts": {
         "unreadable_check_failed": "無法檢查無法讀取的帳號，請查看日誌並重試。",
         "unreadable_warning": "有 {{accountCount}} 個帳號無法讀取。請從備份還原或重新授權；確認還原方式前請勿刪除帳號檔案。",
+        "unreadable_modal_title": "{{accountCount}} 個帳號無法讀取",
+        "unreadable_modal_hint": "請從備份還原或重新授權；確認還原方式前請勿刪除帳號檔案。",
+        "unreadable_view_details": "檢視詳情",
+        "unreadable_badge": "無法讀取",
+        "unreadable_list_label": "無法讀取的帳號（{{accountCount}}）",
         "qos": {
             "suspicious": "疑似被限速",
             "suspicious_hint": "上游首包延遲出現異常卡頓，已開啟只出不進保護並暫緩新會話分流",

@@ -6,6 +6,8 @@ import {
   ArrowUpDown,
   AlertTriangle,
   BookCopy,
+  Check,
+  Copy,
   Download,
   LayoutGrid,
   List,
@@ -15,6 +17,7 @@ import {
   ToggleRight,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import AccountDetailsDialog from "../components/accounts/AccountDetailsDialog";
@@ -53,6 +56,8 @@ import { useLocation } from "react-router-dom";
 type FilterType = "all" | "pro" | "plus" | "ultra" | "enterprise" | "free" | "abnormal";
 type ViewMode = "list" | "grid";
 
+const UNREADABLE_DISMISS_STORAGE_KEY = "accounts_dismissed_unreadable_signature";
+
 
 function Accounts() {
   const { t } = useTranslation();
@@ -83,6 +88,24 @@ function Accounts() {
   const { config } = useConfigStore();
   const [unreadableAccounts, setUnreadableAccounts] = useState<Array<{ id: string; email: string }>>([]);
   const [unreadableCheckFailed, setUnreadableCheckFailed] = useState(false);
+  const [isUnreadableModalOpen, setIsUnreadableModalOpen] = useState(false);
+  const [unreadableListCopied, setUnreadableListCopied] = useState(false);
+  const unreadableCopyTimerRef = useRef<number | null>(null);
+  const [dismissedUnreadableSignature, setDismissedUnreadableSignature] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem(UNREADABLE_DISMISS_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    return () => {
+      if (unreadableCopyTimerRef.current !== null) {
+        window.clearTimeout(unreadableCopyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -91,6 +114,9 @@ function Accounts() {
         if (active) {
           setUnreadableAccounts(result);
           setUnreadableCheckFailed(false);
+          if (result.length === 0) {
+            setIsUnreadableModalOpen(false);
+          }
         }
       })
       .catch(() => {
@@ -98,6 +124,47 @@ function Accounts() {
       });
     return () => { active = false; };
   }, [accounts]);
+
+  const unreadableSignature = useMemo(() => {
+    if (unreadableCheckFailed) return "check_failed";
+    if (unreadableAccounts.length === 0) return null;
+    return unreadableAccounts
+      .map((account) => account.id)
+      .sort()
+      .join(",");
+  }, [unreadableAccounts, unreadableCheckFailed]);
+
+  const showUnreadableBanner =
+    Boolean(unreadableSignature) && dismissedUnreadableSignature !== unreadableSignature;
+
+  const handleDismissUnreadableBanner = () => {
+    if (!unreadableSignature) return;
+    setDismissedUnreadableSignature(unreadableSignature);
+    try {
+      sessionStorage.setItem(UNREADABLE_DISMISS_STORAGE_KEY, unreadableSignature);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleCopyUnreadableAccounts = async () => {
+    if (unreadableAccounts.length === 0) return;
+    const content = unreadableAccounts
+      .map((account) => `${account.email} (${account.id})`)
+      .join("\n");
+    const ok = await copyToClipboard(content);
+    if (ok) {
+      setUnreadableListCopied(true);
+      showToast(t("common.copied"), "success");
+      if (unreadableCopyTimerRef.current !== null) {
+        window.clearTimeout(unreadableCopyTimerRef.current);
+      }
+      unreadableCopyTimerRef.current = window.setTimeout(() => {
+        setUnreadableListCopied(false);
+        unreadableCopyTimerRef.current = null;
+      }, 2000);
+    }
+  };
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterType>('all');
@@ -971,20 +1038,45 @@ function Accounts() {
       transition={{ duration: 0.2, ease: "easeOut" }}
       className="h-full flex flex-col p-5 gap-4 max-w-7xl mx-auto w-full"
     >
-      {(unreadableAccounts.length > 0 || unreadableCheckFailed) && (
-        <div role="alert" className="flex-none flex gap-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-100">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <div className="min-w-0">
-            {unreadableCheckFailed ? (
-              <p>{t('accounts.unreadable_check_failed', { defaultValue: 'Could not check for unreadable accounts. Check the logs and retry.' })}</p>
-            ) : (
-              <>
-                <p>{t('accounts.unreadable_warning', { accountCount: unreadableAccounts.length, defaultValue: '{{accountCount}} account(s) could not be read. Restore a backup or reauthorize them; do not delete their files before checking for recovery.' })}</p>
-                <ul className="mt-1 list-inside list-disc break-all">
-                  {unreadableAccounts.map((account) => <li key={account.id}>{account.email} ({account.id})</li>)}
-                </ul>
-              </>
+      {showUnreadableBanner && (
+        <div
+          role="alert"
+          className="flex-none flex items-center justify-between gap-3 rounded-xl border border-amber-300/80 bg-amber-50/90 px-3.5 py-2 text-sm text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-100"
+        >
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            <p
+              className="truncate"
+              title={
+                unreadableCheckFailed
+                  ? t('accounts.unreadable_check_failed', { defaultValue: 'Could not check for unreadable accounts. Check the logs and retry.' })
+                  : t('accounts.unreadable_warning', { accountCount: unreadableAccounts.length, defaultValue: '{{accountCount}} account(s) could not be read. Restore a backup or reauthorize them; do not delete their files before checking for recovery.' })
+              }
+            >
+              {unreadableCheckFailed
+                ? t('accounts.unreadable_check_failed', { defaultValue: 'Could not check for unreadable accounts. Check the logs and retry.' })
+                : t('accounts.unreadable_warning', { accountCount: unreadableAccounts.length, defaultValue: '{{accountCount}} account(s) could not be read. Restore a backup or reauthorize them; do not delete their files before checking for recovery.' })}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!unreadableCheckFailed && unreadableAccounts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setIsUnreadableModalOpen(true)}
+                className="px-2.5 py-1 rounded-lg text-xs font-medium bg-amber-200/70 hover:bg-amber-200 text-amber-950 dark:bg-amber-800/40 dark:hover:bg-amber-800/60 dark:text-amber-100 transition-colors"
+              >
+                {t('accounts.unreadable_view_details', { defaultValue: 'View Details' })}
+              </button>
             )}
+            <button
+              type="button"
+              onClick={handleDismissUnreadableBanner}
+              aria-label={t('common.close')}
+              title={t('common.close')}
+              className="p-1 rounded-lg text-amber-800/80 hover:text-amber-950 hover:bg-amber-200/60 dark:text-amber-200/80 dark:hover:text-amber-100 dark:hover:bg-amber-800/40 transition-colors"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
         </div>
       )}
@@ -1295,6 +1387,26 @@ function Accounts() {
             </span>
           </button>
         </div>
+
+        {!showUnreadableBanner && !unreadableCheckFailed && unreadableAccounts.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setIsUnreadableModalOpen(true)}
+            title={t('accounts.unreadable_warning', {
+              accountCount: unreadableAccounts.length,
+              defaultValue: '{{accountCount}} account(s) could not be read. Restore a backup or reauthorize them; do not delete their files before checking for recovery.',
+            })}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-amber-300/70 bg-amber-50/90 text-amber-800 hover:bg-amber-100 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-300 dark:hover:bg-amber-950/50 text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            <span className="hidden md:inline">
+              {t('accounts.unreadable_badge', { defaultValue: 'Unreadable' })}
+            </span>
+            <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-amber-200/80 dark:bg-amber-800/50 text-amber-900 dark:text-amber-200">
+              {unreadableAccounts.length}
+            </span>
+          </button>
+        )}
 
         <div className="flex-1 min-w-[8px]" />
 
@@ -1711,6 +1823,64 @@ function Accounts() {
         account={accounts.find(a => a.id === errorAccountId) || null}
         onClose={() => setErrorAccountId(null)}
       />
+
+      <ModalDialog
+        isOpen={isUnreadableModalOpen && unreadableAccounts.length > 0}
+        title={t('accounts.unreadable_modal_title', {
+          accountCount: unreadableAccounts.length,
+          defaultValue: '{{accountCount}} Unreadable Account(s)',
+        })}
+        type="warning"
+        maxWidthClass="max-w-lg"
+        confirmText={t('common.close')}
+        onConfirm={() => setIsUnreadableModalOpen(false)}
+        onCancel={() => setIsUnreadableModalOpen(false)}
+      >
+        <div className="space-y-3">
+          <p className="text-center text-sm text-gray-500 dark:text-gray-400 leading-relaxed px-2">
+            {t('accounts.unreadable_modal_hint', {
+              defaultValue: 'Restore a backup or reauthorize them; do not delete their files before checking for recovery.',
+            })}
+          </p>
+          <div className="rounded-xl border border-gray-200/90 dark:border-white/10 bg-gray-50/70 dark:bg-black/20 overflow-hidden">
+            <div className="flex items-center justify-between px-3.5 py-2 border-b border-gray-200/80 dark:border-white/10 bg-gray-100/60 dark:bg-white/[0.03]">
+              <span className="text-xs font-medium text-gray-500 dark:text-gray-400">
+                {t('accounts.unreadable_list_label', {
+                  accountCount: unreadableAccounts.length,
+                  defaultValue: 'Unreadable Accounts ({{accountCount}})',
+                })}
+              </span>
+              <button
+                type="button"
+                onClick={handleCopyUnreadableAccounts}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-gray-600 hover:text-gray-900 bg-white/80 hover:bg-white border border-gray-200/80 dark:text-gray-300 dark:hover:text-white dark:bg-white/5 dark:hover:bg-white/10 dark:border-white/10 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60"
+              >
+                {unreadableListCopied ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{t('common.copy')}</span>
+              </button>
+            </div>
+            <ul className="max-h-60 overflow-y-auto divide-y divide-gray-200/70 dark:divide-white/[0.06]">
+              {unreadableAccounts.map((account) => (
+                <li
+                  key={account.id}
+                  className="px-3.5 py-2.5 flex flex-col gap-0.5 hover:bg-gray-100/60 dark:hover:bg-white/[0.03] transition-colors"
+                >
+                  <span className="text-sm font-medium text-gray-900 dark:text-gray-100 truncate" title={account.email}>
+                    {account.email}
+                  </span>
+                  <span className="text-xs font-mono text-gray-500 dark:text-gray-400 select-all truncate" title={account.id}>
+                    {account.id}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </ModalDialog>
 
       {/* [NEW #3726] 批量导入流式进度模态展示 */}
       {importProgress && (

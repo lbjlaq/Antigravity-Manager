@@ -243,6 +243,13 @@
         "view_mode_title_weighted": "종합 가중치 뷰"
     },
     "accounts": {
+        "unreadable_check_failed": "읽을 수 없는 계정을 확인할 수 없습니다. 로그를 확인한 뒤 다시 시도해 주세요.",
+        "unreadable_warning": "{{accountCount}}개의 계정을 읽을 수 없습니다. 백업에서 복원하거나 다시 인증해 주세요. 복구 방법을 확인하기 전에 계정 파일을 삭제하지 마세요.",
+        "unreadable_modal_title": "{{accountCount}}개 계정을 읽을 수 없음",
+        "unreadable_modal_hint": "백업에서 복원하거나 다시 인증해 주세요. 복구 방법을 확인하기 전에 계정 파일을 삭제하지 마세요.",
+        "unreadable_view_details": "자세히 보기",
+        "unreadable_badge": "읽기 불가",
+        "unreadable_list_label": "읽을 수 없는 계정 ({{accountCount}})",
         "qos": {
             "suspicious": "속도 제한 의심",
             "suspicious_hint": "업스트림 초기 응답 지연이 감지되었습니다. 신규 세션 할당이 일시 중단되었습니다.",

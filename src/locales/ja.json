@@ -243,6 +243,13 @@
         "view_mode_title_weighted": "総合加重ビュー"
     },
     "accounts": {
+        "unreadable_check_failed": "読み取れないアカウントを確認できませんでした。ログを確認して再試行してください。",
+        "unreadable_warning": "{{accountCount}} 件のアカウントを読み取れませんでした。バックアップから復元するか再認証してください。復旧方法を確認する前にアカウントファイルを削除しないでください。",
+        "unreadable_modal_title": "{{accountCount}} 件のアカウントを読み取れません",
+        "unreadable_modal_hint": "バックアップから復元するか再認証してください。復旧方法を確認する前にアカウントファイルを削除しないでください。",
+        "unreadable_view_details": "詳細を見る",
+        "unreadable_badge": "読込不可",
+        "unreadable_list_label": "読み取れないアカウント（{{accountCount}}）",
         "qos": {
             "suspicious": "速度制限の疑い",
             "suspicious_hint": "アップストリームの初回応答遅延が検出されました。新規セッションの割り当てを一時停止しています。",

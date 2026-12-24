@@ -242,6 +242,13 @@
         "view_mode_title_weighted": "Chế độ xem trọng số toàn diện"
     },
     "accounts": {
+        "unreadable_check_failed": "Không thể kiểm tra các tài khoản không đọc được. Vui lòng xem nhật ký và thử lại.",
+        "unreadable_warning": "Không thể đọc {{accountCount}} tài khoản. Hãy khôi phục từ bản sao lưu hoặc ủy quyền lại; không xóa tệp tài khoản trước khi xác nhận cách khôi phục.",
+        "unreadable_modal_title": "{{accountCount}} tài khoản không đọc được",
+        "unreadable_modal_hint": "Hãy khôi phục từ bản sao lưu hoặc ủy quyền lại; không xóa tệp tài khoản trước khi xác nhận cách khôi phục.",
+        "unreadable_view_details": "Xem chi tiết",
+        "unreadable_badge": "Lỗi đọc",
+        "unreadable_list_label": "Tài khoản không đọc được ({{accountCount}})",
         "qos": {
             "suspicious": "Nghi Giới Hạn Tốc Độ",
             "suspicious_hint": "Phát hiện độ trễ phản hồi ban đầu bất thường. Tạm dừng phân bổ phiên mới.",

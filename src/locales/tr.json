@@ -242,6 +242,13 @@
         "view_mode_title_weighted": "Kapsamlı Ağırlıklı Görünüm"
     },
     "accounts": {
+        "unreadable_check_failed": "Okunamayan hesaplar kontrol edilemedi. Günlükleri inceleyip tekrar deneyin.",
+        "unreadable_warning": "{{accountCount}} hesap okunamadı. Yedekten geri yükleyin veya yeniden yetkilendirin; kurtarma yöntemini doğrulamadan hesap dosyalarını silmeyin.",
+        "unreadable_modal_title": "{{accountCount}} Hesap Okunamıyor",
+        "unreadable_modal_hint": "Yedekten geri yükleyin veya yeniden yetkilendirin; kurtarma yöntemini doğrulamadan hesap dosyalarını silmeyin.",
+        "unreadable_view_details": "Detayları Gör",
+        "unreadable_badge": "Okunamıyor",
+        "unreadable_list_label": "Okunamayan Hesaplar ({{accountCount}})",
         "qos": {
             "suspicious": "Hız Sınırı Şüphesi",
             "suspicious_hint": "Üst akış ilk yanıt gecikmesinde anormallik tespit edildi. Yeni oturum atamaları duraklatıldı.",

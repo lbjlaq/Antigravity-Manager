@@ -255,6 +255,13 @@
         "account_pool": "Account Pool"
     },
     "accounts": {
+        "unreadable_check_failed": "Could not check for unreadable accounts. Check the logs and retry.",
+        "unreadable_warning": "{{accountCount}} account(s) could not be read. Restore a backup or reauthorize them; do not delete their files before checking for recovery.",
+        "unreadable_modal_title": "{{accountCount}} Unreadable Account(s)",
+        "unreadable_modal_hint": "Restore a backup or reauthorize them; do not delete their files before checking for recovery.",
+        "unreadable_view_details": "View Details",
+        "unreadable_badge": "Unreadable",
+        "unreadable_list_label": "Unreadable Accounts ({{accountCount}})",
         "action_switch": "Switch",
         "action_refresh": "Refresh",
         "action_enable": "Enable",

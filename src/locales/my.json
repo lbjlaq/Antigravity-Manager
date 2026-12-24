@@ -241,6 +241,13 @@
         "view_mode_title_weighted": "Pandangan wajaran komprehensif"
     },
     "accounts": {
+        "unreadable_check_failed": "Tidak dapat menyemak akaun yang tidak boleh dibaca. Sila semak log dan cuba lagi.",
+        "unreadable_warning": "{{accountCount}} akaun tidak dapat dibaca. Pulihkan daripada sandaran atau beri kebenaran semula; jangan padam fail akaun sebelum menyemak cara pemulihan.",
+        "unreadable_modal_title": "{{accountCount}} Akaun Tidak Boleh Dibaca",
+        "unreadable_modal_hint": "Pulihkan daripada sandaran atau beri kebenaran semula; jangan padam fail akaun sebelum menyemak cara pemulihan.",
+        "unreadable_view_details": "Lihat Butiran",
+        "unreadable_badge": "Gagal Baca",
+        "unreadable_list_label": "Akaun Tidak Boleh Dibaca ({{accountCount}})",
         "qos": {
             "suspicious": "အမြန်နှုန်း ကန့်သတ်ခံရဖွယ်ရှိ",
             "suspicious_hint": "မူလတုံ့ပြန်မှု နှောင့်နှေးမှု ပုံမှန်မဟုတ်ခြင်း တွေ့ရှိရသည်။ ဆက်ရှင်အသစ် ခွဲဝေမှု ခေတ္တရပ်ဆိုင်းထားသည်။",

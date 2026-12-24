@@ -243,6 +243,13 @@
         "view_mode_title_weighted": "Visualização ponderada abrangente"
     },
     "accounts": {
+        "unreadable_check_failed": "Não foi possível verificar as contas ilegíveis. Verifique os logs e tente novamente.",
+        "unreadable_warning": "Não foi possível ler {{accountCount}} conta(s). Restaure um backup ou reautorize-as; não exclua os arquivos antes de verificar a recuperação.",
+        "unreadable_modal_title": "{{accountCount}} conta(s) ilegível(is)",
+        "unreadable_modal_hint": "Restaure um backup ou reautorize-as; não exclua os arquivos antes de verificar a recuperação.",
+        "unreadable_view_details": "Ver detalhes",
+        "unreadable_badge": "Ilegíveis",
+        "unreadable_list_label": "Contas ilegíveis ({{accountCount}})",
         "qos": {
             "suspicious": "Suspeita de Limitação",
             "suspicious_hint": "Latência inicial anormal detectada no servidor upstream. Alocação de novas sessões pausada.",

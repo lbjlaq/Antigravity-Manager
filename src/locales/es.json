@@ -243,6 +243,13 @@
         "view_mode_title_weighted": "Vista ponderada integral"
     },
     "accounts": {
+        "unreadable_check_failed": "No se pudieron comprobar las cuentas ilegibles. Revisa los registros e inténtalo de nuevo.",
+        "unreadable_warning": "No se pudieron leer {{accountCount}} cuenta(s). Restaura una copia de seguridad o vuelve a autorizarlas; no elimines sus archivos antes de verificar la recuperación.",
+        "unreadable_modal_title": "{{accountCount}} cuenta(s) ilegible(s)",
+        "unreadable_modal_hint": "Restaura una copia de seguridad o vuelve a autorizarlas; no elimines sus archivos antes de verificar la recuperación.",
+        "unreadable_view_details": "Ver detalles",
+        "unreadable_badge": "Ilegibles",
+        "unreadable_list_label": "Cuentas ilegibles ({{accountCount}})",
         "qos": {
             "suspicious": "Sospecha de Límite",
             "suspicious_hint": "Latencia inicial anormal detectada en el servidor ascendente. Asignación de nuevas sesiones pausada.",
