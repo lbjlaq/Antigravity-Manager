@@ -1423,7 +1423,7 @@ fn apply_account_credentials(
         )?;
 
         if let Some(ref profile) = account.device_profile {
-            let _ = db::write_service_machine_id(&db_path, &profile.mac_machine_id);
+            let _ = db::write_service_machine_id(&db_path, &profile.dev_device_id);
         }
 
         // 1.2.1 同步 Electron 经典版/IDE 全局持久化配置 (app_storage.json) 中的条款与协议状态，
@@ -1551,7 +1551,7 @@ fn apply_account_credentials(
                 Ok(_) => {
                     sqlite_injected = true;
                     if let Some(ref profile) = account.device_profile {
-                        let _ = db::write_service_machine_id(db_path, &profile.mac_machine_id);
+                        let _ = db::write_service_machine_id(db_path, &profile.dev_device_id);
                     }
                 }
                 Err(e) => {
@@ -3762,12 +3762,23 @@ impl SystemIntegration for CliIntegration {
             ide_exe_str.as_deref(),
         );
 
+        if let Ok(storage_path) = device::get_storage_path(effective_target) {
+            if let Some(ref profile) = account.device_profile {
+                let _ = device::write_profile(&storage_path, profile);
+            }
+        }
+        device::sync_classic_app_storage_onboarding(
+            effective_target,
+            &account.email,
+            account.token.is_gcp_tos,
+        );
+
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         sync_unified_app_keyring(account, None)?;
         let _ = write_to_system_keyring(account);
         if let Ok(db_path) = db::get_db_path(effective_target) {
-            if db_path.exists() {
-                let _ = db::inject_token(
+            if db_path.exists()
+                && db::inject_token(
                     &db_path,
                     &account.token.access_token,
                     &account.token.refresh_token,
@@ -3778,7 +3789,12 @@ impl SystemIntegration for CliIntegration {
                     account.token.id_token.as_deref(),
                     account.token.oauth_client_key.as_deref(),
                     effective_target,
-                );
+                )
+                .is_ok()
+            {
+                if let Some(ref profile) = account.device_profile {
+                    let _ = db::write_service_machine_id(&db_path, &profile.dev_device_id);
+                }
             }
         }
         let credential_target = if is_ide {
