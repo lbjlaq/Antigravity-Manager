@@ -5,6 +5,16 @@
 
 ---
 
+## am-v0.0.24 (2026-12-25)
+
+### English
+
+- **Add French (`fr`) UI Language** ([PR #4387](https://github.com/lbjlaq/Antigravity-Manager/pull/4387), thanks to `@honyme`): Add the French translation pack (`fr.json`, all 710 keys aligned with `en.json` and placeholders preserved) and register `Français` / `FR` in the language selector with on-demand lazy loading, keeping the default bundle size and all existing locales unchanged.
+
+### 中文
+
+- **新增法语（`fr`）界面语言**（[PR #4387](https://github.com/lbjlaq/Antigravity-Manager/pull/4387)，感谢 `@honyme`）：新增完整法语翻译包（`fr.json`，710 个键与 `en.json` 完全对齐且占位符一致），并在语言选择器注册「Français / FR」，按需懒加载不增加默认包体积，其余现有语言保持不变。
+
 ## am-v0.0.23 (2026-12-20)
 
 ### English

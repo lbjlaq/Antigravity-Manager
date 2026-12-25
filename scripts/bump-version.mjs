@@ -133,7 +133,7 @@ function updateBrewCaskVersion(filePath, newVersion, isDryRun) {
 function ensureChangelogSkeleton(newVersion, isDryRun) {
   if (!fs.existsSync(CHANGELOG)) return false;
   const raw = fs.readFileSync(CHANGELOG, 'utf8');
-  const heading = `## v${newVersion}`;
+  const heading = `## am-v${newVersion}`;
   if (raw.includes(`${heading}\n`) || raw.includes(`${heading} (`) || raw.includes(`${heading} `)) {
     return false;
   }
@@ -207,7 +207,7 @@ function main() {
   }
 
   console.log(`\nNext steps for Antigravity Manager channel:`);
-  console.log(`  1. Fill release notes under "## v${newVersion}" in CHANGELOG.md`);
+  console.log(`  1. Fill release notes under "## am-v${newVersion}" in CHANGELOG.md`);
   console.log(`  2. Push branch: git push origin antigravity-manager`);
   console.log(`  3. Tag & publish archived + rolling release:`);
   console.log(`     git tag am-v${newVersion} && git push origin am-v${newVersion}`);
