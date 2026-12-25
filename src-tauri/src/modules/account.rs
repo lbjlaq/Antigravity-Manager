@@ -3942,6 +3942,53 @@ mod tests {
             None => std::env::remove_var("ABV_DATA_DIR"),
         }
     }
+
+    #[test]
+    fn apply_subset_account_order_preserves_non_subset_slots() {
+        let make_summary = |id: &str| AccountSummary {
+            id: id.to_string(),
+            email: format!("{id}@example.com"),
+            name: None,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: HashSet::new(),
+            created_at: 0,
+            last_used: 0,
+        };
+        let existing: Vec<AccountSummary> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(make_summary)
+            .collect();
+
+        // Filtered/paginated subset drag: only slots of "b" and "d" swap, others stay fixed.
+        let subset_reordered = apply_subset_account_order(
+            &existing,
+            &[
+                "d".to_string(),
+                "unknown".to_string(),
+                "b".to_string(),
+                "d".to_string(),
+            ],
+        );
+        let ids: Vec<&str> = subset_reordered.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "d", "c", "b", "e"]);
+
+        // Full reorder still works as expected.
+        let full_reordered = apply_subset_account_order(
+            &existing,
+            &["e", "d", "c", "b", "a"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        );
+        let full_ids: Vec<&str> = full_reordered.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(full_ids, vec!["e", "d", "c", "b", "a"]);
+
+        // Empty or unknown-only subset preserves existing order.
+        let unchanged = apply_subset_account_order(&existing, &["missing".to_string()]);
+        let unchanged_ids: Vec<&str> = unchanged.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(unchanged_ids, vec!["a", "b", "c", "d", "e"]);
+    }
 }
 
 /// Global account write lock to prevent corruption during concurrent operations
@@ -5407,6 +5454,51 @@ pub fn delete_accounts(account_ids: &[String]) -> Result<(), String> {
     save_account_index(&index)
 }
 
+/// Reorder a full account summary list using a reordered subset of IDs.
+///
+/// Accounts not included in `account_ids` stay at their exact original indices,
+/// while the slots originally occupied by `account_ids` are refilled in the new
+/// order. When `account_ids` covers the whole list this is a full reorder; when
+/// dragging within a filtered or paginated view it prevents yanking that subset
+/// to the very top of the global list.
+fn apply_subset_account_order(
+    existing: &[AccountSummary],
+    account_ids: &[String],
+) -> Vec<AccountSummary> {
+    let id_to_summary: std::collections::HashMap<&str, &AccountSummary> = existing
+        .iter()
+        .map(|summary| (summary.id.as_str(), summary))
+        .collect();
+
+    let mut subset_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut ordered_subset: Vec<AccountSummary> = Vec::new();
+    for id in account_ids {
+        if let Some(summary) = id_to_summary.get(id.as_str()) {
+            if subset_set.insert(summary.id.as_str()) {
+                ordered_subset.push((*summary).clone());
+            }
+        }
+    }
+
+    if ordered_subset.is_empty() {
+        return existing.to_vec();
+    }
+
+    let mut cursor = 0usize;
+    existing
+        .iter()
+        .map(|summary| {
+            if subset_set.contains(summary.id.as_str()) {
+                let next = ordered_subset[cursor].clone();
+                cursor += 1;
+                next
+            } else {
+                summary.clone()
+            }
+        })
+        .collect()
+}
+
 /// Reorder account list
 /// Update account order in index file based on provided IDs
 pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
@@ -5415,29 +5507,7 @@ pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed_to_acquire_lock: {}", e))?;
     let mut index = load_account_index()?;
 
-    // Create a map of account ID to summary
-    let id_to_summary: std::collections::HashMap<_, _> = index
-        .accounts
-        .iter()
-        .map(|s| (s.id.clone(), s.clone()))
-        .collect();
-
-    // Rebuild account list with new order
-    let mut new_accounts = Vec::new();
-    for id in account_ids {
-        if let Some(summary) = id_to_summary.get(id) {
-            new_accounts.push(summary.clone());
-        }
-    }
-
-    // Add accounts missing from new order to the end
-    for summary in &index.accounts {
-        if !account_ids.contains(&summary.id) {
-            new_accounts.push(summary.clone());
-        }
-    }
-
-    index.accounts = new_accounts;
+    index.accounts = apply_subset_account_order(&index.accounts, account_ids);
 
     crate::modules::logger::log_info(&format!(
         "Account order updated, {} accounts total",

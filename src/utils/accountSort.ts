@@ -1,4 +1,5 @@
 import { type Account, getAccountTier } from '../types/account';
+import { isAccountAbnormal } from './accountStatus';
 import { getGroupQuotaSummaries } from './quotaDisplay';
 
 export type QuotaSortMetric =
@@ -31,39 +32,164 @@ export function isValidQuotaSortMetric(val: unknown): val is QuotaSortMetric {
     return typeof val === 'string' && (VALID_METRICS as readonly string[]).includes(val);
 }
 
-export function extractAccountResetTime(account: Account): number | null {
-    let earliestTime: number | null = null;
+export function isValidAccountSortKey(val: unknown): val is Exclude<AccountSortKey, null> {
+    return val === 'quota' || val === 'last_used';
+}
 
-    const groups = account.quota?.quota_groups || [];
-    for (const group of groups) {
-        for (const bucket of group.buckets || []) {
-            if (bucket.reset_time) {
-                const t = new Date(bucket.reset_time).getTime();
-                if (!isNaN(t) && (earliestTime === null || t < earliestTime)) {
-                    earliestTime = t;
-                }
+export function isValidSortDirection(val: unknown): val is Exclude<SortDirection, null> {
+    return val === 'asc' || val === 'desc';
+}
+
+export function parseSavedAccountSortState(
+    savedKey: unknown,
+    savedDirection: unknown,
+    savedMetric: unknown
+): AccountSortState {
+    const quotaMetric: QuotaSortMetric = isValidQuotaSortMetric(savedMetric)
+        ? savedMetric
+        : 'gemini_5h';
+    if (isValidAccountSortKey(savedKey) && isValidSortDirection(savedDirection)) {
+        return {
+            key: savedKey,
+            direction: savedDirection,
+            quotaMetric,
+        };
+    }
+    return {
+        key: null,
+        direction: null,
+        quotaMetric,
+    };
+}
+
+/**
+ * Reorder a full account list given a reordered subset (e.g., current page or active filter).
+ * Preserves the exact positions of all accounts outside the subset by refilling only the
+ * original slots occupied by the subset IDs.
+ */
+export function reorderAccountList<T extends { id: string }>(
+    accounts: readonly T[],
+    reorderedIds: readonly string[]
+): T[] {
+    if (accounts.length === 0 || reorderedIds.length === 0) {
+        return [...accounts];
+    }
+
+    const byId = new Map(accounts.map((acc) => [acc.id, acc]));
+    const orderedSubset: T[] = [];
+    const subsetIdSet = new Set<string>();
+
+    for (const id of reorderedIds) {
+        if (subsetIdSet.has(id)) continue;
+        const item = byId.get(id);
+        if (item) {
+            subsetIdSet.add(id);
+            orderedSubset.push(item);
+        }
+    }
+
+    if (orderedSubset.length === 0) {
+        return [...accounts];
+    }
+
+    let cursor = 0;
+    return accounts.map((acc) => {
+        if (subsetIdSet.has(acc.id)) {
+            return orderedSubset[cursor++];
+        }
+        return acc;
+    });
+}
+
+function parseResetMs(resetTime?: string): number | null {
+    if (!resetTime) return null;
+    const ms = Date.parse(resetTime);
+    return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Picks the earliest timestamp from candidates, preferring active future timestamps (`> nowMs`)
+ * over expired/stale timestamps (`<= nowMs`).
+ */
+function pickEarliestResetMs(timestamps: readonly number[], nowMs: number): number | null {
+    let earliestFuture: number | null = null;
+    let earliestPast: number | null = null;
+
+    for (const ts of timestamps) {
+        if (ts > nowMs) {
+            if (earliestFuture === null || ts < earliestFuture) {
+                earliestFuture = ts;
+            }
+        } else if (earliestPast === null || ts < earliestPast) {
+            earliestPast = ts;
+        }
+    }
+
+    return earliestFuture ?? earliestPast;
+}
+
+/**
+ * Extracts the representative earliest reset timestamp for an account.
+ *
+ * Uses computed group quota summaries first (so weekly-exhausted accounts reflect
+ * their blocking weekly reset time rather than an unused 100% 5H bucket), preferring
+ * non-full (`percentage < 100`) buckets and active future timestamps (`> nowMs`).
+ */
+export function extractAccountResetTime(
+    account: Account,
+    nowMs: number = Date.now()
+): number | null {
+    const summaries = getGroupQuotaSummaries(
+        account.quota?.quota_groups,
+        account.quota?.models,
+        getAccountTier(account),
+        nowMs
+    );
+
+    const depletedTimes: number[] = [];
+    const allGroupTimes: number[] = [];
+
+    for (const summary of summaries) {
+        for (const bucket of [summary.fiveHour, summary.weekly]) {
+            if (!bucket) continue;
+            const ms = parseResetMs(bucket.resetTime);
+            if (ms === null) continue;
+            allGroupTimes.push(ms);
+            if (bucket.percentage < 100) {
+                depletedTimes.push(ms);
             }
         }
     }
 
-    const models = account.quota?.models || [];
-    for (const model of models) {
-        if (model.reset_time) {
-            const t = new Date(model.reset_time).getTime();
-            if (!isNaN(t) && (earliestTime === null || t < earliestTime)) {
-                earliestTime = t;
-            }
+    if (depletedTimes.length > 0) {
+        return pickEarliestResetMs(depletedTimes, nowMs);
+    }
+    if (allGroupTimes.length > 0) {
+        return pickEarliestResetMs(allGroupTimes, nowMs);
+    }
+
+    const depletedModelTimes: number[] = [];
+    const allModelTimes: number[] = [];
+    for (const model of account.quota?.models || []) {
+        const ms = parseResetMs(model.reset_time);
+        if (ms === null) continue;
+        allModelTimes.push(ms);
+        if (model.percentage < 100) {
+            depletedModelTimes.push(ms);
         }
     }
 
-    return earliestTime;
+    if (depletedModelTimes.length > 0) {
+        return pickEarliestResetMs(depletedModelTimes, nowMs);
+    }
+    return pickEarliestResetMs(allModelTimes, nowMs);
 }
 
 function defaultDirectionFor(key: 'quota' | 'last_used', metric: QuotaSortMetric): 'asc' | 'desc' {
     if (key === 'quota' && metric === 'reset_time') {
         return 'asc';
     }
-    return key === 'quota' ? 'desc' : 'asc';
+    return 'desc';
 }
 
 export function nextSortStateOnToggle(
@@ -114,24 +240,25 @@ export function hasAnyDedicatedArgonQuota(accounts: Account[]): boolean {
 interface SortScalar {
     primary: number | null;
     tieResetMs: number | null;
+    isAbnormal: boolean;
 }
 
-function parseResetMs(resetTime?: string): number | null {
-    if (!resetTime) return null;
-    const ms = Date.parse(resetTime);
-    return Number.isFinite(ms) ? ms : null;
-}
-
-function extractQuotaSortValue(account: Account, metric: QuotaSortMetric): SortScalar {
+function extractQuotaSortValue(
+    account: Account,
+    metric: QuotaSortMetric,
+    nowMs: number
+): SortScalar {
+    const abnormal = isAccountAbnormal(account);
     if (metric === 'reset_time') {
-        const resetMs = extractAccountResetTime(account);
-        return { primary: resetMs, tieResetMs: resetMs };
+        const resetMs = extractAccountResetTime(account, nowMs);
+        return { primary: resetMs, tieResetMs: resetMs, isAbnormal: abnormal };
     }
 
     const summaries = getGroupQuotaSummaries(
         account.quota?.quota_groups,
         account.quota?.models,
-        getAccountTier(account)
+        getAccountTier(account),
+        nowMs
     );
 
     const groupKey =
@@ -146,27 +273,57 @@ function extractQuotaSortValue(account: Account, metric: QuotaSortMetric): SortS
     return {
         primary: typeof bucket?.percentage === 'number' ? bucket.percentage : null,
         tieResetMs: parseResetMs(bucket?.resetTime),
+        isAbnormal: abnormal,
     };
 }
 
-export function sortAccounts(accounts: Account[], state: AccountSortState): Account[] {
+/**
+ * Compares two reset timestamps, always placing active future timestamps (`> nowMs`)
+ * ahead of stale/expired timestamps (`<= nowMs`).
+ */
+function compareResetTimestamps(
+    aMs: number,
+    bMs: number,
+    nowMs: number,
+    dirFactor: 1 | -1
+): number {
+    const aFuture = aMs > nowMs;
+    const bFuture = bMs > nowMs;
+    if (aFuture !== bFuture) {
+        return aFuture ? -1 : 1;
+    }
+    return dirFactor * (aMs - bMs);
+}
+
+export function sortAccounts(
+    accounts: Account[],
+    state: AccountSortState,
+    nowMs: number = Date.now()
+): Account[] {
     if (state.key === null || state.direction === null) {
         return accounts;
     }
 
-    const dirFactor = state.direction === 'asc' ? 1 : -1;
+    const dirFactor: 1 | -1 = state.direction === 'asc' ? 1 : -1;
     const isQuotaSort = state.key === 'quota';
     const metric = state.quotaMetric;
 
     // Precompute sort scalars once per account before sorting to avoid repeated summary work.
     const keyed = accounts.map((account, idx) => {
         const val: SortScalar = isQuotaSort
-            ? extractQuotaSortValue(account, metric)
-            : { primary: account.last_used || 0, tieResetMs: null };
+            ? extractQuotaSortValue(account, metric, nowMs)
+            : { primary: account.last_used || 0, tieResetMs: null, isAbnormal: false };
         return { account, idx, val };
     });
 
     keyed.sort((a, b) => {
+        // When sorting by quota/reset time, sink abnormal accounts (disabled/banned/
+        // validation-blocked/forbidden) below healthy accounts so stale cached quota
+        // never outranks usable accounts.
+        if (isQuotaSort && a.val.isAbnormal !== b.val.isAbnormal) {
+            return a.val.isAbnormal ? 1 : -1;
+        }
+
         const aVal = a.val.primary;
         const bVal = b.val.primary;
 
@@ -175,6 +332,9 @@ export function sortAccounts(accounts: Account[], state: AccountSortState): Acco
         if (bVal === null) return -1;
 
         if (aVal !== bVal) {
+            if (isQuotaSort && metric === 'reset_time') {
+                return compareResetTimestamps(aVal, bVal, nowMs, dirFactor);
+            }
             return dirFactor * (aVal - bVal);
         }
 
@@ -182,7 +342,7 @@ export function sortAccounts(accounts: Account[], state: AccountSortState): Acco
             const aReset = a.val.tieResetMs;
             const bReset = b.val.tieResetMs;
             if (aReset !== null && bReset !== null && aReset !== bReset) {
-                return aReset - bReset;
+                return compareResetTimestamps(aReset, bReset, nowMs, 1);
             }
         }
 
