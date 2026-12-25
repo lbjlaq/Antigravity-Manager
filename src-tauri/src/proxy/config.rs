@@ -683,11 +683,33 @@ impl Default for PromptSideloadMode {
     }
 }
 
+/// Prompt sanitizer execution mode:
+/// - `Active`: standard sanitization & rewrite rules (default)
+/// - `Passthrough`: bypass sanitizer completely and send original prompts unchanged
+/// - `DebugDiff`: apply sanitization and log bounded before/after summaries
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSanitizerMode {
+    Active,
+    Passthrough,
+    DebugDiff,
+}
+
+impl Default for PromptSanitizerMode {
+    fn default() -> Self {
+        Self::Active
+    }
+}
+
 /// 风控提示词清理方案
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptRewriteConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Prompt sanitizer execution mode (`active` / `passthrough` / `debug_diff`).
+    /// Overridable via `ABV_PROMPT_SANITIZER_MODE`.
+    #[serde(default)]
+    pub sanitizer_mode: PromptSanitizerMode,
     /// 是否启用内置身份归一化（默认 true）。关闭后保留客户端原始身份句，只执行用户自定义规则。
     #[serde(default = "default_true")]
     pub normalize_identity: bool,
@@ -797,6 +819,7 @@ impl Default for PromptRewriteConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            sanitizer_mode: PromptSanitizerMode::default(),
             normalize_identity: true,
             sideload_mode: PromptSideloadMode::default(),
             sanitize_tools_description: true,

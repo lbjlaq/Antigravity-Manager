@@ -26,6 +26,7 @@ fn configure(mode: PromptSideloadMode) -> ResetConfig {
 fn config(mode: PromptSideloadMode) -> PromptRewriteConfig {
     PromptRewriteConfig {
         enabled: true,
+        sanitizer_mode: crate::proxy::config::PromptSanitizerMode::Active,
         normalize_identity: true,
         sideload_mode: mode,
         sanitize_tools_description: true,

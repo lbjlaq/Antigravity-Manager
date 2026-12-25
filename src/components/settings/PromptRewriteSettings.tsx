@@ -143,6 +143,57 @@ export default function PromptRewriteSettings({
                 </div>
             </div>
 
+            {/* Sanitizer Mode (Active / Passthrough / Debug Diff) */}
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-gray-200/80 dark:border-base-300 bg-white dark:bg-base-100 px-4 py-2.5">
+                <div className="space-y-0.5">
+                    <p className="text-xs font-semibold text-gray-700 dark:text-gray-200">
+                        {t("proxy.prompt_rewrite.sanitizer_mode_title", {
+                            defaultValue: "Prompt Sanitizer Mode",
+                        })}
+                    </p>
+                    <p className="text-[10px] text-gray-500 dark:text-gray-400">
+                        {t("proxy.prompt_rewrite.sanitizer_mode_hint", {
+                            defaultValue:
+                                "Choose active rewriting, full pass-through (no modifications), or debug-diff logging (logs before/after summary). Overridable via ABV_PROMPT_SANITIZER_MODE.",
+                        })}
+                    </p>
+                </div>
+                <div className="shrink-0 flex items-center">
+                    <select
+                        aria-label={t("proxy.prompt_rewrite.sanitizer_mode_title", {
+                            defaultValue: "Prompt Sanitizer Mode",
+                        })}
+                        value={config.sanitizer_mode || "active"}
+                        onChange={(e) =>
+                            onChange({
+                                ...config,
+                                sanitizer_mode: e.target.value as
+                                    | "active"
+                                    | "passthrough"
+                                    | "debug_diff",
+                            })
+                        }
+                        className="select select-xs border-gray-300 dark:border-base-300 bg-gray-50 dark:bg-base-200 text-xs rounded-md font-medium text-gray-800 dark:text-gray-200 pl-2.5 pr-8 h-8 leading-normal focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                    >
+                        <option value="active">
+                            {t("proxy.prompt_rewrite.sanitizer_mode_active", {
+                                defaultValue: "Active",
+                            })}
+                        </option>
+                        <option value="passthrough">
+                            {t("proxy.prompt_rewrite.sanitizer_mode_passthrough", {
+                                defaultValue: "Pass-through",
+                            })}
+                        </option>
+                        <option value="debug_diff">
+                            {t("proxy.prompt_rewrite.sanitizer_mode_debug_diff", {
+                                defaultValue: "Debug Diff",
+                            })}
+                        </option>
+                    </select>
+                </div>
+            </div>
+
             {/* 内置身份归一化开关（独立于自定义规则开关） */}
             <div className="flex items-center justify-between gap-3 rounded-lg border border-gray-200/80 dark:border-base-300 bg-white dark:bg-base-100 px-4 py-2.5">
                 <div className="space-y-0.5">

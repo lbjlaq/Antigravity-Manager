@@ -1514,6 +1514,7 @@ mod tests {
         // 显式将 sideload_mode 置为 Off；其在 Auto 模式下的隐身侧载行为由专门的侧载单元测试覆盖。
         let cfg = crate::proxy::config::PromptRewriteConfig {
             enabled: true,
+            sanitizer_mode: crate::proxy::config::PromptSanitizerMode::Active,
             normalize_identity: true,
             sideload_mode: crate::proxy::config::PromptSideloadMode::Off,
             sanitize_tools_description: true,
