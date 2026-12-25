@@ -1,3 +1,4 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Announcements } from './Announcements';
 import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -61,12 +62,21 @@ function Navbar() {
             style={{ position: 'sticky', top: 0, zIndex: 50 }}
             className="pt-9 transition-all duration-200 bg-[#FAFBFC] dark:bg-base-300"
         >
-            {/* 窗口拖拽区域 - Tauri 专用 */}
+            {/* 窗口拖拽区域 - 置于 header 内 36px 顶栏留白带，位于 header 背景之上、弹窗之下 */}
             {isTauri() && (
                 <div
-                    className="absolute top-9 left-0 right-0 h-16"
-                    style={{ zIndex: 5, backgroundColor: 'rgba(0,0,0,0.001)' }}
+                    className="absolute top-0 left-0 right-0 h-9"
+                    style={{
+                        zIndex: 10,
+                        backgroundColor: 'rgba(0,0,0,0.001)',
+                        cursor: 'default',
+                        userSelect: 'none',
+                        WebkitUserSelect: 'none'
+                    }}
                     data-tauri-drag-region
+                    onMouseDown={() => {
+                        getCurrentWindow().startDragging().catch(() => {});
+                    }}
                 />
             )}
 
