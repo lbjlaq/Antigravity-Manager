@@ -45,11 +45,21 @@ async fn ip_filter_with_security(
     let client_ip = extract_client_ip(&request);
 
     if let Some(ip) = &client_ip {
-        // 读取安全配置
-        let security_config = security.read().await;
+        // 读取安全配置标志并立即释放读锁，避免长 SSE 流阻塞后续 write().await
+        let (whitelist_enabled, whitelist_priority, blacklist_enabled) = {
+            let security_config = security.read().await;
+            (
+                security_config.security_monitor.whitelist.enabled,
+                security_config
+                    .security_monitor
+                    .whitelist
+                    .whitelist_priority,
+                security_config.security_monitor.blacklist.enabled,
+            )
+        };
 
         // 1. 检查白名单 (如果启用白名单模式,只允许白名单 IP)
-        if security_config.security_monitor.whitelist.enabled {
+        if whitelist_enabled {
             match security_db::is_ip_in_whitelist(ip) {
                 Ok(true) => {
                     // 在白名单中,直接放行
@@ -70,11 +80,7 @@ async fn ip_filter_with_security(
             }
         } else {
             // 白名单优先模式: 如果在白名单中,跳过黑名单检查
-            if security_config
-                .security_monitor
-                .whitelist
-                .whitelist_priority
-            {
+            if whitelist_priority {
                 match security_db::is_ip_in_whitelist(ip) {
                     Ok(true) => {
                         tracing::debug!("[IP Filter] IP {} is in whitelist (priority mode), skipping blacklist check", ip);
@@ -91,7 +97,7 @@ async fn ip_filter_with_security(
         }
 
         // 2. 检查黑名单
-        if security_config.security_monitor.blacklist.enabled {
+        if blacklist_enabled {
             match security_db::get_blacklist_entry_for_ip(ip) {
                 Ok(Some(entry)) => {
                     tracing::warn!("[IP Filter] IP {} is in blacklist, blocking", ip);
@@ -577,5 +583,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn ip_filter_releases_security_read_lock_before_next_handler() {
+        use tower::ServiceExt;
+
+        let _data_dir = crate::modules::config::TestDataDirGuard::new("ip_filter_lock_release");
+        let _ = security_db::init_db();
+        let _ = security_db::add_to_whitelist("127.0.0.1", Some("unit test"));
+
+        let mut cfg = crate::proxy::ProxySecurityConfig::from_proxy_config(
+            &crate::proxy::ProxyConfig::default(),
+        );
+        cfg.security_monitor.whitelist.enabled = true;
+        cfg.security_monitor.blacklist.enabled = false;
+        let security = std::sync::Arc::new(tokio::sync::RwLock::new(cfg));
+        let security_for_handler = security.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(move || {
+                    let sec = security_for_handler.clone();
+                    async move {
+                        if sec.try_write().is_ok() {
+                            axum::http::StatusCode::OK
+                        } else {
+                            axum::http::StatusCode::LOCKED
+                        }
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                security,
+                |axum::extract::State(sec): axum::extract::State<
+                    std::sync::Arc<tokio::sync::RwLock<crate::proxy::ProxySecurityConfig>>,
+                >,
+                 req: Request,
+                 next: Next| async move { ip_filter_with_security(&sec, req, next).await },
+            ));
+
+        let mut req = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/v1/models")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::OK,
+            "security read lock must not be held while executing downstream handler"
+        );
     }
 }
