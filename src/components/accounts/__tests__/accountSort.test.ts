@@ -5,6 +5,7 @@
 import type { Account } from '../../../types/account';
 import {
     extractAccountResetTime,
+    extractAccountWeeklyResetTime,
     nextSortStateOnMetricChange,
     nextSortStateOnToggle,
     parseSavedAccountSortState,
@@ -390,6 +391,153 @@ test('reorderAccountList refills only subset slots without moving untouched acco
         reorderAccountList(full, ['c', 'a', 'e', 'b', 'd']).map(x => x.id),
         ['c', 'a', 'e', 'b', 'd']
     );
+});
+
+test('weekly_reset_time defaults to asc, preserves direction with reset_time, and persists', () => {
+    const initial: AccountSortState = { key: null, direction: null, quotaMetric: 'gemini_5h' };
+    const toWeeklyReset = nextSortStateOnMetricChange(initial, 'weekly_reset_time');
+    assertDeepEqual(toWeeklyReset, {
+        key: 'quota',
+        direction: 'asc',
+        quotaMetric: 'weekly_reset_time',
+    });
+
+    const toggledDesc = nextSortStateOnToggle(toWeeklyReset, 'quota');
+    assertDeepEqual(toggledDesc, {
+        key: 'quota',
+        direction: 'desc',
+        quotaMetric: 'weekly_reset_time',
+    });
+
+    // Switching between weekly_reset_time and reset_time preserves direction
+    const switchedToReset = nextSortStateOnMetricChange(toggledDesc, 'reset_time');
+    assertDeepEqual(switchedToReset, {
+        key: 'quota',
+        direction: 'desc',
+        quotaMetric: 'reset_time',
+    });
+
+    // Switching back to a percentage metric resets to default desc
+    const switchedToPct = nextSortStateOnMetricChange(toWeeklyReset, 'gemini_weekly');
+    assertDeepEqual(switchedToPct, {
+        key: 'quota',
+        direction: 'desc',
+        quotaMetric: 'gemini_weekly',
+    });
+
+    assertDeepEqual(
+        parseSavedAccountSortState('quota', 'asc', 'weekly_reset_time'),
+        { key: 'quota', direction: 'asc', quotaMetric: 'weekly_reset_time' }
+    );
+});
+
+test('sorting by weekly_reset_time ignores 5h windows, prefers future weekly resets, and sinks abnormal accounts', () => {
+    const nowMs = Date.parse('2026-12-25T04:00:00Z');
+
+    // 100% weekly expiring in 1 day; 5h resets later than cooling5h
+    const expiringTomorrow = makeAccount('expiring-tomorrow', {
+        gemini5h: 100,
+        gemini5hReset: '2026-12-25T09:00:00Z',
+        geminiWeekly: 100,
+        geminiWeeklyReset: '2026-12-26T04:00:00Z',
+        claude5h: 100,
+        claude5hReset: '',
+        claudeWeekly: 100,
+        claudeWeeklyReset: '',
+    });
+
+    // 5h is 0% and resets in 1h, but weekly resets in 5 days — weekly_reset_time must ignore 5h
+    const cooling5hLateWeekly = makeAccount('cooling-5h-late-weekly', {
+        gemini5h: 0,
+        gemini5hReset: '2026-12-25T05:00:00Z',
+        geminiWeekly: 75,
+        geminiWeeklyReset: '2026-12-30T04:00:00Z',
+        claude5h: 100,
+        claude5hReset: '',
+        claudeWeekly: 100,
+        claudeWeeklyReset: '',
+    });
+
+    // Gemini weekly resets in 6 days, but Claude weekly resets in 2 days -> picks earliest active weekly reset (2 days)
+    const earlyClaudeWeekly = makeAccount('early-claude-weekly', {
+        gemini5h: 100,
+        gemini5hReset: '2026-12-25T08:00:00Z',
+        geminiWeekly: 100,
+        geminiWeeklyReset: '2026-12-31T04:00:00Z',
+        claude5h: 100,
+        claude5hReset: '2026-12-25T08:00:00Z',
+        claudeWeekly: 90,
+        claudeWeeklyReset: '2026-12-27T04:00:00Z',
+    });
+
+    // Expired weekly reset timestamp -> ranked after active future weekly resets
+    const expiredWeekly = makeAccount('expired-weekly', {
+        gemini5h: 100,
+        gemini5hReset: '2026-12-25T08:00:00Z',
+        geminiWeekly: 100,
+        geminiWeeklyReset: '2026-12-23T04:00:00Z',
+    });
+
+    // Missing weekly reset timestamp -> ranked at bottom of healthy accounts
+    const noWeekly = makeAccount('no-weekly', { noQuota: true });
+
+    // Disabled account with earliest future weekly reset -> must sink below all healthy accounts
+    const disabledSoon = {
+        ...makeAccount('disabled-soon', {
+            gemini5h: 100,
+            gemini5hReset: '2026-12-25T06:00:00Z',
+            geminiWeekly: 100,
+            geminiWeeklyReset: '2026-12-25T12:00:00Z',
+        }),
+        disabled: true,
+    };
+
+    assertEqual(
+        extractAccountWeeklyResetTime(cooling5hLateWeekly, nowMs),
+        Date.parse('2026-12-30T04:00:00Z')
+    );
+    assertEqual(
+        extractAccountWeeklyResetTime(earlyClaudeWeekly, nowMs),
+        Date.parse('2026-12-27T04:00:00Z')
+    );
+    assertEqual(extractAccountWeeklyResetTime(noWeekly, nowMs), null);
+
+    const input = [
+        disabledSoon,
+        noWeekly,
+        cooling5hLateWeekly,
+        expiredWeekly,
+        earlyClaudeWeekly,
+        expiringTomorrow,
+    ];
+
+    const ascOrder = sortAccounts(
+        input,
+        { key: 'quota', direction: 'asc', quotaMetric: 'weekly_reset_time' },
+        nowMs
+    ).map(a => a.id);
+    assertDeepEqual(ascOrder, [
+        'expiring-tomorrow',
+        'early-claude-weekly',
+        'cooling-5h-late-weekly',
+        'expired-weekly',
+        'no-weekly',
+        'disabled-soon',
+    ]);
+
+    const descOrder = sortAccounts(
+        input,
+        { key: 'quota', direction: 'desc', quotaMetric: 'weekly_reset_time' },
+        nowMs
+    ).map(a => a.id);
+    assertDeepEqual(descOrder, [
+        'cooling-5h-late-weekly',
+        'early-claude-weekly',
+        'expiring-tomorrow',
+        'expired-weekly',
+        'no-weekly',
+        'disabled-soon',
+    ]);
 });
 
 console.log(`\nResult: ${passed} passed, ${failed} failed`);

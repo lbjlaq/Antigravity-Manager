@@ -1200,6 +1200,7 @@ function Accounts() {
               {(hasDedicatedArgonGroup || sortState.quotaMetric === "argon_weekly") && (
                 <option value="argon_weekly">{t("accounts.table.sort_metric_argon_weekly", "Gemini 4 · Weekly")}</option>
               )}
+              <option value="weekly_reset_time">{t("accounts.table.sort_metric_weekly_reset_time", "Weekly Reset")}</option>
               <option value="reset_time">{t("accounts.table.sort_metric_reset_time", "Earliest Reset")}</option>
             </select>
             <button
