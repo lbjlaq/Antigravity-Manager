@@ -16,6 +16,7 @@ export const LANGUAGES: Language[] = [
   { code: 'ru', label: 'Русский', short: 'RU' },
   { code: 'ar', label: 'العربية', short: 'AR' },
   { code: 'es', label: 'Español', short: 'ES' },
+  { code: 'fr', label: 'Français', short: 'FR' },
   { code: 'my', label: 'Bahasa Melayu', short: 'MY' },
 ];
 
@@ -31,4 +32,5 @@ export type LangCode =
   | 'ru'
   | 'ar'
   | 'es'
+  | 'fr'
   | 'my';
