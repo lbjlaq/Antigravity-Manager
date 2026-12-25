@@ -6,12 +6,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-pub fn is_service_status_bypassed(path: &str, is_direct_loopback: bool) -> bool {
+pub fn is_service_status_bypassed(path: &str, is_unproxied_loopback: bool) -> bool {
     // 管理接口、OAuth 回调和健康检查在停服后仍要可达（以便用户通过 Web 界面配置账号）。
     // 前端静态资源由外层 fallback_service 提供，不经过本中间件，因此不得按路径后缀放行，
     // 否则 `/v1beta/models/x.js` 之类的路由会在停服后绕过状态检查。
-    // /internal/ 只放行本机回环，避免停服后公网仍能打到预热端点。
-    let internal_from_loopback = path.starts_with("/internal/") && is_direct_loopback;
+    // /internal/ 只放行本机直连且未携带转发头的回环请求，避免停服后公网或本机隧道仍能打到预热端点。
+    let internal_from_loopback = path.starts_with("/internal/") && is_unproxied_loopback;
     path.starts_with("/api/")
         || internal_from_loopback
         || path == "/auth/callback"
@@ -25,9 +25,10 @@ pub async fn service_status_middleware(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    let is_loopback = crate::proxy::middleware::ip_filter::is_direct_loopback(&request);
+    let is_unproxied_loopback =
+        crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback(&request);
 
-    if is_service_status_bypassed(path, is_loopback) {
+    if is_service_status_bypassed(path, is_unproxied_loopback) {
         return next.run(request).await;
     }
 

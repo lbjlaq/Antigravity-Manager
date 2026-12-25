@@ -199,10 +199,11 @@ async fn auth_middleware_internal(
     }
 
     // 内部端点 (/internal/*) 保护：仅供本机内部进程调度（如配额轮询内部预热）。
-    // 1. 本机直接 TCP 回环：免鉴权直接放行。
-    // 2. 任何非回环来源：无论鉴权模式（即使 auth_mode=Off）或是否提供有效 API Key，一律直接拒绝 (403 Forbidden)。
+    // 1. 本机直连 TCP 回环且未携带反代转发头：免鉴权直接放行。
+    // 2. 任何非回环来源、或经本机隧道/反代转发的回环请求：无论鉴权模式（即使 auth_mode=Off）
+    //    或是否提供有效 API Key，一律直接拒绝 (403 Forbidden)。
     if is_internal_endpoint {
-        if crate::proxy::middleware::ip_filter::is_direct_loopback(&request) {
+        if crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback(&request) {
             tracing::debug!("Loopback internal endpoint bypassed auth: {}", path);
             return Ok(next.run(request).await);
         } else {
@@ -525,6 +526,21 @@ mod tests {
                     .unwrap(),
             ));
         let resp = app.clone().oneshot(req_spoofed).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. 本机回环对端但携带转发头（本机隧道/反代） -> 依然必须被拦截 (403 Forbidden)
+        let mut req_loopback_proxied = Request::builder()
+            .method("POST")
+            .uri("/internal/warmup")
+            .header("x-forwarded-for", "203.0.113.9")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req_loopback_proxied
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(
+                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        let resp = app.oneshot(req_loopback_proxied).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 

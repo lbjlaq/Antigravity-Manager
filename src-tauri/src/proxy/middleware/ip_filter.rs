@@ -16,8 +16,15 @@ pub async fn ip_filter_middleware(
     ip_filter_with_security(&state.security, request, next).await
 }
 
-fn is_ip_filter_bypassed(method: &axum::http::Method, path: &str) -> bool {
-    method == axum::http::Method::OPTIONS || matches!(path, "/health" | "/healthz" | "/api/health")
+fn is_ip_filter_bypassed(
+    method: &axum::http::Method,
+    path: &str,
+    is_unproxied_loopback: bool,
+) -> bool {
+    // 放行 CORS 预检、显式健康探针，以及本机直连未转发的 /internal/* 内部端点（如本地预热）
+    method == axum::http::Method::OPTIONS
+        || matches!(path, "/health" | "/healthz" | "/api/health")
+        || (path.starts_with("/internal/") && is_unproxied_loopback)
 }
 
 async fn ip_filter_with_security(
@@ -25,8 +32,12 @@ async fn ip_filter_with_security(
     request: Request,
     next: Next,
 ) -> Response {
-    // 放行 CORS 预检与显式健康探针，避免拦截管理端预检与容器探活
-    if is_ip_filter_bypassed(request.method(), request.uri().path()) {
+    // 放行 CORS 预检、显式健康探针与本机直连内部端点，避免白名单拦截管理端预检、容器探活和本地预热
+    if is_ip_filter_bypassed(
+        request.method(),
+        request.uri().path(),
+        is_unproxied_direct_loopback(&request),
+    ) {
         return next.run(request).await;
     }
 
@@ -212,22 +223,9 @@ pub fn normalize_ip_str(raw: &str) -> String {
     clean.to_string()
 }
 
-/// 仅根据 TCP 对端地址判断是否为本机回环。
-///
-/// 不读取 `X-Forwarded-For` / `X-Real-IP`。这两项由客户端或反代填写，
-/// 不能用来决定 `/internal/` 是否免鉴权，否则伪造 `127.0.0.1` 即可绕过。
-/// 对端地址由 `server.rs` 的 accept 循环写入 `ConnectInfo`。
-pub fn is_direct_loopback(request: &Request) -> bool {
-    request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| ip_is_loopback(info.0.ip()))
-        .unwrap_or(false)
-}
-
 /// Returns true only when the TCP peer is loopback AND no reverse-proxy forwarding
 /// headers are attached (prevents same-host tunnels like cloudflared/nginx from
-/// inheriting direct-loopback local-file privileges).
+/// inheriting loopback-only `/internal/*` privileges).
 pub fn is_unproxied_direct_loopback_parts(
     peer: Option<std::net::SocketAddr>,
     headers: &axum::http::HeaderMap,
@@ -251,7 +249,7 @@ pub fn is_unproxied_direct_loopback_parts(
 
 /// Returns true only when the TCP peer is loopback AND no reverse-proxy forwarding
 /// headers are attached (prevents same-host tunnels like cloudflared/nginx from
-/// inheriting direct-loopback local-file privileges).
+/// inheriting loopback-only `/internal/*` privileges).
 pub fn is_unproxied_direct_loopback(request: &Request) -> bool {
     let peer = request
         .extensions()
@@ -387,24 +385,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_loopback_uses_connect_info_only() {
-        let v4_loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        let v6_loopback: std::net::IpAddr = "::1".parse().unwrap();
-        let mapped_loopback: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-        let lan: std::net::IpAddr = "192.168.1.10".parse().unwrap();
-
-        assert!(is_direct_loopback(&request_from(v4_loopback, None)));
-        assert!(is_direct_loopback(&request_from(v6_loopback, None)));
-        assert!(is_direct_loopback(&request_from(mapped_loopback, None)));
-        assert!(!is_direct_loopback(&request_from(lan, None)));
-        // 伪造转发头不能把公网连接伪装成本机
-        assert!(!is_direct_loopback(&request_from(lan, Some("127.0.0.1"))));
-
-        let missing = Request::builder().body(axum::body::Body::empty()).unwrap();
-        assert!(!is_direct_loopback(&missing));
-    }
-
-    #[test]
     fn non_loopback_peer_cannot_spoof_forwarded_ip() {
         let lan_peer: std::net::IpAddr = "192.168.1.50".parse().unwrap();
         let req = request_from(lan_peer, Some("127.0.0.1, 10.0.0.1"));
@@ -488,8 +468,10 @@ mod tests {
 
     #[test]
     fn unproxied_direct_loopback_rejects_forwarding_headers() {
-        let direct = request_from("127.0.0.1".parse().unwrap(), None);
-        assert!(is_unproxied_direct_loopback(&direct));
+        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let direct = request_from(loopback.parse().unwrap(), None);
+            assert!(is_unproxied_direct_loopback(&direct), "{loopback}");
+        }
 
         for header in [
             "x-forwarded-for",
@@ -504,11 +486,96 @@ mod tests {
             );
             assert!(
                 !is_unproxied_direct_loopback(&req),
-                "{header} should disqualify loopback local-file privilege"
+                "{header} should disqualify loopback local privilege"
             );
         }
 
         let remote = request_from("192.168.1.50".parse().unwrap(), None);
         assert!(!is_unproxied_direct_loopback(&remote));
+        // 伪造转发头不能把公网连接伪装成本机
+        let spoofed = request_from("192.168.1.50".parse().unwrap(), Some("127.0.0.1"));
+        assert!(!is_unproxied_direct_loopback(&spoofed));
+
+        let missing = Request::builder().body(axum::body::Body::empty()).unwrap();
+        assert!(!is_unproxied_direct_loopback(&missing));
+    }
+
+    #[tokio::test]
+    async fn ip_filter_whitelist_bypasses_unproxied_loopback_internal_warmup_only() {
+        use axum::{routing::post, Router};
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+        use tower::ServiceExt;
+
+        let _data_dir = crate::modules::config::TestDataDirGuard::new("ip_filter_internal");
+        let _ = security_db::init_db();
+
+        let mut sec = crate::proxy::ProxySecurityConfig::from_proxy_config(
+            &crate::proxy::ProxyConfig::default(),
+        );
+        sec.security_monitor.whitelist.enabled = true;
+        let security = Arc::new(RwLock::new(sec));
+
+        let app = Router::new()
+            .route("/internal/warmup", post(|| async { StatusCode::OK }))
+            .route("/v1/chat/completions", post(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                let sec = Arc::clone(&security);
+                async move { ip_filter_with_security(&sec, req, next).await }
+            }));
+
+        let build_post = |uri: &str, ip: &str, xff: Option<&str>| {
+            let mut req = request_from(ip.parse().unwrap(), xff);
+            *req.method_mut() = axum::http::Method::POST;
+            *req.uri_mut() = uri.parse().unwrap();
+            req
+        };
+
+        // 1. Direct unproxied loopback /internal/warmup bypasses IP whitelist
+        let resp = app
+            .clone()
+            .oneshot(build_post("/internal/warmup", "127.0.0.1", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 2. IPv6 loopback direct /internal/warmup also bypasses IP whitelist
+        let resp = app
+            .clone()
+            .oneshot(build_post("/internal/warmup", "::1", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. Loopback with reverse-proxy forwarding header does NOT bypass whitelist
+        let resp = app
+            .clone()
+            .oneshot(build_post(
+                "/internal/warmup",
+                "127.0.0.1",
+                Some("203.0.113.55"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. Non-loopback peer spoofing X-Forwarded-For: 127.0.0.1 does NOT bypass whitelist
+        let resp = app
+            .clone()
+            .oneshot(build_post(
+                "/internal/warmup",
+                "198.51.100.77",
+                Some("127.0.0.1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. Regular proxy endpoints still obey whitelist even from loopback
+        let resp = app
+            .oneshot(build_post("/v1/chat/completions", "127.0.0.1", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }
