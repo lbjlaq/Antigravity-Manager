@@ -4,8 +4,11 @@
  */
 import type { Account } from '../../../types/account';
 import {
+    extractAccountResetTime,
     nextSortStateOnMetricChange,
     nextSortStateOnToggle,
+    parseSavedAccountSortState,
+    reorderAccountList,
     sortAccounts,
     type AccountSortState,
 } from '../../../utils/accountSort';
@@ -52,6 +55,10 @@ function makeAccount(
         claudeWeeklyReset?: string;
         lastUsed?: number;
         noQuota?: boolean;
+        disabled?: boolean;
+        banned?: boolean;
+        validationBlocked?: boolean;
+        isForbidden?: boolean;
     } = {}
 ): Account {
     const base: Account = {
@@ -66,6 +73,9 @@ function makeAccount(
         },
         created_at: 1700000000,
         last_used: opts.lastUsed ?? 1700000000,
+        disabled: opts.disabled,
+        banned: opts.banned,
+        validation_blocked: opts.validationBlocked,
     };
 
     if (opts.noQuota) {
@@ -111,6 +121,7 @@ function makeAccount(
     base.quota = {
         subscription_tier: 'PRO',
         last_updated: 1700000000,
+        is_forbidden: opts.isForbidden,
         models: [
             { name: 'gemini-3.8-flash-high', percentage: opts.gemini5h ?? 100, reset_time: opts.gemini5hReset ?? '2026-11-29T18:00:00Z' },
             { name: 'claude-sonnet-4-6', percentage: opts.claude5h ?? 100, reset_time: opts.claude5hReset ?? '2026-11-29T18:00:00Z' },
@@ -229,6 +240,156 @@ test('sorting by reset_time asc orders earliest reset timestamp first and missin
     assertEqual(sorted[0], 'soonest');
     assertEqual(sorted[1], 'later');
     assertEqual(sorted[2], 'missing');
+});
+
+test('abnormal accounts sink below healthy accounts when sorting by quota or reset_time', () => {
+    const nowMs = Date.parse('2026-12-25T00:00:00Z');
+    const mixed = [
+        makeAccount('disabled-stale-100', {
+            disabled: true,
+            gemini5h: 100,
+            geminiWeekly: 100,
+            geminiWeeklyReset: '2026-12-23T16:00:00Z',
+        }),
+        makeAccount('healthy-48', {
+            gemini5h: 0,
+            gemini5hReset: '2026-12-25T01:00:00Z',
+            geminiWeekly: 48,
+            geminiWeeklyReset: '2026-12-30T12:00:00Z',
+        }),
+        makeAccount('validation-blocked', {
+            validationBlocked: true,
+            isForbidden: true,
+            gemini5h: 100,
+            geminiWeekly: 100,
+            geminiWeeklyReset: '2026-12-26T00:00:00Z',
+        }),
+        makeAccount('healthy-96', {
+            gemini5h: 86,
+            gemini5hReset: '2026-12-25T05:00:00Z',
+            geminiWeekly: 96,
+            geminiWeeklyReset: '2026-12-31T06:00:00Z',
+        }),
+        makeAccount('banned-empty', { banned: true, noQuota: true }),
+    ];
+
+    const weeklyDesc = sortAccounts(
+        mixed,
+        { key: 'quota', direction: 'desc', quotaMetric: 'gemini_weekly' },
+        nowMs
+    ).map(a => a.id);
+    assertDeepEqual(weeklyDesc.slice(0, 2), ['healthy-96', 'healthy-48']);
+    assertEqual(weeklyDesc[4], 'banned-empty');
+
+    const weeklyAsc = sortAccounts(
+        mixed,
+        { key: 'quota', direction: 'asc', quotaMetric: 'gemini_weekly' },
+        nowMs
+    ).map(a => a.id);
+    assertDeepEqual(weeklyAsc.slice(0, 2), ['healthy-48', 'healthy-96']);
+
+    const resetAsc = sortAccounts(
+        mixed,
+        { key: 'quota', direction: 'asc', quotaMetric: 'reset_time' },
+        nowMs
+    ).map(a => a.id);
+    assertDeepEqual(resetAsc.slice(0, 2), ['healthy-48', 'healthy-96']);
+});
+
+test('expired reset timestamps sort after active future resets and weekly-exhausted accounts use weekly reset', () => {
+    const nowMs = Date.parse('2026-12-25T00:00:00Z');
+    const staleFull = makeAccount('stale-expired', {
+        gemini5h: 100,
+        gemini5hReset: '2026-12-24T07:00:00Z',
+        geminiWeekly: 100,
+        geminiWeeklyReset: '2026-12-30T17:00:00Z',
+    });
+    const freshFull = makeAccount('fresh-future', {
+        gemini5h: 100,
+        gemini5hReset: '2026-12-25T05:00:00Z',
+        geminiWeekly: 100,
+        geminiWeeklyReset: '2026-12-31T13:00:00Z',
+    });
+    const cooling5h = makeAccount('cooling-5h', {
+        gemini5h: 0,
+        gemini5hReset: '2026-12-25T01:00:00Z',
+        geminiWeekly: 48,
+        geminiWeeklyReset: '2026-12-30T12:00:00Z',
+    });
+    const weeklyExhausted = makeAccount('weekly-exhausted', {
+        gemini5h: 100,
+        gemini5hReset: '2026-12-25T04:00:00Z',
+        geminiWeekly: 0,
+        geminiWeeklyReset: '2026-12-27T06:00:00Z',
+        claude5h: 100,
+        claude5hReset: '2026-12-25T04:00:00Z',
+    });
+
+    // Weekly-exhausted account must report its blocking weekly reset, not the unused 100% 5H reset
+    assertEqual(
+        extractAccountResetTime(weeklyExhausted, nowMs),
+        Date.parse('2026-12-27T06:00:00Z')
+    );
+
+    // On gemini_5h tie at 100%, future reset beats stale expired reset
+    const tied5h = sortAccounts(
+        [staleFull, freshFull],
+        { key: 'quota', direction: 'desc', quotaMetric: 'gemini_5h' },
+        nowMs
+    ).map(a => a.id);
+    assertDeepEqual(tied5h, ['fresh-future', 'stale-expired']);
+
+    // On reset_time asc, cooling-5h (+1h) < fresh-future (+5h) < weekly-exhausted (+54h) < stale-expired (expired 5h / +5d weekly)
+    const byReset = sortAccounts(
+        [staleFull, weeklyExhausted, freshFull, cooling5h],
+        { key: 'quota', direction: 'asc', quotaMetric: 'reset_time' },
+        nowMs
+    ).map(a => a.id);
+    assertDeepEqual(byReset, ['cooling-5h', 'fresh-future', 'weekly-exhausted', 'stale-expired']);
+});
+
+test('last_used toggle defaults to descending (most recent first) and cycles desc -> asc -> null', () => {
+    const start: AccountSortState = { key: null, direction: null, quotaMetric: 'gemini_5h' };
+    const s1 = nextSortStateOnToggle(start, 'last_used');
+    assertDeepEqual(s1, { key: 'last_used', direction: 'desc', quotaMetric: 'gemini_5h' });
+    const s2 = nextSortStateOnToggle(s1, 'last_used');
+    assertDeepEqual(s2, { key: 'last_used', direction: 'asc', quotaMetric: 'gemini_5h' });
+    const s3 = nextSortStateOnToggle(s2, 'last_used');
+    assertDeepEqual(s3, { key: null, direction: null, quotaMetric: 'gemini_5h' });
+});
+
+test('parseSavedAccountSortState restores valid persisted sort state and ignores partial values', () => {
+    assertDeepEqual(
+        parseSavedAccountSortState('quota', 'desc', 'gemini_weekly'),
+        { key: 'quota', direction: 'desc', quotaMetric: 'gemini_weekly' }
+    );
+    assertDeepEqual(
+        parseSavedAccountSortState('quota', 'invalid', 'claude_5h'),
+        { key: null, direction: null, quotaMetric: 'claude_5h' }
+    );
+    assertDeepEqual(
+        parseSavedAccountSortState(null, null, 'bad_metric'),
+        { key: null, direction: null, quotaMetric: 'gemini_5h' }
+    );
+});
+
+test('reorderAccountList refills only subset slots without moving untouched accounts', () => {
+    const full = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }, { id: 'e' }];
+    // Filtered subset [b, d] dragged to [d, b]
+    assertDeepEqual(
+        reorderAccountList(full, ['d', 'b']).map(x => x.id),
+        ['a', 'd', 'c', 'b', 'e']
+    );
+    // Page 2 subset [d, e] dragged to [e, d]
+    assertDeepEqual(
+        reorderAccountList(full, ['e', 'd']).map(x => x.id),
+        ['a', 'b', 'c', 'e', 'd']
+    );
+    // Full list reorder behaves identically to direct order
+    assertDeepEqual(
+        reorderAccountList(full, ['c', 'a', 'e', 'b', 'd']).map(x => x.id),
+        ['c', 'a', 'e', 'b', 'd']
+    );
 });
 
 console.log(`\nResult: ${passed} passed, ${failed} failed`);
