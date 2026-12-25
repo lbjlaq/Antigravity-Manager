@@ -8,6 +8,7 @@ mod tests {
     fn test_official_claude_alignment() {
         let mut body = json!({
             "_session_thinking_id": "agent/a76e1573-c906-435a-89d2-18b6683313b1/1790530802878/0181971f-961c-4ba9-a320-2ae44361bc1d/1",
+            "project": "aicode-consumers",
             "model": "claude-sonnet-4-6",
             "request": {
                 "contents": [
@@ -818,7 +819,7 @@ mod tests {
         );
         let wrapped_gc = &wrapped["request"]["generationConfig"];
         let wrapped_max = wrapped_gc["maxOutputTokens"].as_u64().unwrap();
-        assert_eq!(wrapped_max, 1024);
+        assert_eq!(wrapped_max, 1536);
         assert_eq!(wrapped_gc["thinkingConfig"]["thinkingLevel"], "HIGH");
         assert_eq!(wrapped_gc["thinkingConfig"]["includeThoughts"], true);
     }
@@ -874,16 +875,38 @@ mod tests {
             .keys()
             .map(|s| s.as_str())
             .collect();
-        assert_eq!(
-            keys,
-            vec!["project", "requestId", "request", "model", "userAgent"]
-        );
+        assert_eq!(keys, vec!["requestId", "request", "model", "userAgent"]);
 
         assert_eq!(body["model"], "gemini-4-argon");
-        assert_eq!(body["project"], "aicode-consumers");
+        assert!(
+            body.get("project").is_none(),
+            "missing project must not be fabricated as consumer aicode-consumers"
+        );
         assert_eq!(body["userAgent"], "antigravity");
         assert!(body["request"]["contents"].is_array());
         assert_eq!(body["request"]["generationConfig"]["maxOutputTokens"], 2048);
+    }
+
+    #[test]
+    fn test_missing_project_does_not_default_to_consumer_or_inject_credit_types() {
+        let mut body = json!({
+            "model": "gemini-4-argon",
+            "enabledCreditTypes": ["GOOGLE_ONE_AI"],
+            "contents": [
+                { "role": "user", "parts": [{ "text": "hello" }] }
+            ]
+        });
+
+        InboundThinkingPipeline::align_official_envelope(&mut body);
+
+        assert!(
+            body.get("project").is_none(),
+            "missing project must remain absent instead of defaulting to aicode-consumers"
+        );
+        assert!(
+            body.get("enabledCreditTypes").is_none(),
+            "missing project must not inherit GCP paygo credit types"
+        );
     }
 
     #[test]
@@ -949,6 +972,91 @@ mod tests {
             body.get("enabledCreditTypes").is_none(),
             "Consumer accounts must strictly omit field 8 enabledCreditTypes"
         );
+    }
+
+    #[test]
+    fn test_captured_official_stream_envelopes_keep_consumer_shape_and_request_type() {
+        let cases = [
+            (
+                "agent",
+                "gemini-helium-low",
+                "agent/bfb57f98-38aa-4aed-b9e4-f3b7e0927abc/1797811876740/48b22f3f-c59c-4ba8-a232-0f5d156a73a0/1",
+                Some(262144),
+            ),
+            (
+                "checkpoint",
+                "gemini-3.5-flash-lite",
+                "checkpoint/d83f5e6f-8aa7-46c0-a6d6-8afc75bf2532",
+                None,
+            ),
+        ];
+
+        for (request_type, model, request_id, max_output_tokens) in cases {
+            let mut generation_config = json!({
+                "thinkingConfig": {
+                    "includeThoughts": true,
+                    "thinkingLevel": "LOW"
+                }
+            });
+            if let Some(max_output_tokens) = max_output_tokens {
+                generation_config["maxOutputTokens"] = json!(max_output_tokens);
+            }
+
+            let mut body = json!({
+                "project": "aicode-consumers",
+                "requestId": request_id,
+                "request": {
+                    "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }],
+                    "generationConfig": generation_config
+                },
+                "model": model,
+                "userAgent": "antigravity",
+                "requestType": request_type
+            });
+
+            InboundThinkingPipeline::align_official_envelope(&mut body);
+
+            let keys: Vec<&str> = body
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|s| s.as_str())
+                .collect();
+            assert_eq!(
+                keys,
+                vec![
+                    "project",
+                    "requestId",
+                    "request",
+                    "model",
+                    "userAgent",
+                    "requestType"
+                ]
+            );
+            assert_eq!(body["project"], "aicode-consumers");
+            assert_eq!(body["requestId"], request_id);
+            assert_eq!(body["model"], model);
+            assert_eq!(body["userAgent"], "antigravity");
+            assert_eq!(body["requestType"], request_type);
+            assert!(
+                body.get("enabledCreditTypes").is_none(),
+                "captured consumer envelopes must stay free of enabledCreditTypes"
+            );
+            if let Some(max_output_tokens) = max_output_tokens {
+                assert_eq!(
+                    body["request"]["generationConfig"]["maxOutputTokens"],
+                    max_output_tokens
+                );
+            }
+            assert_eq!(
+                body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "LOW"
+            );
+            assert_eq!(
+                body["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],
+                true
+            );
+        }
     }
 
     #[test]

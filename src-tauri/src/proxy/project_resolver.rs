@@ -298,6 +298,44 @@ mod tests {
         );
     }
 
+    fn workspace_teams_load_code_assist_fixture() -> Value {
+        serde_json::json!({
+            "currentTier": {
+                "id": "free-tier",
+                "name": "Antigravity"
+            },
+            "allowedTiers": [
+                { "id": "free-tier", "name": "Antigravity", "isDefault": true },
+                {
+                    "id": "standard-tier",
+                    "name": "Antigravity",
+                    "userDefinedCloudaicompanionProject": true,
+                    "usesGcpTos": true
+                }
+            ],
+            "cloudaicompanionProject": "aicode-consumers",
+            "gcpManaged": false,
+            "upgradeSubscriptionUri": "https://codeassist.google.com/upgrade",
+            "paidTier": {
+                "id": "ws-gemini-teams-standard-tier",
+                "name": "Gemini Teams Standard",
+                "description": "Gemini Teams Standard"
+            },
+            "isWorkspaceUser": true
+        })
+    }
+
+    #[test]
+    fn workspace_teams_load_project_fixture_resolves_consumer_project() {
+        let data = workspace_teams_load_code_assist_fixture();
+
+        assert_eq!(data["cloudaicompanionProject"], "aicode-consumers");
+        assert_eq!(data["paidTier"]["id"], "ws-gemini-teams-standard-tier");
+        assert_eq!(data["isWorkspaceUser"], true);
+        assert!(!should_retry_load_project_with_consumer_track(&data));
+        assert!(is_consumer_load_project_response(&data));
+    }
+
     #[tokio::test]
     async fn fetch_project_id_retries_with_consumer_track_on_google_tos_fallback() {
         use axum::{extract::Path, http::HeaderMap, routing::post, Router};

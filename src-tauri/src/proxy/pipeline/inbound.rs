@@ -3946,7 +3946,7 @@ impl InboundThinkingPipeline {
     /// 2. 处理计费与配额凭据标号 enabledCreditTypes (Protobuf 字段 8: enabled_credit_types):
     ///    - 消费级账号 (project 为 aicode-consumers) 严禁携带 enabledCreditTypes，予以彻底移除
     ///    - 企业 / GCP / PAYGO 账号 (project 为真实 GCP project) 保留或自动对齐 enabledCreditTypes: ["GOOGLE_ONE_AI"]
-    /// 3. 对齐统一 project ("aicode-consumers" 或自定义 GCP project)、userAgent ("antigravity") 与 requestType ("agent")
+    /// 3. 仅在调用方已提供 project 时对齐（"aicode-consumers" 或自定义 GCP project）；缺失时不臆造消费级 project，同时对齐 userAgent ("antigravity") 与 requestType ("agent")
     /// 4. 统一处理内部 request 拓扑对齐
     /// 5. 顶层键序严格对齐官方 Protobuf 字段序 (1..8):
     ///    project (1) -> requestId (2) -> request (3) -> model (4) -> userAgent (6) -> requestType (7) -> enabledCreditTypes (8) -> 其余
@@ -3978,12 +3978,17 @@ impl InboundThinkingPipeline {
             }
         }
 
-        // 4. 处理 project (默认对齐官方 aicode-consumers)
-        let project = body_obj
-            .remove("project")
-            .unwrap_or_else(|| json!("aicode-consumers"));
+        // 4. 处理 project：缺失时不得默认成消费级 project，否则企业账号可能被错误路由到 consumer track
+        let project = body_obj.remove("project").and_then(|value| match value {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| Value::String(trimmed.to_string()))
+            }
+            Value::Null => None,
+            other => Some(other),
+        });
 
-        let is_custom_gcp_project = project.as_str().map_or(false, |p| {
+        let is_custom_gcp_project = project.as_ref().and_then(Value::as_str).is_some_and(|p| {
             !p.is_empty() && p != "aicode-consumers" && p != "test-project" && p != "project-id"
         });
 
@@ -4074,7 +4079,9 @@ impl InboundThinkingPipeline {
         // 9. 顶层严格键序重排 (严格对齐官方 Protobuf field order 1..8):
         // 1: project -> 2: requestId -> 3: request -> 4: model -> 6: userAgent -> 7: requestType -> 8: enabledCreditTypes -> 其余未知
         let mut reordered = serde_json::Map::new();
-        reordered.insert("project".to_string(), project);
+        if let Some(project) = project {
+            reordered.insert("project".to_string(), project);
+        }
         if let Some(rid) = request_id {
             reordered.insert("requestId".to_string(), rid);
         }
