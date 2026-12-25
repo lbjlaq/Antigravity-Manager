@@ -223,11 +223,14 @@ fn append_managed_record(root: &Path, record: &ManagedDebugRecord) {
                 return;
             }
         }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&manifest_path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&manifest_path) {
             let _ = file.write_all(line.as_bytes());
         }
     }
@@ -290,7 +293,7 @@ fn prune_manifest_entries(root: &Path, removed_keys: &HashSet<String>) {
     } else {
         let mut out = kept.join("\n");
         out.push('\n');
-        let _ = std::fs::write(&manifest_path, out);
+        let _ = crate::utils::fs::write_atomic(&manifest_path, out.as_bytes());
     }
 }
 
@@ -613,10 +616,14 @@ async fn write_new_payload(
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
         let create = |path: &std::path::Path| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(path)
         };
         let (final_path, mut file) = match create(&path) {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1310,5 +1317,71 @@ mod tests {
             1,
             "new_dir file must remain untouched on stale confirmation"
         );
+    }
+
+    #[tokio::test]
+    async fn test_debug_payload_and_manifest_use_private_permissions_and_atomic_rewrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DebugLoggingConfig {
+            enabled: true,
+            output_dir: Some(tmp.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let payload_a = serde_json::json!({"step": 1});
+        let payload_b = serde_json::json!({"step": 2});
+        write_debug_payload(&cfg, Some("perm-a"), "original_request", &payload_a).await;
+        write_debug_payload(&cfg, Some("perm-b"), "original_request", &payload_b).await;
+
+        let manifest_path = manifest_file_path(tmp.path()).unwrap();
+        assert!(manifest_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let manifest_mode = std::fs::metadata(&manifest_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(manifest_mode, 0o600);
+
+            for entry in std::fs::read_dir(tmp.path()).unwrap().flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
+                }
+            }
+        }
+
+        // Remove one record to exercise atomic manifest rewrite
+        let records = load_managed_records(tmp.path());
+        assert_eq!(records.len(), 2);
+        let first_key = records.keys().next().unwrap().clone();
+        let mut removed = std::collections::HashSet::new();
+        removed.insert(first_key.clone());
+        prune_manifest_entries(tmp.path(), &removed);
+
+        let after = load_managed_records(tmp.path());
+        assert_eq!(after.len(), 1);
+        assert!(!after.contains_key(&first_key));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let manifest_mode = std::fs::metadata(&manifest_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(manifest_mode, 0o600);
+        }
+
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
     }
 }
