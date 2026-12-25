@@ -45,6 +45,14 @@ impl QuotaClient {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_client(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            ua: "am-core-test".to_string(),
+        }
+    }
+
     /// 第一步：通过 loadCodeAssist 拉取账号激活的项目 Project ID 与订阅等级 (paidTier / currentTier)
     pub async fn fetch_project_and_tier(
         &self,

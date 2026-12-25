@@ -549,37 +549,62 @@ impl AntigravityManager {
             if !refreshed_token.refresh_token.trim().is_empty() {
                 account.token.refresh_token = refreshed_token.refresh_token;
             }
+            // 立即落盘：后续配额请求可能因网络异常失败或进程被终止，不能丢弃已换取的新令牌
+            if !self
+                .storage
+                .save_primary_token(account_id, &account.token)?
+            {
+                return Err(anyhow!("Account not found: {}", account_id));
+            }
         }
 
         // 1.5 双通道同步保活：若存在 channel_tokens 且子通道令牌即将过期，按各自对应的 Client ID 顺带刷新（失败不阻塞主流程）
-        if let Some(channels) = account.token.channel_tokens.as_mut() {
-            for (ch_key, ch_tok) in channels.iter_mut() {
-                if ch_tok.refresh_token.trim().is_empty() {
-                    continue;
-                }
-                let ch_need_refresh = match ch_tok.expiry_timestamp {
-                    Some(exp) => ch_tok.access_token.trim().is_empty() || (exp - now) < 300,
-                    None => true,
-                };
-                if ch_need_refresh {
-                    if let Ok(new_tok) = self
-                        .oauth
-                        .refresh_access_token_with_client(
-                            &ch_tok.refresh_token,
-                            Some(ch_key.as_str()),
-                        )
-                        .await
-                    {
-                        ch_tok.access_token = new_tok.access_token;
-                        ch_tok.expires_in = new_tok.expires_in;
-                        ch_tok.expiry_timestamp = new_tok.expiry_timestamp;
-                        if new_tok.id_token.is_some() {
-                            ch_tok.id_token = new_tok.id_token;
-                        }
-                        if !new_tok.refresh_token.trim().is_empty() {
-                            ch_tok.refresh_token = new_tok.refresh_token;
-                        }
-                    }
+        let channel_keys: Vec<String> = account
+            .token
+            .channel_tokens
+            .iter()
+            .flat_map(|channels| channels.keys().cloned())
+            .collect();
+        for ch_key in channel_keys {
+            let Some(ch_tok) = account
+                .token
+                .channel_tokens
+                .as_mut()
+                .and_then(|channels| channels.get_mut(&ch_key))
+            else {
+                continue;
+            };
+            if ch_tok.refresh_token.trim().is_empty() {
+                continue;
+            }
+            let ch_need_refresh = match ch_tok.expiry_timestamp {
+                Some(exp) => ch_tok.access_token.trim().is_empty() || (exp - now) < 300,
+                None => true,
+            };
+            if !ch_need_refresh {
+                continue;
+            }
+            let Ok(new_tok) = self
+                .oauth
+                .refresh_access_token_with_client(&ch_tok.refresh_token, Some(ch_key.as_str()))
+                .await
+            else {
+                continue;
+            };
+            ch_tok.access_token = new_tok.access_token;
+            ch_tok.expires_in = new_tok.expires_in;
+            ch_tok.expiry_timestamp = new_tok.expiry_timestamp;
+            if new_tok.id_token.is_some() {
+                ch_tok.id_token = new_tok.id_token;
+            }
+            if !new_tok.refresh_token.trim().is_empty() {
+                ch_tok.refresh_token = new_tok.refresh_token;
+            }
+            match self.storage.save_channel_token(account_id, &ch_key, ch_tok) {
+                Ok(true) => {}
+                Ok(false) => return Err(anyhow!("Account not found: {}", account_id)),
+                Err(e) => {
+                    tracing::warn!("Failed to save refreshed channel token {}: {}", ch_key, e)
                 }
             }
         }
@@ -1719,6 +1744,204 @@ struct HostCredentialSignals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本地 OAuth 令牌端点：第 N 次请求返回 `access-N` / `refresh-N`，并记录应答前磁盘上的主 access_token
+    async fn spawn_token_endpoint(
+        storage: Arc<storage::StorageManager>,
+        delete_account: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let saved_before_reply = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&saved_before_reply);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut body_len = 0;
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap() > 2 {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            body_len = value.trim().parse().unwrap();
+                        }
+                    }
+                    line.clear();
+                }
+                let mut request_body = vec![0u8; body_len];
+                stream.read_exact(&mut request_body).await.unwrap();
+
+                let saved = storage.get_account("acc-1").unwrap().unwrap();
+                let n = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(saved.token.access_token);
+                    seen.len()
+                };
+                if delete_account {
+                    storage.delete_account("acc-1").unwrap();
+                }
+                let body = format!(
+                    r#"{{"access_token":"access-{n}","refresh_token":"refresh-{n}","expires_in":3600}}"#
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, saved_before_reply)
+    }
+
+    /// 所有配额端点均解析到立即断开连接的本地端口，模拟断网
+    async fn offline_quota_client() -> quota::QuotaClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let mut client = reqwest::Client::builder().no_proxy();
+        for host in [
+            "daily-cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+        ] {
+            client = client.resolve(host, addr);
+        }
+        quota::QuotaClient::with_client(client.build().unwrap())
+    }
+
+    #[tokio::test]
+    async fn refreshed_tokens_survive_a_failed_quota_request() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let storage = Arc::new(storage::StorageManager::with_dir(root.clone()).unwrap());
+        let (token_url, saved_before_reply) =
+            spawn_token_endpoint(Arc::clone(&storage), false).await;
+        let manager = AntigravityManager {
+            storage: Arc::clone(&storage),
+            oauth: Arc::new(auth::OAuthClient::with_token_url(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                token_url,
+            )),
+            quota: Arc::new(offline_quota_client().await),
+        };
+        let expired = serde_json::json!({
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "expiry_timestamp": 1,
+        });
+        let mut token = expired.clone();
+        token["channel_tokens"] = serde_json::json!({ auth::BUILTIN_UNIFIED_CLIENT_KEY: expired });
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id": "acc-1",
+            "email": "user@example.test",
+            "token": token,
+        }))
+        .unwrap();
+        storage.save_account(&account).unwrap();
+
+        let err = manager.refresh_account_quota("acc-1").await.unwrap_err();
+        assert!(err.to_string().contains("Transient error"), "{err}");
+
+        // 刷新子通道之前，主令牌必须已经落盘
+        assert_eq!(
+            *saved_before_reply.lock().unwrap(),
+            ["old-access", "access-1"]
+        );
+        let now = chrono::Utc::now().timestamp();
+        let saved = storage.get_account("acc-1").unwrap().unwrap().token;
+        assert_eq!(saved.access_token, "access-1");
+        assert_eq!(saved.refresh_token, "refresh-1");
+        assert!(saved.expiry_timestamp.unwrap() > now);
+        let channel = &saved.channel_tokens.unwrap()[auth::BUILTIN_UNIFIED_CLIENT_KEY];
+        assert_eq!(channel.access_token, "access-2");
+        assert_eq!(channel.refresh_token, "refresh-2");
+        assert!(channel.expiry_timestamp.unwrap() > now);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn refresh_stops_when_the_account_is_deleted_meanwhile() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let storage = Arc::new(storage::StorageManager::with_dir(root.clone()).unwrap());
+        let (token_url, _) = spawn_token_endpoint(Arc::clone(&storage), true).await;
+        let manager = AntigravityManager {
+            storage: Arc::clone(&storage),
+            oauth: Arc::new(auth::OAuthClient::with_token_url(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                token_url,
+            )),
+            quota: Arc::new(offline_quota_client().await),
+        };
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id": "acc-1",
+            "email": "user@example.test",
+            "token": { "access_token": "old", "refresh_token": "old", "expiry_timestamp": 1 },
+        }))
+        .unwrap();
+        storage.save_account(&account).unwrap();
+
+        let err = manager.refresh_account_quota("acc-1").await.unwrap_err();
+        assert_eq!(err.to_string(), "Account not found: acc-1");
+        assert!(storage.get_account("acc-1").unwrap().is_none());
+        assert!(storage.list_account_summaries().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saving_a_token_keeps_concurrent_changes_and_deletions() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let storage = storage::StorageManager::with_dir(root.clone()).unwrap();
+        let stale: Account = serde_json::from_value(serde_json::json!({
+            "id": "acc-1",
+            "email": "user@example.test",
+            "token": {
+                "access_token": "primary-old",
+                "refresh_token": "primary-old",
+                "channel_tokens": { "a": { "access_token": "a-old", "refresh_token": "a-old" } },
+            },
+        }))
+        .unwrap();
+
+        // 刷新期间，另一处修改了标签、主令牌，并新增了子通道 b
+        let mut latest = stale.clone();
+        latest.tags = vec!["work".into()];
+        latest.token.access_token = "primary-latest".into();
+        let channels = latest.token.channel_tokens.as_mut().unwrap();
+        let mut channel_b = channels["a"].clone();
+        channel_b.access_token = "b-latest".into();
+        channels.insert("b".into(), channel_b);
+        storage.save_account(&latest).unwrap();
+        let load = || storage.get_account("acc-1").unwrap().unwrap();
+
+        // 保存子通道 a 不得用旧快照覆盖主令牌
+        let mut channel_a = stale.token.channel_tokens.as_ref().unwrap()["a"].clone();
+        channel_a.access_token = "a-new".into();
+        assert!(storage
+            .save_channel_token("acc-1", "a", &channel_a)
+            .unwrap());
+        assert_eq!(load().token.access_token, "primary-latest");
+
+        // 保存主令牌不得用旧快照覆盖子通道
+        let mut primary = stale.token.clone();
+        primary.access_token = "primary-new".into();
+        assert!(storage.save_primary_token("acc-1", &primary).unwrap());
+        let saved = load();
+        assert_eq!(saved.tags, ["work"]);
+        assert_eq!(saved.token.access_token, "primary-new");
+        let channels = saved.token.channel_tokens.unwrap();
+        assert_eq!(channels["a"].access_token, "a-new");
+        assert_eq!(channels["b"].access_token, "b-latest");
+
+        // 刷新期间账号被删除，不得重新创建
+        storage.delete_account("acc-1").unwrap();
+        assert!(!storage.save_primary_token("acc-1", &primary).unwrap());
+        assert!(!storage
+            .save_channel_token("acc-1", "a", &channel_a)
+            .unwrap());
+        assert!(storage.get_account("acc-1").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn portable_export_respects_selection_and_cached_plus() {
