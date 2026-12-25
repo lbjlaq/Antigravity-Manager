@@ -486,7 +486,11 @@ async fn exchange_code_once(
             .map_err(|e| (None, e))?;
         (client, strict, None)
     } else {
-        (crate::utils::http::get_long_standard_client(), false, None)
+        (
+            crate::utils::http::build_ephemeral_standard_client(60),
+            false,
+            None,
+        )
     };
 
     let params = [
@@ -681,7 +685,11 @@ async fn refresh_access_token_once(
             .map_err(|e| (None, e))?;
         (client, strict, None)
     } else {
-        (crate::utils::http::get_long_standard_client(), false, None)
+        (
+            crate::utils::http::get_long_standard_client_for_account(account_id),
+            false,
+            None,
+        )
     };
 
     let params = [
@@ -884,7 +892,11 @@ pub async fn get_user_info_with_options(
         let client = pool.try_get_effective_client(account_id, 15).await?;
         (client, strict, None)
     } else {
-        (crate::utils::http::get_client(), false, None)
+        (
+            crate::utils::http::get_client_for_account(account_id),
+            false,
+            None,
+        )
     };
 
     let response = client

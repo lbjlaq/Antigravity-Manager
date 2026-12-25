@@ -27,6 +27,24 @@ pub fn is_consumer_project(project_id: Option<&str>) -> bool {
     project_id == Some(CONSUMER_PROJECT_ID)
 }
 
+/// Returns `true` for consumer Google accounts (Gmail/Googlemail or blank/unknown).
+pub fn is_consumer_email(email: &str) -> bool {
+    let normalized = email.trim().to_ascii_lowercase();
+    normalized.is_empty()
+        || normalized.ends_with("@gmail.com")
+        || normalized.ends_with("@googlemail.com")
+}
+
+/// Returns the consumer fallback project ID for consumer accounts, and `None`
+/// for enterprise/Workspace accounts that must resolve their own project.
+pub fn fallback_project_id_for_email(email: Option<&str>) -> Option<&'static str> {
+    let is_consumer = match email {
+        Some(email) => is_consumer_email(email),
+        None => true,
+    };
+    is_consumer.then_some(CONSUMER_PROJECT_ID)
+}
+
 /// Returns the required `X-Aicode-Account-Track` header value for a project ID,
 /// or `None` when the header must be omitted (e.g., enterprise/GCP accounts).
 pub fn account_track_header_value(project_id: Option<&str>) -> Option<&'static str> {
@@ -127,6 +145,30 @@ mod tests {
         );
         assert_eq!(account_track_header_value(Some("my-gcp-project")), None);
         assert_eq!(account_track_header_value(None), None);
+    }
+
+    #[test]
+    fn fallback_project_only_applies_to_consumer_accounts() {
+        assert_eq!(
+            fallback_project_id_for_email(Some("alice@gmail.com")),
+            Some(CONSUMER_PROJECT_ID)
+        );
+        assert_eq!(
+            fallback_project_id_for_email(Some(" Alice@GoogleMail.com ")),
+            Some(CONSUMER_PROJECT_ID)
+        );
+        assert_eq!(
+            fallback_project_id_for_email(Some("")),
+            Some(CONSUMER_PROJECT_ID)
+        );
+        assert_eq!(
+            fallback_project_id_for_email(None),
+            Some(CONSUMER_PROJECT_ID)
+        );
+        assert_eq!(
+            fallback_project_id_for_email(Some("dev@corp.example")),
+            None
+        );
     }
 
     #[test]

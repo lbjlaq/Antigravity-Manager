@@ -115,7 +115,10 @@ pub async fn fetch_project_id_with_options(
             None,
         )
     } else {
-        (crate::utils::http::get_standard_client(), None)
+        (
+            crate::utils::http::get_standard_client_for_account(account_id),
+            None,
+        )
     };
     let health_tracker = crate::proxy::upstream::client::get_global_endpoint_health();
     fetch_project_id_from_endpoints(

@@ -46,7 +46,6 @@ const QUOTA_SUMMARY_ENDPOINTS: [&str; 2] = [
 const NEAR_READY_THRESHOLD: i32 = 95;
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY_SECS: u64 = 30;
-const DEFAULT_PROJECT_ID: &str = "bamboo-precept-lgxtn";
 
 fn active_persisted_model_limit<'a>(
     limits: &'a std::collections::HashMap<String, crate::models::account::LiveLimitStatus>,
@@ -393,7 +392,7 @@ async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_client(account_id, 15).await
     } else {
-        crate::utils::http::get_client()
+        crate::utils::http::get_client_for_account(account_id)
     }
 }
 
@@ -402,7 +401,7 @@ async fn create_standard_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_standard_client(account_id, 15).await
     } else {
-        crate::utils::http::get_standard_client()
+        crate::utils::http::get_standard_client_for_account(account_id)
     }
 }
 
@@ -412,7 +411,7 @@ async fn create_long_standard_client(account_id: Option<&str>) -> rquest::Client
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_standard_client(account_id, 60).await
     } else {
-        crate::utils::http::get_long_standard_client()
+        crate::utils::http::get_long_standard_client_for_account(account_id)
     }
 }
 
@@ -733,10 +732,22 @@ pub(crate) async fn fetch_quota_from_endpoints(
 ) -> crate::error::AppResult<(QuotaData, Option<String>)> {
     use crate::error::AppError;
 
-    // The quota APIs can return a misleading full quota (and the summary endpoint can deny
-    // the request) when `project` is omitted for FREE accounts. Keep the fallback aligned
-    // with the inference gateway while retaining `None` as the account's stored project ID.
-    let payload = json!({ "project": project_id.as_deref().unwrap_or(DEFAULT_PROJECT_ID) });
+    // Consumer accounts need the consumer project fallback to avoid a misleading full quota
+    // when `project` is omitted; enterprise accounts must resolve their own project and must
+    // never borrow the consumer project.
+    let effective_project = project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            crate::modules::credential_contract::fallback_project_id_for_email(Some(email))
+                .map(str::to_owned)
+        });
+    let payload = match effective_project.as_deref() {
+        Some(pid) => json!({ "project": pid }),
+        None => json!({}),
+    };
 
     let mut last_error: Option<AppError> = None;
     let candidate_endpoints = health_tracker.get_ordered_endpoints(quota_endpoints);
@@ -754,7 +765,7 @@ pub(crate) async fn fetch_quota_from_endpoints(
             );
         match with_consumer_track(
             request,
-            crate::modules::credential_contract::is_consumer_project(project_id.as_deref()),
+            crate::modules::credential_contract::is_consumer_project(effective_project.as_deref()),
         )
         .json(&payload)
         .send()
@@ -1692,7 +1703,18 @@ pub async fn get_valid_token_for_warmup(
     } else {
         let (project_id, _, _) =
             fetch_project_id(&token.access_token, &account.email, Some(&account.id)).await;
-        project_id.unwrap_or_else(|| "bamboo-precept-lgxtn".to_string())
+        match project_id.or_else(|| {
+            crate::modules::credential_contract::fallback_project_id_for_email(Some(&account.email))
+                .map(str::to_owned)
+        }) {
+            Some(pid) => pid,
+            None => {
+                return Err(format!(
+                    "账号 {} 缺少可用的 project_id，无法执行预热",
+                    account.email
+                ))
+            }
+        }
     };
 
     Ok((token.access_token, final_pid))
@@ -2980,12 +3002,12 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let mut account = crate::models::account::Account::new(
             account_id.to_string(),
-            "quota-test@example.invalid".to_string(),
+            "quota-test@gmail.com".to_string(),
             crate::models::token::TokenData::new(
                 "fixture-access-token".to_string(),
                 "fixture-refresh-token".to_string(),
                 3600,
-                Some("quota-test@example.invalid".to_string()),
+                Some("quota-test@gmail.com".to_string()),
                 None,
                 None,
                 false,
@@ -3035,7 +3057,10 @@ mod tests {
                 "/models/:quota",
                 post(
                     |Path(case): Path<String>, Json(payload): Json<serde_json::Value>| async move {
-                        assert_eq!(payload["project"], DEFAULT_PROJECT_ID);
+                        assert_eq!(
+                            payload["project"],
+                            crate::modules::credential_contract::CONSUMER_PROJECT_ID
+                        );
                         let model = match case.as_str() {
                             "unknown" => json!({}),
                             "epoch" => json!({"quotaInfo":{"resetTime":"1970-01-01T00:00:00Z"}}),
@@ -3080,7 +3105,7 @@ mod tests {
                     &[&models],
                     &summaries,
                     "fixture-token",
-                    "quota-test@example.invalid",
+                    "quota-test@gmail.com",
                     None,
                     None,
                     None,
@@ -3115,7 +3140,7 @@ mod tests {
                 &[&full_models],
                 &[&summary],
                 "fixture-token",
-                "quota-test@example.invalid",
+                "quota-test@gmail.com",
                 Some(account_id),
                 None,
                 None,
@@ -3142,7 +3167,7 @@ mod tests {
                     &endpoints,
                     &[&summary],
                     "fixture-token",
-                    "quota-test@example.invalid",
+                    "quota-test@gmail.com",
                     None,
                     None,
                     None,
@@ -3167,6 +3192,67 @@ mod tests {
             );
         }
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_quota_omits_project_and_consumer_track_for_enterprise_without_project() {
+        use axum::{extract::Json, http::HeaderMap, routing::post, Router};
+        use std::time::Duration;
+
+        let app = Router::new().route(
+            "/quota",
+            post(
+                |headers: HeaderMap, Json(payload): Json<serde_json::Value>| async move {
+                    assert!(
+                        payload.get("project").is_none(),
+                        "enterprise account without project must not send project: {payload}"
+                    );
+                    assert!(
+                        headers
+                            .get(crate::modules::credential_contract::ACCOUNT_TRACK_HEADER_LOWER)
+                            .is_none(),
+                        "enterprise account must not send consumer track header"
+                    );
+                    axum::Json(json!({
+                        "models": {
+                            "gemini-3.8-flash": { "quotaInfo": { "remainingFraction": 1.0 } }
+                        },
+                        "groups": []
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let health =
+            crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+        let endpoint = format!("http://{address}/quota");
+
+        let (quota, stored_project) = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_quota_from_endpoints(
+                &client,
+                &health,
+                &[&endpoint],
+                &[&endpoint],
+                "fixture-token",
+                "dev@corp.example",
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("enterprise quota request timed out")
+        .unwrap();
+
+        assert_eq!(quota.models.len(), 1);
+        assert_eq!(quota.models[0].percentage, 100);
+        assert_eq!(stored_project, None);
         server.abort();
     }
 

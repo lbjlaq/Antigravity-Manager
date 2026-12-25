@@ -2469,13 +2469,9 @@ pub fn resolve_official_fingerprint_for_account(
     email: Option<&str>,
 ) -> (&'static str, &'static str) {
     let is_enterprise = match token {
-        Some(t) => !t.email.ends_with("@gmail.com") && !t.email.ends_with("@googlemail.com"),
-        None => email.is_some_and(|email| {
-            let normalized = email.trim().to_ascii_lowercase();
-            !normalized.is_empty()
-                && !normalized.ends_with("@gmail.com")
-                && !normalized.ends_with("@googlemail.com")
-        }),
+        Some(t) => !crate::modules::credential_contract::is_consumer_email(&t.email),
+        None => email
+            .is_some_and(|email| !crate::modules::credential_contract::is_consumer_email(email)),
     };
     if is_enterprise {
         ("jetski", "JETSKI")
