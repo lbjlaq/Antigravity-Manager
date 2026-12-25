@@ -3942,6 +3942,79 @@ mod tests {
             None => std::env::remove_var("ABV_DATA_DIR"),
         }
     }
+
+    #[test]
+    fn dual_channel_terminal_invalid_grant_disables_while_non_terminal_preserves() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let mut account = create_probe_test_account("dual-invalid-grant");
+        let legacy = TokenData::new(
+            "legacy-access".into(),
+            "rt-legacy".into(),
+            3600,
+            Some(account.email.clone()),
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(
+            crate::modules::oauth::BUILTIN_ENTERPRISE_CLIENT_KEY.into(),
+        ));
+        account.token.oauth_client_key =
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.into());
+        account.token.refresh_token = "rt-unified".into();
+        account.token.merge_authorization(&legacy);
+        save_account(&account).unwrap();
+
+        let partial_err = "invalid_grant: Token has been expired or revoked";
+        assert!(
+            !crate::modules::oauth::is_terminal_invalid_grant_for_token(
+                &account.token,
+                partial_err
+            ),
+            "non-terminal invalid_grant on dual-channel account must not disable"
+        );
+
+        let terminal_err = format!(
+            "{} ({}: antigravity_unified, antigravity_enterprise)",
+            partial_err,
+            crate::modules::oauth::ALL_OAUTH_CHANNELS_INVALID_GRANT_MARKER
+        );
+        assert!(
+            crate::modules::oauth::is_terminal_invalid_grant_for_token(
+                &account.token,
+                &terminal_err
+            ),
+            "all-channels invalid_grant must be treated as terminal"
+        );
+        assert!(super::mark_account_disabled_for_invalid_grant(
+            &mut account,
+            &terminal_err,
+            "account switch",
+        ));
+        let reloaded = load_account(&account.id).unwrap();
+        assert!(reloaded.disabled);
+        let index = load_account_index().unwrap();
+        assert!(
+            index
+                .accounts
+                .iter()
+                .find(|s| s.id == account.id)
+                .unwrap()
+                .disabled
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
 }
 
 /// Global account write lock to prevent corruption during concurrent operations
@@ -5553,9 +5626,9 @@ async fn prepare_account_for_switch(
     let fresh_token = match refresh_switch_view(&account, scope).await {
         Ok(token) => token,
         Err(e) => {
-            if is_account_access_blocked_message(&e)
-                && !(account.token.has_independent_channel() && e.contains("invalid_grant"))
-            {
+            if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
+                mark_account_disabled_for_invalid_grant(&mut account, &e, "account switch");
+            } else if is_account_access_blocked_message(&e) && !e.contains("invalid_grant") {
                 persist_validation_block(&mut account, &e).await?;
             }
             return Err(format_switch_refresh_error(&e));
@@ -5564,9 +5637,10 @@ async fn prepare_account_for_switch(
 
     // Persist profile/project changes against the stored primary, not the client view.
     let mut fresh_token = fresh_token;
-    let projected = fresh_token.oauth_client_key != account.token.oauth_client_key;
+    let stored_token = load_account(account_id)?.token;
+    let projected = fresh_token.oauth_client_key != stored_token.oauth_client_key;
     if projected {
-        account.token = load_account(account_id)?.token;
+        account.token = stored_token;
     } else {
         account.token = fresh_token.clone();
         ensure_enterprise_project_ready(&mut account).await?;
@@ -6597,7 +6671,7 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
         {
             Ok(t) => t,
             Err(e) => {
-                if e.contains("invalid_grant") && !account.token.has_independent_channel() {
+                if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
                     mark_account_disabled_for_invalid_grant(
                         &mut account,
                         &e,
@@ -6624,7 +6698,7 @@ pub async fn preflight_account_for_cli_switch(account_id: &str) -> Result<Accoun
             let new_token = refresh_stored(&account, oauth::RefreshScope::Forced)
                 .await
                 .map_err(|e| {
-                    if e.contains("invalid_grant") && !account.token.has_independent_channel() {
+                    if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
                         mark_account_disabled_for_invalid_grant(
                             &mut account,
                             &e,
@@ -8523,7 +8597,7 @@ where
     let token = match refresh_stored(account, oauth::RefreshScope::Quota).await {
         Ok(t) => t,
         Err(e) => {
-            if e.contains("invalid_grant") && !account.token.has_independent_channel() {
+            if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
                 mark_account_disabled_for_invalid_grant(account, &e, "token refresh (quota check)");
             }
             return Err(AppError::OAuth(e));
@@ -8669,7 +8743,7 @@ where
                 let new_token = match refresh_stored(account, oauth::RefreshScope::Forced).await {
                     Ok(t) => t,
                     Err(e) => {
-                        if e.contains("invalid_grant") && !account.token.has_independent_channel() {
+                        if oauth::is_terminal_invalid_grant_for_token(&account.token, &e) {
                             mark_account_disabled_for_invalid_grant(
                                 account,
                                 &e,
