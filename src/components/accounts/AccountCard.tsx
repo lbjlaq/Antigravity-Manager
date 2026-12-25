@@ -18,6 +18,7 @@ import { copyToClipboard } from '../../utils/clipboard';
 import AccountSwitchMenu from './AccountSwitchMenu';
 import { QoSStatusBadge } from './QoSStatusBadge';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
+import { useNowTick } from '../../hooks/useNowTick';
 import { getGroupQuotaSummaries, formatFlagshipBadgeLabel } from '../../utils/quotaDisplay';
 import { isValidationBlockActive } from '../../utils/accountStatus';
 import { parseTags } from '../../utils/tagUtils';
@@ -102,10 +103,11 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
         }
     };
 
+    const nowMs = useNowTick();
     const tier = useMemo(() => getAccountTier(account), [account]);
     const groupSummaries = useMemo(() => {
-        return getGroupQuotaSummaries(account.quota?.quota_groups, account.quota?.models, tier);
-    }, [account.quota?.quota_groups, account.quota?.models, tier]);
+        return getGroupQuotaSummaries(account.quota?.quota_groups, account.quota?.models, tier, nowMs);
+    }, [account.quota?.quota_groups, account.quota?.models, tier, nowMs]);
 
     const modelCapabilities = useMemo(() => {
         const supported = Array.from(new Set(groupSummaries.flatMap(s => s.supportedModels || [])));

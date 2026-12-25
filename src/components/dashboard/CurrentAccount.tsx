@@ -16,6 +16,7 @@ import {
 import { Account, getAccountTier, ActiveClientsStatus } from '../../types/account';
 import { useTranslation } from 'react-i18next';
 import { getGroupQuotaSummaries, GroupQuotaSummary } from '../../utils/quotaDisplay';
+import { useNowTick } from '../../hooks/useNowTick';
 import { GroupQuotaCard } from '../accounts/GroupQuotaCard';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { parseTags } from '../../utils/tagUtils';
@@ -48,6 +49,7 @@ function CurrentAccount({
     onSwitch
 }: CurrentAccountProps) {
     const { t } = useTranslation();
+    const nowMs = useNowTick();
 
     const [internalTab, setInternalTab] = useState<ClientTab>(() =>
         resolveInitialClientTarget(activeClients)
@@ -115,7 +117,8 @@ function CurrentAccount({
         ? getGroupQuotaSummaries(
               displayedAccount.quota?.quota_groups,
               displayedAccount.quota?.models,
-              tier
+              tier,
+              nowMs
           ).filter((s) => {
               if (s.key !== 'claude') return true;
               if (hideClaudeGptQuota) return false;
