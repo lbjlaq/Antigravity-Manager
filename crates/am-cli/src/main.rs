@@ -55,7 +55,11 @@ enum Commands {
 
     /// 👤 Show currently active accounts across all host targets (alias: whoami)
     #[command(alias = "whoami")]
-    Current,
+    Current {
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+    },
 
     /// ⚡ Switch active account for a SPECIFIC target host (alias: use)
     #[command(alias = "use")]
@@ -573,8 +577,8 @@ async fn run(cli: Cli) -> Result<()> {
             };
             handle_list(&manager, tag.as_deref(), healthy, sort_order, json)?;
         }
-        Some(Commands::Current) => {
-            handle_current(&manager)?;
+        Some(Commands::Current { json }) => {
+            handle_current(&manager, json)?;
         }
         Some(Commands::Toolbox { action }) => {
             handle_toolbox(action)?;
@@ -1361,8 +1365,17 @@ fn handle_toolbox(action: ToolboxAction) -> Result<()> {
     Ok(())
 }
 
-fn handle_current(manager: &AntigravityManager) -> Result<()> {
+fn render_current_json(hosts: &am_core::types::ActiveHostStatus) -> Result<String> {
+    Ok(serde_json::to_string_pretty(hosts)?)
+}
+
+fn handle_current(manager: &AntigravityManager, json: bool) -> Result<()> {
     let hosts = manager.get_active_hosts();
+    if json {
+        println!("{}", render_current_json(&hosts)?);
+        return Ok(());
+    }
+
     let mut table = Table::new();
     table.load_preset(UTF8_FULL);
     table.apply_modifier(UTF8_ROUND_CORNERS);
@@ -2488,4 +2501,52 @@ fn handle_import(manager: &AntigravityManager, input: &str, overwrite: bool) -> 
     );
     println!("  • Skipped:      {}", report.skipped.to_string().dimmed());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_accepts_json_flag_and_alias() {
+        for (args, expected) in [
+            (&["am", "current"][..], false),
+            (&["am", "current", "--json"][..], true),
+            (&["am", "whoami"][..], false),
+            (&["am", "whoami", "--json"][..], true),
+        ] {
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Commands::Current { json }) => assert_eq!(json, expected, "{args:?}"),
+                _ => panic!("{args:?} did not parse as current"),
+            }
+        }
+    }
+
+    #[test]
+    fn current_json_reports_every_host() {
+        let hosts = am_core::types::ActiveHostStatus {
+            app_account: Some("app@example.test".into()),
+            app_running: true,
+            app_version: Some("2.40.0".into()),
+            agy_account: Some("agy@example.test".into()),
+            ..Default::default()
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&render_current_json(&hosts).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "app_account": "app@example.test",
+                "app_running": true,
+                "app_version": "2.40.0",
+                "ide_account": null,
+                "ide_running": false,
+                "ide_version": null,
+                "plugin_account": null,
+                "plugin_running": false,
+                "agy_account": "agy@example.test",
+                "agy_running": false,
+            })
+        );
+    }
 }
