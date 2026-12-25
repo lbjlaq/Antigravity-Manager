@@ -931,7 +931,168 @@ pub async fn get_user_info(
     get_user_info_with_options(access_token, account_id, None).await
 }
 
-use crate::models::TokenData;
+use crate::models::{token::ChannelToken, TokenData};
+
+pub const ALL_OAUTH_CHANNELS_INVALID_GRANT_MARKER: &str = "all OAuth channels invalid_grant";
+
+pub fn is_terminal_invalid_grant_for_token(token: &TokenData, err: &str) -> bool {
+    let is_invalid_grant = err.contains("\"invalid_grant\"") || err.contains("invalid_grant");
+    if !is_invalid_grant {
+        return false;
+    }
+    !token.has_independent_channel() || err.contains(ALL_OAUTH_CHANNELS_INVALID_GRANT_MARKER)
+}
+
+fn is_promotable_sibling(token: &TokenData, sibling_key: &str, sibling: &ChannelToken) -> bool {
+    if sibling.is_gcp_tos != token.is_gcp_tos {
+        return false;
+    }
+    if !token.is_gcp_tos && sibling_key == BUILTIN_GCP_CLIENT_KEY {
+        return false;
+    }
+    true
+}
+
+async fn try_failover_after_primary_invalid_grant<F, Fut>(
+    token: &TokenData,
+    primary_key: &str,
+    primary_before: &ChannelToken,
+    primary_err: String,
+    exchange: &mut F,
+) -> Result<TokenData, String>
+where
+    F: FnMut(String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<TokenResponse, String>>,
+{
+    let mut candidates: Vec<(String, ChannelToken)> = Vec::new();
+    for (sib_key, ch) in token.channel_tokens.iter().flatten() {
+        if ch.refresh_token.trim().is_empty() || ch.same_grant(primary_before) {
+            continue;
+        }
+        if let Some((_, existing)) = candidates
+            .iter_mut()
+            .find(|(k, v)| compatible_keys(k, sib_key) && v.same_grant(ch))
+        {
+            if !ch.access_token.is_empty()
+                && (existing.access_token.is_empty()
+                    || ch.expiry_timestamp > existing.expiry_timestamp)
+            {
+                existing.copy_credentials(ch);
+            }
+        } else {
+            candidates.push((sib_key.clone(), ch.clone()));
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err(primary_err);
+    }
+
+    if !token.is_gcp_tos {
+        candidates.sort_by_key(|(k, _)| {
+            if k == BUILTIN_UNIFIED_CLIENT_KEY {
+                0
+            } else {
+                1
+            }
+        });
+    }
+
+    let mut all_siblings_invalid_grant = true;
+    let mut dead_keys: Vec<String> = vec![primary_key.to_string()];
+    let mut dead_grants: Vec<(String, ChannelToken)> = Vec::new();
+
+    for (sib_key, mut sib_grant) in candidates {
+        if !is_promotable_sibling(token, &sib_key, &sib_grant) {
+            // Never cross-promote GCP-TOS and consumer grants, and never discard a
+            // potentially rotated refresh token from an unpromotable sibling.
+            all_siblings_invalid_grant = false;
+            continue;
+        }
+
+        let sib_before = sib_grant.clone();
+        match exchange(sib_grant.refresh_token.clone(), Some(sib_key.clone())).await {
+            Ok(resp) => {
+                sib_grant.access_token = resp.access_token;
+                sib_grant.expires_in = resp.expires_in;
+                sib_grant.expiry_timestamp = chrono::Utc::now().timestamp() + resp.expires_in;
+                if let Some(rt) = resp.refresh_token.filter(|s| !s.trim().is_empty()) {
+                    sib_grant.refresh_token = rt;
+                }
+                if let Some(id) = resp.id_token {
+                    sib_grant.id_token = Some(id);
+                }
+                if !resp.token_type.is_empty() {
+                    sib_grant.token_type = resp.token_type;
+                }
+
+                let resolved_key = resp
+                    .oauth_client_key
+                    .filter(|k| {
+                        !k.trim().is_empty() && (token.is_gcp_tos || k != BUILTIN_GCP_CLIENT_KEY)
+                    })
+                    .unwrap_or_else(|| sib_key.clone());
+
+                let mut promoted = token.clone();
+                promoted.set_primary(&sib_grant);
+                promoted.oauth_client_key = Some(resolved_key.clone());
+
+                // Retain `Some(channels)` with the dead primary (and any confirmed-dead
+                // siblings) purged so `commit_refresh` overwrites `doc["token"]["channel_tokens"]`
+                // instead of leaving stale JSON.
+                let mut channels = promoted.channel_tokens.take().unwrap_or_default();
+                channels.retain(|k, ch| {
+                    !(compatible_keys(primary_key, k) && ch.same_grant(primary_before))
+                        && !dead_grants
+                            .iter()
+                            .any(|(dk, dg)| compatible_keys(dk, k) && ch.same_grant(dg))
+                });
+                let mut updated_existing = false;
+                for (k, ch) in channels.iter_mut() {
+                    if compatible_keys(&sib_key, k) && ch.same_grant(&sib_before) {
+                        ch.copy_credentials(&sib_grant);
+                        updated_existing = true;
+                    }
+                }
+                if !updated_existing || !channels.contains_key(&resolved_key) {
+                    channels.insert(resolved_key.clone(), sib_grant);
+                }
+                promoted.channel_tokens = Some(channels);
+
+                tracing::warn!(
+                    "Primary OAuth channel {} returned invalid_grant; automatically promoted live sibling channel {}",
+                    primary_key,
+                    resolved_key
+                );
+                return Ok(promoted);
+            }
+            Err(sib_err) => {
+                if sib_err.contains("\"invalid_grant\"") || sib_err.contains("invalid_grant") {
+                    dead_keys.push(sib_key.clone());
+                    dead_grants.push((sib_key, sib_before));
+                } else {
+                    all_siblings_invalid_grant = false;
+                    tracing::warn!(
+                        "Sibling OAuth channel {} failed with non-terminal error during primary invalid_grant failover: {}",
+                        sib_key,
+                        sib_err
+                    );
+                }
+            }
+        }
+    }
+
+    if all_siblings_invalid_grant {
+        return Err(format!(
+            "{} ({}: {})",
+            primary_err,
+            ALL_OAUTH_CHANNELS_INVALID_GRANT_MARKER,
+            dead_keys.join(", ")
+        ));
+    }
+
+    Err(primary_err)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RefreshScope {
@@ -1036,6 +1197,20 @@ where
                 Err(_) if i > 0 && matches!(scope, RefreshScope::Quota) => {
                     tracing::warn!("Optional OAuth channel refresh failed for {}", key);
                     continue;
+                }
+                Err(e)
+                    if i == 0
+                        && (e.contains("\"invalid_grant\"") || e.contains("invalid_grant"))
+                        && token.has_independent_channel() =>
+                {
+                    return try_failover_after_primary_invalid_grant(
+                        token,
+                        &key,
+                        &before,
+                        e,
+                        &mut exchange,
+                    )
+                    .await;
                 }
                 Err(e) => return Err(e),
             };
@@ -1190,6 +1365,188 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(preserved, expired);
+    }
+
+    #[tokio::test]
+    async fn dual_channel_primary_invalid_grant_fails_over_to_live_compatible_sibling() {
+        let legacy = TokenData::new(
+            "old-access".into(),
+            "rt-legacy".into(),
+            0,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(BUILTIN_ENTERPRISE_CLIENT_KEY.into()));
+        let mut token = TokenData::new(
+            "unified-access".into(),
+            "rt-unified".into(),
+            0,
+            None,
+            Some("proj-1".into()),
+            Some("sess-1".into()),
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(BUILTIN_UNIFIED_CLIENT_KEY.into()));
+        token.merge_authorization(&legacy);
+
+        let mut calls = Vec::new();
+        let promoted = refresh_channels(&token, RefreshScope::Quota, |rt, key| {
+            calls.push((rt.clone(), key.clone()));
+            if rt == "rt-unified" {
+                std::future::ready(Err(
+                    "invalid_grant: Token has been expired or revoked".into()
+                ))
+            } else {
+                std::future::ready(Ok(TokenResponse {
+                    access_token: "fresh-legacy-access".into(),
+                    refresh_token: Some("rt-legacy-rotated".into()),
+                    expires_in: 3600,
+                    token_type: "Bearer".into(),
+                    id_token: None,
+                    oauth_client_key: key,
+                }))
+            }
+        })
+        .await
+        .expect("live compatible sibling should be promoted on primary invalid_grant");
+
+        assert_eq!(calls.len(), 2);
+        assert_eq!(promoted.key(), BUILTIN_ENTERPRISE_CLIENT_KEY);
+        assert_eq!(promoted.access_token, "fresh-legacy-access");
+        assert_eq!(promoted.refresh_token, "rt-legacy-rotated");
+        assert_eq!(promoted.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(promoted.session_id.as_deref(), Some("sess-1"));
+        assert!(!promoted.has_independent_channel());
+        let map = promoted
+            .channel_tokens
+            .as_ref()
+            .expect("channel_tokens stays Some so commit_refresh removes dead primary slot");
+        assert!(!map.contains_key(BUILTIN_UNIFIED_CLIENT_KEY));
+        assert_eq!(
+            map[BUILTIN_ENTERPRISE_CLIENT_KEY].refresh_token,
+            "rt-legacy-rotated"
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_channel_all_channels_invalid_grant_marks_terminal_error() {
+        let legacy = TokenData::new(
+            "old-access".into(),
+            "rt-legacy".into(),
+            0,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(BUILTIN_ENTERPRISE_CLIENT_KEY.into()));
+        let mut token = TokenData::new(
+            "unified-access".into(),
+            "rt-unified".into(),
+            0,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(BUILTIN_UNIFIED_CLIENT_KEY.into()));
+        token.merge_authorization(&legacy);
+
+        let err = refresh_channels(&token, RefreshScope::Primary(900), |_, _| {
+            std::future::ready(Err(
+                "invalid_grant: Token has been expired or revoked".into()
+            ))
+        })
+        .await
+        .expect_err("all dead channels must fail");
+
+        assert!(err.contains(ALL_OAUTH_CHANNELS_INVALID_GRANT_MARKER));
+        assert!(is_terminal_invalid_grant_for_token(&token, &err));
+    }
+
+    #[tokio::test]
+    async fn dual_channel_primary_invalid_grant_with_transient_sibling_error_is_non_terminal() {
+        let legacy = TokenData::new(
+            "old-access".into(),
+            "rt-legacy".into(),
+            0,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(BUILTIN_ENTERPRISE_CLIENT_KEY.into()));
+        let mut token = TokenData::new(
+            "unified-access".into(),
+            "rt-unified".into(),
+            0,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(BUILTIN_UNIFIED_CLIENT_KEY.into()));
+        token.merge_authorization(&legacy);
+
+        let err = refresh_channels(&token, RefreshScope::Primary(900), |rt, _| {
+            if rt == "rt-unified" {
+                std::future::ready(Err("invalid_grant".into()))
+            } else {
+                std::future::ready(Err("OAuth refresh timed out".into()))
+            }
+        })
+        .await
+        .expect_err("transient sibling error must not silently succeed");
+
+        assert!(!err.contains(ALL_OAUTH_CHANNELS_INVALID_GRANT_MARKER));
+        assert!(!is_terminal_invalid_grant_for_token(&token, &err));
+    }
+
+    #[tokio::test]
+    async fn dual_channel_never_promotes_cross_track_gcp_sibling_onto_consumer_account() {
+        let gcp = TokenData::new(
+            "gcp-access".into(),
+            "rt-gcp".into(),
+            0,
+            None,
+            None,
+            None,
+            true,
+            None,
+        )
+        .with_oauth_client_key(Some(BUILTIN_GCP_CLIENT_KEY.into()));
+        let mut token = TokenData::new(
+            "unified-access".into(),
+            "rt-unified".into(),
+            0,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some(BUILTIN_UNIFIED_CLIENT_KEY.into()));
+        token.merge_authorization(&gcp);
+
+        let mut called_rts = Vec::new();
+        let err = refresh_channels(&token, RefreshScope::Primary(900), |rt, _| {
+            called_rts.push(rt);
+            std::future::ready(Err("invalid_grant".into()))
+        })
+        .await
+        .expect_err("must not promote GCP-TOS sibling onto consumer primary");
+
+        assert_eq!(called_rts, vec!["rt-unified".to_string()]);
+        assert!(!err.contains(ALL_OAUTH_CHANNELS_INVALID_GRANT_MARKER));
+        assert!(!is_terminal_invalid_grant_for_token(&token, &err));
     }
 
     #[test]

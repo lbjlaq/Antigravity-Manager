@@ -220,6 +220,7 @@ export const useAccountStore = create<AccountState>((set, get) => ({
             await Promise.all([
                 get().fetchCurrentAccount(),
                 get().fetchActiveClients(),
+                get().fetchAccounts(true),
             ]);
             set({ loading: false });
             const { accounts, activeClients } = get();
@@ -227,6 +228,7 @@ export const useAccountStore = create<AccountState>((set, get) => ({
                 ? 'legacy-warning' : 'switched';
         } catch (error) {
             set({ error: String(error), loading: false });
+            void get().fetchAccounts(true);
             throw error;
         }
     },

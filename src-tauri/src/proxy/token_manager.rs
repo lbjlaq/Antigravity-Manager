@@ -842,7 +842,10 @@ impl TokenManager {
                                     .ok()
                                 });
                             if !latest.is_some_and(|t| {
-                                t.refresh_token == refresh_token && !t.has_independent_channel()
+                                t.refresh_token == refresh_token
+                                    && crate::modules::oauth::is_terminal_invalid_grant_for_token(
+                                        &t, &e,
+                                    )
                             }) {
                                 self.invalid_grant_failures.remove(account_id);
                                 return Err(e);

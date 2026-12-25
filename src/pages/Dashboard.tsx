@@ -43,8 +43,7 @@ function Dashboard() {
         fetchActiveClients,
         switchAccount,
         addAccount,
-        refreshAllQuotas,
-        loading
+        refreshAllQuotas
     } = useAccountStore();
     const { config, saveConfig } = useConfigStore();
     const qosAutoJail = !!config?.proxy?.qos_auto_jail;
@@ -319,7 +318,7 @@ function Dashboard() {
     const isSwitchingRef = useRef(false);
 
     const handleSwitch = async (accountId: string, targetIde?: string) => {
-        if (loading || isSwitchingRef.current) return;
+        if (isSwitchingRef.current) return;
 
         isSwitchingRef.current = true;
         console.log('[Dashboard] handleSwitch called for', accountId, 'targetIde:', targetIde);
