@@ -25,7 +25,7 @@ export interface LiveLimitState {
     secondsAgo: number;
 }
 
-export function getLiveLimitState(liveLimit?: LiveLimitStatus): LiveLimitState {
+export function getLiveLimitState(liveLimit?: LiveLimitStatus, nowMs: number = Date.now()): LiveLimitState {
     if (!liveLimit) {
         return {
             shouldShow: false,
@@ -35,7 +35,7 @@ export function getLiveLimitState(liveLimit?: LiveLimitStatus): LiveLimitState {
         };
     }
 
-    const now = Math.floor(Date.now() / 1000);
+    const now = Math.floor(nowMs / 1000);
     const secondsRemaining = Math.max(0, liveLimit.until - now);
     const secondsAgo = Math.max(0, now - liveLimit.detected_at);
     
