@@ -1791,11 +1791,48 @@ pub(crate) fn select_models_for_manual_warmup(
     select_models_for_manual_warmup_with_policy(fresh_quota, false, &[])
 }
 
+#[cfg(test)]
 pub(crate) fn select_models_for_manual_warmup_with_policy(
     fresh_quota: &QuotaData,
     hide_unlisted_official_models: bool,
     blocked_models: &[String],
 ) -> Vec<(String, String, i32)> {
+    select_models_for_manual_warmup_detailed(
+        fresh_quota,
+        hide_unlisted_official_models,
+        blocked_models,
+        "",
+        0,
+    )
+    .into_iter()
+    .map(|(series_key, name, pct, _)| (series_key, name, pct))
+    .collect()
+}
+
+fn is_warmup_model_policy_allowed(
+    name: &str,
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
+) -> bool {
+    let lower = name.trim().to_lowercase();
+    !lower.is_empty()
+        && !lower.contains("-disabled")
+        && !lower.ends_with("_disabled")
+        && lower != "gemini-flash-worker-agy"
+        && !crate::proxy::common::model_mapping::is_model_blocked_by_config(
+            name,
+            hide_unlisted_official_models,
+            blocked_models,
+        )
+}
+
+fn select_models_for_manual_warmup_detailed(
+    fresh_quota: &QuotaData,
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
+    email: &str,
+    now_ts: i64,
+) -> Vec<(String, String, i32, Vec<String>)> {
     let is_ultra = fresh_quota
         .subscription_tier
         .as_deref()
@@ -1818,23 +1855,14 @@ pub(crate) fn select_models_for_manual_warmup_with_policy(
         .quota_groups
         .as_deref()
         .filter(|g| !g.is_empty());
-    let mut selected: Vec<(String, String, i32, u8)> = Vec::new();
+    let mut selected: Vec<(String, String, i32, u8, Vec<String>)> = Vec::new();
 
     for m in &fresh_quota.models {
         if m.percentage < 100 {
             continue;
         }
         let lower = m.name.trim().to_lowercase();
-        if lower.is_empty()
-            || lower.contains("-disabled")
-            || lower.ends_with("_disabled")
-            || lower == "gemini-flash-worker-agy"
-            || crate::proxy::common::model_mapping::is_model_blocked_by_config(
-                &m.name,
-                hide_unlisted_official_models,
-                blocked_models,
-            )
-        {
+        if !is_warmup_model_policy_allowed(&m.name, hide_unlisted_official_models, blocked_models) {
             continue;
         }
         let fallback_series_key = || -> Option<String> {
@@ -1855,6 +1883,7 @@ pub(crate) fn select_models_for_manual_warmup_with_policy(
             }
         };
 
+        let weekly_history_keys;
         let series_key = if let Some(group_list) = groups {
             match match_quota_group_for_model_with_codenames(
                 group_list,
@@ -1864,6 +1893,13 @@ pub(crate) fn select_models_for_manual_warmup_with_policy(
             ) {
                 QuotaGroupMatch::SkipUnauthorized => continue,
                 QuotaGroupMatch::Matched(group) => {
+                    weekly_history_keys =
+                        crate::modules::scheduler::weekly_warmup_history_keys_for_group(
+                            email,
+                            fresh_quota,
+                            group,
+                            now_ts,
+                        );
                     if let Some(code) = group.dedicated_g4_codename(&known_codenames) {
                         format!("group:g4-{}", code)
                     } else if group.is_third_party() {
@@ -1874,12 +1910,27 @@ pub(crate) fn select_models_for_manual_warmup_with_policy(
                         "group:gemini".to_string()
                     }
                 }
-                QuotaGroupMatch::NoGroupKeep => match fallback_series_key() {
-                    Some(k) => k,
-                    None => continue,
-                },
+                QuotaGroupMatch::NoGroupKeep => {
+                    weekly_history_keys =
+                        crate::modules::scheduler::weekly_warmup_history_keys_for_model(
+                            email,
+                            fresh_quota,
+                            &m.name,
+                            now_ts,
+                        );
+                    match fallback_series_key() {
+                        Some(k) => k,
+                        None => continue,
+                    }
+                }
             }
         } else {
+            weekly_history_keys = crate::modules::scheduler::weekly_warmup_history_keys_for_model(
+                email,
+                fresh_quota,
+                &m.name,
+                now_ts,
+            );
             match fallback_series_key() {
                 Some(k) => k,
                 None => continue,
@@ -1892,15 +1943,24 @@ pub(crate) fn select_models_for_manual_warmup_with_policy(
                 existing.1 = m.name.clone();
                 existing.2 = m.percentage;
                 existing.3 = rank;
+                existing.4 = weekly_history_keys;
             }
         } else {
-            selected.push((series_key, m.name.clone(), m.percentage, rank));
+            selected.push((
+                series_key,
+                m.name.clone(),
+                m.percentage,
+                rank,
+                weekly_history_keys,
+            ));
         }
     }
 
     selected
         .into_iter()
-        .map(|(series_key, name, pct, _)| (series_key, name, pct))
+        .map(|(series_key, name, pct, _, weekly_history_keys)| {
+            (series_key, name, pct, weekly_history_keys)
+        })
         .collect()
 }
 
@@ -1994,19 +2054,26 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                         continue;
                     }
 
-                    if fresh_quota
-                        .models
-                        .iter()
-                        .any(|m| m.percentage >= NEAR_READY_THRESHOLD && m.percentage < 100)
-                    {
+                    if fresh_quota.models.iter().any(|m| {
+                        m.percentage >= NEAR_READY_THRESHOLD
+                            && m.percentage < 100
+                            && is_warmup_model_policy_allowed(
+                                &m.name,
+                                hide_unlisted_official_models,
+                                &blocked_models,
+                            )
+                    }) {
                         has_near_ready_models = true;
                     }
 
-                    for (series_key, model_to_ping, pct) in
-                        select_models_for_manual_warmup_with_policy(
+                    let screen_now_ts = chrono::Utc::now().timestamp();
+                    for (series_key, model_to_ping, pct, weekly_history_keys) in
+                        select_models_for_manual_warmup_detailed(
                             &fresh_quota,
                             hide_unlisted_official_models,
                             &blocked_models,
+                            &email,
+                            screen_now_ts,
                         )
                     {
                         warmup_items.push((
@@ -2017,6 +2084,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                             token.clone(),
                             pid.clone(),
                             pct,
+                            weekly_history_keys,
                         ));
                     }
                 }
@@ -2027,7 +2095,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             let total_before = warmup_items.len();
 
             // Filter out series/models warmed up within 4 hours
-            warmup_items.retain(|(_, email, series_key, model, _, _, _)| {
+            warmup_items.retain(|(_, email, series_key, model, _, _, _, _)| {
                 let series_history_key = format!("{}:{}:100", email, series_key);
                 let model_history_key = format!("{}:{}:100", email, model);
                 !crate::modules::scheduler::check_cooldown(&series_history_key, 14400)
@@ -2063,9 +2131,17 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
 
             tokio::spawn(async move {
                 let mut success = 0;
-                let now_ts = chrono::Utc::now().timestamp();
 
-                type WarmupTaskItem = (String, String, String, String, String, String, i32);
+                type WarmupTaskItem = (
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    i32,
+                    Vec<String>,
+                );
                 let mut account_tasks: std::collections::HashMap<String, Vec<WarmupTaskItem>> =
                     std::collections::HashMap::new();
 
@@ -2079,8 +2155,10 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                         let mut local_success = 0;
                         let mut warmed_account_id: Option<String> = None;
                         let item_count = items.len();
-                        for (idx, (id, email, series_key, model, token, pid, pct)) in
-                            items.into_iter().enumerate()
+                        for (
+                            idx,
+                            (id, email, series_key, model, token, pid, pct, weekly_history_keys),
+                        ) in items.into_iter().enumerate()
                         {
                             let ok = warmup_model_directly(
                                 &token,
@@ -2097,14 +2175,18 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                                 if warmed_account_id.is_none() {
                                     warmed_account_id = Some(id);
                                 }
+                                let ts = chrono::Utc::now().timestamp();
                                 crate::modules::scheduler::record_warmup_history(
                                     &format!("{}:{}:100", email, series_key),
-                                    now_ts,
+                                    ts,
                                 );
                                 crate::modules::scheduler::record_warmup_history(
                                     &format!("{}:{}:100", email, model),
-                                    now_ts,
+                                    ts,
                                 );
+                                for key in &weekly_history_keys {
+                                    crate::modules::scheduler::record_warmup_history(key, ts);
+                                }
                             }
                             if idx + 1 < item_count {
                                 tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
@@ -2222,10 +2304,13 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
             )
         })
         .unwrap_or((false, Vec::new()));
-    let models_to_warm = select_models_for_manual_warmup_with_policy(
+    let screen_now_ts = chrono::Utc::now().timestamp();
+    let models_to_warm = select_models_for_manual_warmup_detailed(
         &fresh_quota,
         hide_unlisted_official_models,
         &blocked_models,
+        &email,
+        screen_now_ts,
     );
     if models_to_warm.is_empty() {
         return Ok("No warmup needed".to_string());
@@ -2234,7 +2319,9 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
     let total = models_to_warm.len();
     let mut succeeded = 0;
 
-    for (idx, (series_key, name, pct)) in models_to_warm.into_iter().enumerate() {
+    for (idx, (series_key, name, pct, weekly_history_keys)) in
+        models_to_warm.into_iter().enumerate()
+    {
         if warmup_model_directly(&token, &name, &pid, &email, pct, Some(account_id), true).await {
             succeeded += 1;
             let now_ts = chrono::Utc::now().timestamp();
@@ -2246,6 +2333,9 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
                 &format!("{}:{}:100", email, name),
                 now_ts,
             );
+            for key in &weekly_history_keys {
+                crate::modules::scheduler::record_warmup_history(key, now_ts);
+            }
         }
         if idx + 1 < total {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -3570,6 +3660,48 @@ mod tests {
         assert_eq!(selected.len(), 2, "selected={:?}", selected);
         assert_eq!(selected[0].1, "gemini-3.8-flash-low");
         assert_eq!(selected[1].1, "claude-opus-4-6-thinking");
+    }
+
+    #[test]
+    fn test_manual_warmup_selection_carries_scheduler_weekly_history_keys() {
+        use crate::models::quota::{QuotaBucket, QuotaGroup};
+
+        let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-24T17:00:00Z")
+            .unwrap()
+            .timestamp();
+        let floating_reset = chrono::DateTime::from_timestamp(now_ts + 7 * 86400 + 2, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut quota = QuotaData::new();
+        quota.last_updated = now_ts;
+        quota.subscription_tier = Some("PRO".into());
+        quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".into(),
+            description: None,
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-weekly".into(),
+                window: "weekly".into(),
+                remaining_fraction: 1.0,
+                reset_time: floating_reset,
+                observed_at: Some(now_ts * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        quota.models = vec![make_test_model_quota("gemini-3.8-flash-low", 100)];
+
+        let selected =
+            select_models_for_manual_warmup_detailed(&quota, false, &[], "u@example.com", now_ts);
+        assert_eq!(selected.len(), 1, "selected={:?}", selected);
+        assert_eq!(selected[0].1, "gemini-3.8-flash-low");
+        assert!(
+            selected[0]
+                .3
+                .contains(&"u@example.com:gemini-weekly:weekly:initial".to_string()),
+            "manual warmup must carry scheduler-compatible weekly history keys: {:?}",
+            selected[0].3
+        );
     }
 
     #[tokio::test]

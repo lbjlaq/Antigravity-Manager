@@ -2,7 +2,7 @@ use crate::models::Account;
 use crate::modules::{account, config, logger, quota};
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tokio::time::{self, Duration};
@@ -10,12 +10,40 @@ use tokio::time::{self, Duration};
 // Warmup history: key = "email:bucket_or_model:weekly:cycle_id", value = warmup timestamp
 static WARMUP_HISTORY: Lazy<Mutex<HashMap<String, i64>>> =
     Lazy::new(|| Mutex::new(load_warmup_history()));
+static WARMUP_IN_FLIGHT: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 
 const WEEKLY_WARMUP_SUCCESS_COOLDOWN_SECONDS: i64 = 6 * 86400;
 const WEEKLY_WARMUP_FAILURE_COOLDOWN_SECONDS: i64 = 60 * 60;
 const WEEKLY_WINDOW_SECONDS: i64 = 7 * 86400;
-const FLOATING_WEEKLY_BEFORE_TOLERANCE_SECS: i64 = 30;
-const FLOATING_WEEKLY_AFTER_TOLERANCE_SECS: i64 = 120;
+// Positive delta (reset_time ahead of local observation) can only be clock skew, so it gets a
+// wider window. Negative delta can also mean a timer was just started by another client, so keep
+// it tighter while still absorbing normal NTP skew.
+const FLOATING_WEEKLY_BEFORE_TOLERANCE_SECS: i64 = 120;
+const FLOATING_WEEKLY_AFTER_TOLERANCE_SECS: i64 = 300;
+
+struct WarmupInFlightGuard {
+    account_id: String,
+}
+
+impl Drop for WarmupInFlightGuard {
+    fn drop(&mut self) {
+        WARMUP_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.account_id);
+    }
+}
+
+fn try_acquire_warmup_in_flight(account_id: &str) -> Option<WarmupInFlightGuard> {
+    let mut in_flight = WARMUP_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if in_flight.insert(account_id.to_string()) {
+        Some(WarmupInFlightGuard {
+            account_id: account_id.to_string(),
+        })
+    } else {
+        None
+    }
+}
 
 fn get_warmup_history_path() -> Result<PathBuf, String> {
     let data_dir = account::get_data_dir()?;
@@ -109,15 +137,17 @@ fn has_recent_weekly_bucket_success(
     })
 }
 
-fn is_weekly_target_cooldown_active(
+fn is_weekly_cycle_cooldown_active(
     history: &HashMap<String, i64>,
     email: &str,
     bucket_or_model: &str,
     key: &str,
+    cycle_id: &str,
     now_ts: i64,
 ) -> bool {
     is_warmup_cooldown_active(history, key, now_ts)
-        || has_recent_weekly_bucket_success(history, email, bucket_or_model, now_ts)
+        || (cycle_id == "initial"
+            && has_recent_weekly_bucket_success(history, email, bucket_or_model, now_ts))
 }
 
 fn snapshot_warmup_history() -> HashMap<String, i64> {
@@ -205,6 +235,65 @@ fn weekly_warmup_cycle_id_with_observation(
 #[cfg(test)]
 fn weekly_warmup_cycle_id(reset_time: &str, now_ts: i64) -> Option<String> {
     weekly_warmup_cycle_id_with_observation(reset_time, now_ts, None)
+}
+
+fn weekly_warmup_history_key(email: &str, bucket_or_model: &str, cycle_id: &str) -> String {
+    format!("{}:{}:weekly:{}", email, bucket_or_model, cycle_id)
+}
+
+/// Scheduler-compatible weekly history keys for the full weekly buckets of one quota group.
+pub(crate) fn weekly_warmup_history_keys_for_group(
+    email: &str,
+    quota_data: &crate::models::QuotaData,
+    group: &crate::models::quota::QuotaGroup,
+    now_ts: i64,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    for bucket in &group.buckets {
+        if !is_weekly_bucket(&bucket.window, &bucket.bucket_id) || bucket.remaining_fraction < 0.999
+        {
+            continue;
+        }
+        let observed_ts = bucket
+            .observed_at
+            .map(|ms| ms / 1000)
+            .or(Some(quota_data.last_updated));
+        if let Some(cycle_id) =
+            weekly_warmup_cycle_id_with_observation(&bucket.reset_time, now_ts, observed_ts)
+        {
+            let key = weekly_warmup_history_key(email, &bucket.bucket_id, &cycle_id);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+/// Scheduler-compatible weekly history key for a full model when quota groups are unavailable.
+pub(crate) fn weekly_warmup_history_keys_for_model(
+    email: &str,
+    quota_data: &crate::models::QuotaData,
+    model_name: &str,
+    now_ts: i64,
+) -> Vec<String> {
+    let Some(model) = quota_data
+        .models
+        .iter()
+        .find(|model| model.name.eq_ignore_ascii_case(model_name))
+    else {
+        return Vec::new();
+    };
+    if model.percentage < 100 {
+        return Vec::new();
+    }
+    weekly_warmup_cycle_id_with_observation(
+        &model.reset_time,
+        now_ts,
+        Some(quota_data.last_updated),
+    )
+    .map(|cycle_id| vec![weekly_warmup_history_key(email, &model.name, &cycle_id)])
+    .unwrap_or_default()
 }
 
 fn g4_warmup_variant_rank(name_lower: &str) -> u8 {
@@ -380,7 +469,12 @@ fn collect_weekly_warmup_candidates(
     let monitored_models = &app_config.scheduled_warmup.monitored_models;
     let mut candidates = Vec::new();
 
-    if let Some(groups) = &quota_data.quota_groups {
+    let groups = quota_data
+        .quota_groups
+        .as_deref()
+        .filter(|groups| !groups.is_empty());
+
+    if let Some(groups) = groups {
         let pool_models: Vec<String> = quota_data.models.iter().map(|m| m.name.clone()).collect();
         for group in groups {
             for bucket in &group.buckets {
@@ -401,12 +495,13 @@ fn collect_weekly_warmup_candidates(
                 ) else {
                     continue;
                 };
-                let history_key = format!("{}:{}:weekly:{}", email, bucket.bucket_id, cycle_id);
-                if is_weekly_target_cooldown_active(
+                let history_key = weekly_warmup_history_key(email, &bucket.bucket_id, &cycle_id);
+                if is_weekly_cycle_cooldown_active(
                     history,
                     email,
                     &bucket.bucket_id,
                     &history_key,
+                    &cycle_id,
                     now_ts,
                 ) {
                     continue;
@@ -428,6 +523,7 @@ fn collect_weekly_warmup_candidates(
     } else {
         // Fallback to models if quota_groups is not populated:
         // only warm up a single representative, policy-allowed model per account.
+        let observed_ts = Some(quota_data.last_updated);
         for model in &quota_data.models {
             if model.percentage < 100 {
                 continue;
@@ -442,20 +538,22 @@ fn collect_weekly_warmup_candidates(
             ) {
                 continue;
             }
-            if let Some(reset_ts) = parse_reset_time_ts(&model.reset_time) {
-                if now_ts >= reset_ts - 60 {
-                    let history_key = format!("{}:{}:weekly:{}", email, model.name, reset_ts);
-                    if !is_weekly_target_cooldown_active(
-                        history,
-                        email,
-                        &model.name,
-                        &history_key,
-                        now_ts,
-                    ) {
-                        candidates.push((model.name.clone(), history_key));
-                        break;
-                    }
-                }
+            let Some(cycle_id) =
+                weekly_warmup_cycle_id_with_observation(&model.reset_time, now_ts, observed_ts)
+            else {
+                continue;
+            };
+            let history_key = weekly_warmup_history_key(email, &model.name, &cycle_id);
+            if !is_weekly_cycle_cooldown_active(
+                history,
+                email,
+                &model.name,
+                &history_key,
+                &cycle_id,
+                now_ts,
+            ) {
+                candidates.push((model.name.clone(), history_key));
+                break;
             }
         }
     }
@@ -473,7 +571,7 @@ fn account_needs_live_weekly_check(
     now_ts: i64,
 ) -> bool {
     let Some(cached_quota) = acc.quota.as_ref() else {
-        return false;
+        return true;
     };
     if cached_quota.is_forbidden {
         return false;
@@ -482,16 +580,16 @@ fn account_needs_live_weekly_check(
     let hide_unlisted = app_config.proxy.hide_unlisted_official_models;
     let blocked_models = &app_config.proxy.blocked_models;
     let monitored_models = &app_config.scheduled_warmup.monitored_models;
+    let groups = cached_quota
+        .quota_groups
+        .as_deref()
+        .filter(|groups| !groups.is_empty());
 
-    if let Some(groups) = &cached_quota.quota_groups {
+    if let Some(groups) = groups {
         let pool_models: Vec<String> = cached_quota.models.iter().map(|m| m.name.clone()).collect();
         for group in groups {
             for bucket in &group.buckets {
                 if !is_weekly_bucket(&bucket.window, &bucket.bucket_id) {
-                    continue;
-                }
-                if has_recent_weekly_bucket_success(history, &acc.email, &bucket.bucket_id, now_ts)
-                {
                     continue;
                 }
 
@@ -511,7 +609,11 @@ fn account_needs_live_weekly_check(
                 //    verify live even if cached remaining_fraction was < 1.0 before reset.
                 if let Some(reset_ts) = parse_reset_time_ts(&bucket.reset_time) {
                     if now_ts >= reset_ts - 60 {
-                        let key = format!("{}:{}:weekly:{}", acc.email, bucket.bucket_id, reset_ts);
+                        let key = weekly_warmup_history_key(
+                            &acc.email,
+                            &bucket.bucket_id,
+                            &reset_ts.to_string(),
+                        );
                         if !is_warmup_cooldown_active(history, &key, now_ts) {
                             return true;
                         }
@@ -530,8 +632,16 @@ fn account_needs_live_weekly_check(
                         now_ts,
                         observed_ts,
                     ) {
-                        let key = format!("{}:{}:weekly:{}", acc.email, bucket.bucket_id, cycle_id);
-                        if !is_warmup_cooldown_active(history, &key, now_ts) {
+                        let key =
+                            weekly_warmup_history_key(&acc.email, &bucket.bucket_id, &cycle_id);
+                        if !is_weekly_cycle_cooldown_active(
+                            history,
+                            &acc.email,
+                            &bucket.bucket_id,
+                            &key,
+                            &cycle_id,
+                            now_ts,
+                        ) {
                             return true;
                         }
                     }
@@ -540,7 +650,11 @@ fn account_needs_live_weekly_check(
         }
         false
     } else {
+        let observed_ts = Some(cached_quota.last_updated);
         for model in &cached_quota.models {
+            if model.percentage < 100 {
+                continue;
+            }
             if !monitored_models.contains(&model.name) {
                 continue;
             }
@@ -551,19 +665,21 @@ fn account_needs_live_weekly_check(
             ) {
                 continue;
             }
-            if let Some(reset_ts) = parse_reset_time_ts(&model.reset_time) {
-                if now_ts >= reset_ts - 60 {
-                    let key = format!("{}:{}:weekly:{}", acc.email, model.name, reset_ts);
-                    if !is_weekly_target_cooldown_active(
-                        history,
-                        &acc.email,
-                        &model.name,
-                        &key,
-                        now_ts,
-                    ) {
-                        return true;
-                    }
-                }
+            let Some(cycle_id) =
+                weekly_warmup_cycle_id_with_observation(&model.reset_time, now_ts, observed_ts)
+            else {
+                continue;
+            };
+            let key = weekly_warmup_history_key(&acc.email, &model.name, &cycle_id);
+            if !is_weekly_cycle_cooldown_active(
+                history,
+                &acc.email,
+                &model.name,
+                &key,
+                &cycle_id,
+                now_ts,
+            ) {
+                return true;
             }
         }
         false
@@ -608,6 +724,7 @@ pub fn start_scheduler(
             let now_ts = Utc::now().timestamp();
             let history_snapshot = snapshot_warmup_history();
             let mut tasks_to_run = Vec::new();
+            let mut warmup_guards = Vec::new();
             let mut persisted_any_quota = false;
 
             for acc in &accounts {
@@ -621,21 +738,21 @@ pub fn start_scheduler(
                     continue;
                 }
 
-                let Ok((token, pid)) = quota::get_valid_token_for_warmup(acc).await else {
-                    continue;
-                };
-
-                let Ok((fresh_quota, _)) =
-                    quota::fetch_quota_with_cache(&token, &acc.email, Some(&pid), Some(&acc.id))
-                        .await
+                // Use the standard retry/validation/ban-probe pipeline so scheduler persistence
+                // cannot bypass model-scope demotion or validation/forbidden classification.
+                let mut fetch_account = acc.clone();
+                let Ok(fresh_quota) = account::fetch_quota_with_retry(&mut fetch_account).await
                 else {
                     continue;
                 };
 
                 // Persist the freshly fetched quota so the live check is not discarded.
-                if account::update_account_quota(&acc.id, fresh_quota.clone()).is_ok() {
-                    persisted_any_quota = true;
-                }
+                let Ok(updated_account) =
+                    account::update_account_quota_internal(&acc.id, fresh_quota.clone(), true)
+                else {
+                    continue;
+                };
+                persisted_any_quota = true;
 
                 if fresh_quota.is_forbidden {
                     continue;
@@ -643,13 +760,24 @@ pub fn start_scheduler(
 
                 let fresh_now_ts = Utc::now().timestamp();
                 let current_history = snapshot_warmup_history();
-                for (model_to_ping, history_key) in collect_weekly_warmup_candidates(
+                let candidates = collect_weekly_warmup_candidates(
                     &acc.email,
                     &fresh_quota,
                     &app_config,
                     &current_history,
                     fresh_now_ts,
-                ) {
+                );
+                if candidates.is_empty() {
+                    continue;
+                }
+                let Some(in_flight_guard) = try_acquire_warmup_in_flight(&acc.id) else {
+                    continue;
+                };
+                let Ok((token, pid)) = quota::get_valid_token_for_warmup(&updated_account).await
+                else {
+                    continue;
+                };
+                for (model_to_ping, history_key) in candidates {
                     tasks_to_run.push((
                         acc.id.clone(),
                         acc.email.clone(),
@@ -659,9 +787,10 @@ pub fn start_scheduler(
                         history_key,
                     ));
                 }
+                warmup_guards.push(in_flight_guard);
             }
 
-            if persisted_any_quota && tasks_to_run.is_empty() {
+            if persisted_any_quota {
                 crate::modules::log_bridge::emit_accounts_refreshed();
             }
 
@@ -706,6 +835,10 @@ pub fn start_scheduler(
                         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                     }
 
+                    // Warmup outcomes are recorded above; release in-flight guards before
+                    // the post-warmup refresh triggers normal recovered-model checks.
+                    drop(warmup_guards);
+
                     // Refresh UI
                     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                     let _ = refresh_quotas_after_warmup(&state_for_warmup, handle_for_warmup).await;
@@ -740,9 +873,9 @@ async fn refresh_quotas_after_warmup(
 
 /// Trigger immediate smart warmup check for a single account (e.g. right after quota refresh).
 ///
-/// Reuses the freshly persisted `account.quota` instead of making a duplicate upstream quota fetch,
-/// and refreshes only this account's quota when a warmup actually succeeds so the UI reflects the
-/// newly activated weekly timer immediately.
+/// Caller must provide an account snapshot with freshly persisted `account.quota`; this path does
+/// not make a pre-warmup upstream quota fetch. A per-account in-flight guard prevents duplicate
+/// warmups racing with the periodic scheduler.
 pub async fn trigger_warmup_for_account(account: &Account) {
     let now_ts = Utc::now().timestamp();
     if !quota::is_account_eligible_for_warmup(account, now_ts) {
@@ -776,6 +909,9 @@ pub async fn trigger_warmup_for_account(account: &Account) {
         return;
     }
 
+    let Some(_in_flight_guard) = try_acquire_warmup_in_flight(&account.id) else {
+        return;
+    };
     let Ok((token, pid)) = quota::get_valid_token_for_warmup(account).await else {
         return;
     };
@@ -804,11 +940,9 @@ pub async fn trigger_warmup_for_account(account: &Account) {
 
     if any_succeeded {
         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        if let Ok((updated_quota, _)) =
-            quota::fetch_quota_with_cache(&token, &account.email, Some(&pid), Some(&account.id))
-                .await
-        {
-            let _ = account::update_account_quota(&account.id, updated_quota);
+        let mut refresh_account = account.clone();
+        if let Ok(updated_quota) = account::fetch_quota_with_retry(&mut refresh_account).await {
+            let _ = account::update_account_quota_internal(&account.id, updated_quota, true);
             crate::modules::log_bridge::emit_accounts_refreshed();
         }
     }
@@ -1233,5 +1367,212 @@ mod tests {
             now_ts,
         )
         .is_empty());
+    }
+
+    #[test]
+    fn floating_cycle_tolerance_covers_clock_skew_and_enforces_boundaries() {
+        let obs_ts = DateTime::parse_from_rfc3339("2026-12-16T16:21:58Z")
+            .unwrap()
+            .timestamp();
+        let reset_time = |delta: i64| {
+            DateTime::from_timestamp(obs_ts + WEEKLY_WINDOW_SECONDS + delta, 0)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+
+        assert_eq!(
+            weekly_warmup_cycle_id_with_observation(
+                &reset_time(-FLOATING_WEEKLY_BEFORE_TOLERANCE_SECS),
+                obs_ts,
+                Some(obs_ts),
+            ),
+            Some("initial".to_string())
+        );
+        assert_eq!(
+            weekly_warmup_cycle_id_with_observation(
+                &reset_time(-FLOATING_WEEKLY_BEFORE_TOLERANCE_SECS - 1),
+                obs_ts,
+                Some(obs_ts),
+            ),
+            None
+        );
+        assert_eq!(
+            weekly_warmup_cycle_id_with_observation(
+                &reset_time(FLOATING_WEEKLY_AFTER_TOLERANCE_SECS),
+                obs_ts,
+                Some(obs_ts),
+            ),
+            Some("initial".to_string())
+        );
+        assert_eq!(
+            weekly_warmup_cycle_id_with_observation(
+                &reset_time(FLOATING_WEEKLY_AFTER_TOLERANCE_SECS + 1),
+                obs_ts,
+                Some(obs_ts),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cold_start_and_empty_groups_fall_back_to_model_screening() {
+        use crate::models::quota::{ModelQuota, QuotaData};
+        use crate::models::{AppConfig, TokenData};
+
+        let token = TokenData::new(
+            "at".into(),
+            "rt".into(),
+            3600,
+            Some("u@example.com".into()),
+            Some("pid".into()),
+            None,
+            false,
+            None,
+        );
+        let mut acc = Account::new("acc-1".into(), "u@example.com".into(), token);
+        let mut cfg = AppConfig::new();
+        cfg.scheduled_warmup.enabled = true;
+        cfg.scheduled_warmup.monitored_models = vec!["gemini-3.8-flash-low".into()];
+        let now_ts = 1_800_000_000;
+        let empty_history = HashMap::new();
+
+        assert!(
+            account_needs_live_weekly_check(&acc, &cfg, &empty_history, now_ts),
+            "accounts without any cached quota must still be live-checked like the old scheduler"
+        );
+
+        let mut quota = QuotaData::new();
+        quota.last_updated = now_ts;
+        quota.quota_groups = Some(Vec::new());
+        quota.models.push(ModelQuota {
+            name: "gemini-3.8-flash-low".into(),
+            percentage: 100,
+            reset_time: String::new(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        });
+        acc.quota = Some(quota);
+
+        assert!(account_needs_live_weekly_check(
+            &acc,
+            &cfg,
+            &empty_history,
+            now_ts
+        ));
+        let candidates = collect_weekly_warmup_candidates(
+            &acc.email,
+            acc.quota.as_ref().unwrap(),
+            &cfg,
+            &empty_history,
+            now_ts,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, "gemini-3.8-flash-low");
+        assert_eq!(
+            candidates[0].1,
+            "u@example.com:gemini-3.8-flash-low:weekly:initial"
+        );
+    }
+
+    #[test]
+    fn late_success_does_not_delay_the_next_fixed_weekly_cycle() {
+        use crate::models::quota::{ModelQuota, QuotaBucket, QuotaData, QuotaGroup};
+        use crate::models::{AppConfig, TokenData};
+
+        let token = TokenData::new(
+            "at".into(),
+            "rt".into(),
+            3600,
+            Some("u@example.com".into()),
+            Some("pid".into()),
+            None,
+            false,
+            None,
+        );
+        let mut acc = Account::new("acc-1".into(), "u@example.com".into(), token);
+        let now_ts = DateTime::parse_from_rfc3339("2026-12-24T17:00:00Z")
+            .unwrap()
+            .timestamp();
+        let reset_ts = DateTime::parse_from_rfc3339("2026-12-24T16:55:00Z")
+            .unwrap()
+            .timestamp();
+        let mut quota = QuotaData::new();
+        quota.last_updated = now_ts - 600;
+        quota.models.push(ModelQuota {
+            name: "gemini-3.8-flash-low".into(),
+            percentage: 100,
+            reset_time: "2026-12-24T16:55:00Z".into(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        });
+        quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".into(),
+            description: None,
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-weekly".into(),
+                window: "weekly".into(),
+                remaining_fraction: 1.0,
+                reset_time: "2026-12-24T16:55:00Z".into(),
+                observed_at: Some((now_ts - 600) * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        acc.quota = Some(quota);
+
+        let mut cfg = AppConfig::new();
+        cfg.scheduled_warmup.enabled = true;
+        // Previous cycle succeeded late yesterday; the new reset cycle must not be suppressed.
+        let history = HashMap::from([(
+            weekly_warmup_history_key(
+                "u@example.com",
+                "gemini-weekly",
+                &(reset_ts - 7 * 86400).to_string(),
+            ),
+            now_ts - 86400,
+        )]);
+
+        assert!(account_needs_live_weekly_check(
+            &acc, &cfg, &history, now_ts
+        ));
+        let candidates = collect_weekly_warmup_candidates(
+            &acc.email,
+            acc.quota.as_ref().unwrap(),
+            &cfg,
+            &history,
+            now_ts,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].1,
+            format!("u@example.com:gemini-weekly:weekly:{reset_ts}")
+        );
+    }
+
+    #[test]
+    fn per_account_in_flight_guard_blocks_duplicate_warmup_scheduling() {
+        let account_id = "test-in-flight-account";
+        let first = try_acquire_warmup_in_flight(account_id)
+            .expect("first warmup acquisition should succeed");
+        assert!(try_acquire_warmup_in_flight(account_id).is_none());
+        drop(first);
+        let second =
+            try_acquire_warmup_in_flight(account_id).expect("guard should be released after drop");
+        drop(second);
     }
 }
