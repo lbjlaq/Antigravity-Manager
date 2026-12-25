@@ -81,20 +81,15 @@ export const AdminAuthGuard: React.FC<{ children: React.ReactNode }> = ({ childr
                 }
                 setIsAuthenticated(true);
                 window.location.reload();
-            } else if (response.status === 401) {
-                // 密码错误
+            } else {
+                // Fail closed on any non-200/204 response (including 401, 403, 404, 500, 502)
                 sessionStorage.removeItem('abv_admin_api_key');
                 localStorage.removeItem('abv_admin_api_key');
-                setError(t('login.error_invalid_key'));
-            } else {
-                // 其他错误，但可能密码是对的
-                if (rememberMe) {
-                    localStorage.setItem('abv_admin_api_key', trimmedKey);
-                } else {
-                    localStorage.removeItem('abv_admin_api_key');
-                }
-                setIsAuthenticated(true);
-                window.location.reload();
+                setError(
+                    response.status === 401
+                        ? t('login.error_invalid_key')
+                        : `${t('login.error_network')} (HTTP ${response.status})`
+                );
             }
         } catch (err) {
             // 网络错误等
