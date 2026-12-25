@@ -3,6 +3,27 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.8-beta.10 (2026-12-25)**:
+        -   **[预热与调度加固] 周调度缓存筛选、失败熔断与反自动化特征收敛 (PR #4393, #4399, Thanks to @Maotechh)**:
+            -   **周调度与配额识别**: 周度目标调度改为优先使用缓存配额筛选，识别浮动 7 天重置窗口，隔离 Gemini 4 专属桶，并在预热与提醒筛选中统一执行官方未展示模型及禁用模型策略；补充手动/单账号预热在途去重，活跃账号池、回退路径与实时周检查统一复用 `is_warmup_model_policy_allowed`，刷新后重新校验账号资格，陈旧周重置记录失败冷却以避免 5 分钟调度无限轮询（PR #4393）。
+            -   **反自动化特征与失败熔断**: 预热与封禁探针改用随机 UUID 会话和多样化轻量提示词，使用账号真实上下文与标准指纹（含邮箱回退），健康探针节拍错峰至 6–7 小时；手动、单账号与调度预热在 `403`/`429` 时对同账号剩余模型立即熔断，并补充回归测试（PR #4399）。
+        -   **[配额自动刷新] 到期倒计时定向补刷、指数退避与状态恢复 (Ref #4356; PR #4395, Thanks to @Maotechh)**:
+            -   **到期定向补刷**: 当耗尽配额的重置倒计时归零时仅定向刷新对应账号，扫描节流 30 秒，遵守自动刷新/静默/间隔门禁，使用轻量持久化读取避免日志与周统计聚合开销；共享重置时间解析，配额桶为空时回退模型数据，系统时钟回拨时清理重试与扫描锚点，并在定向刷新后触发蹬额度模式自动恢复（PR #4395）。
+            -   **退避与不可读账号保护**: 连续未翻桶的到期刷新改为 120 秒起指数退避、上限 1800 秒；重置到期账号读取遇到不可读文件时逐条告警并跳过，全部失败时回退 `list_accounts()`，避免静默漏刷。
+        -   **[实时倒计时 UI] 全视图接入共享时钟与按需订阅 (PR #4394, Thanks to @Maotechh)**:
+            -   **统一时钟与聚焦校准**: `useNowTick` 接入账号详情、账号行、配额卡、Mini 悬浮窗与蹬额度提示等视图，切回前台/聚焦时立即校准；闲置视图门控时钟订阅，`getGroupQuotaSummaries` 显式接收 `nowMs`，并在账号卡片、账号表格与首页当前账号补齐时钟依赖，避免倒计时与配额分类滞后（PR #4394）。
+        -   **[上游与项目解析] 账号级控制面客户端隔离、QoS 探针加固与失败关闭 (PR #4397, Thanks to @Maotechh)**:
+            -   **客户端与探针隔离**: 新增账号级有界 HTTP 客户端缓存与临时 OAuth 交换客户端，使 OAuth、配额、封禁探针、project 解析与 QoS 探针统一走账号级客户端；QoS 探针改为代理感知、随机 requestId、标准指纹并携带消费级轨道头（PR #4397）。
+            -   **企业项目失败关闭与信封对齐**: 企业/GCP 账号 project 解析失败、超时、返回空值或命中负缓存时不再回落到消费级项目，`get_token` 跳过解析失败的企业账号并回退账号池其他账号；官方信封对齐不再将缺失 `project` 臆造为 `aicode-consumers`，保留顶层键序与 `enabledCreditTypes` 规则，并补充 Workspace Teams `loadCodeAssist` 夹具及捕获的消费级 `agent` / `checkpoint` 信封回归测试。
+        -   **[蹬额度与设备指纹] 后端持久化蹬额度状态并隔离设备配置 (PR #4396, #4398, Thanks to @Maotechh)**:
+            -   **蹬额度后端恢复**: 新增 `pedal_mode.json` 持久化、60 秒后台巡检与刷新后自动恢复，在主窗口销毁或 Headless 模式下也能于配额耗尽或重置到期后恢复原始优先级，并补充状态校验与并发互斥（PR #4396）。
+            -   **设备身份隔离**: `machineId` 使用原生 64 位十六进制值，统一同步 `storage.serviceMachineId`、`telemetry.serviceMachineId` 及存在的 `machineid` / `.updaterId`；新账号自动生成独立设备配置且不污染全局原始基线，切号配置按账号隔离（PR #4398）。
+        -   **[内部端点与窗口交互] 修复本机 `/internal/*` 预热被 IP 白名单拦截并恢复 macOS 主窗口拖拽 (PR #4392, Thanks to @Maotechh; Fixes #4389, #4390)**:
+            -   **内网预热回环放行与边界收紧**: 在 `ip_filter` 中仅对本机直连且无反向代理转发头的 `/internal/*` 请求免除 IP 黑白名单拦截，同时在 `auth_middleware` 与 `service_status_middleware` 将 `/internal/*` 放行统一收紧为 `is_unproxied_direct_loopback`，删除宽松的 `is_direct_loopback`；补充 IPv4/IPv6/映射回环、携带转发头、非回环伪造 `X-Forwarded-For` 与常规代理端点仍受白名单约束的回归测试（PR #4392, Thanks to @Maotechh）。
+            -   **macOS 窗口拖拽热区修复**: 移除 `Layout` 中被 `Navbar` 吸顶背景遮挡的全局固定拖拽层，将 36px 顶部拖拽区域并入 `Navbar` 顶栏留白带并通过 `startDragging()` 触发窗口拖动，恢复 macOS Intel 主窗口顶部拖拽并保持弹窗层级可用（Fixes #4389, #4390）。
+        -   **[统计分析重构] 模型趋势查询复用聚合辅助函数 (Ref #4342, #4353, #4355, #4363, #4372, #4385; PR #4391, Thanks to @cubelikeplayDaniel)**:
+            -   **去冗余**: 在分钟/小时/日模型趋势查询中复用 `read_trend_row` 并抽取 `collect_model_trend_points`，查询与输出行为保持不变。
+
     *   **v5.0.8-beta.9 (2026-12-24)**:
         -   **[反代上游与企业版路由] 将 Gemini Enterprise 许可账号路由至 `businessaicode` (Ref #4380; PR #4382, Thanks to @seaperson999)**:
             -   **许可探测与专属端点转发**: 新增 `proxy::upstream::business_ai_code` 模块，通过 `fetchLicenses` 解析账号的 Gemini Enterprise 许可；持有许可的账号将 `generateContent` / `streamGenerateContent` 请求以严格白名单正文路由至 `businessaicode`，解决 `cloudcode-pa` 推理端点全量返回 `403` 的问题；无许可账号继续走 `cloudcode-pa`。

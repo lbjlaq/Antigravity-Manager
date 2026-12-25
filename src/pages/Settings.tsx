@@ -173,10 +173,10 @@ function Settings() {
     const { config, loadConfig, saveConfig, updateLanguage, updateTheme, mutateConfig } = useConfigStore();
     const { enable, disable, isEnabled } = useDebugConsole();
     const [activeTab, setActiveTab] = useState<'general' | 'account' | 'proxy' | 'advanced' | 'debug' | 'about'>('general');
-    const [appVersion, setAppVersion] = useState<string>('5.0.8-beta.9');
-    const appVersionRef = useRef<string>('5.0.6-beta.7');
+    const [appVersion, setAppVersion] = useState<string>('5.0.8-beta.10');
+    const appVersionRef = useRef<string>('5.0.8-beta.10');
     const [updateSettings, setUpdateSettings] = useState<UpdateSettingsState>(() =>
-        resolveInitialUpdateSettings({}, '5.0.6-beta.7')
+        resolveInitialUpdateSettings({}, '5.0.8-beta.10')
     );
     const [updateIntervalDraft, setUpdateIntervalDraft] = useState<string>('24');
     const [autoLaunchEnabled, setAutoLaunchEnabled] = useState<boolean>(false);
