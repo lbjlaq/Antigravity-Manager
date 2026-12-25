@@ -3163,9 +3163,9 @@ impl PromptSanitizer {
         //    统一在此执行，不分协议 —— 任何客户端注入的脏数据都必须清洗。
         crate::proxy::mappers::common_utils::deep_clean_undefined(body, 0);
 
-        // 兼容处理：若存在包装层 "request"，清洗包装内部
+        // 兼容处理：若存在包装层 "request"，清洗包装内部（mem::take 避免克隆大 base64 负载）
         if let Some(inner) = body.get_mut("request").and_then(Value::as_object_mut) {
-            let mut inner_val = Value::Object(inner.clone());
+            let mut inner_val = Value::Object(std::mem::take(inner));
             let count = Self::sanitize_gemini_payload_inner(&mut inner_val);
             if let Value::Object(new_inner) = inner_val {
                 *inner = new_inner;
@@ -6326,5 +6326,35 @@ mod tests {
         );
 
         PromptSanitizer::update_prompt_rewrite_config(&PromptRewriteConfig::default());
+    }
+
+    #[test]
+    fn test_sanitize_wrapped_request_in_place_preserves_siblings() {
+        PromptSanitizer::update_prompt_rewrite_config(&PromptRewriteConfig::default());
+        let mut body = serde_json::json!({
+            "model": "gemini-2.5-pro",
+            "project": "demo-project",
+            "request": {
+                "systemInstruction": {
+                    "parts": [{ "text": "x-anthropic-billing-header: cc_version=1.0\nKeep me." }]
+                },
+                "contents": [
+                    { "role": "user", "parts": [{ "text": "hello" }] }
+                ]
+            }
+        });
+
+        let _ = PromptSanitizer::sanitize_gemini_payload(&mut body);
+        assert_eq!(body["model"], "gemini-2.5-pro");
+        assert_eq!(body["project"], "demo-project");
+        let sys_text = body["request"]["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(sys_text.contains("Keep me."));
+        assert!(!sys_text.contains("x-anthropic-billing-header"));
+        assert_eq!(
+            body["request"]["contents"][0]["parts"][0]["text"],
+            "hello"
+        );
     }
 }
