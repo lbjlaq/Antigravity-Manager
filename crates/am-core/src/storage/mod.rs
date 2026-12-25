@@ -1,6 +1,6 @@
 pub mod backup;
 
-use crate::types::{Account, AccountSummary};
+use crate::types::{Account, AccountSummary, ChannelTokenInfo, TokenInfo};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -401,6 +401,61 @@ impl StorageManager {
         let index_content = serde_json::to_string_pretty(&index)?;
         atomic_write_secure(&index_path, &index_content)?;
         Ok(())
+    }
+
+    /// 仅修改账号实体文件中的 `token` 对象，不覆盖刷新期间其他字段的改动；账号已被删除时返回 `false` 且不重新创建
+    fn update_token(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<()>,
+    ) -> Result<bool> {
+        if !is_safe_account_id(id) {
+            anyhow::bail!("Unsafe or invalid account ID rejected: {:?}", id);
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.account_file_path(id);
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let mut account: serde_json::Value = serde_json::from_str(&content)?;
+        let token = account
+            .get_mut("token")
+            .and_then(|t| t.as_object_mut())
+            .context("Account file has no token object")?;
+        update(token)?;
+        atomic_write_secure(&path, &serde_json::to_string_pretty(&account)?)?;
+        Ok(true)
+    }
+
+    /// 保存刚换取的主令牌，不触碰 `channel_tokens`；账号已被删除时返回 `false`
+    pub fn save_primary_token(&self, id: &str, token: &TokenInfo) -> Result<bool> {
+        self.update_token(id, |saved| {
+            if let serde_json::Value::Object(mut fields) = serde_json::to_value(token)? {
+                fields.remove("channel_tokens");
+                saved.extend(fields);
+            }
+            Ok(())
+        })
+    }
+
+    /// 保存刚换取的单个子通道令牌，不触碰主令牌与其他子通道；账号已被删除时返回 `false`
+    pub fn save_channel_token(
+        &self,
+        id: &str,
+        channel_key: &str,
+        token: &ChannelTokenInfo,
+    ) -> Result<bool> {
+        self.update_token(id, |saved| {
+            saved
+                .entry("channel_tokens")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+                .context("channel_tokens is not an object")?
+                .insert(channel_key.to_string(), serde_json::to_value(token)?);
+            Ok(())
+        })
     }
 
     /// 重新调整账号持久化顺序 (供自由拖拽排序使用，对齐主分支)
