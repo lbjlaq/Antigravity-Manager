@@ -807,6 +807,62 @@ pub struct ProxyPoolManager {
     health_check_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+fn is_disallowed_health_check_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_this_network = octets[0] == 0;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_cgnat
+                || is_this_network
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4_mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_health_check_ip(std::net::IpAddr::V4(v4_mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_unicast_link_local
+        }
+    }
+}
+
+fn validate_health_check_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| "invalid URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("unsupported scheme (only http/https allowed)");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or("missing host")?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("empty host");
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host == "metadata.google.internal" {
+        return Err("loopback/metadata hostname not allowed");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_disallowed_health_check_ip(ip) {
+            return Err("private/loopback/link-local IP not allowed");
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 impl ProxyPoolManager {
     pub fn new(config: Arc<RwLock<ProxyPoolConfig>>) -> Self {
         // 从配置中加载已保存的绑定关系
@@ -1449,12 +1505,22 @@ impl ProxyPoolManager {
 
         let check_url = if let Some(url) = &entry.health_check_url {
             if url.trim().is_empty() {
-                DEFAULT_HEALTH_CHECK_URL
+                DEFAULT_HEALTH_CHECK_URL.to_string()
             } else {
-                url.as_str()
+                match validate_health_check_url(url) {
+                    Ok(valid) => valid,
+                    Err(reason) => {
+                        tracing::warn!(
+                            "Proxy {} rejected health_check_url: {}",
+                            Self::redact_proxy_url(&entry.url),
+                            reason
+                        );
+                        return (false, None);
+                    }
+                }
             }
         } else {
-            DEFAULT_HEALTH_CHECK_URL
+            DEFAULT_HEALTH_CHECK_URL.to_string()
         };
 
         // 尝试构建 Client，如果失败直接视为不健康
@@ -1485,7 +1551,7 @@ impl ProxyPoolManager {
         };
 
         let start = std::time::Instant::now();
-        match client.get(check_url).send().await {
+        match client.get(&check_url).send().await {
             Ok(resp) => {
                 let latency = start.elapsed().as_millis() as u64;
                 if resp.status().is_success() {
@@ -2298,5 +2364,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(strict_no_proxy_err.contains("Strict Proxy"));
+    }
+
+    #[test]
+    fn test_validate_health_check_url_allows_public_http_https() {
+        for url in [
+            "https://cp.cloudflare.com/generate_204",
+            "http://example.com/health",
+            "https://1.1.1.1/cdn-cgi/trace",
+            "https://[2606:4700:4700::1111]/",
+        ] {
+            assert!(
+                validate_health_check_url(url).is_ok(),
+                "expected allowed: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_health_check_url_rejects_invalid_and_ssrf_targets() {
+        for url in [
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+            "not-a-url",
+            "http://localhost:8045/internal/warmup",
+            "http://sub.localhost/api",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://127.0.0.1:8045/health",
+            "http://127.10.0.1/",
+            "http://10.0.0.1/",
+            "http://172.16.0.5/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://224.0.0.1/",
+            "http://[::1]:8045/",
+            "http://[::]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+        ] {
+            assert!(
+                validate_health_check_url(url).is_err(),
+                "expected rejected: {url}"
+            );
+        }
     }
 }
