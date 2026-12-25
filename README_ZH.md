@@ -381,7 +381,7 @@ am update                                         # 检查 antigravity-manager �
 | `am switch [acc]` | `use` | `-t/--target`, `--email`, `--auto`, `--strategy`, `--prefer`, `--tag`, `--restart` | 针对 `ide`、`app`、`plugin`、`cli` 或 `all` 执行热切或智能选号（策略支持 `max-quota\|least-used\|priority\|random`）。 |
 | `am login` | — | `-m/--manual` | 通过 Google OAuth 授权新增账号（`--manual` 适配无浏览器 SSH 环境）。 |
 | `am add` | — | `-t/--token <rt>`, `--tags a,b` | 直接使用 Google OAuth Refresh Token 录入账号并绑定初始标签。 |
-| `am refresh [acc]` | `sync` | `[account]` | 刷新单个指定账号配额；省略参数则并发同步全量账号配额。 |
+| `am refresh [acc]` | `sync` | `[account]` | 刷新单个指定账号配额；省略参数则并发同步全量账号配额。指定账号刷新失败，或全量同步中任一启用账号刷新失败时，退出码为 `1`。 |
 | `am tag <acc>` | — | `add` \| `remove` (`rm`) \| `set` \| `list` (`ls`) | 对指定账号增删、覆盖或查看标签列表。 |
 | `am disable <acc>` | — | `-r/--reason <text>` | 手动禁用指定账号（移出自动智能选号候选池）。 |
 | `am enable <acc>` | — | — | 重新启用已被手动禁用的账号。 |

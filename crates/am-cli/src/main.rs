@@ -1578,7 +1578,7 @@ async fn handle_refresh(manager: &AntigravityManager, account_query: Option<&str
             );
             match manager.refresh_account_quota(&acc.id).await {
                 Ok(quota) => print_quota_summary(&acc.email, &quota),
-                Err(e) => println!("  {} Failed: {}", "✖".red(), e),
+                Err(e) => return Err(anyhow!("Failed to refresh {}: {}", acc.email, e)),
             }
         }
         None => {
@@ -1586,6 +1586,20 @@ async fn handle_refresh(manager: &AntigravityManager, account_query: Option<&str
                 "{}",
                 "🔄 Refreshing quotas for ALL accounts with rate-limit pacing (250ms)...".cyan()
             );
+            // 已被禁用或封禁的账号预期会失败，不应让每次全量同步都返回错误码
+            let known_disabled: std::collections::HashSet<String> = manager
+                .list_accounts()?
+                .into_iter()
+                .filter(|summary| {
+                    // 逐个读取：单个损坏的账号文件不应影响其他账号的判断
+                    matches!(
+                        manager.get_account(&summary.id),
+                        Ok(Some(acc)) if acc.disabled || acc.banned
+                    )
+                })
+                .map(|summary| summary.email)
+                .collect();
+            let mut not_refreshed = Vec::new();
             let results = manager.refresh_all_quotas().await?;
             let mut success = 0;
             let mut disabled_count = 0;
@@ -1611,17 +1625,22 @@ async fn handle_refresh(manager: &AntigravityManager, account_query: Option<&str
                             println!("  {} Failed {}: {}", "✖".red(), email, e);
                             failed += 1;
                         }
+                        if !known_disabled.contains(&email) {
+                            not_refreshed.push(email);
+                        }
                     }
                 }
             }
-            println!(
-                "\n{}",
-                format!(
-                    "✨ Sync complete: {} succeeded, {} auto-disabled, {} failed.",
-                    success, disabled_count, failed
-                )
-                .green()
+            let summary = format!(
+                "✨ Sync complete: {} succeeded, {} auto-disabled, {} failed.",
+                success, disabled_count, failed
             );
+            if not_refreshed.is_empty() {
+                println!("\n{}", summary.green());
+            } else {
+                println!("\n{}", summary.yellow());
+                return Err(anyhow!("Not refreshed: {}", not_refreshed.join(", ")));
+            }
         }
     }
     Ok(())
