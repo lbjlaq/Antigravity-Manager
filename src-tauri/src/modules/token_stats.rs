@@ -495,6 +495,11 @@ fn split_hourly_window(cutoff: i64) -> Option<HourlyWindowSplit> {
     })
 }
 
+fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> Result<Vec<T>, String> {
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
 fn merge_aggregated_row(
     map: &mut std::collections::BTreeMap<String, TokenStatsAggregated>,
     item: TokenStatsAggregated,
@@ -818,11 +823,7 @@ pub(crate) fn get_minute_stats_with_conn(
         .query_map(params![cutoff, step_secs], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get hourly aggregated stats for a time range
@@ -872,11 +873,7 @@ pub(crate) fn get_hourly_stats_with_conn(
         .query_map([cutoff], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get daily aggregated stats for a time range
@@ -926,11 +923,7 @@ pub(crate) fn get_daily_stats_with_conn(
         .query_map([cutoff], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get weekly aggregated stats
@@ -980,11 +973,7 @@ pub(crate) fn get_weekly_stats_with_conn(
         .query_map([cutoff_timestamp], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get per-account statistics for a time range
@@ -1029,11 +1018,7 @@ pub(crate) fn get_account_stats_with_conn(
         .query_map([cutoff], read_account_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get summary statistics for a time range
@@ -1174,11 +1159,7 @@ pub(crate) fn get_model_stats_with_conn(
         })
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 fn collect_model_trend_points(
