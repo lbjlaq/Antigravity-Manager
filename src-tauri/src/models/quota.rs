@@ -1,5 +1,42 @@
 use serde::{Deserialize, Serialize};
 
+/// Parse quota reset timestamps from upstream/legacy quota snapshots to UTC seconds.
+pub fn parse_reset_timestamp(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(num) = trimmed.parse::<i64>() {
+            return Some(if trimmed.len() <= 10 { num } else { num / 1000 });
+        }
+    }
+    for fmt in [
+        "%Y/%m/%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y/%m/%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+    ] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.timestamp());
+        }
+    }
+    for fmt in [
+        "%Y/%m/%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(ndt.and_utc().timestamp());
+        }
+    }
+    None
+}
+
 /// 单个配额桶 (对应 retrieveUserQuotaSummary 里的一个 bucket)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaBucket {

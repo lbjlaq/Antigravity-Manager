@@ -606,6 +606,9 @@ pub async fn refresh_accounts_quotas_targeted_internal(
         ));
     }
 
+    let _ =
+        crate::modules::pedal_mode::check_and_auto_recover(proxy_state, app_handle.as_ref()).await;
+
     Ok(stats)
 }
 
@@ -2634,5 +2637,117 @@ mod account_update_lock_tests {
         assert!(lock_released, "account lock held during async reload");
         assert_eq!(saved.token.access_token, "new");
         assert_eq!(saved.model_access.unwrap().patterns, vec!["example-*"]);
+    }
+}
+
+#[cfg(test)]
+mod targeted_refresh_pedal_recovery_tests {
+    use super::refresh_accounts_quotas_targeted_internal;
+    use crate::commands::proxy::ProxyServiceState;
+    use crate::models::quota::{QuotaBucket, QuotaData, QuotaGroup};
+    use crate::models::{Account, AccountSummary, TokenData};
+    use std::time::Duration;
+
+    #[test]
+    fn targeted_refresh_entry_runs_backend_pedal_recovery() {
+        let _env = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ABV_DATA_DIR");
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let token = TokenData::new(
+            "at".into(),
+            "rt".into(),
+            3600,
+            Some("pedal-target@example.test".into()),
+            Some("pid".into()),
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new(
+            "acc-targeted-pedal".into(),
+            "pedal-target@example.test".into(),
+            token,
+        );
+        account.priority = 1;
+        let mut quota = QuotaData::new();
+        quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".into(),
+            description: None,
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-weekly".into(),
+                window: "weekly".into(),
+                remaining_fraction: 0.2,
+                reset_time: "2020-01-01T00:00:00Z".into(),
+                observed_at: None,
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        account.quota = Some(quota);
+        crate::modules::account::save_account(&account).unwrap();
+
+        let mut index = crate::modules::account::load_account_index().unwrap_or_default();
+        index.accounts.push(AccountSummary {
+            id: account.id.clone(),
+            email: account.email.clone(),
+            name: account.name.clone(),
+            created_at: account.created_at,
+            last_used: account.last_used,
+            disabled: false,
+            proxy_disabled: false,
+            protected_models: Default::default(),
+        });
+        crate::modules::account::save_account_index(&index).unwrap();
+
+        crate::modules::pedal_mode::save_pedal_mode_state(
+            crate::modules::pedal_mode::PedalModeBackendState {
+                active: true,
+                target_model: "gemini".into(),
+                target_account_ids: vec![account.id.clone()],
+                original_priorities: std::collections::HashMap::from([(account.id.clone(), 50)]),
+                original_model_priorities: std::collections::HashMap::from([(
+                    account.id.clone(),
+                    std::collections::HashMap::from([("gemini".into(), 30)]),
+                )]),
+                temporarily_disabled_ids: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let state = ProxyServiceState::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                refresh_accounts_quotas_targeted_internal(&state, None, &[]),
+            )
+            .await
+            .expect("targeted refresh entry deadlocked")
+        });
+
+        let stats = result.expect("targeted refresh with empty ids should succeed");
+        assert_eq!(stats.total, 0);
+        let restored = crate::modules::account::load_account(&account.id).unwrap();
+        assert_eq!(restored.priority, 50);
+        assert_eq!(restored.model_priorities.get("gemini"), Some(&30));
+        assert!(
+            crate::modules::pedal_mode::load_pedal_mode_state()
+                .unwrap()
+                .is_none(),
+            "pedal_mode.json must be cleared after targeted refresh recovery"
+        );
+
+        match previous {
+            Some(value) => std::env::set_var("ABV_DATA_DIR", value),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
     }
 }

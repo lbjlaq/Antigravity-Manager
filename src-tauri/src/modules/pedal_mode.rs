@@ -99,19 +99,7 @@ pub fn clear_pedal_mode_state() -> Result<(), String> {
 }
 
 fn parse_reset_ts(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.timestamp());
-    }
-    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(num) = trimmed.parse::<i64>() {
-            return Some(if trimmed.len() <= 10 { num } else { num / 1000 });
-        }
-    }
-    None
+    crate::models::quota::parse_reset_timestamp(raw)
 }
 
 fn extract_weekly_quota_for_target(account: &Account, target_model: &str) -> Option<(i32, String)> {

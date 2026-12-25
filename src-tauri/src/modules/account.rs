@@ -5060,6 +5060,33 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
     Ok(accounts)
 }
 
+/// Read persisted accounts for the background quota-expiry scheduler without
+/// logging, index self-heal writes, or weekly token-usage database aggregation.
+pub fn list_accounts_for_reset_expiry() -> Result<Vec<Account>, String> {
+    let data_dir = get_data_dir()?;
+    let index_path = data_dir.join(ACCOUNTS_INDEX);
+    let Ok(raw) = fs::read(&index_path) else {
+        return list_accounts();
+    };
+    let sanitized = sanitize_index_content(&raw);
+    let Ok(index) = serde_json::from_str::<AccountIndex>(&sanitized) else {
+        return list_accounts();
+    };
+
+    let accounts_dir = get_accounts_dir()?;
+    let mut accounts = Vec::with_capacity(index.accounts.len());
+    for summary in &index.accounts {
+        let account_path = accounts_dir.join(format!("{}.json", summary.id));
+        let Ok(content) = fs::read_to_string(&account_path) else {
+            continue;
+        };
+        if let Ok(account) = serde_json::from_str::<Account>(&content) {
+            accounts.push(account);
+        }
+    }
+    Ok(accounts)
+}
+
 /// Resolve persisted CLI credentials without changing any client's login state.
 pub fn find_agy_account(accounts: Vec<Account>, refresh_token: &str) -> Result<Account, String> {
     accounts

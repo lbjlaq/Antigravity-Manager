@@ -1,6 +1,6 @@
 use crate::models::Account;
 use crate::modules::{account, config, logger, quota};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -169,34 +169,7 @@ fn record_warmup_failure(key: &str, timestamp: i64) {
 
 /// Helper to parse ISO8601 / RFC3339 or common slash/dash quota reset timestamps to UTC seconds
 fn parse_reset_time_ts(s: &str) -> Option<i64> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.timestamp());
-    }
-    for fmt in [
-        "%Y/%m/%d %H:%M:%S %z",
-        "%Y-%m-%d %H:%M:%S %z",
-        "%Y/%m/%d %H:%M:%S%:z",
-        "%Y-%m-%d %H:%M:%S%:z",
-    ] {
-        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
-            return Some(dt.timestamp());
-        }
-    }
-    for fmt in [
-        "%Y/%m/%d %H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y/%m/%d %H:%M",
-        "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(ndt.and_utc().timestamp());
-        }
-    }
-    None
+    crate::models::quota::parse_reset_timestamp(s)
 }
 
 /// Determine the weekly warmup cycle identifier for a full (`remaining_fraction >= 0.999`) bucket.
@@ -951,6 +924,7 @@ pub async fn trigger_warmup_for_account(account: &Account) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::DateTime;
 
     #[test]
     fn failed_weekly_warmups_cool_down_then_retry() {
