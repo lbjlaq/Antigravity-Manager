@@ -1899,7 +1899,7 @@ pub(crate) fn select_models_for_manual_warmup_with_policy(
     .collect()
 }
 
-fn is_warmup_model_policy_allowed(
+pub(crate) fn is_warmup_model_policy_allowed(
     name: &str,
     hide_unlisted_official_models: bool,
     blocked_models: &[String],

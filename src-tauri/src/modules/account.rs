@@ -3903,6 +3903,45 @@ mod tests {
             None => std::env::remove_var("ABV_DATA_DIR"),
         }
     }
+
+    #[test]
+    fn reset_expiry_listing_skips_unreadable_files_with_logging_and_falls_back_when_all_fail() {
+        let _guard = SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = std::env::var("ABV_DATA_DIR").ok();
+        let dir = TestDataDir::new();
+        std::env::set_var("ABV_DATA_DIR", dir.path());
+
+        let valid = create_probe_test_account("reset-expiry-valid");
+        let mut index = load_account_index().unwrap();
+        let template = index.accounts[0].clone();
+        for id in ["reset-expiry-corrupt", "reset-expiry-missing"] {
+            let mut summary = template.clone();
+            summary.id = id.to_string();
+            summary.email = format!("{id}@example.com");
+            index.accounts.push(summary);
+        }
+        save_account_index(&index).unwrap();
+        fs::write(
+            dir.path().join("accounts/reset-expiry-corrupt.json"),
+            b"{not valid json",
+        )
+        .unwrap();
+
+        let partial = list_accounts_for_reset_expiry().unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].id, valid.id);
+
+        fs::remove_file(dir.path().join(format!("accounts/{}.json", valid.id))).unwrap();
+        let fallback = list_accounts_for_reset_expiry().unwrap();
+        assert!(fallback.is_empty());
+
+        match prev_dir {
+            Some(v) => std::env::set_var("ABV_DATA_DIR", v),
+            None => std::env::remove_var("ABV_DATA_DIR"),
+        }
+    }
 }
 
 /// Global account write lock to prevent corruption during concurrent operations
@@ -5080,8 +5119,27 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
     Ok(accounts)
 }
 
+fn read_account_for_reset_expiry(path: &Path, account_id: &str) -> Result<Account, String> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match fs::read_to_string(path) {
+            Ok(content) => match serde_json::from_str::<Account>(&content) {
+                Ok(account) => return Ok(account),
+                Err(e) => return Err(format!("account {account_id} parse failed: {e}")),
+            },
+            Err(e) => {
+                last_err = format!("account {account_id} read failed: {e}");
+                if attempt == 0 {
+                    continue;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Read persisted accounts for the background quota-expiry scheduler without
-/// logging, index self-heal writes, or weekly token-usage database aggregation.
+/// index self-heal writes or weekly token-usage database aggregation.
 pub fn list_accounts_for_reset_expiry() -> Result<Vec<Account>, String> {
     let data_dir = get_data_dir()?;
     let index_path = data_dir.join(ACCOUNTS_INDEX);
@@ -5095,14 +5153,36 @@ pub fn list_accounts_for_reset_expiry() -> Result<Vec<Account>, String> {
 
     let accounts_dir = get_accounts_dir()?;
     let mut accounts = Vec::with_capacity(index.accounts.len());
+    let mut failed = 0usize;
     for summary in &index.accounts {
         let account_path = accounts_dir.join(format!("{}.json", summary.id));
-        let Ok(content) = fs::read_to_string(&account_path) else {
-            continue;
-        };
-        if let Ok(account) = serde_json::from_str::<Account>(&content) {
-            accounts.push(account);
+        match read_account_for_reset_expiry(&account_path, &summary.id) {
+            Ok(account) => accounts.push(account),
+            Err(error) => {
+                failed += 1;
+                crate::modules::logger::log_warn(&format!(
+                    "[ResetExpiry] Skipping unreadable account {} ({}): {}",
+                    summary.id,
+                    account_path.display(),
+                    error
+                ));
+            }
         }
+    }
+
+    if accounts.is_empty() && !index.accounts.is_empty() {
+        crate::modules::logger::log_warn(&format!(
+            "[ResetExpiry] Failed to load all {} account(s) from index; falling back to list_accounts()",
+            index.accounts.len()
+        ));
+        return list_accounts();
+    }
+    if failed > 0 {
+        crate::modules::logger::log_warn(&format!(
+            "[ResetExpiry] Loaded {} account(s) with {} unreadable file(s) skipped",
+            accounts.len(),
+            failed
+        ));
     }
     Ok(accounts)
 }

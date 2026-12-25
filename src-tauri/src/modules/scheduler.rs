@@ -303,15 +303,7 @@ fn pick_model_for_group_with_policy(
         .iter()
         .map(|s| s.trim())
         .filter(|m| {
-            !m.is_empty()
-                && !m.to_lowercase().contains("-disabled")
-                && !m.to_lowercase().ends_with("_disabled")
-                && !m.eq_ignore_ascii_case("gemini-flash-worker-agy")
-                && !crate::proxy::common::model_mapping::is_model_blocked_by_config(
-                    m,
-                    hide_unlisted_official_models,
-                    blocked_models,
-                )
+            quota::is_warmup_model_policy_allowed(m, hide_unlisted_official_models, blocked_models)
         })
         .collect();
 
@@ -504,11 +496,7 @@ fn collect_weekly_warmup_candidates(
             if !monitored_models.contains(&model.name) {
                 continue;
             }
-            if crate::proxy::common::model_mapping::is_model_blocked_by_config(
-                &model.name,
-                hide_unlisted,
-                blocked_models,
-            ) {
+            if !quota::is_warmup_model_policy_allowed(&model.name, hide_unlisted, blocked_models) {
                 continue;
             }
             let Some(cycle_id) =
@@ -631,11 +619,7 @@ fn account_needs_live_weekly_check(
             if !monitored_models.contains(&model.name) {
                 continue;
             }
-            if crate::proxy::common::model_mapping::is_model_blocked_by_config(
-                &model.name,
-                hide_unlisted,
-                blocked_models,
-            ) {
+            if !quota::is_warmup_model_policy_allowed(&model.name, hide_unlisted, blocked_models) {
                 continue;
             }
             let Some(cycle_id) =
@@ -657,6 +641,71 @@ fn account_needs_live_weekly_check(
         }
         false
     }
+}
+
+fn should_warmup_after_fetch(
+    fresh_quota: &crate::models::QuotaData,
+    updated_account: &Account,
+    now_ts: i64,
+) -> bool {
+    !fresh_quota.is_forbidden && quota::is_account_eligible_for_warmup(updated_account, now_ts)
+}
+
+/// History keys for depleted weekly buckets whose reset deadline has already passed but whose
+/// fresh quota still reports the same stale reset timestamp. Recording a failure cooldown for
+/// these keys prevents the 5-minute scheduler from re-polling Google indefinitely.
+fn stale_weekly_reset_history_keys(
+    email: &str,
+    quota_data: &crate::models::QuotaData,
+    now_ts: i64,
+) -> Vec<String> {
+    let Some(groups) = quota_data
+        .quota_groups
+        .as_deref()
+        .filter(|groups| !groups.is_empty())
+    else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for group in groups {
+        for bucket in &group.buckets {
+            if !is_weekly_bucket(&bucket.window, &bucket.bucket_id)
+                || bucket.remaining_fraction >= 0.999
+            {
+                continue;
+            }
+            let Some(reset_ts) = parse_reset_time_ts(&bucket.reset_time) else {
+                continue;
+            };
+            if now_ts >= reset_ts {
+                keys.push(weekly_warmup_history_key(
+                    email,
+                    &bucket.bucket_id,
+                    &reset_ts.to_string(),
+                ));
+            }
+        }
+    }
+    keys
+}
+
+fn record_stale_weekly_reset_checks(
+    email: &str,
+    quota_data: &crate::models::QuotaData,
+    now_ts: i64,
+) {
+    let keys = stale_weekly_reset_history_keys(email, quota_data, now_ts);
+    if keys.is_empty() {
+        return;
+    }
+    let history_snapshot = {
+        let mut history = WARMUP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            history.insert(warmup_failure_history_key(&key), now_ts);
+        }
+        history.clone()
+    };
+    save_warmup_history(&history_snapshot);
 }
 
 /// Start smart weekly scheduler
@@ -727,11 +776,11 @@ pub fn start_scheduler(
                 };
                 persisted_any_quota = true;
 
-                if fresh_quota.is_forbidden {
+                let fresh_now_ts = Utc::now().timestamp();
+                if !should_warmup_after_fetch(&fresh_quota, &updated_account, fresh_now_ts) {
                     continue;
                 }
 
-                let fresh_now_ts = Utc::now().timestamp();
                 let current_history = snapshot_warmup_history();
                 let candidates = collect_weekly_warmup_candidates(
                     &acc.email,
@@ -740,6 +789,7 @@ pub fn start_scheduler(
                     &current_history,
                     fresh_now_ts,
                 );
+                record_stale_weekly_reset_checks(&acc.email, &fresh_quota, fresh_now_ts);
                 if candidates.is_empty() {
                     continue;
                 }
@@ -895,6 +945,7 @@ pub async fn trigger_warmup_for_account(account: &Account) {
         now_ts,
     );
     if candidates.is_empty() {
+        record_stale_weekly_reset_checks(&account.email, cached_quota, now_ts);
         return;
     }
 
@@ -1560,6 +1611,209 @@ mod tests {
         assert_eq!(
             candidates[0].1,
             format!("u@example.com:gemini-weekly:weekly:{reset_ts}")
+        );
+    }
+
+    #[test]
+    fn post_fetch_warmup_gate_rechecks_updated_account_eligibility() {
+        use crate::models::quota::QuotaData;
+        use crate::models::TokenData;
+
+        let token = TokenData::new(
+            "at".into(),
+            "rt".into(),
+            3600,
+            Some("u@example.com".into()),
+            Some("pid".into()),
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new("acc-post-fetch".into(), "u@example.com".into(), token);
+        let mut quota = QuotaData::new();
+        let now_ts = 1_800_000_000;
+
+        assert!(should_warmup_after_fetch(&quota, &account, now_ts));
+
+        account.proxy_disabled = true;
+        assert!(!should_warmup_after_fetch(&quota, &account, now_ts));
+        account.proxy_disabled = false;
+
+        account.disabled = true;
+        assert!(!should_warmup_after_fetch(&quota, &account, now_ts));
+        account.disabled = false;
+
+        account.banned = true;
+        assert!(!should_warmup_after_fetch(&quota, &account, now_ts));
+        account.banned = false;
+
+        quota.is_forbidden = true;
+        assert!(!should_warmup_after_fetch(&quota, &account, now_ts));
+    }
+
+    #[test]
+    fn fallback_model_screening_enforces_full_warmup_model_policy() {
+        use crate::models::quota::{ModelQuota, QuotaData};
+        use crate::models::{AppConfig, TokenData};
+
+        let token = TokenData::new(
+            "at".into(),
+            "rt".into(),
+            3600,
+            Some("u@example.com".into()),
+            Some("pid".into()),
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new("acc-policy".into(), "u@example.com".into(), token);
+        let now_ts = 1_800_000_000;
+        let mut cfg = AppConfig::new();
+        cfg.scheduled_warmup.enabled = true;
+        cfg.scheduled_warmup.monitored_models = vec![
+            "gemini-3.8-flash-low-disabled".into(),
+            "gemini-flash-worker-agy".into(),
+            "gemini-3.8-flash-low".into(),
+        ];
+        let empty_history = HashMap::new();
+
+        let model = |name: &str| ModelQuota {
+            name: name.into(),
+            percentage: 100,
+            reset_time: String::new(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        };
+
+        let mut only_disallowed = QuotaData::new();
+        only_disallowed.last_updated = now_ts;
+        only_disallowed.quota_groups = None;
+        only_disallowed
+            .models
+            .push(model("gemini-3.8-flash-low-disabled"));
+        let mut acc_only_disallowed = account.clone();
+        acc_only_disallowed.quota = Some(only_disallowed);
+        assert!(
+            !account_needs_live_weekly_check(&acc_only_disallowed, &cfg, &empty_history, now_ts),
+            "fallback screening must reject policy-disabled models"
+        );
+        assert!(collect_weekly_warmup_candidates(
+            &acc_only_disallowed.email,
+            acc_only_disallowed.quota.as_ref().unwrap(),
+            &cfg,
+            &empty_history,
+            now_ts,
+        )
+        .is_empty());
+
+        let mut quota = QuotaData::new();
+        quota.last_updated = now_ts;
+        quota.quota_groups = None;
+        quota.models.push(model("gemini-3.8-flash-low-disabled"));
+        quota.models.push(model("gemini-flash-worker-agy"));
+        quota.models.push(model("gemini-3.8-flash-low"));
+        account.quota = Some(quota);
+
+        assert!(account_needs_live_weekly_check(
+            &account,
+            &cfg,
+            &empty_history,
+            now_ts
+        ));
+        let candidates = collect_weekly_warmup_candidates(
+            &account.email,
+            account.quota.as_ref().unwrap(),
+            &cfg,
+            &empty_history,
+            now_ts,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, "gemini-3.8-flash-low");
+    }
+
+    #[test]
+    fn stale_depleted_weekly_reset_gets_failure_cooldown() {
+        use crate::models::quota::{ModelQuota, QuotaBucket, QuotaData, QuotaGroup};
+        use crate::models::{AppConfig, TokenData};
+
+        let token = TokenData::new(
+            "at".into(),
+            "rt".into(),
+            3600,
+            Some("stale@example.com".into()),
+            Some("pid".into()),
+            None,
+            false,
+            None,
+        );
+        let mut account = Account::new("acc-stale".into(), "stale@example.com".into(), token);
+        let now_ts = DateTime::parse_from_rfc3339("2026-12-24T17:00:00Z")
+            .unwrap()
+            .timestamp();
+        let reset_ts = DateTime::parse_from_rfc3339("2026-12-24T16:55:00Z")
+            .unwrap()
+            .timestamp();
+        let mut quota = QuotaData::new();
+        quota.last_updated = now_ts;
+        quota.models.push(ModelQuota {
+            name: "gemini-3.8-flash".into(),
+            percentage: 40,
+            reset_time: String::new(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        });
+        quota.quota_groups = Some(vec![QuotaGroup {
+            display_name: "Gemini Models".into(),
+            description: None,
+            buckets: vec![QuotaBucket {
+                bucket_id: "gemini-weekly".into(),
+                window: "weekly".into(),
+                remaining_fraction: 0.25,
+                reset_time: reset_ts.to_string(),
+                observed_at: Some(now_ts * 1000),
+                cycle_tokens: None,
+                display_name: None,
+                description: None,
+            }],
+        }]);
+        let keys = stale_weekly_reset_history_keys(&account.email, &quota, now_ts);
+        assert_eq!(keys.len(), 1);
+        let key = &keys[0];
+        assert!(key.ends_with(&format!(":{reset_ts}")));
+        account.quota = Some(quota);
+
+        let mut cfg = AppConfig::new();
+        cfg.scheduled_warmup.enabled = true;
+        let empty_history = HashMap::new();
+        assert!(account_needs_live_weekly_check(
+            &account,
+            &cfg,
+            &empty_history,
+            now_ts
+        ));
+
+        let cooled_history = HashMap::from([(warmup_failure_history_key(key), now_ts)]);
+        assert!(
+            !account_needs_live_weekly_check(&account, &cfg, &cooled_history, now_ts),
+            "stale reset must honor the recorded failure cooldown"
+        );
+        assert!(
+            account_needs_live_weekly_check(&account, &cfg, &cooled_history, now_ts + 60 * 60 + 1),
+            "cooldown expiry should re-enable live checks"
         );
     }
 

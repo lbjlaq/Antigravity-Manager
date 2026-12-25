@@ -22,8 +22,33 @@ const POLL_INTERVAL_SECS: u64 = 10;
 const EXPIRED_RESET_GRACE_SECS: i64 = 5;
 /// 到期定向补刷扫描节流间隔（秒），避免 10 秒心跳持续读取账号文件
 const EXPIRED_RESET_SCAN_INTERVAL_SECS: i64 = 30;
-/// 单个账号到期定向刷新的重试冷却时间（秒），防止上游延迟翻桶或网络失败导致高频刷屏
+/// 单个账号到期定向刷新的基础重试冷却时间（秒），防止上游延迟翻桶或网络失败导致高频刷屏
 const EXPIRED_RESET_RETRY_COOLDOWN_SECS: i64 = 120;
+/// 到期定向刷新指数退避后的最大冷却时间（秒），避免沿用陈旧 reset_time 的账号无限高频重试
+const EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS: i64 = 1800;
+
+/// 单账号到期定向刷新尝试记录：连续未翻桶时按指数退避拉长重试间隔。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExpiredResetAttempt {
+    pub last_ts: i64,
+    pub streak: u32,
+}
+
+impl ExpiredResetAttempt {
+    pub(crate) fn new(last_ts: i64, streak: u32) -> Self {
+        Self {
+            last_ts,
+            streak: streak.max(1),
+        }
+    }
+
+    fn cooldown_secs(self) -> i64 {
+        let shift = self.streak.saturating_sub(1).min(8);
+        EXPIRED_RESET_RETRY_COOLDOWN_SECS
+            .saturating_mul(1_i64 << shift)
+            .min(EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS)
+    }
+}
 
 /// 单进程只允许启动一次后台定时器
 static AUTO_REFRESH_STARTED: AtomicBool = AtomicBool::new(false);
@@ -33,8 +58,8 @@ static LAST_REFRESH_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
 static LAST_ACTIVE_REFRESH_TIMESTAMP: AtomicI64 = AtomicI64::new(0);
 /// 标识当前是否有全量刷新任务正在执行中，防止慢速网络下多轮任务重叠并发
 static IS_REFRESHING: AtomicBool = AtomicBool::new(false);
-/// 记录每个账号最近一次到期定向刷新尝试时间戳（秒）
-static EXPIRED_RESET_ATTEMPTS: Lazy<Mutex<HashMap<String, i64>>> =
+/// 记录每个账号最近一次到期定向刷新尝试及连续未解决次数
+static EXPIRED_RESET_ATTEMPTS: Lazy<Mutex<HashMap<String, ExpiredResetAttempt>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// 后台自动刷新动作类型（支持区分活跃账号与其余闲置账号，Ref #4206）
@@ -248,13 +273,13 @@ pub(crate) fn account_has_expired_depleted_reset(
 pub(crate) fn collect_expired_reset_account_ids(
     accounts: &[crate::models::Account],
     now_ts: i64,
-    recent_attempts: &HashMap<String, i64>,
+    recent_attempts: &HashMap<String, ExpiredResetAttempt>,
 ) -> Vec<String> {
     accounts
         .iter()
         .filter(|acc| {
-            let in_cooldown = recent_attempts.get(&acc.id).is_some_and(|&last_ts| {
-                now_ts.saturating_sub(last_ts) < EXPIRED_RESET_RETRY_COOLDOWN_SECS
+            let in_cooldown = recent_attempts.get(&acc.id).is_some_and(|attempt| {
+                now_ts.saturating_sub(attempt.last_ts) < attempt.cooldown_secs()
             });
             !in_cooldown && account_has_expired_depleted_reset(acc, now_ts)
         })
@@ -262,7 +287,7 @@ pub(crate) fn collect_expired_reset_account_ids(
         .collect()
 }
 
-fn snapshot_expired_reset_attempts() -> HashMap<String, i64> {
+fn snapshot_expired_reset_attempts() -> HashMap<String, ExpiredResetAttempt> {
     EXPIRED_RESET_ATTEMPTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -274,10 +299,15 @@ fn record_expired_reset_attempts(ids: &[String], now_ts: i64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     for id in ids {
-        map.insert(id.clone(), now_ts);
+        let streak = map
+            .get(id)
+            .map(|attempt| attempt.streak.saturating_add(1))
+            .unwrap_or(1);
+        map.insert(id.clone(), ExpiredResetAttempt::new(now_ts, streak));
     }
-    let prune_cutoff = now_ts.saturating_sub(EXPIRED_RESET_RETRY_COOLDOWN_SECS * 10);
-    map.retain(|_, &mut ts| ts >= prune_cutoff);
+    let prune_cutoff =
+        now_ts.saturating_sub(EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS.saturating_mul(2));
+    map.retain(|_, attempt| attempt.last_ts >= prune_cutoff);
 }
 
 fn clear_expired_reset_attempts() {
@@ -905,7 +935,10 @@ mod tests {
         );
 
         // Per-account cooldown blocks tight re-polling until cooldown expires
-        let attempts = HashMap::from([("expired".to_string(), reset_ts + 5)]);
+        let attempts = HashMap::from([(
+            "expired".to_string(),
+            ExpiredResetAttempt::new(reset_ts + 5, 1),
+        )]);
         let during_cd = collect_expired_reset_account_ids(&accounts, reset_ts + 60, &attempts);
         assert_eq!(during_cd, vec!["models-only".to_string()]);
 
@@ -916,6 +949,28 @@ mod tests {
         );
         assert_eq!(
             after_cd,
+            vec!["expired".to_string(), "models-only".to_string()]
+        );
+
+        // Repeated attempts with the same stale reset grow the cooldown exponentially and cap it
+        let high_streak = HashMap::from([(
+            "expired".to_string(),
+            ExpiredResetAttempt::new(reset_ts + 5, 6),
+        )]);
+        assert_eq!(
+            collect_expired_reset_account_ids(
+                &accounts,
+                reset_ts + 5 + EXPIRED_RESET_RETRY_COOLDOWN_SECS * 4,
+                &high_streak,
+            ),
+            vec!["models-only".to_string()]
+        );
+        assert_eq!(
+            collect_expired_reset_account_ids(
+                &accounts,
+                reset_ts + 5 + EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS,
+                &high_streak,
+            ),
             vec!["expired".to_string(), "models-only".to_string()]
         );
     }
@@ -959,15 +1014,22 @@ mod tests {
         let base = 1_000_000_i64;
         record_expired_reset_attempts(&["a".into(), "b".into()], base);
         let snapshot = snapshot_expired_reset_attempts();
-        assert_eq!(snapshot.get("a"), Some(&base));
-        assert_eq!(snapshot.get("b"), Some(&base));
+        assert_eq!(snapshot.get("a"), Some(&ExpiredResetAttempt::new(base, 1)));
+        assert_eq!(snapshot.get("b"), Some(&ExpiredResetAttempt::new(base, 1)));
 
-        let next = base + EXPIRED_RESET_RETRY_COOLDOWN_SECS * 10 + 1;
+        record_expired_reset_attempts(&["a".into()], base + 200);
+        let snapshot = snapshot_expired_reset_attempts();
+        assert_eq!(
+            snapshot.get("a"),
+            Some(&ExpiredResetAttempt::new(base + 200, 2))
+        );
+
+        let next = base + EXPIRED_RESET_MAX_RETRY_COOLDOWN_SECS * 2 + 500;
         record_expired_reset_attempts(&["c".into()], next);
         let snapshot = snapshot_expired_reset_attempts();
         assert!(!snapshot.contains_key("a"));
         assert!(!snapshot.contains_key("b"));
-        assert_eq!(snapshot.get("c"), Some(&next));
+        assert_eq!(snapshot.get("c"), Some(&ExpiredResetAttempt::new(next, 1)));
 
         clear_expired_reset_attempts();
         assert!(snapshot_expired_reset_attempts().is_empty());
