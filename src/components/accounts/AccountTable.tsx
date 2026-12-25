@@ -985,6 +985,7 @@ function AccountTable({
         claude_5h: t('accounts.table.sort_metric_claude_5h', 'Claude/GPT · 5H'),
         claude_weekly: t('accounts.table.sort_metric_claude_weekly', 'Claude/GPT · Weekly'),
         argon_weekly: t('accounts.table.sort_metric_argon_weekly', 'Gemini 4 · Weekly'),
+        weekly_reset_time: t('accounts.table.sort_metric_weekly_reset_time', 'Weekly Reset'),
         reset_time: t('accounts.table.sort_metric_reset_time', 'Earliest Reset'),
     };
 
@@ -1131,6 +1132,7 @@ function AccountTable({
                                         {(showArgonOption || effectiveSort.quotaMetric === 'argon_weekly') && (
                                             <option value="argon_weekly">{metricLabelMap.argon_weekly}</option>
                                         )}
+                                        <option value="weekly_reset_time">{metricLabelMap.weekly_reset_time}</option>
                                         <option value="reset_time">{metricLabelMap.reset_time}</option>
                                     </select>
                                     <button

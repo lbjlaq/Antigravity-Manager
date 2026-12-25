@@ -8,6 +8,7 @@ export type QuotaSortMetric =
     | 'claude_5h'
     | 'claude_weekly'
     | 'argon_weekly'
+    | 'weekly_reset_time'
     | 'reset_time';
 
 export type AccountSortKey = 'quota' | 'last_used' | null;
@@ -25,8 +26,13 @@ const VALID_METRICS: readonly QuotaSortMetric[] = [
     'claude_5h',
     'claude_weekly',
     'argon_weekly',
+    'weekly_reset_time',
     'reset_time',
 ];
+
+export function isResetTimeSortMetric(metric: QuotaSortMetric): boolean {
+    return metric === 'reset_time' || metric === 'weekly_reset_time';
+}
 
 export function isValidQuotaSortMetric(val: unknown): val is QuotaSortMetric {
     return typeof val === 'string' && (VALID_METRICS as readonly string[]).includes(val);
@@ -185,8 +191,36 @@ export function extractAccountResetTime(
     return pickEarliestResetMs(allModelTimes, nowMs);
 }
 
+/**
+ * Extracts the earliest weekly quota reset/expiration timestamp for an account.
+ *
+ * Reads only weekly buckets from computed group quota summaries (ignoring 5H windows
+ * completely) and prefers active future timestamps (`> nowMs`) over expired ones.
+ */
+export function extractAccountWeeklyResetTime(
+    account: Account,
+    nowMs: number = Date.now()
+): number | null {
+    const summaries = getGroupQuotaSummaries(
+        account.quota?.quota_groups,
+        account.quota?.models,
+        getAccountTier(account),
+        nowMs
+    );
+
+    const weeklyTimes: number[] = [];
+    for (const summary of summaries) {
+        const ms = parseResetMs(summary.weekly?.resetTime);
+        if (ms !== null) {
+            weeklyTimes.push(ms);
+        }
+    }
+
+    return pickEarliestResetMs(weeklyTimes, nowMs);
+}
+
 function defaultDirectionFor(key: 'quota' | 'last_used', metric: QuotaSortMetric): 'asc' | 'desc' {
-    if (key === 'quota' && metric === 'reset_time') {
+    if (key === 'quota' && isResetTimeSortMetric(metric)) {
         return 'asc';
     }
     return 'desc';
@@ -212,8 +246,8 @@ export function nextSortStateOnMetricChange(
     prev: AccountSortState,
     metric: QuotaSortMetric
 ): AccountSortState {
-    const wasPercentageMetric = prev.quotaMetric !== 'reset_time';
-    const isPercentageMetric = metric !== 'reset_time';
+    const wasPercentageMetric = !isResetTimeSortMetric(prev.quotaMetric);
+    const isPercentageMetric = !isResetTimeSortMetric(metric);
     const preserveDirection =
         prev.key === 'quota' &&
         prev.direction !== null &&
@@ -252,6 +286,10 @@ function extractQuotaSortValue(
     if (metric === 'reset_time') {
         const resetMs = extractAccountResetTime(account, nowMs);
         return { primary: resetMs, tieResetMs: resetMs, isAbnormal: abnormal };
+    }
+    if (metric === 'weekly_reset_time') {
+        const weeklyResetMs = extractAccountWeeklyResetTime(account, nowMs);
+        return { primary: weeklyResetMs, tieResetMs: weeklyResetMs, isAbnormal: abnormal };
     }
 
     const summaries = getGroupQuotaSummaries(
@@ -332,13 +370,13 @@ export function sortAccounts(
         if (bVal === null) return -1;
 
         if (aVal !== bVal) {
-            if (isQuotaSort && metric === 'reset_time') {
+            if (isQuotaSort && isResetTimeSortMetric(metric)) {
                 return compareResetTimestamps(aVal, bVal, nowMs, dirFactor);
             }
             return dirFactor * (aVal - bVal);
         }
 
-        if (isQuotaSort && metric !== 'reset_time') {
+        if (isQuotaSort && !isResetTimeSortMetric(metric)) {
             const aReset = a.val.tieResetMs;
             const bReset = b.val.tieResetMs;
             if (aReset !== null && bReset !== null && aReset !== bReset) {

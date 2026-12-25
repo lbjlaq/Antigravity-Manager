@@ -606,6 +606,7 @@
             "sort_metric_claude_5h": "Claude/GPT · 5H",
             "sort_metric_claude_weekly": "Claude/GPT · 周配额",
             "sort_metric_argon_weekly": "Gemini 4 · 周配额",
+            "sort_metric_weekly_reset_time": "周配额重置",
             "sort_metric_reset_time": "最早重置",
             "sort_announcement": "已按 {{column}}（{{direction}}）排序，共 {{count}} 个账号",
             "sort_direction_asc": "升序",

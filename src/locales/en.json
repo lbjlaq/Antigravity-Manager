@@ -606,6 +606,7 @@
             "sort_metric_claude_5h": "Claude/GPT · 5H",
             "sort_metric_claude_weekly": "Claude/GPT · Weekly",
             "sort_metric_argon_weekly": "Gemini 4 · Weekly",
+            "sort_metric_weekly_reset_time": "Weekly Reset",
             "sort_metric_reset_time": "Earliest Reset",
             "sort_announcement": "Sorted by {{column}}, {{direction}}, {{count}} accounts",
             "sort_direction_asc": "ascending",
