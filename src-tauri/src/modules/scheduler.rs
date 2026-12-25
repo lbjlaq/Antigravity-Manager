@@ -778,13 +778,19 @@ pub fn start_scheduler(
                 let state_for_warmup = proxy_state.clone();
 
                 tokio::spawn(async move {
+                    let mut circuit_broken_accounts: HashSet<String> = HashSet::new();
                     for (acc_id, email, model, token, pid, history_key) in tasks_to_run {
+                        if circuit_broken_accounts.contains(&acc_id) {
+                            record_warmup_failure(&history_key, Utc::now().timestamp());
+                            continue;
+                        }
+
                         logger::log_info(&format!(
                             "[WeeklyWarmup] 🚀 Triggering weekly warmup for {} @ {}",
                             model, email
                         ));
 
-                        let success = quota::warmup_model_directly(
+                        match quota::warmup_model_directly_with_outcome(
                             &token,
                             &model,
                             &pid,
@@ -793,17 +799,27 @@ pub fn start_scheduler(
                             Some(&acc_id),
                             false,
                         )
-                        .await;
-
-                        if success {
-                            let now = Utc::now().timestamp();
-                            record_warmup_history(&history_key, now);
-                            logger::log_info(&format!(
-                                "[WeeklyWarmup] ✅ Successfully started weekly timer for {} @ {}",
-                                model, email
-                            ));
-                        } else {
-                            record_warmup_failure(&history_key, Utc::now().timestamp());
+                        .await
+                        {
+                            quota::WarmupAttemptOutcome::Succeeded => {
+                                let now = Utc::now().timestamp();
+                                record_warmup_history(&history_key, now);
+                                logger::log_info(&format!(
+                                    "[WeeklyWarmup] ✅ Successfully started weekly timer for {} @ {}",
+                                    model, email
+                                ));
+                            }
+                            quota::WarmupAttemptOutcome::CircuitBreak => {
+                                record_warmup_failure(&history_key, Utc::now().timestamp());
+                                circuit_broken_accounts.insert(acc_id);
+                                logger::log_warn(&format!(
+                                    "[WeeklyWarmup] Circuit-breaking remaining weekly warmup targets for {} after 403/429 on {}",
+                                    email, model
+                                ));
+                            }
+                            quota::WarmupAttemptOutcome::TransientFailure => {
+                                record_warmup_failure(&history_key, Utc::now().timestamp());
+                            }
                         }
                         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                     }
@@ -891,7 +907,7 @@ pub async fn trigger_warmup_for_account(account: &Account) {
 
     let mut any_succeeded = false;
     for (model_to_ping, history_key) in candidates {
-        let success = quota::warmup_model_directly(
+        match quota::warmup_model_directly_with_outcome(
             &token,
             &model_to_ping,
             &pid,
@@ -900,14 +916,23 @@ pub async fn trigger_warmup_for_account(account: &Account) {
             Some(&account.id),
             false,
         )
-        .await;
-
-        let ts = Utc::now().timestamp();
-        if success {
-            any_succeeded = true;
-            record_warmup_history(&history_key, ts);
-        } else {
-            record_warmup_failure(&history_key, ts);
+        .await
+        {
+            quota::WarmupAttemptOutcome::Succeeded => {
+                any_succeeded = true;
+                record_warmup_history(&history_key, Utc::now().timestamp());
+            }
+            quota::WarmupAttemptOutcome::CircuitBreak => {
+                record_warmup_failure(&history_key, Utc::now().timestamp());
+                logger::log_warn(&format!(
+                    "[WeeklyWarmup] Circuit-breaking remaining buckets for {} after 403/429 on {}",
+                    account.email, model_to_ping
+                ));
+                break;
+            }
+            quota::WarmupAttemptOutcome::TransientFailure => {
+                record_warmup_failure(&history_key, Utc::now().timestamp());
+            }
         }
     }
 

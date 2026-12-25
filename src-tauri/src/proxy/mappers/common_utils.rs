@@ -890,6 +890,30 @@ pub fn contents_has_tool_interactions(contents: &Value) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_resolve_official_fingerprint_email_fallback_matches_canonical_rule() {
+        assert_eq!(
+            resolve_official_fingerprint_for_account(None, Some("dev@corp.example")),
+            ("jetski", "JETSKI")
+        );
+        assert_eq!(
+            resolve_official_fingerprint_for_account(None, Some("alice@gmail.com")),
+            ("antigravity", "ANTIGRAVITY")
+        );
+        assert_eq!(
+            resolve_official_fingerprint_for_account(None, Some("Alice@GoogleMail.com")),
+            ("antigravity", "ANTIGRAVITY")
+        );
+        assert_eq!(
+            resolve_official_fingerprint_for_account(None, Some("  ")),
+            ("antigravity", "ANTIGRAVITY")
+        );
+        assert_eq!(
+            resolve_official_fingerprint_for_account(None, None),
+            ("antigravity", "ANTIGRAVITY")
+        );
+    }
+
     // ============ requestId 与 session_id 的关系 ============
 
     /// 会话段必须**稳定**（同一 session 多次请求共享，贴近官方 conversationId 语义），
@@ -2435,9 +2459,24 @@ pub fn is_model_compatible(cached: &str, target: &str) -> bool {
 pub fn resolve_official_fingerprint(
     token: Option<&crate::proxy::token_manager::ProxyToken>,
 ) -> (&'static str, &'static str) {
-    let is_enterprise = token
-        .map(|t| !t.email.ends_with("@gmail.com") && !t.email.ends_with("@googlemail.com"))
-        .unwrap_or(false);
+    resolve_official_fingerprint_for_account(token, None)
+}
+
+/// 当 `token` 不可用时（如后台预热/封禁探针），回退到账号邮箱推导同一套官方指纹，
+/// 避免同一账号在正常请求与后台探针之间出现 `userAgent` 漂移。
+pub fn resolve_official_fingerprint_for_account(
+    token: Option<&crate::proxy::token_manager::ProxyToken>,
+    email: Option<&str>,
+) -> (&'static str, &'static str) {
+    let is_enterprise = match token {
+        Some(t) => !t.email.ends_with("@gmail.com") && !t.email.ends_with("@googlemail.com"),
+        None => email.is_some_and(|email| {
+            let normalized = email.trim().to_ascii_lowercase();
+            !normalized.is_empty()
+                && !normalized.ends_with("@gmail.com")
+                && !normalized.ends_with("@googlemail.com")
+        }),
+    };
     if is_enterprise {
         ("jetski", "JETSKI")
     } else {

@@ -236,18 +236,14 @@ pub async fn probe_account_ban(
     access_token: &str,
     project_id: Option<&str>,
     account_id: Option<&str>,
-    _account_email: Option<&str>,
+    account_email: Option<&str>,
 ) -> BanProbeOutcome {
-    // 使用官方 wrap_request 生成 100% 完整的 Antigravity 正式出站报文（含 sessionId,
-    // systemInstruction, generationConfig.thinkingConfig, 官方 requestId 与 userAgent），
-    // 彻底解决报文结构不完整被 Google WAF 判定为异常流量导致 429 RESOURCE_EXHAUSTED 的缺陷。
-    let session_id = format!(
-        "ban_probe_{}_{}",
-        chrono::Utc::now().timestamp_millis(),
-        &uuid::Uuid::new_v4().to_string()[..8]
-    );
+    // 使用随机 UUID 会话标识，避免暴露 `ban_probe_` 等自动化探针特征。
+    let session_id = uuid::Uuid::new_v4().to_string();
 
-    let Some(payload) = build_ban_probe_payload(project_id, account_id, &session_id) else {
+    let Some(payload) =
+        build_ban_probe_payload_with_email(project_id, account_id, account_email, &session_id)
+    else {
         tracing::debug!("No active catalog model available for ban probe");
         return BanProbeOutcome::Unknown;
     };
@@ -316,12 +312,30 @@ pub async fn probe_account_ban(
     last_outcome
 }
 
+const BAN_PROBE_PROMPTS: &[&str] = &[
+    "Reply with OK if ready.",
+    "Confirm readiness in one short word.",
+    "Give a one-word greeting.",
+    "What is 2 + 2? Answer with just the number.",
+];
+
+#[cfg(test)]
 fn build_ban_probe_payload(
     project_id: Option<&str>,
     account_id: Option<&str>,
     session_id: &str,
 ) -> Option<serde_json::Value> {
+    build_ban_probe_payload_with_email(project_id, account_id, None, session_id)
+}
+
+fn build_ban_probe_payload_with_email(
+    project_id: Option<&str>,
+    account_id: Option<&str>,
+    account_email: Option<&str>,
+    session_id: &str,
+) -> Option<serde_json::Value> {
     use crate::models::OfficialModelCatalog;
+    use rand::seq::SliceRandom;
 
     // 目录可能返回标记为 Leaving Soon 的候选，其中包括原来的 3.8 Flash Medium。
     let probe_model = OfficialModelCatalog::background_model_candidates()
@@ -336,9 +350,14 @@ fn build_ban_probe_payload(
                             .is_some_and(|tag| tag.eq_ignore_ascii_case("Leaving Soon"))
                 })
         })?;
+    let mut rng = rand::thread_rng();
+    let prompt = BAN_PROBE_PROMPTS
+        .choose(&mut rng)
+        .copied()
+        .unwrap_or(BAN_PROBE_PROMPTS[0]);
     let base_request = json!({
         "model": &probe_model,
-        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+        "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
         "systemInstruction": {
             "role": "user",
             "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
@@ -349,18 +368,24 @@ fn build_ban_probe_payload(
                 "includeThoughts": true,
                 "thinkingLevel": "LOW"
             }
-        },
-        "session_id": session_id
+        }
     });
 
-    Some(crate::proxy::mappers::gemini::wrapper::wrap_request(
+    let mut wrapped = crate::proxy::mappers::gemini::wrapper::wrap_request(
         &base_request,
         project_id.unwrap_or(""),
         &probe_model,
         account_id,
         Some(session_id),
         None,
-    ))
+    );
+    let (official_user_agent, _) =
+        crate::proxy::mappers::common_utils::resolve_official_fingerprint_for_account(
+            None,
+            account_email,
+        );
+    wrapped["userAgent"] = json!(official_user_agent);
+    Some(wrapped)
 }
 
 /// Get shared HTTP Client (15s timeout) with Chrome TLS/JA3 emulation for inference probes
@@ -1673,8 +1698,24 @@ pub async fn get_valid_token_for_warmup(
     Ok((token.access_token, final_pid))
 }
 
-/// Send warmup request via proxy internal API
-pub async fn warmup_model_directly(
+/// 单次预热尝试结果，供调用方在 403/429 时立即熔断该账号剩余模型预热。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmupAttemptOutcome {
+    Succeeded,
+    TransientFailure,
+    CircuitBreak,
+}
+
+fn classify_warmup_failure_status(status: u16) -> WarmupAttemptOutcome {
+    if status == 403 || status == 429 {
+        WarmupAttemptOutcome::CircuitBreak
+    } else {
+        WarmupAttemptOutcome::TransientFailure
+    }
+}
+
+/// Send warmup request via proxy internal API and return structured outcome.
+pub async fn warmup_model_directly_with_outcome(
     access_token: &str,
     model_name: &str,
     project_id: &str,
@@ -1682,7 +1723,7 @@ pub async fn warmup_model_directly(
     percentage: i32,
     account_id: Option<&str>,
     probe_intent: bool,
-) -> bool {
+) -> WarmupAttemptOutcome {
     // Get currently configured proxy port
     let port = config::load_app_config()
         .map(|c| c.proxy.port)
@@ -1717,6 +1758,7 @@ pub async fn warmup_model_directly(
     match resp {
         Ok(response) => {
             let status = response.status();
+            let status_code = status.as_u16();
             let text = response.text().await.unwrap_or_default();
             if status.is_success() {
                 if let Ok(parsed) =
@@ -1728,20 +1770,23 @@ pub async fn warmup_model_directly(
                             "[Warmup] ✗ {} for {} (was {}%): {} (WarmupResponse.success=false)",
                             model_name, email, percentage, detail
                         ));
-                        return false;
+                        return parsed
+                            .status
+                            .map(classify_warmup_failure_status)
+                            .unwrap_or(WarmupAttemptOutcome::TransientFailure);
                     }
                 }
                 crate::modules::logger::log_info(&format!(
                     "[Warmup] ✓ Triggered {} for {} (was {}%)",
                     model_name, email, percentage
                 ));
-                true
+                WarmupAttemptOutcome::Succeeded
             } else {
                 crate::modules::logger::log_error(&format!(
                     "[Warmup] ✗ {} for {} (was {}%): HTTP {} - {} (非服务端故障)",
                     model_name, email, percentage, status, text
                 ));
-                false
+                classify_warmup_failure_status(status_code)
             }
         }
         Err(e) => {
@@ -1749,9 +1794,32 @@ pub async fn warmup_model_directly(
                 "[Warmup] ✗ {} for {} (was {}%): {} (网络请求异常，非服务端故障)",
                 model_name, email, percentage, e
             ));
-            false
+            WarmupAttemptOutcome::TransientFailure
         }
     }
+}
+
+/// Send warmup request via proxy internal API
+pub async fn warmup_model_directly(
+    access_token: &str,
+    model_name: &str,
+    project_id: &str,
+    email: &str,
+    percentage: i32,
+    account_id: Option<&str>,
+    probe_intent: bool,
+) -> bool {
+    warmup_model_directly_with_outcome(
+        access_token,
+        model_name,
+        project_id,
+        email,
+        percentage,
+        account_id,
+        probe_intent,
+    )
+    .await
+        == WarmupAttemptOutcome::Succeeded
 }
 
 pub(crate) fn is_account_eligible_for_warmup(
@@ -2160,7 +2228,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                             (id, email, series_key, model, token, pid, pct, weekly_history_keys),
                         ) in items.into_iter().enumerate()
                         {
-                            let ok = warmup_model_directly(
+                            match warmup_model_directly_with_outcome(
                                 &token,
                                 &model,
                                 &pid,
@@ -2169,24 +2237,34 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                                 Some(&id),
                                 false,
                             )
-                            .await;
-                            if ok {
-                                local_success += 1;
-                                if warmed_account_id.is_none() {
-                                    warmed_account_id = Some(id);
+                            .await
+                            {
+                                WarmupAttemptOutcome::Succeeded => {
+                                    local_success += 1;
+                                    if warmed_account_id.is_none() {
+                                        warmed_account_id = Some(id);
+                                    }
+                                    let ts = chrono::Utc::now().timestamp();
+                                    crate::modules::scheduler::record_warmup_history(
+                                        &format!("{}:{}:100", email, series_key),
+                                        ts,
+                                    );
+                                    crate::modules::scheduler::record_warmup_history(
+                                        &format!("{}:{}:100", email, model),
+                                        ts,
+                                    );
+                                    for key in &weekly_history_keys {
+                                        crate::modules::scheduler::record_warmup_history(key, ts);
+                                    }
                                 }
-                                let ts = chrono::Utc::now().timestamp();
-                                crate::modules::scheduler::record_warmup_history(
-                                    &format!("{}:{}:100", email, series_key),
-                                    ts,
-                                );
-                                crate::modules::scheduler::record_warmup_history(
-                                    &format!("{}:{}:100", email, model),
-                                    ts,
-                                );
-                                for key in &weekly_history_keys {
-                                    crate::modules::scheduler::record_warmup_history(key, ts);
+                                WarmupAttemptOutcome::CircuitBreak => {
+                                    crate::modules::logger::log_warn(&format!(
+                                        "[Warmup] Circuit-breaking remaining model warmups for {} after 403/429 on {}",
+                                        email, model
+                                    ));
+                                    break;
                                 }
+                                WarmupAttemptOutcome::TransientFailure => {}
                             }
                             if idx + 1 < item_count {
                                 tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
@@ -2322,20 +2400,40 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
     for (idx, (series_key, name, pct, weekly_history_keys)) in
         models_to_warm.into_iter().enumerate()
     {
-        if warmup_model_directly(&token, &name, &pid, &email, pct, Some(account_id), true).await {
-            succeeded += 1;
-            let now_ts = chrono::Utc::now().timestamp();
-            crate::modules::scheduler::record_warmup_history(
-                &format!("{}:{}:100", email, series_key),
-                now_ts,
-            );
-            crate::modules::scheduler::record_warmup_history(
-                &format!("{}:{}:100", email, name),
-                now_ts,
-            );
-            for key in &weekly_history_keys {
-                crate::modules::scheduler::record_warmup_history(key, now_ts);
+        match warmup_model_directly_with_outcome(
+            &token,
+            &name,
+            &pid,
+            &email,
+            pct,
+            Some(account_id),
+            true,
+        )
+        .await
+        {
+            WarmupAttemptOutcome::Succeeded => {
+                succeeded += 1;
+                let now_ts = chrono::Utc::now().timestamp();
+                crate::modules::scheduler::record_warmup_history(
+                    &format!("{}:{}:100", email, series_key),
+                    now_ts,
+                );
+                crate::modules::scheduler::record_warmup_history(
+                    &format!("{}:{}:100", email, name),
+                    now_ts,
+                );
+                for key in &weekly_history_keys {
+                    crate::modules::scheduler::record_warmup_history(key, now_ts);
+                }
             }
+            WarmupAttemptOutcome::CircuitBreak => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Warmup] Circuit-breaking remaining single-account warmups for {} after 403/429 on {}",
+                    email, name
+                ));
+                break;
+            }
+            WarmupAttemptOutcome::TransientFailure => {}
         }
         if idx + 1 < total {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -3272,6 +3370,61 @@ mod tests {
         assert!(payload["request"]["systemInstruction"].is_object());
         assert!(payload["request"]["generationConfig"]["thinkingConfig"].is_object());
         assert!(payload["request"]["sessionId"].is_string());
+        assert_ne!(payload["request"]["contents"][0]["parts"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn test_ban_probe_payload_email_fallback_keeps_canonical_enterprise_fingerprint() {
+        let enterprise = build_ban_probe_payload_with_email(
+            Some("corp-gcp-project"),
+            Some("acct-ent"),
+            Some("dev@corp.example"),
+            "fixture-session-1",
+        )
+        .expect("enterprise probe payload");
+        assert_eq!(enterprise["userAgent"], "jetski");
+        assert!(enterprise["request"]["sessionId"].is_string());
+
+        let consumer = build_ban_probe_payload_with_email(
+            Some("aicode-consumers"),
+            Some("acct-consumer"),
+            Some("alice@gmail.com"),
+            "fixture-session-2",
+        )
+        .expect("consumer probe payload");
+        assert_eq!(consumer["userAgent"], "antigravity");
+
+        let enterprise_on_consumer_project = build_ban_probe_payload_with_email(
+            Some("aicode-consumers"),
+            Some("acct-ent"),
+            Some("dev@corp.example"),
+            "fixture-session-3",
+        )
+        .expect("enterprise email fallback payload");
+        assert_eq!(
+            enterprise_on_consumer_project["userAgent"], "jetski",
+            "email fallback must match resolve_official_fingerprint's canonical rule"
+        );
+    }
+
+    #[test]
+    fn test_warmup_failure_status_circuit_breaks_on_403_and_429() {
+        assert_eq!(
+            classify_warmup_failure_status(403),
+            WarmupAttemptOutcome::CircuitBreak
+        );
+        assert_eq!(
+            classify_warmup_failure_status(429),
+            WarmupAttemptOutcome::CircuitBreak
+        );
+        assert_eq!(
+            classify_warmup_failure_status(502),
+            WarmupAttemptOutcome::TransientFailure
+        );
+        assert_eq!(
+            classify_warmup_failure_status(404),
+            WarmupAttemptOutcome::TransientFailure
+        );
     }
 
     #[test]

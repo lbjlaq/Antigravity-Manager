@@ -10,6 +10,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json, Response},
 };
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{error, info, warn};
@@ -17,6 +18,126 @@ use tracing::{error, info, warn};
 use crate::proxy::mappers::gemini::wrapper::wrap_request;
 use crate::proxy::monitor::ProxyRequestLog;
 use crate::proxy::server::AppState;
+use crate::proxy::token_manager::ProxyToken;
+
+/// 轻量且多样的提示词，避免固定 `"ping"` / `"Say hi"` 等机器人特征。
+const WARMUP_TEXT_PROMPTS: &[&str] = &[
+    "Reply with OK if ready.",
+    "What is 2 + 2? Answer with just the number.",
+    "Name one common Git command in one word.",
+    "Confirm readiness in one short word.",
+    "What is the HTTP status code for OK? Reply with the number only.",
+    "Give a one-word greeting.",
+];
+
+const WARMUP_IMAGE_TEXT_PROMPTS: &[&str] = &[
+    "Reply with OK in plain text.",
+    "Confirm text mode is ready in one short word.",
+    "Answer with just the word ready.",
+];
+
+fn select_warmup_prompt(is_image: bool) -> &'static str {
+    let pool = if is_image {
+        WARMUP_IMAGE_TEXT_PROMPTS
+    } else {
+        WARMUP_TEXT_PROMPTS
+    };
+    let mut rng = rand::thread_rng();
+    pool.choose(&mut rng).copied().unwrap_or(pool[0])
+}
+
+fn build_warmup_payload(
+    original_model: &str,
+    mapped_model: &str,
+    project_id: &str,
+    account_id: Option<&str>,
+    email: &str,
+    token: Option<&ProxyToken>,
+) -> Result<Value, String> {
+    let is_claude = mapped_model.to_lowercase().contains("claude")
+        || original_model.to_lowercase().contains("claude");
+    let is_image = mapped_model.to_lowercase().contains("image")
+        || original_model.to_lowercase().contains("image");
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let prompt = select_warmup_prompt(is_image).to_string();
+
+    let mut body = if is_claude {
+        let claude_request = crate::proxy::mappers::claude::models::ClaudeRequest {
+            model: mapped_model.to_string(),
+            messages: vec![crate::proxy::mappers::claude::models::Message {
+                role: "user".to_string(),
+                content: crate::proxy::mappers::claude::models::MessageContent::String(prompt),
+                output_config: None,
+            }],
+            max_tokens: Some(64),
+            stream: true,
+            system: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            tools: None,
+            metadata: None,
+            thinking: None,
+            output_config: None,
+            size: None,
+            quality: None,
+            tool_choice: None,
+        };
+
+        crate::proxy::mappers::claude::transform_claude_request_in(
+            &claude_request,
+            project_id,
+            false,
+            account_id,
+            &session_id,
+            token,
+        )?
+    } else {
+        let base_request = if is_image {
+            json!({
+                "model": mapped_model,
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "systemInstruction": {
+                    "role": "user",
+                    "parts": [{"text": "You are Antigravity, a helpful assistant."}]
+                },
+                "generationConfig": {
+                    "maxOutputTokens": 64,
+                    "responseModalities": ["TEXT"]
+                }
+            })
+        } else {
+            json!({
+                "model": mapped_model,
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "systemInstruction": {
+                    "role": "user",
+                    "parts": [{"text": "You are Antigravity, a helpful assistant."}]
+                },
+                "generationConfig": {
+                    "maxOutputTokens": 64
+                }
+            })
+        };
+
+        wrap_request(
+            &base_request,
+            project_id,
+            mapped_model,
+            account_id,
+            Some(&session_id),
+            token,
+        )
+    };
+
+    let (official_user_agent, _) =
+        crate::proxy::mappers::common_utils::resolve_official_fingerprint_for_account(
+            token,
+            Some(email),
+        );
+    body["userAgent"] = json!(official_user_agent);
+    Ok(body)
+}
 
 /// 预热请求体
 #[derive(Debug, Deserialize)]
@@ -219,154 +340,80 @@ pub async fn handle_warmup(
     }
 
     // ===== 步骤 2: 根据模型类型构建请求体 =====
-    let is_claude = mapped_model.to_lowercase().contains("claude")
-        || req.model.to_lowercase().contains("claude");
-    let is_image =
-        mapped_model.to_lowercase().contains("image") || req.model.to_lowercase().contains("image");
+    let account_id_opt = (!account_id.is_empty()).then_some(account_id.as_str());
+    let proxy_token = account_id_opt.and_then(|id| state.token_manager.get_token_by_id(id));
 
-    let body: Value = if is_claude {
-        // Claude 模型：使用 transform_claude_request_in 转换
-        let session_id = format!(
-            "warmup_{}_{}",
-            chrono::Utc::now().timestamp_millis(),
-            &uuid::Uuid::new_v4().to_string()[..8]
-        );
-        let claude_request = crate::proxy::mappers::claude::models::ClaudeRequest {
-            model: mapped_model.clone(),
-            messages: vec![crate::proxy::mappers::claude::models::Message {
-                role: "user".to_string(),
-                content: crate::proxy::mappers::claude::models::MessageContent::String(
-                    "ping".to_string(),
-                ),
-                output_config: None,
-            }],
-            max_tokens: Some(1),
-            stream: false,
-            system: None,
-            temperature: None,
-            top_p: None,
-            top_k: None,
-            tools: None,
-            metadata: Some(crate::proxy::mappers::claude::models::Metadata {
-                user_id: Some(session_id),
-            }),
-            thinking: None,
-            output_config: None,
-            size: None,
-            quality: None,
-            tool_choice: None,
-        };
+    let body: Value = match build_warmup_payload(
+        &req.model,
+        &mapped_model,
+        &project_id,
+        account_id_opt,
+        &req.email,
+        proxy_token.as_ref(),
+    ) {
+        Ok(transformed) => transformed,
+        Err(e) => {
+            error!(
+                "[Warmup-API] Step 2 FAILED (non-server fault): payload build error: {}",
+                e
+            );
+            let duration = start_time.elapsed().as_millis() as u64;
+            let err_msg = format!("请求报文转换失败（非服务端故障）: {}", e);
+            let log_id = uuid::Uuid::new_v4().to_string();
+            let log = ProxyRequestLog {
+                id: log_id.clone(),
+                timestamp: chrono::Utc::now().timestamp_millis(),
+                method: "POST".to_string(),
+                url: format!("/internal/warmup -> {}", req.model),
+                status: 400,
+                duration,
+                model: Some(req.model.clone()),
+                mapped_model: Some(mapped_model.clone()),
+                upstream_model: Some(mapped_model.clone()),
+                account_email: Some(req.email.clone()),
+                client_ip: Some("127.0.0.1".to_string()),
+                error: Some(format!("Transform Error (非服务端故障): {}", e)),
+                request_body: Some(format!(
+                    "{{\"type\": \"warmup\", \"model\": \"{}\"}}",
+                    req.model
+                )),
+                upstream_request_body: None,
+                response_body: Some(err_msg.clone()),
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                cached_tokens: None,
+                reasoning_tokens: None,
+                protocol: Some("warmup".to_string()),
+                username: None,
+                request_headers: None,
+                upstream_request_headers: None,
+                response_headers: None,
+                session_id: None,
+            };
+            state.monitor.log_request(log).await;
 
-        match crate::proxy::mappers::claude::transform_claude_request_in(
-            &claude_request,
-            &project_id,
-            false,
-            None,
-            "warmup",
-            None, // [NEW] No token for warmup
-        ) {
-            Ok(transformed) => transformed,
-            Err(e) => {
-                error!(
-                    "[Warmup-API] Step 2 FAILED (non-server fault): Claude transform error: {}",
-                    e
-                );
-                let duration = start_time.elapsed().as_millis() as u64;
-                let err_msg = format!("请求报文转换失败（非服务端故障）: {}", e);
-                let log_id = uuid::Uuid::new_v4().to_string();
-                let log = ProxyRequestLog {
-                    id: log_id.clone(),
-                    timestamp: chrono::Utc::now().timestamp_millis(),
-                    method: "POST".to_string(),
-                    url: format!("/internal/warmup -> {}", req.model),
-                    status: 400,
-                    duration,
-                    model: Some(req.model.clone()),
-                    mapped_model: Some(mapped_model.clone()),
-                    upstream_model: Some(mapped_model.clone()),
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(WarmupResponse {
+                    success: false,
+                    message: err_msg,
+                    log_id: Some(log_id),
+                    duration_ms: Some(duration),
+                    status: Some(400),
                     account_email: Some(req.email.clone()),
-                    client_ip: Some("127.0.0.1".to_string()),
-                    error: Some(format!("Transform Error (非服务端故障): {}", e)),
-                    request_body: Some(format!(
-                        "{{\"type\": \"warmup\", \"model\": \"{}\"}}",
-                        req.model
-                    )),
-                    upstream_request_body: None,
-                    response_body: Some(err_msg.clone()),
-                    input_tokens: Some(0),
-                    output_tokens: Some(0),
-                    cached_tokens: None,
-                    reasoning_tokens: None,
-                    protocol: Some("warmup".to_string()),
-                    username: None,
-                    request_headers: None,
-                    upstream_request_headers: None,
-                    response_headers: None,
-                    session_id: None,
-                };
-                state.monitor.log_request(log).await;
-
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(WarmupResponse {
-                        success: false,
-                        message: err_msg,
-                        log_id: Some(log_id),
-                        duration_ms: Some(duration),
-                        status: Some(400),
-                        account_email: Some(req.email.clone()),
-                        account_id: if account_id.is_empty() {
-                            None
-                        } else {
-                            Some(account_id.clone())
-                        },
-                        is_retired: None,
-                        error: Some(e),
-                        is_server_error: Some(false),
-                        error_type: Some("transform_error".to_string()),
-                    }),
-                )
-                    .into_response();
-            }
+                    account_id: if account_id.is_empty() {
+                        None
+                    } else {
+                        Some(account_id.clone())
+                    },
+                    is_retired: None,
+                    error: Some(e),
+                    is_server_error: Some(false),
+                    error_type: Some("transform_error".to_string()),
+                }),
+            )
+                .into_response();
         }
-    } else {
-        // Gemini 模型：使用 wrap_request
-        let session_id = format!(
-            "warmup_{}_{}",
-            chrono::Utc::now().timestamp_millis(),
-            &uuid::Uuid::new_v4().to_string()[..8]
-        );
-
-        let base_request = if is_image {
-            json!({
-                "model": mapped_model,
-                "contents": [{"role": "user", "parts": [{"text": "Say hi"}]}],
-                "generationConfig": {
-                    "maxOutputTokens": 10,
-                    "temperature": 0,
-                    "responseModalities": ["TEXT"]
-                },
-                "session_id": session_id
-            })
-        } else {
-            json!({
-                "model": mapped_model,
-                "contents": [{"role": "user", "parts": [{"text": "Say hi"}]}],
-                "generationConfig": {
-                    "temperature": 0
-                },
-                "session_id": session_id
-            })
-        };
-
-        wrap_request(
-            &base_request,
-            &project_id,
-            &mapped_model,
-            None,
-            Some(&session_id),
-            None,
-        ) // [FIX] Added None for token param
     };
 
     // ===== 步骤 3: 调用 UpstreamClient =====
@@ -819,5 +866,71 @@ mod tests {
             None,
         );
         assert_eq!(mapped_gpt, "gpt-oss-120b-medium");
+    }
+
+    #[test]
+    fn test_warmup_payload_avoids_bot_markers_and_conv_id_collisions() {
+        let claude_a = super::build_warmup_payload(
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5",
+            "aicode-consumers",
+            Some("acct-a"),
+            "alice@gmail.com",
+            None,
+        )
+        .expect("claude warmup payload A");
+        let claude_b = super::build_warmup_payload(
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5",
+            "aicode-consumers",
+            Some("acct-b"),
+            "bob@gmail.com",
+            None,
+        )
+        .expect("claude warmup payload B");
+
+        let rid_a = claude_a["requestId"].as_str().expect("requestId A");
+        let rid_b = claude_b["requestId"].as_str().expect("requestId B");
+        let conv_a = rid_a.split('/').nth(1).expect("conv A");
+        let conv_b = rid_b.split('/').nth(1).expect("conv B");
+        assert_ne!(
+            conv_a, "c6cf1309cd700e5a",
+            "must never hash literal 'warmup' into a globally shared conv_id"
+        );
+        assert_ne!(
+            conv_a, conv_b,
+            "distinct warmup calls must not share the same conversation segment"
+        );
+        assert!(claude_a["request"]["sessionId"].is_string());
+        assert!(claude_b["request"]["sessionId"].is_string());
+        assert_ne!(
+            claude_a["request"]["sessionId"], claude_b["request"]["sessionId"],
+            "distinct accounts must get distinct upstream sessionIds"
+        );
+        assert_eq!(claude_a["userAgent"], "antigravity");
+        let serialized = claude_a.to_string().to_lowercase();
+        assert!(!serialized.contains("warmup_"));
+        assert_ne!(
+            claude_a["request"]["contents"][0]["parts"][0]["text"],
+            "ping"
+        );
+
+        let gemini_ent = super::build_warmup_payload(
+            "gemini-3-flash",
+            "gemini-3-flash",
+            "corp-gcp-project",
+            Some("acct-ent"),
+            "dev@corp.example",
+            None,
+        )
+        .expect("enterprise gemini warmup payload");
+        assert_eq!(gemini_ent["userAgent"], "jetski");
+        assert!(gemini_ent["request"]["sessionId"].is_string());
+        assert!(gemini_ent["request"]["systemInstruction"].is_object());
+        assert!(!gemini_ent.to_string().to_lowercase().contains("warmup_"));
+        assert_ne!(
+            gemini_ent["request"]["contents"][0]["parts"][0]["text"],
+            "Say hi"
+        );
     }
 }
