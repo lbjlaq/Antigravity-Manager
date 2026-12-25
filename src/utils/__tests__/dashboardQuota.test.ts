@@ -35,3 +35,16 @@ const exhausted = { quota_groups: [{ buckets: [bucket('first', 1), bucket('last'
 if (extractGroupQuotaPercentage(exhausted, 'gemini', '5h') !== 0) {
     throw new Error('An exhausted quota must not fall back to a full bucket');
 }
+
+const explicitNow = Date.UTC(2026, 11, 25, 0, 0, 0);
+const explicitResetAt = explicitNow + 7 * 3600 * 1000;
+const explicitResetIso = new Date(explicitResetAt).toISOString();
+const fallbackModels = [{ name: 'gemini-3.8-flash-low', percentage: 60, reset_time: explicitResetIso }];
+const asWeekly = getGroupQuotaSummaries([], fallbackModels, 'pro', explicitNow).find(g => g.key === 'gemini');
+if (!asWeekly?.weekly || asWeekly.fiveHour) {
+    throw new Error('Fallback model reset > 6h ahead must be classified as weekly using explicit nowMs');
+}
+const asFiveHour = getGroupQuotaSummaries([], fallbackModels, 'pro', explicitNow + 2 * 3600 * 1000).find(g => g.key === 'gemini');
+if (!asFiveHour?.fiveHour || asFiveHour.weekly) {
+    throw new Error('Fallback model reset <= 6h ahead must be classified as 5H using explicit nowMs');
+}

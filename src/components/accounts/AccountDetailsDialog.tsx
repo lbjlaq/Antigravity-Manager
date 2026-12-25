@@ -42,7 +42,7 @@ export default function AccountDetailsDialog({
     onAutoFetchProjectId,
 }: AccountDetailsDialogProps) {
     const { t } = useTranslation();
-    const nowMs = useNowTick();
+    const nowMs = useNowTick(undefined, Boolean(account));
     const [activeTab, setActiveTab] = useState<'basic' | 'detailed'>('basic');
     const [priorityInput, setPriorityInput] = useState('50');
     const [geminiPriorityInput, setGeminiPriorityInput] = useState('');

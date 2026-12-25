@@ -9,8 +9,8 @@ import { useNowTick } from '../../hooks/useNowTick';
 
 export const PedalNoticeModal: React.FC = () => {
     const { t } = useTranslation();
-    const nowMs = useNowTick();
     const { pendingModal, dismissModal, suppressModel, activatePedalMode } = usePedalModeStore();
+    const nowMs = useNowTick(undefined, Boolean(pendingModal));
     const { accounts, updateAccountPriority } = useAccountStore();
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 

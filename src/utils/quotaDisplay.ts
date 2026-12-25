@@ -63,7 +63,12 @@ export interface ConstrainedQuotaResult {
 }
 
 // An exhausted weekly window takes precedence; protection still uses the backend quota.
-export function getModelQuotaDisplay(modelId: string, model: ModelQuota | undefined, groups: QuotaGroup[] = []) {
+export function getModelQuotaDisplay(
+    modelId: string,
+    model: ModelQuota | undefined,
+    groups: QuotaGroup[] = [],
+    nowMs: number = Date.now()
+) {
     const name = modelId.toLowerCase();
     const isArgon = isArgonModel(name);
     const buckets = matchBucketsForModel(name, groups);
@@ -88,7 +93,7 @@ export function getModelQuotaDisplay(modelId: string, model: ModelQuota | undefi
         .reduce<(typeof buckets)[number] | undefined>((chosen, bucket) =>
             !chosen || bucket.remaining_fraction < chosen.remaining_fraction ? bucket : chosen, undefined);
     const weekly = buckets.filter(bucket => /week|7d/i.test(`${bucket.window} ${bucket.bucket_id}`)
-        && bucket.remaining_fraction <= 0.015 && Date.parse(bucket.reset_time) > Date.now())
+        && bucket.remaining_fraction <= 0.015 && Date.parse(bucket.reset_time) > nowMs)
         .reduce<(typeof buckets)[number] | undefined>((chosen, bucket) =>
             !chosen || Date.parse(bucket.reset_time) > Date.parse(chosen.reset_time) ? bucket : chosen, undefined);
     return {
@@ -346,7 +351,8 @@ function summarizeSupportedModels(models: ModelQuota[], key: 'gemini' | 'claude'
 export function getGroupQuotaSummaries(
     groups: QuotaGroup[] = [],
     fallbackModels: ModelQuota[] = [],
-    tier?: AccountTier
+    tier?: AccountTier,
+    nowMs: number = Date.now()
 ): GroupQuotaSummary[] {
     const isFreeTier = tier === 'free';
     const isEnterpriseTier = tier === 'enterprise';
@@ -406,16 +412,15 @@ export function getGroupQuotaSummaries(
             });
 
             if (matched.length > 0) {
-                const now = Date.now();
                 // 区分 5H 滑动窗口与周配额：如果重置时间在 6 小时之后，说明该时间是周配额时间，绝不能误标为 5H
                 const fiveHourModels = matched.filter(m => {
                     if (!m.reset_time) return false;
-                    const diffMs = Date.parse(m.reset_time) - now;
+                    const diffMs = Date.parse(m.reset_time) - nowMs;
                     return diffMs > 0 && diffMs <= 6 * 3600 * 1000;
                 });
                 const weeklyModels = matched.filter(m => {
                     if (!m.reset_time) return false;
-                    const diffMs = Date.parse(m.reset_time) - now;
+                    const diffMs = Date.parse(m.reset_time) - nowMs;
                     return diffMs > 6 * 3600 * 1000;
                 });
 

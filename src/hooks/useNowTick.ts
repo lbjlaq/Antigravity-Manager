@@ -96,11 +96,14 @@ function syncSharedClock() {
  * Uses a single module-level interval across all mounted subscribers,
  * pauses ticks while the page is hidden, and immediately resyncs on
  * visibility return or window focus (critical for desktop/MiniView panes).
+ * When `enabled` is false the hook detaches from the shared clock so closed
+ * dialogs do not keep the timer or global listeners alive.
  */
-export function useNowTick(intervalMs: number = DEFAULT_TICK_MS): number {
+export function useNowTick(intervalMs: number = DEFAULT_TICK_MS, enabled: boolean = true): number {
     const [now, setNow] = useState<number>(() => Date.now());
 
     useEffect(() => {
+        if (!enabled) return;
         subscriberIntervals.set(setNow, intervalMs);
         syncSharedClock();
         sharedNow = Date.now();
@@ -110,7 +113,7 @@ export function useNowTick(intervalMs: number = DEFAULT_TICK_MS): number {
             subscriberIntervals.delete(setNow);
             syncSharedClock();
         };
-    }, [intervalMs]);
+    }, [enabled, intervalMs]);
 
     return now;
 }

@@ -223,13 +223,14 @@ export default function MiniView() {
         return getGroupQuotaSummaries(
             displayedAccount.quota?.quota_groups,
             displayedAccount.quota?.models,
-            tier
+            tier,
+            nowMs
         ).filter((s) => {
             if (s.key !== 'claude') return true;
             if (hideClaude) return false;
             return s.fiveHour != null || s.weekly != null;
         });
-    }, [displayedAccount, tier]);
+    }, [displayedAccount, tier, nowMs]);
 
     const isGroupProtected = (key: 'gemini' | 'claude' | 'argon') => {
         if (!displayedAccount?.protected_models || displayedAccount.protected_models.length === 0)
@@ -426,7 +427,12 @@ export default function MiniView() {
 
             for (const acc of activePool) {
                 const tier = getAccountTier(acc);
-                const summaries = getGroupQuotaSummaries(acc.quota?.quota_groups, acc.quota?.models, tier);
+                const summaries = getGroupQuotaSummaries(
+                    acc.quota?.quota_groups,
+                    acc.quota?.models,
+                    tier,
+                    nowMs
+                );
                 const group = summaries.find((s) => s.key === target);
                 if (!group) continue;
 
