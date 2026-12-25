@@ -672,10 +672,7 @@ impl SwitchEngine {
         let inherited_args = Self::collect_inherited_launch_args(app_name);
         let mut configured_args = crate::config::AppConfig::load().launch_args;
         if let Ok(env_args) = std::env::var("AM_LAUNCH_ARGS") {
-            let parsed: Vec<String> = env_args
-                .split_whitespace()
-                .map(|s| s.to_string())
-                .collect();
+            let parsed: Vec<String> = env_args.split_whitespace().map(|s| s.to_string()).collect();
             if !parsed.is_empty() {
                 configured_args = parsed;
             }
@@ -914,9 +911,8 @@ fn extract_allowlisted_launch_args(cmd: &[String]) -> Vec<String> {
 
 /// 合并自动继承参数与显式配置参数，显式配置优先并按 flag 名称去重
 fn merge_launch_args(inherited: Vec<String>, configured: Vec<String>) -> Vec<String> {
-    let flag_key = |arg: &str| -> String {
-        arg.split('=').next().unwrap_or(arg).trim().to_string()
-    };
+    let flag_key =
+        |arg: &str| -> String { arg.split('=').next().unwrap_or(arg).trim().to_string() };
 
     let configured_clean: Vec<String> = configured
         .into_iter()
