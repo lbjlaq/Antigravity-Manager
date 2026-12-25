@@ -1784,8 +1784,17 @@ fn warmup_candidate_rank(name_lower: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn select_models_for_manual_warmup(
     fresh_quota: &QuotaData,
+) -> Vec<(String, String, i32)> {
+    select_models_for_manual_warmup_with_policy(fresh_quota, false, &[])
+}
+
+pub(crate) fn select_models_for_manual_warmup_with_policy(
+    fresh_quota: &QuotaData,
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
 ) -> Vec<(String, String, i32)> {
     let is_ultra = fresh_quota
         .subscription_tier
@@ -1815,7 +1824,19 @@ pub(crate) fn select_models_for_manual_warmup(
         if m.percentage < 100 {
             continue;
         }
-        let lower = m.name.to_lowercase();
+        let lower = m.name.trim().to_lowercase();
+        if lower.is_empty()
+            || lower.contains("-disabled")
+            || lower.ends_with("_disabled")
+            || lower == "gemini-flash-worker-agy"
+            || crate::proxy::common::model_mapping::is_model_blocked_by_config(
+                &m.name,
+                hide_unlisted_official_models,
+                blocked_models,
+            )
+        {
+            continue;
+        }
         let fallback_series_key = || -> Option<String> {
             if lower.starts_with("claude") || lower.starts_with("gpt") {
                 Some("series:claude-3p".to_string())
@@ -1905,6 +1926,15 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             target_accounts.len()
         ));
 
+        let (hide_unlisted_official_models, blocked_models) = config::load_app_config()
+            .map(|c| {
+                (
+                    c.proxy.hide_unlisted_official_models,
+                    c.proxy.blocked_models,
+                )
+            })
+            .unwrap_or((false, Vec::new()));
+
         let mut warmup_items = Vec::new();
         let mut has_near_ready_models = false;
 
@@ -1973,7 +2003,11 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                     }
 
                     for (series_key, model_to_ping, pct) in
-                        select_models_for_manual_warmup(&fresh_quota)
+                        select_models_for_manual_warmup_with_policy(
+                            &fresh_quota,
+                            hide_unlisted_official_models,
+                            &blocked_models,
+                        )
                     {
                         warmup_items.push((
                             id.clone(),
@@ -2180,7 +2214,19 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
         }
     }
 
-    let models_to_warm = select_models_for_manual_warmup(&fresh_quota);
+    let (hide_unlisted_official_models, blocked_models) = config::load_app_config()
+        .map(|c| {
+            (
+                c.proxy.hide_unlisted_official_models,
+                c.proxy.blocked_models,
+            )
+        })
+        .unwrap_or((false, Vec::new()));
+    let models_to_warm = select_models_for_manual_warmup_with_policy(
+        &fresh_quota,
+        hide_unlisted_official_models,
+        &blocked_models,
+    );
     if models_to_warm.is_empty() {
         return Ok("No warmup needed".to_string());
     }
@@ -3499,6 +3545,31 @@ mod tests {
         );
         assert_eq!(selected[0].1, "gemini-2.5-flash");
         assert_eq!(selected[1].1, "claude-sonnet-4-5");
+    }
+
+    #[test]
+    fn test_select_models_for_manual_warmup_with_policy_filters_unlisted_and_blocked_models() {
+        let mut quota = QuotaData::new();
+        quota.subscription_tier = Some("PRO".into());
+        quota.quota_groups = Some(vec![
+            make_test_group("Gemini Models", "gemini-weekly"),
+            make_test_group("Claude and GPT models", "3p-weekly"),
+        ]);
+        quota.models = vec![
+            make_test_model_quota("gemini-3.5-flash-lite", 100),
+            make_test_model_quota("gemini-3.8-flash-low", 100),
+            make_test_model_quota("claude-sonnet-4-6", 100),
+            make_test_model_quota("claude-opus-4-6-thinking", 100),
+        ];
+
+        let selected = select_models_for_manual_warmup_with_policy(
+            &quota,
+            true,
+            &["claude-sonnet-4-6".to_string()],
+        );
+        assert_eq!(selected.len(), 2, "selected={:?}", selected);
+        assert_eq!(selected[0].1, "gemini-3.8-flash-low");
+        assert_eq!(selected[1].1, "claude-opus-4-6-thinking");
     }
 
     #[tokio::test]
