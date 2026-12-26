@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const SESSION_TTL_SECS: u64 = 3600; // 1小时过期
+const MAX_HTTP_SESSIONS: usize = 2048; // 长跑服务端硬容量上限，防止高并发下内存无界增长
+const MAX_PARENT_CHAIN_DEPTH: usize = 128; // 父链最大深度，超限时拍平防止历史 Arc 链无限滞留内存
 
 #[derive(Debug, Clone)]
 pub struct HttpSessionEntry {
@@ -26,6 +28,7 @@ pub struct HttpSessionEntry {
 #[derive(Debug)]
 struct SessionNode {
     parent: Option<Arc<SessionNode>>,
+    depth: usize,
     input_delta: Vec<Value>,
     response_output: Vec<Value>,
     instructions: String,
@@ -58,19 +61,18 @@ impl HttpSessionStore {
         }
     }
 
-    fn get(&mut self, response_id: &str) -> Option<(HttpSessionEntry, SessionParent)> {
+    /// 仅在持锁期间刷新访问时间并浅克隆 `Arc<SessionNode>`，
+    /// 将 O(N) 历史深拷贝 `materialize_history` 彻底移出全局互斥锁。
+    fn get_node(&mut self, response_id: &str) -> Option<(Arc<SessionNode>, Instant)> {
         let stored = self.sessions.get_mut(response_id)?;
         stored.last_accessed = Instant::now();
-        let node = stored.node.clone();
-        Some((
-            HttpSessionEntry {
-                input_items: materialize_history(&node),
-                instructions: node.instructions.clone(),
-                model: node.model.clone(),
-                last_accessed: stored.last_accessed,
-            },
-            SessionParent(node),
-        ))
+        Some((stored.node.clone(), stored.last_accessed))
+    }
+
+    #[cfg(test)]
+    fn get(&mut self, response_id: &str) -> Option<(HttpSessionEntry, SessionParent)> {
+        let (node, last_accessed) = self.get_node(response_id)?;
+        Some(build_entry_from_node(node, last_accessed))
     }
 
     fn insert(&mut self, response_id: String, entry: HttpSessionEntry) {
@@ -96,12 +98,27 @@ impl HttpSessionStore {
         routing_session_id: Option<String>,
     ) {
         let routing_session_id = routing_session_id.unwrap_or_else(|| response_id.clone());
+        let parent_arc = parent.map(|p| p.0);
+        let (node_parent, node_depth, node_input_delta) = match parent_arc {
+            Some(ref p) if p.depth + 1 >= MAX_PARENT_CHAIN_DEPTH => {
+                // 超出父链深度阈值时拍平为新的根节点，释放更早期节点上的 Arc 强引用链
+                let mut flattened = materialize_history(p);
+                flattened.extend(input_delta);
+                (None, 0, flattened)
+            }
+            Some(p) => {
+                let d = p.depth + 1;
+                (Some(p), d, input_delta)
+            }
+            None => (None, 0, input_delta),
+        };
         self.sessions.insert(
             response_id,
             StoredSession {
                 node: Arc::new(SessionNode {
-                    parent: parent.map(|parent| parent.0),
-                    input_delta,
+                    parent: node_parent,
+                    depth: node_depth,
+                    input_delta: node_input_delta,
                     response_output,
                     instructions,
                     model,
@@ -110,15 +127,44 @@ impl HttpSessionStore {
                 last_accessed: Instant::now(),
             },
         );
-        // 顺便淘汰过期 session（惰性清理）
-        self.evict_expired();
+        self.evict_expired_and_enforce_cap(MAX_HTTP_SESSIONS);
     }
 
-    fn evict_expired(&mut self) {
+    fn evict_expired_and_enforce_cap(&mut self, max_entries: usize) {
         let ttl = Duration::from_secs(SESSION_TTL_SECS);
-        self.sessions
-            .retain(|_, stored| stored.last_accessed.elapsed() < ttl);
+        if self.sessions.len() > max_entries || self.sessions.len() % 64 == 0 {
+            self.sessions
+                .retain(|_, stored| stored.last_accessed.elapsed() < ttl);
+        }
+        if self.sessions.len() > max_entries {
+            let target = (max_entries * 4 / 5).max(1);
+            let to_remove = self.sessions.len().saturating_sub(target);
+            let mut entries: Vec<(String, Instant)> = self
+                .sessions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_accessed))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in entries.into_iter().take(to_remove) {
+                self.sessions.remove(&k);
+            }
+        }
     }
+}
+
+fn build_entry_from_node(
+    node: Arc<SessionNode>,
+    last_accessed: Instant,
+) -> (HttpSessionEntry, SessionParent) {
+    (
+        HttpSessionEntry {
+            input_items: materialize_history(&node),
+            instructions: node.instructions.clone(),
+            model: node.model.clone(),
+            last_accessed,
+        },
+        SessionParent(node),
+    )
 }
 
 fn materialize_history(node: &Arc<SessionNode>) -> Vec<Value> {
@@ -147,19 +193,23 @@ fn store() -> &'static Mutex<HttpSessionStore> {
     STORE.get_or_init(|| Mutex::new(HttpSessionStore::new()))
 }
 
-/// 根据 previous_response_id 查找历史会话
+/// 根据 previous_response_id 查找历史会话（锁内仅浅克隆 Arc，锁外展开历史）
 pub async fn get_session(previous_response_id: &str) -> Option<HttpSessionEntry> {
-    store()
-        .lock()
-        .await
-        .get(previous_response_id)
-        .map(|(entry, _)| entry)
+    let (node, last_accessed) = {
+        let mut guard = store().lock().await;
+        guard.get_node(previous_response_id)?
+    };
+    Some(build_entry_from_node(node, last_accessed).0)
 }
 
 pub async fn get_session_with_parent(
     previous_response_id: &str,
 ) -> Option<(HttpSessionEntry, SessionParent)> {
-    store().lock().await.get(previous_response_id)
+    let (node, last_accessed) = {
+        let mut guard = store().lock().await;
+        guard.get_node(previous_response_id)?
+    };
+    Some(build_entry_from_node(node, last_accessed))
 }
 
 /// 保存新的会话状态（以 response_id 为 key）
@@ -621,5 +671,42 @@ mod tests {
         let prepared = prepare_session_input(history, new_input, &HashMap::new());
         // Should not duplicate to 4 items
         assert_eq!(prepared.merged.len(), 2);
+    }
+
+    #[test]
+    fn http_session_store_enforces_hard_cap_and_flattens_deep_parent_chains() {
+        let mut store = HttpSessionStore::new();
+        for i in 0..25 {
+            store.insert_delta(
+                format!("resp-{i}"),
+                None,
+                vec![json!({"role": "user", "content": format!("m-{i}")})],
+                vec![],
+                "sys".to_string(),
+                "m".to_string(),
+                None,
+            );
+            store.evict_expired_and_enforce_cap(10);
+        }
+        assert!(store.sessions.len() <= 10);
+
+        // Deep chain flattening preserves full history while bounding parent depth
+        let mut parent = None;
+        for step in 0..(MAX_PARENT_CHAIN_DEPTH + 5) {
+            let id = format!("chain-{step}");
+            store.insert_delta(
+                id.clone(),
+                parent,
+                vec![json!({"role": "user", "content": format!("u-{step}")})],
+                vec![],
+                "sys".to_string(),
+                "m".to_string(),
+                Some("route-1".to_string()),
+            );
+            let (entry, next_parent) = store.get(&id).expect("chain entry");
+            assert_eq!(entry.input_items.len(), step + 1);
+            assert!(next_parent.0.depth < MAX_PARENT_CHAIN_DEPTH);
+            parent = Some(next_parent);
+        }
     }
 }

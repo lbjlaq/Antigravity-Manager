@@ -19,7 +19,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 static ACCOUNT_FILE_LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-fn get_account_lock(account_id: &str) -> Arc<Mutex<()>> {
+pub(crate) fn get_account_lock(account_id: &str) -> Arc<Mutex<()>> {
     let mut locks = ACCOUNT_FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     locks
         .entry(account_id.to_string())
@@ -5388,9 +5388,14 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
     }
 
     // 无论索引中是否存在，均尝试删除物理凭据文件（兜底清理孤儿文件）；删除失败通过 ? 向上抛错
+    // 严格维持两级锁序 ACCOUNT_INDEX_LOCK -> ACCOUNT_FILE_LOCKS[account_id]
     if file_existed {
-        fs::remove_file(&account_path)
-            .map_err(|e| format!("failed_to_delete_account_file: {}", e))?;
+        let file_lock = get_account_lock(account_id);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if account_path.exists() {
+            fs::remove_file(&account_path)
+                .map_err(|e| format!("failed_to_delete_account_file: {}", e))?;
+        }
     }
 
     if let Some(email) = deleted_email {
@@ -5404,6 +5409,8 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
 }
 
 /// Batch delete accounts (atomic index operation)
+/// 遵循副作用安全顺序（先落盘 accounts.json，成功后再删物理凭据文件与清内存缓存），
+/// 防止写索引失败时物理凭据已被永久删除。
 pub fn delete_accounts(account_ids: &[String]) -> Result<(), String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
@@ -5424,20 +5431,34 @@ pub fn delete_accounts(account_ids: &[String]) -> Result<(), String> {
         .collect();
 
     for account_id in account_ids {
-        // Remove from index
         index.accounts.retain(|s| &s.id != account_id);
-
-        // Clear current account if it's being deleted
         if index.current_account_id.as_deref() == Some(account_id) {
             index.current_account_id = None;
         }
+    }
 
-        // Delete account file
+    // If current account is empty, use first one as default
+    if index.current_account_id.is_none() {
+        index.current_account_id = index.accounts.first().map(|s| s.id.clone());
+    }
+
+    // 1. 先原子落盘索引：失败则直接返回，保留所有物理凭据文件完好
+    save_account_index(&index)?;
+
+    // 2. 索引更新成功后再依次加文件锁删除物理凭据并清理运行时缓存
+    for account_id in account_ids {
+        let file_lock = get_account_lock(account_id);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
         let account_path = accounts_dir.join(format!("{}.json", account_id));
         if account_path.exists() {
-            let _ = fs::remove_file(&account_path);
+            if let Err(e) = fs::remove_file(&account_path) {
+                tracing::warn!(
+                    "Failed to delete account file {} during batch delete: {}",
+                    account_path.display(),
+                    e
+                );
+            }
         }
-
         // [FIX #1477] Trigger TokenManager cache cleanup signal
         crate::proxy::server::trigger_account_delete(account_id);
     }
@@ -5446,12 +5467,7 @@ pub fn delete_accounts(account_ids: &[String]) -> Result<(), String> {
         crate::models::OfficialModelCatalog::remove_live_account(&email);
     }
 
-    // If current account is empty, use first one as default
-    if index.current_account_id.is_none() {
-        index.current_account_id = index.accounts.first().map(|s| s.id.clone());
-    }
-
-    save_account_index(&index)
+    Ok(())
 }
 
 /// Reorder a full account summary list using a reordered subset of IDs.
@@ -6148,6 +6164,29 @@ fn apply_profile_to_account(
     label: Option<String>,
     add_history: bool,
 ) -> Result<(), String> {
+    // 遵循标准两级锁序 ACCOUNT_INDEX_LOCK -> ACCOUNT_FILE_LOCKS[id]，
+    // 并在持外层锁后基于最新磁盘快照合并设备指纹字段，避免覆盖并发写盘的 token/限流状态。
+    let _account_write = lock_account_file_updates()?;
+    if let Ok(mut latest) = load_account(&account.id) {
+        latest.device_profile = Some(profile.clone());
+        if add_history {
+            for h in latest.device_history.iter_mut() {
+                h.is_current = false;
+            }
+            latest.device_history.push(DeviceProfileVersion {
+                id: Uuid::new_v4().to_string(),
+                created_at: chrono::Utc::now().timestamp(),
+                label: label.unwrap_or_else(|| "generated".to_string()),
+                profile: profile.clone(),
+                is_current: true,
+            });
+        }
+        save_account(&latest)?;
+        account.device_profile = latest.device_profile;
+        account.device_history = latest.device_history;
+        return Ok(());
+    }
+
     account.device_profile = Some(profile.clone());
     if add_history {
         // Clear 'current' flag

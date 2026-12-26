@@ -165,6 +165,20 @@ impl CacheManager {
             let before = self.tools_cache.len();
             self.tools_cache
                 .retain(|_, v| !Self::is_expired(v.timestamp, TOOLS_CACHE_TTL));
+            // TTL 清理后仍超上限时按最旧时间戳执行硬上限淘汰，防止动态 MCP 工具集撑爆内存并避免每次写入全表扫描
+            if self.tools_cache.len() > TOOLS_CACHE_LIMIT {
+                let target = (TOOLS_CACHE_LIMIT * 4 / 5).max(1);
+                let to_remove = self.tools_cache.len().saturating_sub(target);
+                let mut entries: Vec<(String, Instant)> = self
+                    .tools_cache
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().timestamp))
+                    .collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in entries.into_iter().take(to_remove) {
+                    self.tools_cache.remove(&k);
+                }
+            }
             let after = self.tools_cache.len();
             if before != after {
                 tracing::debug!(
@@ -229,14 +243,27 @@ impl CacheManager {
 
     /// 记录某会话刚完成了一次未命中缓存的巨型长上下文请求（构建了新 KV Cache）
     pub fn record_heavy_miss_completion(&self, session_id: &str, input_tokens: u32) {
+        const HEAVY_MISS_CACHE_LIMIT: usize = 200;
         if input_tokens >= 16_000 && !session_id.is_empty() {
-            // LRU 简易清理：超过 200 个会话记录时清理过期
-            if self.heavy_miss_completions.len() > 200 {
-                self.heavy_miss_completions
-                    .retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(60));
-            }
             self.heavy_miss_completions
                 .insert(session_id.to_string(), (Instant::now(), input_tokens));
+            if self.heavy_miss_completions.len() > HEAVY_MISS_CACHE_LIMIT {
+                self.heavy_miss_completions
+                    .retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(60));
+                if self.heavy_miss_completions.len() > HEAVY_MISS_CACHE_LIMIT {
+                    let target = (HEAVY_MISS_CACHE_LIMIT * 4 / 5).max(1);
+                    let to_remove = self.heavy_miss_completions.len().saturating_sub(target);
+                    let mut entries: Vec<(String, Instant)> = self
+                        .heavy_miss_completions
+                        .iter()
+                        .map(|e| (e.key().clone(), e.value().0))
+                        .collect();
+                    entries.sort_by_key(|(_, ts)| *ts);
+                    for (k, _) in entries.into_iter().take(to_remove) {
+                        self.heavy_miss_completions.remove(&k);
+                    }
+                }
+            }
             tracing::debug!(
                 "[Cache-Opt:Settling] Recorded heavy uncached completion for session={}, tokens={}",
                 session_id,
@@ -434,5 +461,19 @@ mod tests {
         // 6. delay_ms 为 0 时直接关闭
         cm.record_heavy_miss_completion(sid, 28000);
         assert!(cm.check_and_consume_settling_delay(sid, 32000, 0).is_none());
+    }
+
+    #[test]
+    fn cache_manager_enforces_hard_capacity_caps_for_unexpired_entries() {
+        let cm = CacheManager::new();
+        for i in 0..(TOOLS_CACHE_LIMIT + 50) {
+            cm.cache_tools(format!("hash-{i}"), format!("{{\"i\":{i}}}"));
+        }
+        assert!(cm.tools_cache.len() <= TOOLS_CACHE_LIMIT);
+
+        for i in 0..260 {
+            cm.record_heavy_miss_completion(&format!("sess-{i}"), 20_000);
+        }
+        assert!(cm.heavy_miss_completions.len() <= 200);
     }
 }
