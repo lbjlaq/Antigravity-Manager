@@ -3,6 +3,20 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.8-beta.11 (2026-12-26)**:
+        -   **[Accounts & Sorting] Fix Quota/Reset Sorting, Persist Sort State, and Sort by Weekly Reset Time (PR #4400, #4402, Thanks to @Maotechh)**:
+            -   **Sorting & Drag Order**: Fixed quota/reset sorting logic, persisted sort state, and preserved drag ordering when working with filtered account subsets (PR #4400).
+            -   **Weekly Reset Time Sort**: Added support for sorting accounts by weekly quota reset time (PR #4402).
+        -   **[Security & Stability] Restrict CORS Origins, Validate Proxy Pool Health URLs, and Harden Auth & Response Handling (PR #4412, #4418, #4420, #4425, #4426, Thanks to @beerhunters, @cubelikeplayDaniel)**:
+            -   **CORS Origin Allowlist**: Restricted default CORS origins to Tauri desktop and local loopback origins, configurable via `ABV_CORS_ORIGINS` (PR #4408, #4425).
+            -   **Proxy Pool SSRF Protection**: Validated `health_check_url` schemes and blocked private and cloud metadata targets (PR #4412).
+            -   **Fail-Closed Admin Auth**: `AdminAuthGuard` now fails closed on non-`200`/`204` responses (PR #4418).
+            -   **Panic-Free Gemini JSON Responses**: Removed `unwrap` panics when building JSON responses in `gemini.rs` (PR #4420).
+            -   **Global Thinking Store Cap**: Enforced a 512 MiB global cap in `ThinkingStore` while preserving the active session (PR #4410, #4426).
+        -   **[Performance & Refactoring] Sanitize Wrapped Requests In-Place and Deduplicate Stats Row Collection (PR #4422, #4423, Thanks to @beerhunters, @cubelikeplayDaniel)**:
+            -   **Avoid Wrapped Payload Cloning**: Used `std::mem::take` in `prompt_sanitizer` to sanitize wrapped `"request"` payloads in-place without cloning large base64 data (PR #4414, #4423).
+            -   **Token Stats Cleanup**: Extracted and reused the `collect_rows` helper across `token_stats.rs` queries with no query or error-handling behavior change (PR #4422).
+
     *   **v5.0.8-beta.10 (2026-12-25)**:
         -   **[Warmup & Scheduling Hardening] Weekly Scheduler Cache Screening, Failure Circuit Breaking, and Reduced Automation Signatures (PR #4393, #4399, Thanks to @Maotechh)**:
             -   **Weekly Scheduling & Quota Detection**: The weekly target scheduler now screens cached quotas first, detects floating 7-day reset windows, isolates dedicated Gemini 4 buckets, and applies the full unlisted/disabled model policy across warmup and notification screening; added in-flight deduplication for manual/single-account warmups, shared `is_warmup_model_policy_allowed` across active pools, fallback paths, and live weekly checks, re-checked account eligibility after refresh, and recorded failure cooldowns for stale weekly resets so the 5-minute scheduler no longer polls Google indefinitely (PR #4393).
