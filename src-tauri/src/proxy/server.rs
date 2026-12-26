@@ -4708,6 +4708,18 @@ struct CustomDbRequest {
     path: String,
 }
 
+fn resolve_custom_db_path(raw: &str) -> Result<String, &'static str> {
+    if raw.contains("..") {
+        return Err("非法路径: 不允许目录遍历");
+    }
+    let canonical_path = std::fs::canonicalize(raw)
+        .map_err(|_| "非法路径: 目标文件不存在或无法解析")?;
+    if !canonical_path.is_file() {
+        return Err("非法路径: 目标不是普通文件");
+    }
+    Ok(canonical_path.to_string_lossy().to_string())
+}
+
 async fn admin_import_custom_db(
     State(state): State<AppState>,
     peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
@@ -4715,17 +4727,17 @@ async fn admin_import_custom_db(
     Json(payload): Json<CustomDbRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     require_unproxied_loopback(peer, &headers)?;
-    // [SECURITY] 禁止目录遍历
-    if payload.path.contains("..") {
-        return Err((
+    // [SECURITY] 禁止目录遍历并规范化路径，确保目标为普通文件
+    let path_str = resolve_custom_db_path(&payload.path).map_err(|msg| {
+        (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
-                error: "非法路径: 不允许目录遍历".to_string(),
+                error: msg.to_string(),
             }),
-        ));
-    }
+        )
+    })?;
 
-    let account = migration::import_from_custom_db_path(payload.path)
+    let account = migration::import_from_custom_db_path(path_str)
         .await
         .map_err(|e| {
             (
@@ -7873,5 +7885,22 @@ mod stats_query_deserialization_tests {
             dual.resolved_parts(),
             (Some("daily".to_string()), Some(1_700_000_300))
         );
+    }
+
+    #[test]
+    fn test_resolve_custom_db_path_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("state.vscdb");
+        std::fs::write(&file_path, b"sqlite").unwrap();
+
+        let resolved = resolve_custom_db_path(file_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::path::PathBuf::from(resolved),
+            std::fs::canonicalize(&file_path).unwrap()
+        );
+
+        assert!(resolve_custom_db_path(dir.path().to_str().unwrap()).is_err());
+        assert!(resolve_custom_db_path(dir.path().join("missing.vscdb").to_str().unwrap()).is_err());
+        assert!(resolve_custom_db_path("../state.vscdb").is_err());
     }
 }
