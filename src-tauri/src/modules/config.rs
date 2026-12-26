@@ -11,6 +11,63 @@ use crate::models::AppConfig;
 /// so concurrent admin endpoints and generic `save_config` calls never interleave.
 static CONFIG_WRITE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
+/// 请求热路径与日志写盘高频读取的轻量级内存配置快照。
+///
+/// 每次 `load_app_config` / `save_app_config*` 均会同步刷新该快照，
+/// 避免在 Tokio 异步工作线程或 `LOG_WRITE_LOCK` 临界区内重复执行同步读盘与 JSON 全量反序列化。
+#[derive(Debug, Clone)]
+pub struct HotRuntimeConfig {
+    pub quota_protection_enabled: bool,
+    pub cache_settling_delay_ms: u64,
+    pub log_retention: crate::proxy::config::LogRetentionConfig,
+}
+
+impl HotRuntimeConfig {
+    fn from_app_config(cfg: &AppConfig) -> Self {
+        Self {
+            quota_protection_enabled: cfg.quota_protection.enabled,
+            cache_settling_delay_ms: cfg.proxy.scheduling.resolve_cache_settling_delay_ms(),
+            log_retention: cfg.proxy.log_retention.clone(),
+        }
+    }
+}
+
+static HOT_RUNTIME_CONFIG: Lazy<
+    parking_lot::RwLock<Option<(std::path::PathBuf, u64, HotRuntimeConfig)>>,
+> = Lazy::new(|| parking_lot::RwLock::new(None));
+
+fn publish_hot_runtime_config(data_dir: &std::path::Path, cfg: &AppConfig, force: bool) {
+    let snapshot = HotRuntimeConfig::from_app_config(cfg);
+    let mut guard = HOT_RUNTIME_CONFIG.write();
+    if !force {
+        if let Some((cached_dir, cached_rev, _)) = guard.as_ref() {
+            if cached_dir == data_dir && cfg.config_revision < *cached_rev {
+                return;
+            }
+        }
+    }
+    *guard = Some((data_dir.to_path_buf(), cfg.config_revision, snapshot));
+}
+
+/// 获取当前数据目录对应的内存热配置快照（命中时零磁盘 I/O、零 `CONFIG_WRITE_LOCK` 竞争）。
+pub fn get_hot_runtime_config() -> HotRuntimeConfig {
+    let Ok(data_dir) = get_data_dir() else {
+        return HotRuntimeConfig::from_app_config(&AppConfig::new());
+    };
+    {
+        let guard = HOT_RUNTIME_CONFIG.read();
+        if let Some((cached_dir, _, snapshot)) = guard.as_ref() {
+            if cached_dir == &data_dir {
+                return snapshot.clone();
+            }
+        }
+    }
+    match load_app_config() {
+        Ok(cfg) => HotRuntimeConfig::from_app_config(&cfg),
+        Err(_) => HotRuntimeConfig::from_app_config(&AppConfig::new()),
+    }
+}
+
 // Acquire before component locks; never reacquire in hot-reload helpers. Keep disk
 // commit and runtime publication in one order across full saves and dedicated writes.
 static CONFIG_PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -100,6 +157,7 @@ fn load_app_config_unlocked(auto_persist_on_change: bool) -> Result<AppConfig, S
         }
     }
 
+    publish_hot_runtime_config(&data_dir, &config, true);
     Ok(config)
 }
 
@@ -128,6 +186,7 @@ pub fn load_app_config() -> Result<AppConfig, String> {
         return load_app_config_unlocked(true);
     }
 
+    publish_hot_runtime_config(&data_dir, &config, false);
     Ok(config)
 }
 
@@ -452,7 +511,9 @@ fn save_app_config_unlocked(config: &mut AppConfig) -> Result<(), String> {
         .map_err(|e| format!("failed_to_serialize_config: {}", e))?;
 
     crate::utils::fs::write_atomic(&config_path, content.as_bytes())
-        .map_err(|e| format!("failed_to_save_config: {}", e))
+        .map_err(|e| format!("failed_to_save_config: {}", e))?;
+    publish_hot_runtime_config(&data_dir, config, true);
+    Ok(())
 }
 
 /// Save application configuration (atomic write, serialized by `CONFIG_WRITE_LOCK`)
@@ -511,7 +572,7 @@ where
 
 /// Persist a generic full-`AppConfig` payload (from `save_config` / `POST /api/config`)
 /// while preserving fields owned exclusively by dedicated endpoints or backend config
-/// (`preferred_account_id`, `security_monitor`, `image_scheduler`, `proxy_pool.account_bindings`)
+/// (`preferred_account_id`, `security_monitor`, `image_scheduler`, `text_scheduler`, `proxy_pool.account_bindings`)
 /// from the latest on-disk `gui_config.json` so stale frontend snapshots cannot revert them.
 pub fn save_generic_app_config(mut incoming: AppConfig) -> Result<AppConfig, String> {
     let _guard = CONFIG_WRITE_LOCK
@@ -528,6 +589,7 @@ pub fn save_generic_app_config(mut incoming: AppConfig) -> Result<AppConfig, Str
         incoming.proxy.preferred_account_id = disk.proxy.preferred_account_id;
         incoming.proxy.security_monitor = disk.proxy.security_monitor;
         incoming.proxy.image_scheduler = disk.proxy.image_scheduler;
+        incoming.proxy.text_scheduler = disk.proxy.text_scheduler;
         incoming.proxy.proxy_pool.account_bindings = disk.proxy.proxy_pool.account_bindings;
     }
 
@@ -757,5 +819,53 @@ mod tests {
         assert!(!updated.proxy.enable_logging);
         assert!(config_path.exists());
         assert!(!load_app_config().unwrap().proxy.enable_logging);
+    }
+
+    #[test]
+    fn hot_runtime_config_tracks_saves_and_avoids_disk_rereads() {
+        let _guard = TestDataDirGuard::new("hot_runtime_config");
+        let mut cfg = AppConfig::new();
+        cfg.quota_protection.enabled = false;
+        cfg.proxy.scheduling.cache_settling_delay_ms = 250;
+        cfg.proxy.log_retention.max_disk_mb = 12;
+        save_app_config(&cfg).expect("save initial config");
+
+        let snap1 = get_hot_runtime_config();
+        assert!(!snap1.quota_protection_enabled);
+        assert_eq!(snap1.cache_settling_delay_ms, 250);
+        assert_eq!(snap1.log_retention.max_disk_mb, 12);
+
+        cfg.quota_protection.enabled = true;
+        cfg.proxy.scheduling.cache_settling_delay_ms = 750;
+        cfg.proxy.log_retention.max_disk_mb = 3;
+        save_app_config(&cfg).expect("save updated config");
+
+        let snap2 = get_hot_runtime_config();
+        assert!(snap2.quota_protection_enabled);
+        assert_eq!(snap2.cache_settling_delay_ms, 750);
+        assert_eq!(snap2.log_retention.max_disk_mb, 3);
+    }
+
+    #[test]
+    fn save_generic_app_config_preserves_text_scheduler_from_disk() {
+        let _guard = TestDataDirGuard::new("preserve_text_scheduler");
+        let mut disk_cfg = AppConfig::new();
+        disk_cfg.proxy.text_scheduler.per_account_concurrency = 3;
+        disk_cfg.proxy.text_scheduler.per_account_rpm = 45;
+        disk_cfg.proxy.text_scheduler.per_account_model_rpm = 20;
+        disk_cfg.proxy.text_scheduler.saturation_wait_seconds = 15;
+        save_app_config(&disk_cfg).expect("seed disk config");
+
+        let mut incoming = load_app_config().expect("load seeded config");
+        // 模拟前端未管理 text_scheduler，提交全零默认值
+        incoming.proxy.text_scheduler = Default::default();
+        incoming.theme = "dark".to_string();
+
+        let saved = save_generic_app_config(incoming).expect("generic save");
+        assert_eq!(saved.theme, "dark");
+        assert_eq!(saved.proxy.text_scheduler.per_account_concurrency, 3);
+        assert_eq!(saved.proxy.text_scheduler.per_account_rpm, 45);
+        assert_eq!(saved.proxy.text_scheduler.per_account_model_rpm, 20);
+        assert_eq!(saved.proxy.text_scheduler.saturation_wait_seconds, 15);
     }
 }

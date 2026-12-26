@@ -7,6 +7,7 @@ use tokio::sync::{RwLock, Semaphore};
 
 // Admission happens before spawn_blocking, so queued tasks cannot retain unlimited bodies.
 static LOG_WRITERS: Semaphore = Semaphore::const_new(4);
+static STATS_WRITERS: Semaphore = Semaphore::const_new(4);
 
 /// 因写盘闸门繁忙而丢弃的请求日志计数（仅用于限流上报，不影响业务）
 static LOG_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -575,20 +576,23 @@ impl ProxyMonitor {
             let cached = log.cached_tokens.unwrap_or(0);
             let reasoning = log.reasoning_tokens.unwrap_or(0);
             let ttft_ms = log.ttft_ms();
-            tokio::task::spawn_blocking(move || {
-                if let Err(e) = crate::modules::token_stats::record_usage(
-                    &account,
-                    &model,
-                    requested_model.as_deref(),
-                    input,
-                    output,
-                    cached,
-                    reasoning,
-                    ttft_ms,
-                ) {
-                    tracing::debug!("Failed to record token stats: {}", e);
-                }
-            });
+            if let Ok(permit) = STATS_WRITERS.acquire().await {
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if let Err(e) = crate::modules::token_stats::record_usage(
+                        &account,
+                        &model,
+                        requested_model.as_deref(),
+                        input,
+                        output,
+                        cached,
+                        reasoning,
+                        ttft_ms,
+                    ) {
+                        tracing::debug!("Failed to record token stats: {}", e);
+                    }
+                });
+            }
         }
 
         if !self.is_enabled() {

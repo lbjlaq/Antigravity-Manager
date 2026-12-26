@@ -76,18 +76,97 @@ pub(crate) fn get_db_path() -> Result<PathBuf, String> {
     Ok(data_dir.join("token_stats.db"))
 }
 
-fn connect_db() -> Result<Connection, String> {
-    let db_path = get_db_path()?;
-    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+static TOKEN_STATS_WRITE_DB: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, Connection)>>> =
+    std::sync::OnceLock::new();
 
-    // Enable WAL mode for better concurrency
+/// 关闭并释放持久化写连接（用于清空统计删库前及 `init_db` 重建时，确保 Windows 等平台可安全删文件）。
+pub fn reset_write_connection() {
+    if let Some(slot) = TOKEN_STATS_WRITE_DB.get() {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
+fn open_write_db(db_path: &PathBuf) -> Result<Connection, String> {
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| e.to_string())?;
     conn.pragma_update(None, "busy_timeout", 5000)
         .map_err(|e| e.to_string())?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
 
+fn with_write_conn<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Connection) -> Result<T, String>,
+{
+    let db_path = get_db_path()?;
+    let slot = TOKEN_STATS_WRITE_DB.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let need_open = match guard.as_ref() {
+        Some((existing_path, _)) => existing_path != &db_path,
+        None => true,
+    };
+    if need_open {
+        let conn = open_write_db(&db_path)?;
+        *guard = Some((db_path, conn));
+    }
+    let result = {
+        let (_, conn) = guard
+            .as_mut()
+            .ok_or_else(|| "token stats write connection unavailable".to_string())?;
+        f(conn)
+    };
+    // Evict broken/unlinked handle immediately so subsequent writes self-heal
+    if result.is_err() {
+        *guard = None;
+    }
+    result
+}
+
+/// 原子清空并重建 `token_stats.db`：全程持有 `TOKEN_STATS_WRITE_DB` 互斥锁，
+/// 先释放写连接、同步清理 `.db` / `-wal` / `-shm` 伴生文件，再重新初始化表结构，
+/// 消除并发 `record_usage()` 在空窗期建出无表空库或触发 WAL 损坏的竞态。
+pub fn clear_db() -> Result<(), String> {
+    let db_path = get_db_path()?;
+    let slot = TOKEN_STATS_WRITE_DB.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let target = if suffix.is_empty() {
+            db_path.clone()
+        } else {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            PathBuf::from(os)
+        };
+        if let Err(e) = std::fs::remove_file(&target) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    "[TokenStats] Failed to remove {} during clear_db: {}",
+                    target.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    let conn = open_write_db(&db_path)?;
+    init_db_on_conn(&conn)?;
+    *guard = Some((db_path, conn));
+    Ok(())
+}
+
+/// 打开只读/查询连接：WAL 模式由 `init_db` / 写连接持久化在库头中，
+/// 查询连接不再重复执行 `PRAGMA journal_mode = WAL`，避免无谓争抢数据库写锁导致 `SQLITE_BUSY`。
+fn connect_db() -> Result<Connection, String> {
+    let db_path = get_db_path()?;
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "busy_timeout", 5000)
+        .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
@@ -102,8 +181,17 @@ fn add_column_if_missing(conn: &Connection, table: &str, column_def: &str) -> Re
 
 /// Initialize the token stats database
 pub fn init_db() -> Result<(), String> {
-    let conn = connect_db()?;
+    let db_path = get_db_path()?;
+    let slot = TOKEN_STATS_WRITE_DB.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+    let conn = open_write_db(&db_path)?;
+    init_db_on_conn(&conn)?;
+    *guard = Some((db_path, conn));
+    Ok(())
+}
 
+fn init_db_on_conn(conn: &Connection) -> Result<(), String> {
     // Create main usage table
     conn.execute(
         "CREATE TABLE IF NOT EXISTS token_usage (
@@ -239,7 +327,7 @@ fn migrate_legacy_unmapped_models(conn: &Connection) {
     }
 }
 
-/// Record token usage from a request
+/// Record token usage from a request (pooled persistent write connection + single atomic transaction)
 pub fn record_usage(
     account_email: &str,
     model: &str,
@@ -250,7 +338,6 @@ pub fn record_usage(
     reasoning_tokens: u32,
     ttft_ms: Option<f64>,
 ) -> Result<(), String> {
-    let mut conn = connect_db()?;
     let now = chrono::Local::now();
     let timestamp = now.timestamp();
     // Canonicalize input tokens when protocol reports uncached incremental prompt tokens separately from cached tokens
@@ -260,31 +347,36 @@ pub fn record_usage(
         input_tokens.max(cached_tokens)
     };
     let total_tokens = canonical_input.saturating_add(output_tokens);
-
     let hour_bucket = now.format("%Y-%m-%d %H:00").to_string();
 
-    // Commit the detail and hourly totals together so a failed update leaves neither behind.
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT INTO token_usage (timestamp, account_email, model, requested_model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![timestamp, account_email, model, requested_model, canonical_input, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms],
-    ).map_err(|e| e.to_string())?;
+    with_write_conn(|conn| {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-    tx.execute(
-        "INSERT INTO token_stats_hourly (hour_bucket, account_email, total_input_tokens, total_output_tokens, total_cached_tokens, total_reasoning_tokens, total_tokens, request_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
-         ON CONFLICT(hour_bucket, account_email) DO UPDATE SET
-            total_input_tokens = total_input_tokens + ?3,
-            total_output_tokens = total_output_tokens + ?4,
-            total_cached_tokens = total_cached_tokens + ?5,
-            total_reasoning_tokens = total_reasoning_tokens + ?6,
-            total_tokens = total_tokens + ?7,
-            request_count = request_count + 1",
-        params![hour_bucket, account_email, canonical_input, output_tokens, cached_tokens, reasoning_tokens, total_tokens],
-    ).map_err(|e| e.to_string())?;
+        // Commit the detail and hourly totals together so a failed update leaves neither behind.
+        tx.execute(
+            "INSERT INTO token_usage (timestamp, account_email, model, requested_model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![timestamp, account_email, model, requested_model, canonical_input, output_tokens, cached_tokens, reasoning_tokens, total_tokens, ttft_ms],
+        )
+        .map_err(|e| e.to_string())?;
 
-    tx.commit().map_err(|e| e.to_string())
+        tx.execute(
+            "INSERT INTO token_stats_hourly (hour_bucket, account_email, total_input_tokens, total_output_tokens, total_cached_tokens, total_reasoning_tokens, total_tokens, request_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
+             ON CONFLICT(hour_bucket, account_email) DO UPDATE SET
+                total_input_tokens = total_input_tokens + ?3,
+                total_output_tokens = total_output_tokens + ?4,
+                total_cached_tokens = total_cached_tokens + ?5,
+                total_reasoning_tokens = total_reasoning_tokens + ?6,
+                total_tokens = total_tokens + ?7,
+                request_count = request_count + 1",
+            params![hour_bucket, account_email, canonical_input, output_tokens, cached_tokens, reasoning_tokens, total_tokens],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
 /// Attach current weekly usage without loading raw history or persisting derived totals.
@@ -2460,5 +2552,95 @@ mod tests {
 
         let hourly = get_hourly_stats_with_conn(&conn, 0, None, now).unwrap();
         assert_eq!(hourly.iter().map(|h| h.total_tokens).sum::<u64>(), 300);
+    }
+
+    #[test]
+    fn concurrent_record_usage_is_atomic_and_busy_free() {
+        let _guard = crate::modules::config::TestDataDirGuard::new("token_stats_concurrent");
+        init_db().expect("init isolated token_stats db");
+
+        let mut handles = Vec::new();
+        for worker in 0..8 {
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    record_usage(
+                        &format!("user-{}@example.com", worker % 2),
+                        "gemini-3-flash",
+                        Some("gemini-3-flash"),
+                        100 + i,
+                        50,
+                        20,
+                        10,
+                        Some(120.0),
+                    )
+                    .expect("record_usage must succeed without SQLITE_BUSY");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread joined");
+        }
+
+        let conn = connect_db().expect("connect read db");
+        let (raw_count, raw_total): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0) FROM token_usage",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query raw token_usage");
+        let (hourly_count, hourly_total): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(request_count), 0), COALESCE(SUM(total_tokens), 0) FROM token_stats_hourly",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query token_stats_hourly");
+
+        assert_eq!(raw_count, 200);
+        assert_eq!(hourly_count, raw_count);
+        assert_eq!(hourly_total, raw_total);
+    }
+
+    #[test]
+    fn clear_db_atomically_resets_and_allows_immediate_writes() {
+        let _guard = crate::modules::config::TestDataDirGuard::new("token_stats_clear_atomic");
+        init_db().expect("init isolated token_stats db");
+        record_usage(
+            "clear@example.com",
+            "gemini-3-flash",
+            Some("gemini-3-flash"),
+            100,
+            50,
+            0,
+            0,
+            None,
+        )
+        .expect("initial write");
+
+        clear_db().expect("atomic clear_db must succeed");
+
+        let conn = connect_db().expect("connect after clear");
+        let count_after_clear: i64 = conn
+            .query_row("SELECT COUNT(*) FROM token_usage", [], |r| r.get(0))
+            .expect("query count after clear");
+        assert_eq!(count_after_clear, 0);
+
+        record_usage(
+            "clear@example.com",
+            "gemini-3-flash",
+            Some("gemini-3-flash"),
+            200,
+            100,
+            0,
+            0,
+            None,
+        )
+        .expect("write immediately after clear_db must succeed");
+
+        let count_after_write: i64 = conn
+            .query_row("SELECT COUNT(*) FROM token_usage", [], |r| r.get(0))
+            .expect("query count after write");
+        assert_eq!(count_after_write, 1);
     }
 }

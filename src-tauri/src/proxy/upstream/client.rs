@@ -481,13 +481,19 @@ pub fn strip_internal_markers(error_text: &str) -> String {
 
 /// [NEW] 错误日志脱敏：抹除报错信息中的 access_token, proxy_url 等敏感凭证
 pub fn sanitize_error_for_log(error_text: &str) -> String {
+    static SENSITIVE_KV_RE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r#"(?i)(access_token|refresh_token|id_token|authorization|api_key|secret|password|proxy_url|http_proxy|https_proxy)\s*[:=]\s*[^"'\\\s,}\]]+"#)
+            .expect("valid sensitive kv regex")
+    });
+    static BEARER_TOKEN_RE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r#"(?i)(bearer\s+)[^"'\\\s,}\]]+"#).expect("valid bearer token regex")
+    });
+
     // 抹除常见敏感 key 的值
-    let re = regex::Regex::new(r#"(?i)(access_token|refresh_token|id_token|authorization|api_key|secret|password|proxy_url|http_proxy|https_proxy)\s*[:=]\s*[^"'\\\s,}\]]+"#).unwrap();
-    let redacted = re.replace_all(error_text, "$1=<redacted>");
+    let redacted = SENSITIVE_KV_RE.replace_all(error_text, "$1=<redacted>");
 
     // 抹除 Bearer token
-    let re_bearer = regex::Regex::new(r#"(?i)(bearer\s+)[^"'\\\s,}\]]+"#).unwrap();
-    let redacted = re_bearer.replace_all(&redacted, "$1<redacted>");
+    let redacted = BEARER_TOKEN_RE.replace_all(&redacted, "$1<redacted>");
 
     // 限制长度防止日志炸弹 (UTF-8 字符边界安全保护)
     if redacted.len() > 1000 {
@@ -2070,9 +2076,8 @@ impl UpstreamClient {
                         .map(|s| s.to_string())
                 });
             if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
-                let settling_delay_ms = crate::modules::config::load_app_config()
-                    .map(|cfg| cfg.proxy.scheduling.resolve_cache_settling_delay_ms())
-                    .unwrap_or(1000);
+                let settling_delay_ms =
+                    crate::modules::config::get_hot_runtime_config().cache_settling_delay_ms;
                 if let Some(delay_ms) = crate::proxy::cache_manager::global_cache_manager()
                     .check_and_consume_settling_delay(
                         &sid,
