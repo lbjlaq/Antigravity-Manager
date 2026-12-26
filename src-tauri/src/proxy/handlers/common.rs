@@ -7,21 +7,8 @@ use axum::{
 };
 use serde_json::{json, Value};
 
-/// 安全构造带动态 Header 的 HTTP 响应：
-/// 避免上游 `modelVersion`、自定义模型映射名或账号邮箱中的非法字符导致 `Response::builder().header(...).body(...).unwrap()` panic。
-pub fn build_safe_response(
-    status: StatusCode,
-    headers: &[(&str, &str)],
-    body: axum::body::Body,
-) -> Response {
-    let mut builder = Response::builder().status(status);
-    for (name, value) in headers {
-        builder = builder.safe_header(name, value);
-    }
-    builder.safe_body(body)
-}
-
-/// 为 `axum::http::response::Builder` 提供不 panic 的动态 Header 写入与收尾扩展。
+/// 为 `axum::http::response::Builder` 提供不 panic 的动态 Header 写入与收尾扩展：
+/// 避免上游 `modelVersion`、自定义模型映射名或账号邮箱中的非法字符导致 `.header(...).body(...).unwrap()` panic。
 pub trait SafeResponseBuilderExt {
     fn safe_header(self, name: &str, value: &str) -> Self;
     fn safe_body(self, body: axum::body::Body) -> Response;

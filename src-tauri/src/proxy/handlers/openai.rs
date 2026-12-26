@@ -7951,6 +7951,37 @@ impl WebsocketSessionState {
     }
 }
 
+fn extract_ws_client_ip(peer_ip: Option<std::net::IpAddr>, headers: &HeaderMap) -> String {
+    let trusted_proxy = peer_ip.is_some_and(|ip| match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    });
+    if trusted_proxy {
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').next())
+            .map(str::trim)
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+        {
+            return ip.to_string();
+        }
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+        {
+            return ip.to_string();
+        }
+    }
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
 pub async fn handle_responses_websocket(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -7961,8 +7992,7 @@ pub async fn handle_responses_websocket(
     >,
 ) -> Response {
     let peer_ip = connect_info.map(|ci| ci.0.ip());
-    let client_ip = crate::proxy::middleware::ip_filter::extract_client_ip_parts(peer_ip, &headers)
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let client_ip = extract_ws_client_ip(peer_ip, &headers);
     ws.on_upgrade(move |socket| {
         handle_websocket_session(socket, headers, state, user_identity, client_ip)
     })
@@ -8026,9 +8056,20 @@ async fn handle_websocket_session(
             let _ = socket.send(Message::Text(error_ev.to_string())).await;
             continue;
         }
+        let mut live_user_identity = user_identity.clone();
         if let Some(ref identity) = user_identity {
             match crate::modules::user_token_db::validate_token(&identity.token, &client_ip) {
-                Ok((true, _)) => {}
+                Ok((true, _)) => {
+                    if let Ok(Some(fresh_token)) =
+                        crate::modules::user_token_db::get_token_by_value(&identity.token)
+                    {
+                        live_user_identity = Some(axum::extract::Extension(
+                            crate::proxy::middleware::auth::UserTokenIdentity::from_user_token(
+                                fresh_token,
+                            ),
+                        ));
+                    }
+                }
                 Ok((false, reason)) => {
                     let msg = reason.unwrap_or_else(|| "Access denied".to_string());
                     tracing::warn!(
@@ -8149,7 +8190,7 @@ async fn handle_websocket_session(
         let request_context = crate::proxy::pipeline::budget::RequestContext::new(
             crate::proxy::pipeline::budget::deadline_now(),
         );
-        if let Some(identity) = &user_identity {
+        if let Some(ref identity) = live_user_identity {
             request_context.set_model_access(identity.model_access.clone(), "");
         }
         let response_result = crate::proxy::pipeline::budget::scope(
@@ -8158,7 +8199,7 @@ async fn handle_websocket_session(
                 State(state.clone()),
                 headers.clone(),
                 None,
-                user_identity.clone(),
+                live_user_identity.clone(),
                 Json(openai_body),
             ),
         )
@@ -8178,6 +8219,36 @@ async fn handle_websocket_session(
                         ws_user_agent.clone(),
                     );
                 }
+                state
+                    .monitor
+                    .log_request(crate::proxy::monitor::ProxyRequestLog {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        timestamp: chrono::Utc::now().timestamp(),
+                        method: "WS".to_string(),
+                        url: "/v1/responses".to_string(),
+                        status: status.as_u16(),
+                        duration: turn_start.elapsed().as_millis() as u64,
+                        model: Some(turn_model.clone()),
+                        mapped_model: None,
+                        upstream_model: None,
+                        account_email: None,
+                        client_ip: Some(client_ip.clone()),
+                        error: Some(err_msg.clone()),
+                        request_body: None,
+                        upstream_request_body: None,
+                        response_body: None,
+                        request_headers: None,
+                        upstream_request_headers: None,
+                        response_headers: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cached_tokens: None,
+                        reasoning_tokens: None,
+                        protocol: Some("openai".to_string()),
+                        username: user_identity.as_ref().map(|id| id.username.clone()),
+                        session_id: None,
+                    })
+                    .await;
                 let error_ev = json!({
                     "type": "error",
                     "error": {
@@ -8202,6 +8273,11 @@ async fn handle_websocket_session(
             .get("X-Mapped-Model")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let resp_upstream_model = response
+            .headers()
+            .get("X-Upstream-Model")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
 
         if !resp_status.is_success() {
             if let Some(ref identity) = user_identity {
@@ -8215,6 +8291,36 @@ async fn handle_websocket_session(
                     ws_user_agent.clone(),
                 );
             }
+            state
+                .monitor
+                .log_request(crate::proxy::monitor::ProxyRequestLog {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: chrono::Utc::now().timestamp(),
+                    method: "WS".to_string(),
+                    url: "/v1/responses".to_string(),
+                    status: resp_status.as_u16(),
+                    duration: turn_start.elapsed().as_millis() as u64,
+                    model: Some(turn_model.clone()),
+                    mapped_model: resp_mapped_model.clone(),
+                    upstream_model: resp_upstream_model.clone(),
+                    account_email: resp_account_email.clone(),
+                    client_ip: Some(client_ip.clone()),
+                    error: Some(format!("HTTP {}", resp_status.as_u16())),
+                    request_body: None,
+                    upstream_request_body: None,
+                    response_body: None,
+                    request_headers: None,
+                    upstream_request_headers: None,
+                    response_headers: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cached_tokens: None,
+                    reasoning_tokens: None,
+                    protocol: Some("openai".to_string()),
+                    username: user_identity.as_ref().map(|id| id.username.clone()),
+                    session_id: None,
+                })
+                .await;
             let error_ev = json!({
                 "type": "error",
                 "error": {
@@ -8359,36 +8465,38 @@ async fn handle_websocket_session(
                 tracing::warn!("Failed to record WebSocket UserToken usage: {}", e);
             }
         }
-        state
-            .monitor
-            .log_request(crate::proxy::monitor::ProxyRequestLog {
-                id: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now().timestamp(),
-                method: "WS".to_string(),
-                url: "/v1/responses".to_string(),
-                status: resp_status.as_u16(),
-                duration: turn_start.elapsed().as_millis() as u64,
-                model: Some(turn_model.clone()),
-                mapped_model: resp_mapped_model.clone(),
-                upstream_model: None,
-                account_email: resp_account_email,
-                client_ip: Some(client_ip.clone()),
-                error: None,
-                request_body: None,
-                upstream_request_body: None,
-                response_body: None,
-                request_headers: None,
-                upstream_request_headers: None,
-                response_headers: None,
-                input_tokens: (turn_input_tokens > 0).then_some(turn_input_tokens as u32),
-                output_tokens: (turn_output_tokens > 0).then_some(turn_output_tokens as u32),
-                cached_tokens: (turn_cached_tokens > 0).then_some(turn_cached_tokens as u32),
-                reasoning_tokens: None,
-                protocol: Some("openai".to_string()),
-                username: user_identity.as_ref().map(|id| id.username.clone()),
-                session_id: Some(translation_state.response_id.clone()),
-            })
-            .await;
+        let has_token_usage = turn_input_tokens > 0 || turn_output_tokens > 0;
+        let ws_log = crate::proxy::monitor::ProxyRequestLog {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now().timestamp(),
+            method: "WS".to_string(),
+            url: "/v1/responses".to_string(),
+            status: resp_status.as_u16(),
+            duration: turn_start.elapsed().as_millis() as u64,
+            model: Some(turn_model.clone()),
+            mapped_model: resp_mapped_model.clone(),
+            upstream_model: resp_upstream_model,
+            account_email: resp_account_email,
+            client_ip: Some(client_ip.clone()),
+            error: None,
+            request_body: None,
+            upstream_request_body: None,
+            response_body: None,
+            request_headers: None,
+            upstream_request_headers: None,
+            response_headers: None,
+            input_tokens: has_token_usage.then_some(turn_input_tokens as u32),
+            output_tokens: has_token_usage.then_some(turn_output_tokens as u32),
+            cached_tokens: (turn_cached_tokens > 0).then_some(turn_cached_tokens as u32),
+            reasoning_tokens: None,
+            protocol: Some("openai".to_string()),
+            username: live_user_identity.as_ref().map(|id| id.username.clone()),
+            session_id: Some(translation_state.response_id.clone()),
+        };
+        let monitor = state.monitor.clone();
+        tokio::spawn(async move {
+            monitor.log_request(ws_log).await;
+        });
 
         let completed_output = finalize_ws_events(
             &mut translation_state,

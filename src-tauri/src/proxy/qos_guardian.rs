@@ -408,6 +408,19 @@ impl QoSGuardian {
         if self.session_watermarks.len() > 2000 {
             self.session_watermarks
                 .retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < 15 * 60);
+            // TTL 清理后仍超上限时，先收集快照释放迭代读锁再按最旧时间淘汰，遵循 #3749 避免 DashMap 自死锁
+            if self.session_watermarks.len() > 2000 {
+                let to_remove = self.session_watermarks.len().saturating_sub(1600);
+                let mut entries: Vec<((String, String), Instant)> = self
+                    .session_watermarks
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().1))
+                    .collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in entries.into_iter().take(to_remove) {
+                    self.session_watermarks.remove(&k);
+                }
+            }
         }
     }
 
@@ -1041,6 +1054,63 @@ impl QoSGuardian {
         (next_level, next_wait)
     }
 
+    /// 条件式探针通过回写：仅当账号当前仍处于对应 `expected_level` 的 `Probing` 状态时
+    /// 才迁入 `HalfOpen`，防止人工 `reset_account()` 或超时回收后被过时探针覆写。
+    pub fn finish_probe_passed(&self, account_id: &str, expected_level: usize) -> bool {
+        if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
+            self.states.entry(account_id.to_string())
+        {
+            if matches!(occ.get(), AccountQoSState::Probing { level, .. } if *level == expected_level)
+            {
+                occ.insert(AccountQoSState::HalfOpen {
+                    level: expected_level,
+                    consecutive_healthy: 0,
+                    entered_at: Instant::now(),
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 条件式探针失败回写：仅当账号当前仍处于对应 `expected_level` 的 `Probing` 状态时
+    /// 才升级回 `Jailed`，防止人工释放或超时回收后二次升级惩罚阶梯。
+    pub fn finish_probe_failed(
+        &self,
+        account_id: &str,
+        expected_level: usize,
+    ) -> Option<(usize, Duration)> {
+        let next_level = (expected_level + 1).min(self.ladder_intervals.len() - 1);
+        let next_wait = self.ladder_intervals[next_level];
+        let now = Instant::now();
+
+        let transitioned = if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
+            self.states.entry(account_id.to_string())
+        {
+            if matches!(occ.get(), AccountQoSState::Probing { level, .. } if *level == expected_level)
+            {
+                occ.insert(AccountQoSState::Jailed {
+                    level: next_level,
+                    jailed_at: now,
+                    current_wait: next_wait,
+                });
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if transitioned {
+            self.penalty_memory
+                .insert(account_id.to_string(), (next_level, now));
+            Some((next_level, next_wait))
+        } else {
+            None
+        }
+    }
+
     /// 标记账号开始探测
     pub fn mark_probing(&self, account_id: &str, level: usize) {
         self.states.insert(
@@ -1052,30 +1122,94 @@ impl QoSGuardian {
         );
     }
 
-    /// 收集已到期的小黑屋账号并统一原子标记为探测中，返回 (account_id, level) 列表。
+    /// 探测状态 (`Probing`) 最大允许持续时长：超过该阈值仍未收到 pass/fail 回写
+    /// （如探针任务 panic、被取消或中途丢失）时，自动按探测失败降级回小黑屋，杜绝账号永久黑洞。
+    const PROBING_STALE_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// 当探针派发瞬间账号已被卸载/重载时，原子清除孤儿 `Probing` 状态，防止账号永久不可选。
+    pub fn release_probing_if_unloaded(&self, account_id: &str) {
+        self.states.remove_if(account_id, |_, state| {
+            matches!(state, AccountQoSState::Probing { .. })
+        });
+    }
+
+    /// 收集已到期的小黑屋账号并统一原子标记为探测中，同时回收超时的孤儿 `Probing` 状态，返回 (account_id, level) 列表。
     ///
     /// 【防止 DashMap 读写自死锁 (Fixes #3749)】
     /// 必须先收集快照并彻底结束 `states.iter()` 释放分片读锁，再对状态进行更新。
     /// 在 DashMap 迭代器持有分片读锁时，若在循环内调用 `insert()` 或 `get_mut()` 写入同一分片，
     /// 会引发同线程自死锁，导致后台巡检线程永久挂死并逐步卡死整个 HTTP 网关。
     pub fn take_expired_jails_for_probing(&self) -> Vec<(String, usize)> {
-        // 阶段 1：收集到期账号，结束迭代器并释放所有分片读锁
-        let candidates: Vec<(String, usize)> = self
-            .states
-            .iter()
-            .filter_map(|entry| match *entry.value() {
+        self.take_expired_jails_for_probing_with_timeout(Self::PROBING_STALE_TIMEOUT)
+    }
+
+    pub(crate) fn take_expired_jails_for_probing_with_timeout(
+        &self,
+        probing_timeout: Duration,
+    ) -> Vec<(String, usize)> {
+        // 阶段 1：收集到期小黑屋账号与超期 Probing 账号，结束迭代器并释放所有分片读锁
+        let mut jail_candidates: Vec<(String, usize)> = Vec::new();
+        let mut stale_probing: Vec<(String, usize)> = Vec::new();
+        for entry in self.states.iter() {
+            match *entry.value() {
                 AccountQoSState::Jailed {
                     level,
                     jailed_at,
                     current_wait,
-                } if jailed_at.elapsed() >= current_wait => Some((entry.key().clone(), level)),
-                _ => None,
-            })
-            .collect();
+                } if jailed_at.elapsed() >= current_wait => {
+                    jail_candidates.push((entry.key().clone(), level));
+                }
+                AccountQoSState::Probing { level, started_at }
+                    if started_at.elapsed() >= probing_timeout =>
+                {
+                    stale_probing.push((entry.key().clone(), level));
+                }
+                _ => {}
+            }
+        }
 
-        // 阶段 2：读锁已完全释放，逐个安全原子更新为 Probing 状态
-        let mut expired = Vec::with_capacity(candidates.len());
-        for (account_id, level) in candidates {
+        // 阶段 2a：读锁已完全释放，使用 Entry 原子 CAS 回收超期孤儿 Probing 状态，
+        // 避免在检测与写回窗口间覆盖并发完成探测（HalfOpen）或人工 reset_account（Healthy）的状态
+        for (account_id, level) in stale_probing {
+            let next_level = (level + 1).min(self.ladder_intervals.len() - 1);
+            let next_wait = self.ladder_intervals[next_level];
+            let now = Instant::now();
+            let reclaimed = if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
+                self.states.entry(account_id.clone())
+            {
+                if matches!(
+                    occ.get(),
+                    AccountQoSState::Probing { level: cur_level, started_at }
+                        if *cur_level == level && started_at.elapsed() >= probing_timeout
+                ) {
+                    occ.insert(AccountQoSState::Jailed {
+                        level: next_level,
+                        jailed_at: now,
+                        current_wait: next_wait,
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if reclaimed {
+                self.penalty_memory
+                    .insert(account_id.clone(), (next_level, now));
+                tracing::warn!(
+                    "⚠️ [QoS Guardian] Reclaiming stale Probing state for account {} (Level {} -> {}) after {:?}",
+                    account_id,
+                    level,
+                    next_level,
+                    probing_timeout
+                );
+            }
+        }
+
+        // 阶段 2b：逐个安全原子更新到期小黑屋账号为 Probing 状态
+        let mut expired = Vec::with_capacity(jail_candidates.len());
+        for (account_id, level) in jail_candidates {
             if let Some(mut entry) = self.states.get_mut(&account_id) {
                 if let AccountQoSState::Jailed { .. } = *entry.value() {
                     *entry.value_mut() = AccountQoSState::Probing {
@@ -1722,5 +1856,91 @@ mod tests {
         );
         assert_eq!(act, QoSAction::None);
         assert_eq!(guardian.get_state("acc_a"), AccountQoSState::Healthy);
+    }
+
+    #[test]
+    fn probing_stale_entry_is_reclaimed_instead_of_blackholing_account() {
+        let guardian = QoSGuardian::new();
+        guardian.set_auto_jail_enabled(true);
+        guardian.mark_probing("acc_stuck", 0);
+        assert!(guardian.is_jailed_or_probing("acc_stuck"));
+
+        // 超时阈值未到：保持 Probing 不误回收
+        let _ = guardian.take_expired_jails_for_probing_with_timeout(Duration::from_secs(60));
+        assert!(matches!(
+            guardian.get_state("acc_stuck"),
+            AccountQoSState::Probing { level: 0, .. }
+        ));
+
+        // 超时后自动按探测失败降级回 Jailed（升级阶梯，不再永久黑洞）
+        let _ = guardian.take_expired_jails_for_probing_with_timeout(Duration::ZERO);
+        assert!(matches!(
+            guardian.get_state("acc_stuck"),
+            AccountQoSState::Jailed { level: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn release_probing_if_unloaded_clears_only_probing_state() {
+        let guardian = QoSGuardian::new();
+        guardian.set_auto_jail_enabled(true);
+        guardian.mark_probing("acc_unloaded", 0);
+        assert!(guardian.is_jailed_or_probing("acc_unloaded"));
+
+        guardian.release_probing_if_unloaded("acc_unloaded");
+        assert!(!guardian.is_jailed_or_probing("acc_unloaded"));
+        assert_eq!(guardian.get_state("acc_unloaded"), AccountQoSState::Healthy);
+
+        // 非 Probing（如 Jailed）状态不应被误清
+        guardian.mark_probe_failed("acc_jailed", 0);
+        guardian.release_probing_if_unloaded("acc_jailed");
+        assert!(matches!(
+            guardian.get_state("acc_jailed"),
+            AccountQoSState::Jailed { .. }
+        ));
+    }
+
+    #[test]
+    fn update_watermark_enforces_hard_capacity_cap() {
+        let guardian = QoSGuardian::new();
+        for i in 0..2150 {
+            guardian.update_watermark("acc-1", Some(&format!("sess-{i}")), Some(10_000));
+        }
+        assert!(guardian.session_watermarks.len() <= 2000);
+    }
+
+    #[test]
+    fn finish_probe_does_not_clobber_manual_reset_or_stale_reclaim() {
+        let guardian = QoSGuardian::new();
+        guardian.set_auto_jail_enabled(true);
+
+        // Case 1: Operator calls reset_account() while probe is in flight
+        guardian.mark_probing("acc_reset", 0);
+        guardian.reset_account("acc_reset");
+        assert_eq!(guardian.get_state("acc_reset"), AccountQoSState::Healthy);
+        assert!(guardian.finish_probe_failed("acc_reset", 0).is_none());
+        assert!(!guardian.finish_probe_passed("acc_reset", 0));
+        assert_eq!(guardian.get_state("acc_reset"), AccountQoSState::Healthy);
+
+        // Case 2: Stale timeout already reclaimed Probing(0) -> Jailed(1)
+        guardian.mark_probing("acc_reclaimed", 0);
+        let _ = guardian.take_expired_jails_for_probing_with_timeout(Duration::ZERO);
+        assert!(matches!(
+            guardian.get_state("acc_reclaimed"),
+            AccountQoSState::Jailed { level: 1, .. }
+        ));
+        assert!(guardian.finish_probe_failed("acc_reclaimed", 0).is_none());
+        assert!(matches!(
+            guardian.get_state("acc_reclaimed"),
+            AccountQoSState::Jailed { level: 1, .. }
+        ));
+
+        // Case 3: Matching Probing(0) transitions cleanly
+        guardian.mark_probing("acc_ok", 0);
+        assert!(guardian.finish_probe_passed("acc_ok", 0));
+        assert!(matches!(
+            guardian.get_state("acc_ok"),
+            AccountQoSState::HalfOpen { level: 0, .. }
+        ));
     }
 }
