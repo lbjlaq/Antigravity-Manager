@@ -755,13 +755,14 @@ fn is_hard_quota_429(
         .unwrap_or(false);
     // [Fixes #3901] 结构化 429 信号优先于消息关键词：
     // - QuotaFailure → 账号级硬配额，快速切号；
-    // - RetryInfo / 请求级 / 未知 details → 不作为硬配额，交给后续 GraceRetry/轮换逻辑；
+    // - RetryInfo (ExplicitDelay) → 若冷却时长超过 30 分钟 (is_long_delay) 仍视为硬配额快速切号，
+    //   短延迟则交给后续 GraceRetry / 正常轮换逻辑；
+    // - 请求级 / 未知 details → 不作为硬配额，交给后续 GraceRetry/轮换逻辑；
     // - 无结构化 details 时才回退到关键词表。
     match UpstreamClassification::structured_429_signal(error_text) {
         Some(Structured429Signal::HardQuota) => true,
-        Some(Structured429Signal::RequestLevel)
-        | Some(Structured429Signal::ExplicitDelay)
-        | Some(Structured429Signal::Unknown) => false,
+        Some(Structured429Signal::ExplicitDelay) => is_long_delay,
+        Some(Structured429Signal::RequestLevel) | Some(Structured429Signal::Unknown) => false,
         None => {
             let lower = error_text.to_lowercase();
             (parsed_delay.is_none() || is_long_delay)
@@ -1315,5 +1316,74 @@ mod tests {
             !plan.abandon_sticky_account,
             "non-account endpoint 403 must not break sticky session binding"
         );
+    }
+
+    #[test]
+    fn long_retry_info_429_is_treated_as_hard_quota_and_fast_rotates() {
+        let long_retry_info = r#"{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"244800s"}]}}"#;
+        let parsed =
+            crate::proxy::upstream::retry::parse_retry_delay_with_source(long_retry_info, None);
+        assert!(
+            is_hard_quota_429(long_retry_info, parsed.as_ref()),
+            "RetryInfo >30min must be treated as hard quota for fast rotation"
+        );
+
+        let short_retry_info = r#"{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2s"}]}}"#;
+        let short_parsed =
+            crate::proxy::upstream::retry::parse_retry_delay_with_source(short_retry_info, None);
+        assert!(
+            !is_hard_quota_429(short_retry_info, short_parsed.as_ref()),
+            "Short RetryInfo (2s) must remain eligible for grace retry"
+        );
+
+        // Verify Round 1 fast-rotates in 50ms when pool_size > 1
+        let strategy =
+            determine_retry_strategy_adaptive(429, long_retry_info, None, false, true, 0, 3);
+        assert_eq!(
+            strategy,
+            RetryStrategy::FixedDelay(Duration::from_millis(50))
+        );
+    }
+
+    #[test]
+    fn persistent_400_thought_signature_terminates_when_already_retried() {
+        let mut state = RequestRetryState::default();
+        let sig_err = r#"{"error":{"code":400,"message":"Invalid signature in thinking block","status":"INVALID_ARGUMENT"}}"#;
+        let cls = UpstreamClassification::classify(400, sig_err, None);
+        assert!(cls.is_thought_signature_error());
+
+        // First attempt (retried_without_thinking = false) may retry same account
+        let first_plan = state.plan_http_retry(
+            "acc-1",
+            400,
+            sig_err,
+            None,
+            false,
+            0,
+            2,
+            SchedulingMode::CacheFirst,
+            true,
+            180,
+            true,
+            &cls,
+        );
+        assert_ne!(first_plan.strategy, RetryStrategy::NoRetry);
+
+        // Second attempt (retried_without_thinking = true) MUST terminate immediately
+        let second_plan = state.plan_http_retry(
+            "acc-1",
+            400,
+            sig_err,
+            None,
+            true,
+            0,
+            2,
+            SchedulingMode::CacheFirst,
+            true,
+            180,
+            true,
+            &cls,
+        );
+        assert_eq!(second_plan.strategy, RetryStrategy::NoRetry);
     }
 }

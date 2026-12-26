@@ -14,6 +14,7 @@ use tracing::{debug, error, info};
 
 use crate::proxy::common::client_adapter::CLIENT_ADAPTERS; // [NEW] Import Adapter Registry
 use crate::proxy::debug_logger;
+use crate::proxy::handlers::common::SafeResponseBuilderExt;
 use crate::proxy::mappers::claude::{
     clean_cache_control_from_messages, create_claude_sse_stream_with_anchor,
     filter_invalid_thinking_blocks_with_family, merge_consecutive_messages, models::MessageContent,
@@ -2818,13 +2819,13 @@ pub async fn handle_messages(
                         .header(header::CONTENT_TYPE, "text/event-stream")
                         .header(header::CACHE_CONTROL, "no-cache")
                         .header(header::CONNECTION, "keep-alive")
-                        .header("request-id", format!("req_{}", trace_id))
+                        .safe_header("request-id", &format!("req_{}", trace_id))
                         .header("X-Accel-Buffering", "no")
-                        .header("X-Account-Email", &email)
-                        .header("X-Mapped-Model", &request_with_mapped.model)
-                        .header("X-Upstream-Model", config.final_model.as_str())
-                        .header("X-Session-Id", &client_session_id)
-                        .header("X-Antigravity-Session-Id", &client_session_id)
+                        .safe_header("X-Account-Email", &email)
+                        .safe_header("X-Mapped-Model", &request_with_mapped.model)
+                        .safe_header("X-Upstream-Model", config.final_model.as_str())
+                        .safe_header("X-Session-Id", &client_session_id)
+                        .safe_header("X-Antigravity-Session-Id", &client_session_id)
                         .header("X-Context-Purified", "false")
                         .timing_stream(
                             &TimingHeaders::new(
@@ -2838,8 +2839,7 @@ pub async fn handle_messages(
                             ),
                             crate::proxy::pipeline::timing::StreamTtftCapture(ttft_seen.clone()),
                         )
-                        .body(Body::from_stream(stream_mapped))
-                        .unwrap();
+                        .safe_body(Body::from_stream(stream_mapped));
                 }
 
                 let mut first_data_chunk = None;
@@ -2947,12 +2947,12 @@ pub async fn handle_messages(
                                 return Response::builder()
                                     .status(StatusCode::OK)
                                     .header(header::CONTENT_TYPE, "application/json")
-                                    .header("request-id", format!("req_{}", trace_id))
-                                    .header("X-Account-Email", &email)
-                                    .header("X-Mapped-Model", &request_with_mapped.model)
-                                    .header("X-Upstream-Model", config.final_model.as_str())
-                                    .header("X-Session-Id", &client_session_id)
-                                    .header("X-Antigravity-Session-Id", &client_session_id)
+                                    .safe_header("request-id", &format!("req_{}", trace_id))
+                                    .safe_header("X-Account-Email", &email)
+                                    .safe_header("X-Mapped-Model", &request_with_mapped.model)
+                                    .safe_header("X-Upstream-Model", config.final_model.as_str())
+                                    .safe_header("X-Session-Id", &client_session_id)
+                                    .safe_header("X-Antigravity-Session-Id", &client_session_id)
                                     .header("X-Context-Purified", "false")
                                     .timing(&TimingHeaders::new(
                                         clean_ms,
@@ -2963,10 +2963,9 @@ pub async fn handle_messages(
                                         fallback_overhead_ms,
                                         attempts_b64.as_deref().unwrap_or(""),
                                     ))
-                                    .body(Body::from(
-                                        serde_json::to_string(&full_response).unwrap(),
-                                    ))
-                                    .unwrap();
+                                    .safe_body(Body::from(
+                                        serde_json::to_string(&full_response).unwrap_or_default(),
+                                    ));
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -3114,12 +3113,12 @@ pub async fn handle_messages(
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header("request-id", format!("req_{}", trace_id))
-                    .header("X-Account-Email", &email)
-                    .header("X-Mapped-Model", &request_with_mapped.model)
-                    .header("X-Upstream-Model", config.final_model.as_str())
-                    .header("X-Session-Id", &client_session_id)
-                    .header("X-Antigravity-Session-Id", &client_session_id)
+                    .safe_header("request-id", &format!("req_{}", trace_id))
+                    .safe_header("X-Account-Email", &email)
+                    .safe_header("X-Mapped-Model", &request_with_mapped.model)
+                    .safe_header("X-Upstream-Model", config.final_model.as_str())
+                    .safe_header("X-Session-Id", &client_session_id)
+                    .safe_header("X-Antigravity-Session-Id", &client_session_id)
                     .timing(&TimingHeaders::new(
                         clean_ms,
                         norm_ms,
@@ -3129,10 +3128,9 @@ pub async fn handle_messages(
                         fallback_overhead_ms,
                         attempts_b64.as_deref().unwrap_or(""),
                     ))
-                    .body(Body::from(
+                    .safe_body(Body::from(
                         serde_json::to_string(&claude_response).unwrap_or_default(),
-                    ))
-                    .unwrap();
+                    ));
             }
         }
 
@@ -3234,6 +3232,35 @@ pub async fn handle_messages(
                 .into_response();
         }
 
+        // [Pipeline Auto-Heal] 503/529 过载 / 400 tool_choice 冲突 / 400 损坏图片：
+        // 必须置于账号限流锁之前，避免 529 先把当前账号打入冷却导致原地降级重试被强制换号或单账号池直接 503。
+        if let Some(heal) = crate::proxy::pipeline::try_auto_heal(
+            &classification,
+            status_code,
+            &error_text,
+            &mut gemini_body,
+            &mut degraded_gemini_body,
+            &mut heal_flags,
+        ) {
+            force_rotate = false;
+            retry_credentials = Some((
+                access_token.clone(),
+                project_id.clone(),
+                email.clone(),
+                account_id.clone(),
+                0,
+            ));
+            crate::proxy::stage_trace::StageTrace::alert_current(
+                "self_heal",
+                format!(
+                    "protocol=claude kind={} status={} account={}",
+                    heal.kind, status_code, email
+                ),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(heal.delay_ms)).await;
+            continue;
+        }
+
         if classification.should_lock_account_on_attempt(
             status_code,
             &error_text,
@@ -3249,27 +3276,6 @@ pub async fn handle_messages(
                     Some(&request_with_mapped.model),
                 )
                 .await;
-        }
-        // [Pipeline Auto-Heal] 503 过载 / 400 tool_choice 冲突 / 400 损坏图片：
-        // 三者均是对已转出的 Gemini 报文的原地修复，统一在同账号重试（换号只会重蹈覆车）。
-        if let Some(heal) = crate::proxy::pipeline::try_auto_heal(
-            &classification,
-            status_code,
-            &error_text,
-            &mut gemini_body,
-            &mut degraded_gemini_body,
-            &mut heal_flags,
-        ) {
-            force_rotate = false;
-            crate::proxy::stage_trace::StageTrace::alert_current(
-                "self_heal",
-                format!(
-                    "protocol=claude kind={} status={} account={}",
-                    heal.kind, status_code, email
-                ),
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(heal.delay_ms)).await;
-            continue;
         }
 
         // 4. 处理 400 错误（Thinking 签名失效 / 块顺序错误）
@@ -3291,15 +3297,13 @@ pub async fn handle_messages(
             // 精准定向净化 ThinkingStore 中当前 session 的异构污染签名，保留思考文本与健康历史签名
             session_scope.purge_signatures(&mapped_model);
 
-            // 模型名归一：仅剔除 -thinking 后缀与 4.6 代内的快照后缀（4.5 及以下已被门禁下线）
+            // 模型名归一：复用统一规范化器剔除 -thinking 与快照日期后缀，避免在适配器中硬编码具体版本前缀
             if request_for_body.model.contains("claude-") {
-                let mut m = request_for_body.model.replace("-thinking", "");
-                if m.contains("claude-sonnet-4-6-") {
-                    m = "claude-sonnet-4-6".to_string();
-                } else if m.contains("claude-opus-4-6-") {
-                    m = "claude-opus-4-6".to_string();
-                }
-                request_for_body.model = m;
+                let without_thinking = request_for_body.model.replace("-thinking", "");
+                request_for_body.model =
+                    crate::proxy::common::model_mapping::strip_claude_snapshot_suffix(
+                        &without_thinking,
+                    );
             }
 
             // [FIX] 强制重试：因为已经清理了 thinking block，所以这是一个新的、可以重试的请求
@@ -3326,46 +3330,19 @@ pub async fn handle_messages(
         // [REMOVED] 不再特殊处理 QUOTA_EXHAUSTED,允许账号轮换
         // 原逻辑会在第一个账号配额耗尽时直接返回,导致"平衡"模式无法切换账号
 
-        // [FIX] 403 时设置 is_forbidden 状态，避免账号被重复选中
+        // [Unified Pipeline 403] 协议无关统一处理非账号 403 / 结构化 VALIDATION_REQUIRED / 账号封禁
         if status_code == 403 {
-            // 地区不支持或端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）与账号状态无关，严禁标记账号或模型冻结
-            if crate::models::account::is_non_account_403_error(&error_text) {
-                tracing::warn!(
-                    "[Claude] 403 detected on account {} but identified as non-account error (location/endpoint), skipping forbidden mark",
-                    email
-                );
-            } else if error_text.contains("VALIDATION_REQUIRED")
-                || error_text.contains("verify your account")
-                || error_text.contains("validation_url")
-            {
-                tracing::warn!(
-                    "[Claude] VALIDATION_REQUIRED detected on account {}, temporarily blocking",
-                    email
-                );
-                let block_minutes = 10i64;
-                let block_until = chrono::Utc::now().timestamp() + (block_minutes * 60);
-                if let Err(e) = token_manager
-                    .set_validation_block_public(&account_id, block_until, &error_text)
-                    .await
-                {
-                    tracing::error!("Failed to set validation block: {}", e);
-                }
-            } else {
-                // 设置 is_forbidden 状态（同时传入请求模型与映射模型，彻底消除动态改写盲区）
-                if let Err(e) = token_manager
-                    .set_forbidden_with_models(
-                        &account_id,
-                        &error_text,
-                        Some(&config.final_model),
-                        Some(&mapped_model),
-                    )
-                    .await
-                {
-                    tracing::error!("Failed to set forbidden status for {}: {}", email, e);
-                } else {
-                    tracing::warn!("[Claude] Account {} marked as forbidden due to 403", email);
-                }
-            }
+            crate::proxy::pipeline::policy::apply_upstream_403(
+                &token_manager,
+                "Claude",
+                &account_id,
+                &email,
+                status_code,
+                &error_text,
+                Some(&config.final_model),
+                Some(&mapped_model),
+            )
+            .await;
         }
 
         // [FIX session-1M / #4024] 上游按 sessionId 在服务端累计会话输入，长工具循环会把累计推过 1M，
@@ -4216,8 +4193,7 @@ fn create_warmup_response(request: &ClaudeRequest, is_stream: bool) -> Response 
             .header(header::CACHE_CONTROL, "no-cache")
             .header(header::CONNECTION, "keep-alive")
             .header("X-Warmup-Intercepted", "true")
-            .body(Body::from(body))
-            .unwrap()
+            .safe_body(Body::from(body))
     } else {
         // 非流式响应
         let response = json!({

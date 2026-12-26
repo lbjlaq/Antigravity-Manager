@@ -361,6 +361,88 @@ impl UpstreamClassification {
     }
 }
 
+/// 403 上游响应的账号级副作用分类（协议无关，四条协议适配器统一复用）：
+/// - `IgnoreNonAccount`：地区不支持 / 端点级 / HTML 网关页等非账号错误，严禁标记账号或冻结模型；
+/// - `ValidationChallenge`：符合 Google 结构化 `ErrorInfo(reason=VALIDATION_REQUIRED)` 的验证挑战，触发临时验证锁（10 分钟）；
+/// - `Forbidden`：账号/模型权限被拒，持久化 `is_forbidden`（同时传入请求模型与映射模型以消除改写盲区）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upstream403Action {
+    IgnoreNonAccount,
+    ValidationChallenge,
+    Forbidden,
+}
+
+/// 纯函数判定上游 403 响应应触发哪类账号级副作用（四协议统一口径）。
+pub fn classify_upstream_403(status_code: u16, error_text: &str) -> Upstream403Action {
+    if status_code != 403 || crate::models::account::is_non_account_403_error(error_text) {
+        return Upstream403Action::IgnoreNonAccount;
+    }
+    if UpstreamClassification::is_structured_validation_challenge(status_code, error_text) {
+        Upstream403Action::ValidationChallenge
+    } else {
+        Upstream403Action::Forbidden
+    }
+}
+
+/// 协议无关的上游 403 账号副作用执行器（统一替代各 Handler 中重复且漂移的 403 分支）。
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_upstream_403(
+    token_manager: &crate::proxy::TokenManager,
+    protocol: &str,
+    account_id: &str,
+    email: &str,
+    status_code: u16,
+    error_text: &str,
+    primary_model: Option<&str>,
+    secondary_model: Option<&str>,
+) -> Upstream403Action {
+    let action = classify_upstream_403(status_code, error_text);
+    match action {
+        Upstream403Action::IgnoreNonAccount => {
+            if status_code == 403 {
+                tracing::warn!(
+                    "[{}] 403 detected on account {} but identified as non-account error (location/endpoint), skipping forbidden mark",
+                    protocol, email
+                );
+            }
+        }
+        Upstream403Action::ValidationChallenge => {
+            tracing::warn!(
+                "[{}] VALIDATION_REQUIRED detected on account {}, temporarily blocking",
+                protocol,
+                email
+            );
+            let block_until = chrono::Utc::now().timestamp() + (10 * 60);
+            if let Err(e) = token_manager
+                .set_validation_block_public(account_id, block_until, error_text)
+                .await
+            {
+                tracing::error!("[{}] Failed to set validation block: {}", protocol, e);
+            }
+        }
+        Upstream403Action::Forbidden => {
+            if let Err(e) = token_manager
+                .set_forbidden_with_models(account_id, error_text, primary_model, secondary_model)
+                .await
+            {
+                tracing::error!(
+                    "[{}] Failed to set forbidden status for {}: {}",
+                    protocol,
+                    email,
+                    e
+                );
+            } else {
+                tracing::warn!(
+                    "[{}] Account {} marked as forbidden due to 403",
+                    protocol,
+                    email
+                );
+            }
+        }
+    }
+    action
+}
+
 /// 404「单模型不可用」的统一处置（协议无关）
 ///
 /// 四个适配器过去各写 30 行：标记账号对**该模型**临时熔断，再决定是否换号。
@@ -693,5 +775,34 @@ mod tests {
             400,
             "Invalid signature in thinking block"
         ));
+    }
+
+    #[test]
+    fn test_classify_upstream_403_unified_policy() {
+        let structured_challenge = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/v"}} ]}}"#;
+        assert_eq!(
+            classify_upstream_403(403, structured_challenge),
+            Upstream403Action::ValidationChallenge
+        );
+
+        // 非结构化文案（如普通权限报错恰好提及 VALIDATION_REQUIRED）不得误判为验证锁，应归为 Forbidden
+        let unstructured_mention = r#"{"error":{"code":403,"message":"See VALIDATION_REQUIRED docs","status":"PERMISSION_DENIED"}}"#;
+        assert_eq!(
+            classify_upstream_403(403, unstructured_mention),
+            Upstream403Action::Forbidden
+        );
+
+        // 网关 HTML / 端点级 / 地区不支持 403 严禁误杀账号
+        let html_gateway = "<html><title>403 Forbidden</title><body>Access denied</body></html>";
+        assert_eq!(
+            classify_upstream_403(403, html_gateway),
+            Upstream403Action::IgnoreNonAccount
+        );
+
+        // 非 403 状态码不触发任何 403 副作用
+        assert_eq!(
+            classify_upstream_403(429, structured_challenge),
+            Upstream403Action::IgnoreNonAccount
+        );
     }
 }

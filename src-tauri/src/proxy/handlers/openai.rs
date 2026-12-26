@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::{debug, error, info}; // Import Engine trait for encode method
 
+use crate::proxy::handlers::common::SafeResponseBuilderExt;
 use crate::proxy::mappers::openai::{
     split_namespace_tool_name, transform_openai_request_with_session,
     transform_openai_response_with_anchor, OpenAIContent, OpenAIContentBlock, OpenAIRequest,
@@ -3449,11 +3450,11 @@ pub async fn handle_chat_completions(
                         .header("Cache-Control", "no-cache")
                         .header("Connection", "keep-alive")
                         .header("X-Accel-Buffering", "no")
-                        .header("X-Account-Email", &email)
-                        .header("X-Mapped-Model", &mapped_model)
-                        .header("X-Upstream-Model", config.final_model.as_str())
-                        .header("X-Session-Id", &client_session_id)
-                        .header("X-Antigravity-Session-Id", &client_session_id)
+                        .safe_header("X-Account-Email", &email)
+                        .safe_header("X-Mapped-Model", &mapped_model)
+                        .safe_header("X-Upstream-Model", config.final_model.as_str())
+                        .safe_header("X-Session-Id", &client_session_id)
+                        .safe_header("X-Antigravity-Session-Id", &client_session_id)
                         .timing_stream(
                             &TimingHeaders::new(
                                 clean_ms,
@@ -3466,9 +3467,7 @@ pub async fn handle_chat_completions(
                             ),
                             crate::proxy::pipeline::timing::StreamTtftCapture(ttft_seen.clone()),
                         )
-                        .body(body)
-                        .unwrap()
-                        .into_response());
+                        .safe_body(body));
                 } else {
                     // 客户端请求非流式，但内部强制转为流式
                     // 收集流数据并聚合为 JSON
@@ -3502,11 +3501,11 @@ pub async fn handle_chat_completions(
                             return Ok(Response::builder()
                                 .status(StatusCode::OK)
                                 .header("Content-Type", "application/json")
-                                .header("X-Account-Email", email.as_str())
-                                .header("X-Mapped-Model", mapped_model.as_str())
-                                .header("X-Upstream-Model", full_response.model.as_str())
-                                .header("X-Session-Id", client_session_id.as_str())
-                                .header("X-Antigravity-Session-Id", client_session_id.as_str())
+                                .safe_header("X-Account-Email", email.as_str())
+                                .safe_header("X-Mapped-Model", mapped_model.as_str())
+                                .safe_header("X-Upstream-Model", full_response.model.as_str())
+                                .safe_header("X-Session-Id", client_session_id.as_str())
+                                .safe_header("X-Antigravity-Session-Id", client_session_id.as_str())
                                 .timing(&TimingHeaders::new(
                                     clean_ms,
                                     norm_ms,
@@ -3516,11 +3515,9 @@ pub async fn handle_chat_completions(
                                     fallback_overhead_ms,
                                     attempts_b64.as_deref().unwrap_or(""),
                                 ))
-                                .body(Body::from(
+                                .safe_body(Body::from(
                                     serde_json::to_string(&full_response).unwrap_or_default(),
-                                ))
-                                .unwrap()
-                                .into_response());
+                                )));
                         }
                         Err(e) => {
                             error!("[{}] Stream collection error: {}", trace_id, e);
@@ -3606,11 +3603,11 @@ pub async fn handle_chat_completions(
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "application/json")
-                .header("X-Account-Email", email.as_str())
-                .header("X-Mapped-Model", mapped_model.as_str())
-                .header("X-Upstream-Model", config.final_model.as_str())
-                .header("X-Session-Id", client_session_id.as_str())
-                .header("X-Antigravity-Session-Id", client_session_id.as_str())
+                .safe_header("X-Account-Email", email.as_str())
+                .safe_header("X-Mapped-Model", mapped_model.as_str())
+                .safe_header("X-Upstream-Model", config.final_model.as_str())
+                .safe_header("X-Session-Id", client_session_id.as_str())
+                .safe_header("X-Antigravity-Session-Id", client_session_id.as_str())
                 .timing_core(&TimingHeaders::new(
                     clean_ms,
                     norm_ms,
@@ -3620,11 +3617,9 @@ pub async fn handle_chat_completions(
                     0.0,
                     "",
                 ))
-                .body(Body::from(
+                .safe_body(Body::from(
                     serde_json::to_string(&openai_response).unwrap_or_default(),
-                ))
-                .unwrap()
-                .into_response());
+                )));
         }
 
         // 处理特定错误并重试
@@ -3693,6 +3688,13 @@ pub async fn handle_chat_completions(
             &mut heal_flags,
         ) {
             force_rotate = false;
+            retry_credentials = Some((
+                access_token.clone(),
+                project_id.clone(),
+                email.clone(),
+                account_id.clone(),
+                0,
+            ));
             crate::proxy::stage_trace::StageTrace::alert_current(
                 "self_heal",
                 format!(
@@ -3820,48 +3822,22 @@ pub async fn handle_chat_completions(
             token_manager.abandon_session(&affinity_key, &account_id);
         }
 
-        // [FIX] 403 时优先检测 VALIDATION_REQUIRED 并设置 is_forbidden / validation_block 状态，确保及时提取 URL 与更新 UI
+        // [Unified Pipeline 403] 协议无关统一处理非账号 403 / 结构化 VALIDATION_REQUIRED / 账号封禁
         if status_code == 403 {
-            // 地区不支持或端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）与账号状态无关，严禁标记账号或模型冻结
-            if crate::models::account::is_non_account_403_error(&error_text) {
-                tracing::warn!(
-                    "[OpenAI] 403 detected on account {} but identified as non-account error (location/endpoint), skipping forbidden mark",
-                    email
-                );
-            } else if let Some(acc_id) = token_manager.get_account_id_by_email(&email) {
-                if error_text.contains("VALIDATION_REQUIRED")
-                    || error_text.contains("verify your account")
-                    || error_text.contains("Verify your account")
-                    || error_text.contains("validation_url")
-                {
-                    tracing::warn!(
-                        "[OpenAI] VALIDATION_REQUIRED detected on account {}, temporarily blocking",
-                        email
-                    );
-                    let block_minutes = 10i64;
-                    let block_until = chrono::Utc::now().timestamp() + (block_minutes * 60);
-
-                    if let Err(e) = token_manager
-                        .set_validation_block_public(&acc_id, block_until, &error_text)
-                        .await
-                    {
-                        tracing::error!("Failed to set validation block: {}", e);
-                    }
-                } else {
-                    // 设置 is_forbidden 状态并持久化（同时传入请求模型与映射模型，彻底消除动态改写盲区）
-                    if let Err(e) = token_manager
-                        .set_forbidden_with_models(
-                            &acc_id,
-                            &error_text,
-                            Some(&mapped_model),
-                            Some(&config.final_model),
-                        )
-                        .await
-                    {
-                        tracing::error!("Failed to set forbidden status: {}", e);
-                    }
-                }
-            }
+            let acc_id = token_manager
+                .get_account_id_by_email(&email)
+                .unwrap_or_else(|| account_id.clone());
+            crate::proxy::pipeline::policy::apply_upstream_403(
+                &token_manager,
+                "OpenAI",
+                &acc_id,
+                &email,
+                status_code,
+                &error_text,
+                Some(&mapped_model),
+                Some(&config.final_model),
+            )
+            .await;
         }
 
         // 执行退避
@@ -5469,11 +5445,11 @@ pub async fn handle_completions(
                         .header("Content-Type", "text/event-stream")
                         .header("Cache-Control", "no-cache")
                         .header("Connection", "keep-alive")
-                        .header("X-Account-Email", &email)
-                        .header("X-Mapped-Model", &mapped_model)
-                        .header("X-Upstream-Model", config.final_model.as_str())
-                        .header("X-Session-Id", &session_scope.client_id)
-                        .header("X-Antigravity-Session-Id", &session_scope.client_id)
+                        .safe_header("X-Account-Email", &email)
+                        .safe_header("X-Mapped-Model", &mapped_model)
+                        .safe_header("X-Upstream-Model", config.final_model.as_str())
+                        .safe_header("X-Session-Id", &session_scope.client_id)
+                        .safe_header("X-Antigravity-Session-Id", &session_scope.client_id)
                         .timing(&TimingHeaders::new(
                             clean_ms,
                             norm_ms,
@@ -5483,9 +5459,7 @@ pub async fn handle_completions(
                             fallback_overhead_ms,
                             attempts_b64.as_deref().unwrap_or(""),
                         ))
-                        .body(Body::from_stream(combined_stream))
-                        .unwrap()
-                        .into_response();
+                        .safe_body(Body::from_stream(combined_stream));
                 } else {
                     // Forced Stream Internal -> Convert to Legacy JSON
                     // Use CHAT SSE Stream (so Collector can parse it)
@@ -5676,11 +5650,11 @@ pub async fn handle_completions(
                                 return Response::builder()
                                     .status(StatusCode::OK)
                                     .header("Content-Type", "application/json")
-                                    .header("X-Account-Email", email.as_str())
-                                    .header("X-Mapped-Model", mapped_model.as_str())
-                                    .header("X-Upstream-Model", config.final_model.as_str())
-                                    .header("X-Session-Id", session_scope.client_id.as_str())
-                                    .header(
+                                    .safe_header("X-Account-Email", email.as_str())
+                                    .safe_header("X-Mapped-Model", mapped_model.as_str())
+                                    .safe_header("X-Upstream-Model", config.final_model.as_str())
+                                    .safe_header("X-Session-Id", session_scope.client_id.as_str())
+                                    .safe_header(
                                         "X-Antigravity-Session-Id",
                                         session_scope.client_id.as_str(),
                                     )
@@ -5693,11 +5667,9 @@ pub async fn handle_completions(
                                         fallback_overhead_ms,
                                         attempts_b64.as_deref().unwrap_or(""),
                                     ))
-                                    .body(Body::from(
+                                    .safe_body(Body::from(
                                         serde_json::to_string(&resp).unwrap_or_default(),
-                                    ))
-                                    .unwrap()
-                                    .into_response();
+                                    ));
                             }
 
                             // NOW: Convert Chat Response -> Legacy Response (Same logic as below)
@@ -5756,11 +5728,11 @@ pub async fn handle_completions(
                             return Response::builder()
                                 .status(StatusCode::OK)
                                 .header("Content-Type", "application/json")
-                                .header("X-Account-Email", email.as_str())
-                                .header("X-Mapped-Model", mapped_model.as_str())
-                                .header("X-Upstream-Model", config.final_model.as_str())
-                                .header("X-Session-Id", session_scope.client_id.as_str())
-                                .header(
+                                .safe_header("X-Account-Email", email.as_str())
+                                .safe_header("X-Mapped-Model", mapped_model.as_str())
+                                .safe_header("X-Upstream-Model", config.final_model.as_str())
+                                .safe_header("X-Session-Id", session_scope.client_id.as_str())
+                                .safe_header(
                                     "X-Antigravity-Session-Id",
                                     session_scope.client_id.as_str(),
                                 )
@@ -5773,11 +5745,9 @@ pub async fn handle_completions(
                                     fallback_overhead_ms,
                                     attempts_b64.as_deref().unwrap_or(""),
                                 ))
-                                .body(Body::from(
+                                .safe_body(Body::from(
                                     serde_json::to_string(&legacy_resp).unwrap_or_default(),
-                                ))
-                                .unwrap()
-                                .into_response();
+                                ));
                         }
                         Err(e) => {
                             return (
@@ -5860,11 +5830,11 @@ pub async fn handle_completions(
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header("Content-Type", "application/json")
-                    .header("X-Account-Email", email.as_str())
-                    .header("X-Mapped-Model", mapped_model.as_str())
-                    .header("X-Upstream-Model", config.final_model.as_str())
-                    .header("X-Session-Id", session_scope.client_id.as_str())
-                    .header("X-Antigravity-Session-Id", session_scope.client_id.as_str())
+                    .safe_header("X-Account-Email", email.as_str())
+                    .safe_header("X-Mapped-Model", mapped_model.as_str())
+                    .safe_header("X-Upstream-Model", config.final_model.as_str())
+                    .safe_header("X-Session-Id", session_scope.client_id.as_str())
+                    .safe_header("X-Antigravity-Session-Id", session_scope.client_id.as_str())
                     .timing_core(&TimingHeaders::new(
                         clean_ms,
                         norm_ms,
@@ -5874,9 +5844,7 @@ pub async fn handle_completions(
                         0.0,
                         "",
                     ))
-                    .body(Body::from(serde_json::to_string(&resp).unwrap_or_default()))
-                    .unwrap()
-                    .into_response();
+                    .safe_body(Body::from(serde_json::to_string(&resp).unwrap_or_default()));
             }
 
             // Map Chat Response -> Legacy Completions Response
@@ -5923,11 +5891,11 @@ pub async fn handle_completions(
             return Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "application/json")
-                .header("X-Account-Email", email.as_str())
-                .header("X-Mapped-Model", mapped_model.as_str())
-                .header("X-Upstream-Model", config.final_model.as_str())
-                .header("X-Session-Id", session_scope.client_id.as_str())
-                .header("X-Antigravity-Session-Id", session_scope.client_id.as_str())
+                .safe_header("X-Account-Email", email.as_str())
+                .safe_header("X-Mapped-Model", mapped_model.as_str())
+                .safe_header("X-Upstream-Model", config.final_model.as_str())
+                .safe_header("X-Session-Id", session_scope.client_id.as_str())
+                .safe_header("X-Antigravity-Session-Id", session_scope.client_id.as_str())
                 .timing_core(&TimingHeaders::new(
                     clean_ms,
                     norm_ms,
@@ -5937,11 +5905,9 @@ pub async fn handle_completions(
                     0.0,
                     "",
                 ))
-                .body(Body::from(
+                .safe_body(Body::from(
                     serde_json::to_string(&legacy_resp).unwrap_or_default(),
-                ))
-                .unwrap()
-                .into_response();
+                ));
         }
 
         // Handle errors and retry
@@ -5971,19 +5937,24 @@ pub async fn handle_completions(
             retry_after.as_deref(),
         );
 
-        if is_responses_api
-            && crate::proxy::pipeline::UpstreamClassification::is_structured_validation_challenge(
+        // [Unified Pipeline 403] 协议无关统一处理非账号 403 / 结构化 VALIDATION_REQUIRED / 账号封禁
+        if status_code == 403 {
+            let protocol_label = if is_responses_api {
+                "OpenAI-Responses"
+            } else {
+                "OpenAI-Completions"
+            };
+            crate::proxy::pipeline::policy::apply_upstream_403(
+                &token_manager,
+                protocol_label,
+                &account_id,
+                &email,
                 status_code,
                 &error_text,
+                Some(&mapped_model),
+                Some(&config.final_model),
             )
-        {
-            let block_until = chrono::Utc::now().timestamp() + 10 * 60;
-            if let Err(error) = token_manager
-                .set_validation_block_public(&account_id, block_until, &error_text)
-                .await
-            {
-                tracing::error!(%error, "Failed to persist upstream account validation challenge");
-            }
+            .await;
         }
 
         // [FIX session-1M / #4024] 上游按 sessionId 在服务端累计会话输入，最多升代同账号重试 1 次
@@ -6019,6 +5990,13 @@ pub async fn handle_completions(
             &mut heal_flags,
         ) {
             force_rotate = false;
+            retry_credentials = Some((
+                access_token.clone(),
+                project_id.clone(),
+                email.clone(),
+                account_id.clone(),
+                0,
+            ));
             crate::proxy::stage_trace::StageTrace::alert_current(
                 "self_heal",
                 format!(
@@ -6091,13 +6069,11 @@ pub async fn handle_completions(
             );
             return Response::builder()
                 .status(StatusCode::from_u16(status_code).unwrap_or(StatusCode::NOT_FOUND))
-                .header("X-Account-Email", email.as_str())
-                .header("X-Mapped-Model", mapped_model.as_str())
-                .body(Body::from(
+                .safe_header("X-Account-Email", email.as_str())
+                .safe_header("X-Mapped-Model", mapped_model.as_str())
+                .safe_body(Body::from(
                     serde_json::to_string(&dual_err).unwrap_or_default(),
-                ))
-                .unwrap()
-                .into_response();
+                ));
         }
 
         if classification.should_lock_account_on_attempt(
@@ -6130,7 +6106,7 @@ pub async fn handle_completions(
             status_code,
             &error_text,
             retry_after.as_deref(),
-            false,
+            retried_without_thinking,
             attempt,
             pool_size,
             sticky_cfg.mode,
@@ -7979,11 +7955,17 @@ pub async fn handle_responses_websocket(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
     State(state): State<AppState>,
+    connect_info: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     user_identity: Option<
         axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
     >,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_websocket_session(socket, headers, state, user_identity))
+    let peer_ip = connect_info.map(|ci| ci.0.ip());
+    let client_ip = crate::proxy::middleware::ip_filter::extract_client_ip_parts(peer_ip, &headers)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    ws.on_upgrade(move |socket| {
+        handle_websocket_session(socket, headers, state, user_identity, client_ip)
+    })
 }
 
 async fn handle_websocket_session(
@@ -7993,8 +7975,13 @@ async fn handle_websocket_session(
     user_identity: Option<
         axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
     >,
+    client_ip: String,
 ) {
     tracing::info!("Codex responses websocket: client connected");
+    let ws_user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let mut session_state = WebsocketSessionState {
         last_request: None,
         last_response_output: json!([]),
@@ -8025,6 +8012,59 @@ async fn handle_websocket_session(
             }
             _ => continue,
         };
+
+        // 每轮消息重新校验服务运行状态与 UserToken 有效性，防止停服或吊销令牌后长连接继续消费配额
+        if !*state.is_running.read().await {
+            let error_ev = json!({
+                "type": "error",
+                "error": {
+                    "message": "Proxy service is currently disabled",
+                    "type": "server_error",
+                    "code": "503"
+                }
+            });
+            let _ = socket.send(Message::Text(error_ev.to_string())).await;
+            continue;
+        }
+        if let Some(ref identity) = user_identity {
+            match crate::modules::user_token_db::validate_token(&identity.token, &client_ip) {
+                Ok((true, _)) => {}
+                Ok((false, reason)) => {
+                    let msg = reason.unwrap_or_else(|| "Access denied".to_string());
+                    tracing::warn!(
+                        token_id = %identity.token_id,
+                        client_ip = %client_ip,
+                        "WebSocket turn rejected by UserToken re-validation: {}",
+                        msg
+                    );
+                    let error_ev = json!({
+                        "type": "error",
+                        "error": {
+                            "message": msg,
+                            "type": "token_rejected",
+                            "code": "403"
+                        }
+                    });
+                    let _ = socket.send(Message::Text(error_ev.to_string())).await;
+                    break;
+                }
+                Err(e) => {
+                    tracing::error!("WebSocket UserToken validation error: {}", e);
+                    let error_ev = json!({
+                        "type": "error",
+                        "error": {
+                            "message": "Token validation failed",
+                            "type": "server_error",
+                            "code": "500"
+                        }
+                    });
+                    let _ = socket.send(Message::Text(error_ev.to_string())).await;
+                    break;
+                }
+            }
+        }
+
+        let turn_start = std::time::Instant::now();
 
         let payload: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -8097,6 +8137,11 @@ async fn handle_websocket_session(
         };
 
         let openai_body = convert_codex_to_openai_request(normalized);
+        let turn_model = openai_body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
         let custom_tool_names =
             crate::proxy::mappers::openai::request::collect_custom_tool_names_from_value(
                 openai_body.get("tools"),
@@ -8122,6 +8167,17 @@ async fn handle_websocket_session(
         let response = match response_result {
             Ok(res) => res.into_response(),
             Err((status, err_msg)) => {
+                if let Some(ref identity) = user_identity {
+                    let _ = crate::modules::user_token_db::record_token_usage_and_ip(
+                        &identity.token_id,
+                        &client_ip,
+                        &turn_model,
+                        0,
+                        0,
+                        status.as_u16(),
+                        ws_user_agent.clone(),
+                    );
+                }
                 let error_ev = json!({
                     "type": "error",
                     "error": {
@@ -8135,11 +8191,34 @@ async fn handle_websocket_session(
             }
         };
 
-        if !response.status().is_success() {
+        let resp_status = response.status();
+        let resp_account_email = response
+            .headers()
+            .get("X-Account-Email")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let resp_mapped_model = response
+            .headers()
+            .get("X-Mapped-Model")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        if !resp_status.is_success() {
+            if let Some(ref identity) = user_identity {
+                let _ = crate::modules::user_token_db::record_token_usage_and_ip(
+                    &identity.token_id,
+                    &client_ip,
+                    resp_mapped_model.as_deref().unwrap_or(&turn_model),
+                    0,
+                    0,
+                    resp_status.as_u16(),
+                    ws_user_agent.clone(),
+                );
+            }
             let error_ev = json!({
                 "type": "error",
                 "error": {
-                    "message": format!("Upstream returned status {}", response.status()),
+                    "message": format!("Upstream returned status {}", resp_status),
                     "type": "server_error"
                 }
             });
@@ -8150,6 +8229,9 @@ async fn handle_websocket_session(
         let body = response.into_body();
         let mut stream = body.into_data_stream();
 
+        let mut turn_input_tokens: i32 = 0;
+        let mut turn_output_tokens: i32 = 0;
+        let mut turn_cached_tokens: i32 = 0;
         let mut translation_state = TranslationState {
             response_id: format!("resp-{}", &Uuid::new_v4().to_string()[..24]),
             item_id: format!("item-{}", &Uuid::new_v4().to_string()[..16]),
@@ -8198,6 +8280,21 @@ async fn handle_websocket_session(
                         break;
                     }
                     if let Ok(chunk_json) = serde_json::from_str::<Value>(json_part) {
+                        if let Some(usage) = chunk_json.get("usage") {
+                            if let Some(v) = usage.get("prompt_tokens").and_then(Value::as_i64) {
+                                turn_input_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                            }
+                            if let Some(v) = usage.get("completion_tokens").and_then(Value::as_i64)
+                            {
+                                turn_output_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                            }
+                            if let Some(v) = usage
+                                .pointer("/prompt_tokens_details/cached_tokens")
+                                .and_then(Value::as_i64)
+                            {
+                                turn_cached_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                            }
+                        }
                         translate_openai_chunk_to_ws(
                             &chunk_json,
                             &mut translation_state,
@@ -8217,6 +8314,23 @@ async fn handle_websocket_session(
                     let json_part = line.trim_start_matches("data: ").trim();
                     if json_part != "[DONE]" {
                         if let Ok(chunk_json) = serde_json::from_str::<Value>(json_part) {
+                            if let Some(usage) = chunk_json.get("usage") {
+                                if let Some(v) = usage.get("prompt_tokens").and_then(Value::as_i64)
+                                {
+                                    turn_input_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                                }
+                                if let Some(v) =
+                                    usage.get("completion_tokens").and_then(Value::as_i64)
+                                {
+                                    turn_output_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                                }
+                                if let Some(v) = usage
+                                    .pointer("/prompt_tokens_details/cached_tokens")
+                                    .and_then(Value::as_i64)
+                                {
+                                    turn_cached_tokens = v.clamp(0, i32::MAX as i64) as i32;
+                                }
+                            }
                             translate_openai_chunk_to_ws(
                                 &chunk_json,
                                 &mut translation_state,
@@ -8229,6 +8343,52 @@ async fn handle_websocket_session(
                 }
             }
         }
+
+        // 记录本轮 WebSocket 用量至 UserToken 统计与 ProxyMonitor / TokenStats
+        let accounted_model = resp_mapped_model.as_deref().unwrap_or(&turn_model);
+        if let Some(ref identity) = user_identity {
+            if let Err(e) = crate::modules::user_token_db::record_token_usage_and_ip(
+                &identity.token_id,
+                &client_ip,
+                accounted_model,
+                turn_input_tokens,
+                turn_output_tokens,
+                resp_status.as_u16(),
+                ws_user_agent.clone(),
+            ) {
+                tracing::warn!("Failed to record WebSocket UserToken usage: {}", e);
+            }
+        }
+        state
+            .monitor
+            .log_request(crate::proxy::monitor::ProxyRequestLog {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: chrono::Utc::now().timestamp(),
+                method: "WS".to_string(),
+                url: "/v1/responses".to_string(),
+                status: resp_status.as_u16(),
+                duration: turn_start.elapsed().as_millis() as u64,
+                model: Some(turn_model.clone()),
+                mapped_model: resp_mapped_model.clone(),
+                upstream_model: None,
+                account_email: resp_account_email,
+                client_ip: Some(client_ip.clone()),
+                error: None,
+                request_body: None,
+                upstream_request_body: None,
+                response_body: None,
+                request_headers: None,
+                upstream_request_headers: None,
+                response_headers: None,
+                input_tokens: (turn_input_tokens > 0).then_some(turn_input_tokens as u32),
+                output_tokens: (turn_output_tokens > 0).then_some(turn_output_tokens as u32),
+                cached_tokens: (turn_cached_tokens > 0).then_some(turn_cached_tokens as u32),
+                reasoning_tokens: None,
+                protocol: Some("openai".to_string()),
+                username: user_identity.as_ref().map(|id| id.username.clone()),
+                session_id: Some(translation_state.response_id.clone()),
+            })
+            .await;
 
         let completed_output = finalize_ws_events(
             &mut translation_state,

@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::proxy::common::client_adapter::CLIENT_ADAPTERS;
 use crate::proxy::debug_logger;
+use crate::proxy::handlers::common::SafeResponseBuilderExt;
 use crate::proxy::handlers::common::{
     apply_retry_strategy, build_token_error_headers, is_transient_token_error,
     next_rotation_attempt, FailureStatusTracker, RequestRetryState, RetryStrategy,
@@ -808,11 +809,11 @@ pub async fn handle_generate(
                         .header("Cache-Control", "no-cache")
                         .header("Connection", "keep-alive")
                         .header("X-Accel-Buffering", "no")
-                        .header("X-Account-Email", &email)
-                        .header("X-Mapped-Model", &mapped_model)
-                        .header("X-Upstream-Model", config.final_model.as_str())
-                        .header("X-Session-Id", &client_session_id)
-                        .header("X-Antigravity-Session-Id", &client_session_id)
+                        .safe_header("X-Account-Email", &email)
+                        .safe_header("X-Mapped-Model", &mapped_model)
+                        .safe_header("X-Upstream-Model", config.final_model.as_str())
+                        .safe_header("X-Session-Id", &client_session_id)
+                        .safe_header("X-Antigravity-Session-Id", &client_session_id)
                         .timing_stream(
                             &TimingHeaders::new(
                                 clean_ms,
@@ -825,9 +826,7 @@ pub async fn handle_generate(
                             ),
                             crate::proxy::pipeline::timing::StreamTtftCapture(ttft_seen.clone()),
                         )
-                        .body(body)
-                        .unwrap()
-                        .into_response());
+                        .safe_body(body));
                 } else {
                     // Collect to JSON
                     use crate::proxy::mappers::gemini::collector::collect_stream_to_json_with_anchor_and_count;
@@ -867,11 +866,11 @@ pub async fn handle_generate(
                                 return Ok(Response::builder()
                                     .status(status_code)
                                     .header("Content-Type", "application/json")
-                                    .header("X-Account-Email", &email)
-                                    .header("X-Mapped-Model", &mapped_model)
-                                    .header("X-Upstream-Model", config.final_model.as_str())
-                                    .header("X-Session-Id", &client_session_id)
-                                    .header("X-Antigravity-Session-Id", &client_session_id)
+                                    .safe_header("X-Account-Email", &email)
+                                    .safe_header("X-Mapped-Model", &mapped_model)
+                                    .safe_header("X-Upstream-Model", config.final_model.as_str())
+                                    .safe_header("X-Session-Id", &client_session_id)
+                                    .safe_header("X-Antigravity-Session-Id", &client_session_id)
                                     .timing_overhead(&TimingHeaders::new(
                                         clean_ms,
                                         norm_ms,
@@ -881,13 +880,9 @@ pub async fn handle_generate(
                                         fallback_overhead_ms,
                                         "",
                                     ))
-                                    .body(Body::from(
+                                    .safe_body(Body::from(
                                         serde_json::to_string(&unwrapped).unwrap_or_default(),
-                                    ))
-                                    .unwrap_or_else(|_| {
-                                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                    })
-                                    .into_response());
+                                    )));
                             }
 
                             info!(
@@ -897,11 +892,11 @@ pub async fn handle_generate(
                             return Ok(Response::builder()
                                 .status(StatusCode::OK)
                                 .header("Content-Type", "application/json")
-                                .header("X-Account-Email", &email)
-                                .header("X-Mapped-Model", &mapped_model)
-                                .header("X-Upstream-Model", config.final_model.as_str())
-                                .header("X-Session-Id", &client_session_id)
-                                .header("X-Antigravity-Session-Id", &client_session_id)
+                                .safe_header("X-Account-Email", &email)
+                                .safe_header("X-Mapped-Model", &mapped_model)
+                                .safe_header("X-Upstream-Model", config.final_model.as_str())
+                                .safe_header("X-Session-Id", &client_session_id)
+                                .safe_header("X-Antigravity-Session-Id", &client_session_id)
                                 .timing_overhead(&TimingHeaders::new(
                                     clean_ms,
                                     norm_ms,
@@ -911,13 +906,9 @@ pub async fn handle_generate(
                                     fallback_overhead_ms,
                                     "",
                                 ))
-                                .body(Body::from(
+                                .safe_body(Body::from(
                                     serde_json::to_string(&unwrapped).unwrap_or_default(),
-                                ))
-                                .unwrap_or_else(|_| {
-                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                })
-                                .into_response());
+                                )));
                         }
                         Err(e) => {
                             error!("Stream collection error: {}", e);
@@ -931,18 +922,14 @@ pub async fn handle_generate(
                             return Ok(Response::builder()
                                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                                 .header("Content-Type", "application/json")
-                                .header("X-Account-Email", &email)
-                                .header("X-Mapped-Model", &mapped_model)
-                                .header("X-Upstream-Model", config.final_model.as_str())
-                                .header("X-Session-Id", &client_session_id)
-                                .header("X-Antigravity-Session-Id", &client_session_id)
-                                .body(Body::from(
+                                .safe_header("X-Account-Email", &email)
+                                .safe_header("X-Mapped-Model", &mapped_model)
+                                .safe_header("X-Upstream-Model", config.final_model.as_str())
+                                .safe_header("X-Session-Id", &client_session_id)
+                                .safe_header("X-Antigravity-Session-Id", &client_session_id)
+                                .safe_body(Body::from(
                                     serde_json::to_string(&error_json).unwrap_or_default(),
-                                ))
-                                .unwrap_or_else(|_| {
-                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                })
-                                .into_response());
+                                )));
                         }
                     }
                 }
@@ -1008,11 +995,11 @@ pub async fn handle_generate(
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "application/json")
-                .header("X-Account-Email", &email)
-                .header("X-Mapped-Model", &mapped_model)
-                .header("X-Upstream-Model", config.final_model.as_str())
-                .header("X-Session-Id", &client_session_id)
-                .header("X-Antigravity-Session-Id", &client_session_id)
+                .safe_header("X-Account-Email", &email)
+                .safe_header("X-Mapped-Model", &mapped_model)
+                .safe_header("X-Upstream-Model", config.final_model.as_str())
+                .safe_header("X-Session-Id", &client_session_id)
+                .safe_header("X-Antigravity-Session-Id", &client_session_id)
                 .timing(&TimingHeaders::new(
                     clean_ms,
                     norm_ms,
@@ -1022,11 +1009,9 @@ pub async fn handle_generate(
                     fallback_overhead_ms,
                     attempts_b64.as_deref().unwrap_or(""),
                 ))
-                .body(Body::from(
+                .safe_body(Body::from(
                     serde_json::to_string(&unwrapped).unwrap_or_default(),
-                ))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-                .into_response());
+                )));
         }
 
         // 处理错误并重试
@@ -1065,48 +1050,22 @@ pub async fn handle_generate(
             .await;
         }
 
-        // [FIX] 403 时优先检测 VALIDATION_REQUIRED 并设置 is_forbidden / validation_block 状态，确保及时提取 URL 与更新 UI
+        // [Unified Pipeline 403] 协议无关统一处理非账号 403 / 结构化 VALIDATION_REQUIRED / 账号封禁
         if status_code == 403 {
-            // 地区不支持或端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）与账号状态无关，严禁标记账号或模型冻结
-            if crate::models::account::is_non_account_403_error(&error_text) {
-                tracing::warn!(
-                    "[Gemini] 403 detected on account {} but identified as non-account error (location/endpoint), skipping forbidden mark",
-                    email
-                );
-            } else if let Some(acc_id) = token_manager.get_account_id_by_email(&email) {
-                if error_text.contains("VALIDATION_REQUIRED")
-                    || error_text.contains("verify your account")
-                    || error_text.contains("Verify your account")
-                    || error_text.contains("validation_url")
-                {
-                    tracing::warn!(
-                        "[Gemini] VALIDATION_REQUIRED detected on account {}, temporarily blocking",
-                        email
-                    );
-                    let block_minutes = 10i64;
-                    let block_until = chrono::Utc::now().timestamp() + (block_minutes * 60);
-
-                    if let Err(e) = token_manager
-                        .set_validation_block_public(&acc_id, block_until, &error_text)
-                        .await
-                    {
-                        tracing::error!("Failed to set validation block: {}", e);
-                    }
-                } else {
-                    // 设置 is_forbidden 状态并持久化（同时传入映射前目标模型与改写后实际上游模型，彻底消除动态改写盲区）
-                    if let Err(e) = token_manager
-                        .set_forbidden_with_models(
-                            &acc_id,
-                            &error_text,
-                            Some(&config.final_model),
-                            Some(&mapped_model),
-                        )
-                        .await
-                    {
-                        tracing::error!("Failed to set forbidden status: {}", e);
-                    }
-                }
-            }
+            let acc_id = token_manager
+                .get_account_id_by_email(&email)
+                .unwrap_or_else(|| account_id.clone());
+            crate::proxy::pipeline::policy::apply_upstream_403(
+                &token_manager,
+                "Gemini",
+                &acc_id,
+                &email,
+                status_code,
+                &error_text,
+                Some(&config.final_model),
+                Some(&mapped_model),
+            )
+            .await;
         }
 
         // [FIX session-1M] 上游按 sessionId 在服务端累计会话输入，长工具循环会把累计推过 1M，
@@ -1156,6 +1115,13 @@ pub async fn handle_generate(
             &mut heal_flags,
         ) {
             force_rotate = false;
+            retry_credentials = Some((
+                access_token.clone(),
+                project_id.clone(),
+                email.clone(),
+                account_id.clone(),
+                0,
+            ));
             crate::proxy::stage_trace::StageTrace::alert_current(
                 "self_heal",
                 format!(
