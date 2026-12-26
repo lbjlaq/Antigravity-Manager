@@ -2,11 +2,13 @@
 //!
 //! 持有 Gemini Enterprise 许可证的 GCP 账号在 `cloudcode-pa` 的推理接口上一律返回
 //! 403 `The caller does not have permission`，必须改走 Business AI Code 端点。
-//! 本模块负责许可证解析，以及把 v1internal 信封转换为该端点的请求体。
+//! 本模块负责许可证解析、企业模型目录查询，以及把 v1internal 信封转换为该端点的请求体。
 //!
 //! 端点按 protobuf 严格校验字段，未知字段会直接返回 400，因此请求体按白名单构造。
 //! 响应是不带 `response` 外层的标准 Gemini 格式，下游解析器均已兼容。
 
+use crate::models::quota::ModelQuota;
+use crate::proxy::common::model_mapping::is_model_compliant_with_baseline;
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
 use rquest::{header, Client};
@@ -16,8 +18,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-const API_BASE_URL: &str = "https://businessaicode.googleapis.com/v1beta";
-const LICENSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const API_BASE_URL: &str = "https://businessaicode.googleapis.com/v1beta";
+const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const LICENSE_TTL: Duration = Duration::from_secs(3600);
 const NO_LICENSE_TTL: Duration = Duration::from_secs(600);
 /// 查询失败只短暂缓存，避免一次网络抖动让账号长时间停留在错误的通道上。
@@ -73,6 +75,81 @@ struct FetchLicensesResponse {
     licenses: Vec<Value>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchConfigResponse {
+    #[serde(default)]
+    available_experiences: Vec<Value>,
+    #[serde(default)]
+    agy_surface_config: AgySurfaceConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgySurfaceConfig {
+    #[serde(default)]
+    agent_experiences: ExperienceGroup,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExperienceGroup {
+    #[serde(default)]
+    experience_names: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Experience {
+    name: String,
+    #[serde(default)]
+    model: ExperienceModel,
+    #[serde(default)]
+    surface_config: ExperienceSurfaceConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ExperienceSurfaceConfig {
+    client_model_enum_name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ExperienceModel {
+    display_name: Option<String>,
+    input_token_limit: Option<i32>,
+    output_token_limit: Option<i32>,
+    supported_features: Vec<String>,
+    supported_mime_types: Vec<String>,
+}
+
+impl Experience {
+    fn into_model_quota(self, recommended: bool) -> ModelQuota {
+        let supports = |feature: &str| self.model.supported_features.iter().any(|f| f == feature);
+        ModelQuota {
+            percentage: 100,
+            reset_time: String::new(),
+            supports_images: Some(supports("IMAGE_INPUT")),
+            supports_thinking: Some(supports("THINKING")),
+            thinking_budget: None,
+            recommended: Some(recommended),
+            max_tokens: self.model.input_token_limit,
+            max_output_tokens: self.model.output_token_limit,
+            model: self.surface_config.client_model_enum_name,
+            supported_mime_types: Some(
+                self.model
+                    .supported_mime_types
+                    .iter()
+                    .map(|mime| (mime.clone(), true))
+                    .collect(),
+            ),
+            display_name: self.model.display_name,
+            name: self.name,
+        }
+    }
+}
+
 struct CachedLicense {
     /// 重新登录或刷新 token 后指纹变化，缓存随之失效，避免沿用旧凭据的判定结果。
     token_fingerprint: u64,
@@ -119,9 +196,9 @@ async fn resolve_license_from(
     let (license, ttl) = if !may_hold_license(&account.token) {
         (None, NO_LICENSE_TTL)
     } else {
-        match fetch_licenses(client, api_base_url, access_token).await {
-            Ok(licenses) => {
-                let license = select_license(licenses, account.token.project_id.as_deref());
+        let bound_project = account.token.project_id.as_deref();
+        match lookup_license(client, api_base_url, access_token, bound_project).await {
+            Ok(license) => {
                 let ttl = if license.is_some() {
                     LICENSE_TTL
                 } else {
@@ -151,6 +228,60 @@ async fn resolve_license_from(
     license
 }
 
+/// 直接向上游查询许可证，不读写缓存，也不要求账号已经落盘；`Ok(None)` 表示上游明确没有许可证。
+pub(crate) async fn lookup_license(
+    client: &Client,
+    api_base_url: &str,
+    access_token: &str,
+    bound_project: Option<&str>,
+) -> Result<Option<EnterpriseLicense>, String> {
+    let body: FetchLicensesResponse = get_json(
+        client,
+        &format!("{api_base_url}:fetchLicenses"),
+        access_token,
+    )
+    .await?;
+    // 逐条解析：单条许可证缺字段时跳过，不影响其余许可证。
+    let licenses = body
+        .licenses
+        .into_iter()
+        .filter_map(|raw| serde_json::from_value::<EnterpriseLicense>(raw).ok())
+        .filter(EnterpriseLicense::is_routable)
+        .collect();
+    Ok(select_license(licenses, bound_project))
+}
+
+/// 查询许可证可用的模型目录。
+///
+/// `cloudcode-pa` 的模型目录不含企业模型，不能用来判断持证账号支持哪些模型。
+/// 该接口不返回剩余额度，因此返回的条目一律按满额填写。
+pub(crate) async fn fetch_models(
+    client: &Client,
+    api_base_url: &str,
+    access_token: &str,
+    license: &EnterpriseLicense,
+) -> Result<Vec<ModelQuota>, String> {
+    let mut url = url::Url::parse(&format!(
+        "{}:fetchConfig",
+        license.endpoint_at(api_base_url)
+    ))
+    .map_err(|e| e.to_string())?;
+    url.query_pairs_mut()
+        .append_pair("entitlement.userTier", &license.user_tier);
+    let body: FetchConfigResponse = get_json(client, url.as_str(), access_token).await?;
+    let agent_names = body.agy_surface_config.agent_experiences.experience_names;
+    Ok(body
+        .available_experiences
+        .into_iter()
+        .filter_map(|raw| serde_json::from_value::<Experience>(raw).ok())
+        .filter(|experience| is_model_compliant_with_baseline(&experience.name))
+        .map(|experience| {
+            let recommended = agent_names.contains(&experience.name);
+            experience.into_model_quota(recommended)
+        })
+        .collect())
+}
+
 /// 只有 GCP 授权的账号可能持有企业许可证。统一客户端默认服务个人账号，绑定 GCP 项目后才算；
 /// `aicode-consumers` 是个人通道的公共项目，即使账号被误标为 GCP 也不查询。
 fn may_hold_license(token: &crate::models::TokenData) -> bool {
@@ -166,14 +297,14 @@ fn fingerprint(access_token: &str) -> u64 {
     hasher.finish()
 }
 
-async fn fetch_licenses(
+async fn get_json<T: serde::de::DeserializeOwned>(
     client: &Client,
-    api_base_url: &str,
+    url: &str,
     access_token: &str,
-) -> Result<Vec<EnterpriseLicense>, String> {
+) -> Result<T, String> {
     let response = client
-        .get(format!("{api_base_url}:fetchLicenses"))
-        .timeout(LICENSE_REQUEST_TIMEOUT)
+        .get(url)
+        .timeout(CONTROL_REQUEST_TIMEOUT)
         .bearer_auth(access_token)
         .header(
             header::USER_AGENT,
@@ -186,14 +317,7 @@ async fn fetch_licenses(
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
     }
-    let body: FetchLicensesResponse = response.json().await.map_err(|e| e.to_string())?;
-    // 逐条解析：单条许可证缺字段时跳过，不影响其余许可证。
-    Ok(body
-        .licenses
-        .into_iter()
-        .filter_map(|raw| serde_json::from_value::<EnterpriseLicense>(raw).ok())
-        .filter(EnterpriseLicense::is_routable)
-        .collect())
+    response.json().await.map_err(|e| e.to_string())
 }
 
 /// 优先使用账号绑定项目的许可证；绑定项目没有许可证时使用上游返回的第一张。
@@ -224,8 +348,12 @@ impl EnterpriseLicense {
     }
 
     pub fn endpoint(&self) -> String {
+        self.endpoint_at(API_BASE_URL)
+    }
+
+    pub(crate) fn endpoint_at(&self, api_base_url: &str) -> String {
         format!(
-            "{API_BASE_URL}/projects/{}/locations/{}",
+            "{api_base_url}/projects/{}/locations/{}",
             self.project_id, self.location
         )
     }
