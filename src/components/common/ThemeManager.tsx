@@ -2,6 +2,14 @@
 import { useEffect } from 'react';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+    applyResolvedThemeToDocument,
+    bindThemePreference,
+    DARK_MEDIA_QUERY,
+    isMiniThemeWindow,
+    THEME_STORAGE_KEY,
+    type ResolvedTheme,
+} from '../../utils/theme';
 
 import { isLinux } from '../../utils/env';
 
@@ -31,80 +39,74 @@ export default function ThemeManager() {
     useEffect(() => {
         if (!config) return;
 
-        const applyTheme = async (theme: string) => {
-            const root = document.documentElement;
-            const isDark = theme === 'dark';
-            const isMini = typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__ && getCurrentWindow().label === 'mini';
+        const hasTauri = typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
+        let isMini = isMiniThemeWindow();
+        if (!isMini && hasTauri) {
+            try {
+                isMini = getCurrentWindow().label === 'mini';
+            } catch {
+                isMini = false;
+            }
+        }
+
+        const applyVisualTheme = (resolved: ResolvedTheme) => {
+            const isDark = resolved === 'dark';
 
             // Set Tauri window background color
             // Skip on Linux due to crash with transparent windows + softbuffer
             // Skip for mini window to preserve native Tauri transparency
             try {
-                if (!isLinux() && (window as any).__TAURI_INTERNALS__ && !isMini) {
+                if (!isLinux() && hasTauri && !isMini) {
                     const win = getCurrentWindow();
                     const bgColor = isDark ? '#1d232a' : '#FAFBFC';
                     // Don't await this, let it happen in background to avoid blocking React render
                     win.setBackgroundColor(bgColor).catch(e =>
                         console.error('Failed to set window background color:', e)
                     );
-
-                    // Sync Windows title bar theme (for minimize/maximize/close button colors)
-                    const { invoke } = await import('@tauri-apps/api/core');
-                    invoke('set_window_theme', { theme }).catch(() => {
-                        // Ignore errors on non-Windows platforms
-                    });
                 }
             } catch (e) {
                 console.error('Window background sync failed:', e);
             }
 
-            // Set DaisyUI theme
-            root.setAttribute('data-theme', theme);
-
-            // Set inline style for immediate visual feedback
-            if (isMini) {
-                root.style.setProperty('background-color', 'transparent', 'important');
-                root.style.setProperty('background', 'transparent', 'important');
-                if (document.body) {
-                    document.body.style.setProperty('background-color', 'transparent', 'important');
-                    document.body.style.setProperty('background', 'transparent', 'important');
-                    document.body.classList.add('mini-window');
-                }
-                root.classList.add('mini-window');
-            } else {
-                root.style.backgroundColor = isDark ? '#1d232a' : '#FAFBFC';
-            }
-
-            // Set Tailwind dark mode class
-            if (isDark) {
-                root.classList.add('dark');
-            } else {
-                root.classList.remove('dark');
-            }
+            applyResolvedThemeToDocument(resolved, isMini);
         };
 
-        const theme = config.theme || 'system';
-
-        // Sync to localStorage for early boot check
-        localStorage.setItem('app-theme-preference', theme);
-
-        if (theme === 'system') {
-            const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-
-            const handleSystemChange = (e: MediaQueryListEvent | MediaQueryList) => {
-                const systemTheme = e.matches ? 'dark' : 'light';
-                applyTheme(systemTheme);
-            };
-
-            // Initial alignment
-            handleSystemChange(mediaQuery);
-
-            // Listen for changes
-            mediaQuery.addEventListener('change', handleSystemChange);
-            return () => mediaQuery.removeEventListener('change', handleSystemChange);
-        } else {
-            applyTheme(theme);
-        }
+        return bindThemePreference(config.theme, {
+            savePreference: (preference) => {
+                try {
+                    localStorage.setItem(THEME_STORAGE_KEY, preference);
+                } catch {
+                    // Ignore localStorage errors
+                }
+            },
+            syncNativeThemePreference: hasTauri
+                ? async (preference) => {
+                    const { invoke } = await import('@tauri-apps/api/core');
+                    await invoke('set_window_theme', { theme: preference });
+                }
+                : undefined,
+            getNativeResolvedTheme: hasTauri
+                ? async () => {
+                    const nativeTheme = await getCurrentWindow().theme();
+                    return nativeTheme === 'dark' || nativeTheme === 'light' ? nativeTheme : null;
+                }
+                : undefined,
+            subscribeNativeThemeChanged: hasTauri
+                ? async (listener) => {
+                    return await getCurrentWindow().onThemeChanged(({ payload }) => {
+                        if (payload === 'dark' || payload === 'light') {
+                            listener(payload);
+                        }
+                    });
+                }
+                : undefined,
+            getSystemMediaQuery: () => (
+                typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+                    ? window.matchMedia(DARK_MEDIA_QUERY)
+                    : null
+            ),
+            applyVisualTheme,
+        });
     }, [config?.theme]);
 
     return null; // This component handles side effects only

@@ -32,6 +32,12 @@ import {
 } from './utils/hubUpdateNotice';
 import MiniView from './components/layout/MiniView';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  applyResolvedThemeToDocument,
+  normalizeThemePreference,
+  resolveEffectiveTheme,
+  THEME_STORAGE_KEY,
+} from './utils/theme';
 
 // 官方 Hub 更新提示每进程只飘一次（避免 React StrictMode 双挂载重复弹）
 let hubUpdateNoticeShown = false;
@@ -201,10 +207,13 @@ function App() {
         const cfg = useConfigStore.getState().config;
         if (cfg) {
           if (cfg.theme) {
-            const isDark = cfg.theme === 'dark' || (cfg.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-            document.documentElement.classList.toggle('dark', isDark);
-            document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
-            localStorage.setItem('app-theme-preference', cfg.theme);
+            const preference = normalizeThemePreference(cfg.theme);
+            localStorage.setItem(THEME_STORAGE_KEY, preference);
+            const resolved = await resolveEffectiveTheme(preference);
+            const latestTheme = useConfigStore.getState().config?.theme;
+            if (!latestTheme || normalizeThemePreference(latestTheme) === preference) {
+              applyResolvedThemeToDocument(resolved);
+            }
           }
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
@@ -224,10 +233,13 @@ function App() {
         const cfg = useConfigStore.getState().config;
         if (cfg) {
           if (cfg.theme) {
-            const isDark = cfg.theme === 'dark' || (cfg.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-            document.documentElement.classList.toggle('dark', isDark);
-            document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
-            localStorage.setItem('app-theme-preference', cfg.theme);
+            const preference = normalizeThemePreference(cfg.theme);
+            localStorage.setItem(THEME_STORAGE_KEY, preference);
+            const resolved = await resolveEffectiveTheme(preference);
+            const latestTheme = useConfigStore.getState().config?.theme;
+            if (!latestTheme || normalizeThemePreference(latestTheme) === preference) {
+              applyResolvedThemeToDocument(resolved);
+            }
           }
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
@@ -241,16 +253,18 @@ function App() {
 
     // 监听跨窗口主题同步事件
     unlistenPromises.push(
-      listen<{ theme: string }>('app://theme-changed', (event) => {
+      listen<{ theme: string }>('app://theme-changed', async (event) => {
         console.log('[App] Received app://theme-changed:', event.payload);
-        const theme = event.payload.theme;
-        localStorage.setItem('app-theme-preference', theme);
-        const isDark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-        document.documentElement.classList.toggle('dark', isDark);
-        document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
+        const preference = normalizeThemePreference(event.payload.theme);
+        localStorage.setItem(THEME_STORAGE_KEY, preference);
         const current = useConfigStore.getState().config;
-        if (current) {
-          useConfigStore.setState({ config: { ...current, theme } });
+        if (current && current.theme !== preference) {
+          useConfigStore.setState({ config: { ...current, theme: preference } });
+        }
+        const resolved = await resolveEffectiveTheme(preference);
+        const latestTheme = useConfigStore.getState().config?.theme;
+        if (!latestTheme || normalizeThemePreference(latestTheme) === preference) {
+          applyResolvedThemeToDocument(resolved);
         }
       })
     );
