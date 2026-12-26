@@ -240,7 +240,11 @@
         "account_pool": "Пул аккаунтов",
         "view_mode_title_5h": "5-часовое плавающее окно",
         "view_mode_title_weekly": "7-дневная недельная квота",
-        "view_mode_title_weighted": "Комплексный взвешенный вид"
+        "view_mode_title_weighted": "Комплексный взвешенный вид",
+        "empty_pool_desc": "Add an account to view quota availability, health status, and best-account switch recommendations here.",
+        "load_accounts_failed": "Failed to load accounts",
+        "no_recommended_accounts": "No recommended accounts",
+        "no_recommended_accounts_desc": "No other candidate accounts with remaining quota for this target client."
     },
     "accounts": {
         "unreadable_check_failed": "Не удалось проверить нечитаемые аккаунты. Проверьте журнал и повторите попытку.",
@@ -857,7 +861,8 @@
             "debug_max_storage_mb": "Макс. объем (МБ)",
             "debug_max_storage_mb_hint": "Автоматически удалять самые старые файлы при превышении лимита (0 = без ограничений).",
             "debug_retention_days": "Срок хранения (дней)",
-            "debug_retention_days_hint": "Автоматически удалять файлы отладки старше указанного числа дней (0 = без ограничений)."
+            "debug_retention_days_hint": "Автоматически удалять файлы отладки старше указанного числа дней (0 = без ограничений).",
+            "antigravity_cli_path_desktop_only": "CLI path detection is only available in the desktop app"
         },
         "debug": {
             "title": "Консоль отладки",
