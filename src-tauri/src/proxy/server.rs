@@ -3323,6 +3323,10 @@ async fn admin_test_model(
     let resp = client
         .post(&warmup_url)
         .header("Content-Type", "application/json")
+        .header(
+            crate::proxy::middleware::auth::INTERNAL_TOKEN_HEADER,
+            crate::proxy::middleware::auth::internal_process_token(),
+        )
         .json(&body)
         .send()
         .await

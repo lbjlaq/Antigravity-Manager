@@ -11,22 +11,55 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::proxy::{ProxyAuthMode, ProxySecurityConfig};
+use once_cell::sync::Lazy;
 
-/// Verify admin credentials directly from request headers (reusing the exact
-/// constant-time secret comparison and ciphertext guard from `auth_middleware`).
-pub(crate) fn is_admin_headers_authorized(
-    security: &crate::proxy::ProxySecurityConfig,
-    headers: &axum::http::HeaderMap,
-) -> bool {
-    let active_secret = match security.admin_password.as_deref() {
-        Some(pwd) if !pwd.is_empty() => pwd,
-        _ => security.api_key.as_str(),
-    };
-    if active_secret.is_empty() || crate::utils::crypto::is_undecrypted_ciphertext(active_secret) {
+/// 内部端点（`/internal/*`）进程级鉴权请求头：仅当前网关进程内持有，防止同机反代/本机浏览器越权访问。
+pub const INTERNAL_TOKEN_HEADER: &str = "x-antigravity-internal-token";
+
+static INTERNAL_PROCESS_TOKEN: Lazy<String> = Lazy::new(|| {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+});
+
+/// 获取当前进程内的随机内部调用令牌（用于 `/internal/warmup` 等内部端点）。
+pub fn internal_process_token() -> &'static str {
+    INTERNAL_PROCESS_TOKEN.as_str()
+}
+
+/// 判断请求是否携带浏览器跨域/Fetch 元数据头（此类请求禁止触达 `/internal/*`）。
+pub(crate) fn has_browser_origin_headers(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key(header::ORIGIN)
+        || headers.contains_key("sec-fetch-site")
+        || headers.contains_key("sec-fetch-mode")
+}
+
+/// 严格校验内部端点 (`/internal/*`) 请求的合法性：
+/// 1. 必须是未经过任何转发头代理的直接本机回环连接（拦截同机 cloudflared / nginx 隧道）；
+/// 2. 不得携带浏览器 `Origin` / `Sec-Fetch-*` 头（防止本机网页探测）；
+/// 3. 必须携带当前进程颁发的 `x-antigravity-internal-token`（常量时间比对）。
+pub(crate) fn is_authorized_internal_request(request: &Request) -> bool {
+    if !crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback(request) {
         return false;
     }
+    if has_browser_origin_headers(request.headers()) {
+        return false;
+    }
+    request
+        .headers()
+        .get(INTERNAL_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .map(|token| constant_time_eq(token, internal_process_token()))
+        .unwrap_or(false)
+}
 
-    let provided = headers
+/// 仅从标准管理请求头（`Authorization` / `x-api-key`）提取管理员凭据。
+/// Admin 接口禁止接受 URL `?key=` 查询参数与 `x-goog-api-key`，避免凭据泄漏至反代日志与历史记录。
+pub(crate) fn extract_admin_header_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .map(|raw| {
@@ -48,9 +81,24 @@ pub(crate) fn is_admin_headers_authorized(
                 .and_then(|h| h.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        });
+        })
+}
 
-    provided
+/// Verify admin credentials directly from request headers (reusing the exact
+/// constant-time secret comparison and ciphertext guard from `auth_middleware`).
+pub(crate) fn is_admin_headers_authorized(
+    security: &crate::proxy::ProxySecurityConfig,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    let active_secret = match security.admin_password.as_deref() {
+        Some(pwd) if !pwd.is_empty() => pwd,
+        _ => security.api_key.as_str(),
+    };
+    if active_secret.is_empty() || crate::utils::crypto::is_undecrypted_ciphertext(active_secret) {
+        return false;
+    }
+
+    extract_admin_header_token(headers)
         .map(|token| constant_time_eq(token, active_secret))
         .unwrap_or(false)
 }
@@ -193,23 +241,26 @@ async fn auth_middleware_internal(
         tracing::trace!("Heartbeat/Health: {} {}", method, path);
     }
 
-    // Allow CORS preflight regardless of auth policy.
-    if method == axum::http::Method::OPTIONS {
-        return Ok(next.run(request).await);
-    }
-
-    // 内部端点 (/internal/*) 保护：仅供本机内部进程调度（如配额轮询内部预热）。
-    // 1. 本机直连 TCP 回环且未携带反代转发头：免鉴权直接放行。
-    // 2. 任何非回环来源、或经本机隧道/反代转发的回环请求：无论鉴权模式（即使 auth_mode=Off）
-    //    或是否提供有效 API Key，一律直接拒绝 (403 Forbidden)。
+    // 内部端点 (/internal/*) 保护：置于 OPTIONS 放行之前，杜绝跨域预检探测。
+    // 1. 仅放行未代理直连回环 + 无浏览器 Origin/Sec-Fetch 头 + 携带进程内随机令牌的内部调用；
+    // 2. 其他任何来源（含同机 cloudflared/nginx 隧道或本机浏览器）一律直接拒绝 (403 Forbidden)。
     if is_internal_endpoint {
-        if crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback(&request) {
-            tracing::debug!("Loopback internal endpoint bypassed auth: {}", path);
+        if is_authorized_internal_request(&request) {
+            tracing::debug!("Authorized internal endpoint request: {}", path);
             return Ok(next.run(request).await);
         } else {
-            tracing::warn!("Blocked non-loopback access to internal endpoint: {}", path);
+            tracing::warn!(
+                "Blocked unauthorized access to internal endpoint: {} {}",
+                method,
+                path
+            );
             return Err(StatusCode::FORBIDDEN);
         }
+    }
+
+    // Allow CORS preflight regardless of auth policy (non-internal routes only).
+    if method == axum::http::Method::OPTIONS {
+        return Ok(next.run(request).await);
     }
 
     let security = security.read().await.clone();
@@ -254,8 +305,13 @@ async fn auth_middleware_internal(
         }
     }
 
-    // 从 header 或 URL query (?key=) 中提取 API key
-    let api_key = extract_api_key(&request);
+    // 提取凭据：Admin 接口仅认 Authorization / x-api-key 请求头（禁用 URL ?key= 与 x-goog-api-key），
+    // AI 代理接口保持兼容全套官方协议提取来源。
+    let api_key = if force_strict {
+        extract_admin_header_token(request.headers()).map(Cow::Borrowed)
+    } else {
+        extract_api_key(&request)
+    };
 
     if security.api_key.is_empty()
         && (security.admin_password.is_none()
@@ -468,10 +524,11 @@ mod tests {
                 auth_middleware,
             ));
 
-        // 1. 本机回环来源（带 ConnectInfo） -> 允许访问 (200 OK)
+        // 1. 本机未代理直连回环 + 携带进程内随机令牌 -> 允许访问 (200 OK)
         let mut req_loopback = Request::builder()
             .method("POST")
             .uri("/internal/warmup")
+            .header(INTERNAL_TOKEN_HEADER, internal_process_token())
             .body(axum::body::Body::empty())
             .unwrap();
         req_loopback
@@ -481,6 +538,87 @@ mod tests {
             ));
         let resp = app.clone().oneshot(req_loopback).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // 1b. 本机回环但缺少内部令牌 -> 拒绝 (403 Forbidden)
+        let mut req_missing_token = Request::builder()
+            .method("POST")
+            .uri("/internal/warmup")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req_missing_token
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(
+                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        let resp = app.clone().oneshot(req_missing_token).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 1c. 同机隧道（如 cloudflared / nginx：TCP=127.0.0.1 但带转发头）即使带令牌 -> 拒绝 (403 Forbidden)
+        for fwd_hdr in [
+            "x-forwarded-for",
+            "x-real-ip",
+            "forwarded",
+            "cf-connecting-ip",
+        ] {
+            let mut req_proxied = Request::builder()
+                .method("POST")
+                .uri("/internal/warmup")
+                .header(INTERNAL_TOKEN_HEADER, internal_process_token())
+                .header(fwd_hdr, "203.0.113.42")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req_proxied
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(
+                    "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                ));
+            let resp = app.clone().oneshot(req_proxied).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{fwd_hdr} must block /internal/warmup"
+            );
+        }
+
+        // 1d. 本机浏览器携带 Origin 或 Sec-Fetch-Site -> 拒绝 (403 Forbidden)
+        for (hdr, val) in [
+            ("origin", "https://evil.example"),
+            ("sec-fetch-site", "cross-site"),
+        ] {
+            let mut req_browser = Request::builder()
+                .method("POST")
+                .uri("/internal/warmup")
+                .header(INTERNAL_TOKEN_HEADER, internal_process_token())
+                .header(hdr, val)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req_browser
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(
+                    "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                ));
+            let resp = app.clone().oneshot(req_browser).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{hdr} must block /internal/warmup"
+            );
+        }
+
+        // 1e. OPTIONS 预检请求打到 /internal/warmup -> 拒绝 (403 Forbidden)
+        let mut req_options = Request::builder()
+            .method("OPTIONS")
+            .uri("/internal/warmup")
+            .header("origin", "https://evil.example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req_options
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(
+                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        let resp = app.clone().oneshot(req_options).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // 2. 外部局域网来源（无凭证，即使 auth_mode=Off） -> 必须被拦截 (403 Forbidden)
         let mut req_lan = Request::builder()
@@ -526,21 +664,6 @@ mod tests {
                     .unwrap(),
             ));
         let resp = app.clone().oneshot(req_spoofed).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-        // 5. 本机回环对端但携带转发头（本机隧道/反代） -> 依然必须被拦截 (403 Forbidden)
-        let mut req_loopback_proxied = Request::builder()
-            .method("POST")
-            .uri("/internal/warmup")
-            .header("x-forwarded-for", "203.0.113.9")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        req_loopback_proxied
-            .extensions_mut()
-            .insert(axum::extract::ConnectInfo(
-                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
-            ));
-        let resp = app.oneshot(req_loopback_proxied).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
@@ -889,5 +1012,74 @@ mod tests {
 
         let cfg_empty = make_cfg("", None);
         assert!(!is_admin_headers_authorized(&cfg_empty, &HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn test_admin_auth_rejects_query_key_and_goog_header() {
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let security = Arc::new(RwLock::new(ProxySecurityConfig {
+            auth_mode: ProxyAuthMode::Strict,
+            api_key: "sk-api-key".to_string(),
+            admin_password: Some("adm-secret".to_string()),
+            allow_lan_access: true,
+            port: 8045,
+            security_monitor: crate::proxy::config::SecurityMonitorConfig::default(),
+        }));
+
+        let admin_app = axum::Router::new()
+            .route("/api/config", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                security,
+                admin_auth_middleware,
+            ));
+
+        // 禁止通过 URL ?key= 认证管理接口
+        let req_query = Request::builder()
+            .uri("/api/config?key=adm-secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            admin_app.clone().oneshot(req_query).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 禁止通过 x-goog-api-key 认证管理接口
+        let req_goog = Request::builder()
+            .uri("/api/config")
+            .header("x-goog-api-key", "adm-secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            admin_app.clone().oneshot(req_goog).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 标准 Authorization / x-api-key 请求头正常放行
+        let req_bearer = Request::builder()
+            .uri("/api/config")
+            .header("Authorization", "Bearer adm-secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            admin_app
+                .clone()
+                .oneshot(req_bearer)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let req_x_api_key = Request::builder()
+            .uri("/api/config")
+            .header("x-api-key", "adm-secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            admin_app.oneshot(req_x_api_key).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
 }
