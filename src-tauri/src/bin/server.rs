@@ -17,6 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             -p, --port <PORT>        Set listening port (default: 8045)\n  \
             -h, --host <HOST>        Set listening host (e.g. 127.0.0.1 or 0.0.0.0)\n  \
             --no-web, --pure-proxy   Disable Web UI static console (pure proxy mode)\n  \
+            --silent-mode            Enable silent mode (suppress background refresh/probes)\n  \
             --help                   Show help information\n\n\
             Commands:\n  \
             switch, list, current, import, export, sync  (Run 'antigravity-tools help' for CLI command details)\n"
@@ -37,25 +38,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--port" | "-p" => {
-                if let Some(val) = iter.next() {
+            "--port" | "-p" => match iter.next() {
+                Some(val) => {
                     if let Ok(p) = val.parse::<u16>() {
                         port_override = Some(p);
                     } else {
                         eprintln!("Invalid port number: {}", val);
-                        std::process::exit(1);
+                        std::process::exit(2);
                     }
                 }
-            }
-            "--host" | "-h" => {
-                if let Some(val) = iter.next() {
+                None => {
+                    eprintln!("Missing value for {}", arg);
+                    std::process::exit(2);
+                }
+            },
+            "--host" | "-h" => match iter.next() {
+                Some(val) if !val.trim().is_empty() => {
                     host_override = Some(val);
                 }
-            }
+                _ => {
+                    eprintln!("Missing value for {}", arg);
+                    std::process::exit(2);
+                }
+            },
             "--no-web" | "--pure-proxy" => {
                 disable_web = true;
             }
-            _ => {}
+            "--silent-mode" => {
+                antigravity_tools_lib::modules::config::set_cli_silent_mode_override(true);
+            }
+            unknown => {
+                eprintln!(
+                    "Unknown option: {} (run 'antigravity-server --help' for usage)",
+                    unknown
+                );
+                std::process::exit(2);
+            }
         }
     }
 

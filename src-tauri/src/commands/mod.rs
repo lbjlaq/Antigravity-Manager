@@ -873,6 +873,10 @@ pub async fn save_config(
             .token_manager
             .update_circuit_breaker_config(config.circuit_breaker.clone())
             .await;
+        // 与 Web 端 admin_save_config 保持热更新一致：同步更新 text_scheduler
+        instance
+            .axum_server
+            .update_text_scheduler(config.proxy.text_scheduler);
         tracing::debug!("已同步热更新反代服务配置");
     }
 
@@ -914,6 +918,9 @@ pub async fn save_config(
             .token_manager
             .update_circuit_breaker_config(config.circuit_breaker.clone())
             .await;
+        admin
+            .axum_server
+            .update_text_scheduler(config.proxy.text_scheduler);
         tracing::debug!("已同步热更新管理服务器 (Admin Server) 配置");
     }
 
