@@ -79,14 +79,6 @@ pub(crate) fn get_db_path() -> Result<PathBuf, String> {
 static TOKEN_STATS_WRITE_DB: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, Connection)>>> =
     std::sync::OnceLock::new();
 
-/// 关闭并释放持久化写连接（用于清空统计删库前及 `init_db` 重建时，确保 Windows 等平台可安全删文件）。
-pub fn reset_write_connection() {
-    if let Some(slot) = TOKEN_STATS_WRITE_DB.get() {
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-    }
-}
-
 fn open_write_db(db_path: &PathBuf) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     conn.pragma_update(None, "journal_mode", "WAL")
@@ -135,6 +127,7 @@ pub fn clear_db() -> Result<(), String> {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
 
+    let mut remove_failed = false;
     for suffix in ["", "-wal", "-shm"] {
         let target = if suffix.is_empty() {
             db_path.clone()
@@ -145,8 +138,9 @@ pub fn clear_db() -> Result<(), String> {
         };
         if let Err(e) = std::fs::remove_file(&target) {
             if e.kind() != std::io::ErrorKind::NotFound {
+                remove_failed = true;
                 tracing::warn!(
-                    "[TokenStats] Failed to remove {} during clear_db: {}",
+                    "[TokenStats] Failed to remove {} during clear_db: {}; will fall back to transactional DELETE",
                     target.display(),
                     e
                 );
@@ -154,8 +148,18 @@ pub fn clear_db() -> Result<(), String> {
         }
     }
 
-    let conn = open_write_db(&db_path)?;
+    let mut conn = open_write_db(&db_path)?;
     init_db_on_conn(&conn)?;
+    if remove_failed {
+        // Fallback when OS file locking (e.g. Windows concurrent read) prevented file unlink:
+        // guarantee cleared tables inside a single transaction so clear_db never silently succeeds with stale rows.
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM token_usage", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM token_stats_hourly", [])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
     *guard = Some((db_path, conn));
     Ok(())
 }
