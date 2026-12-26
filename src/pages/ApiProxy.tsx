@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useId, startTransition } from 'react';
+import React, { useState, useEffect, useMemo, useRef, startTransition } from 'react';
 import { useTranslation } from 'react-i18next';
 import { request as invoke } from '../utils/request';
 import { isTauri } from '../utils/env';
@@ -71,6 +71,7 @@ import AgentSettings from '../components/settings/AgentSettings';
 import ModelAccountBindingManager from '../components/settings/proxy/ModelAccountBindingManager';
 import { CircuitBreakerConfig } from '../types/config';
 import { RequestDetailModal, ProxyRequestLog } from '../components/proxy/RequestDetailModal';
+import CollapsibleCard from '../components/proxy/CollapsibleCard';
 
 interface ProxyStatus {
     running: boolean;
@@ -89,101 +90,6 @@ interface CustomPreset {
 export const DEFAULT_RECOMMENDED_HUB_UA = 'antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)';
 export const RECOMMENDED_HUB_VERSION = '2.34.0';
 
-
-interface CollapsibleCardProps {
-    title: string;
-    icon: React.ReactNode;
-    enabled?: boolean;
-    onToggle?: (enabled: boolean) => void;
-    children: React.ReactNode;
-    defaultExpanded?: boolean;
-    rightElement?: React.ReactNode;
-    allowInteractionWhenDisabled?: boolean;
-}
-
-function CollapsibleCard({
-    title,
-    icon,
-    enabled,
-    onToggle,
-    children,
-    defaultExpanded = false,
-    rightElement,
-    allowInteractionWhenDisabled = false,
-}: CollapsibleCardProps) {
-    const [isExpanded, setIsExpanded] = useState(defaultExpanded);
-    const panelId = useId();
-    const { t } = useTranslation();
-
-    return (
-        <div className="bg-white dark:bg-base-100 rounded-xl shadow-xs border border-gray-200/80 dark:border-base-200 overflow-hidden transition-all duration-200 hover:shadow-sm">
-            <div className="px-5 py-3.5 flex items-center justify-between gap-3 bg-gray-50/70 dark:bg-base-200 hover:bg-gray-100/70 dark:hover:bg-base-300/70 transition-colors">
-                <button
-                    type="button"
-                    aria-expanded={isExpanded}
-                    aria-controls={panelId}
-                    onClick={() => setIsExpanded(!isExpanded)}
-                    className="flex-1 min-w-0 flex items-center gap-3 text-start rounded-lg py-0.5 -mx-1.5 px-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                >
-                    <div className="text-gray-500 dark:text-gray-400 shrink-0" aria-hidden="true">
-                        {icon}
-                    </div>
-                    <span className="font-semibold text-sm text-gray-900 dark:text-white truncate">
-                        {title}
-                    </span>
-                    {enabled !== undefined && (
-                        <div className={cn('text-xs px-2.5 py-0.5 rounded-full font-medium border shrink-0', enabled ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-400 dark:border-emerald-800/60' : 'bg-gray-100 text-gray-600 border-gray-200 dark:bg-base-200 dark:text-gray-400 dark:border-base-300')}>
-                            {enabled ? t('common.enabled') : t('common.disabled')}
-                        </div>
-                    )}
-                    <span
-                        className={cn('ms-auto p-1 rounded-lg text-gray-500 dark:text-gray-400 transition-transform duration-200 shrink-0', isExpanded ? 'rotate-180' : '')}
-                        aria-hidden="true"
-                    >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="m6 9 6 6 6-6" />
-                        </svg>
-                    </span>
-                </button>
-
-                {(rightElement || (enabled !== undefined && onToggle)) && (
-                    <div className="flex items-center gap-4 shrink-0">
-                        {rightElement}
-
-                        {enabled !== undefined && onToggle && (
-                            <div className="flex items-center">
-                                <input
-                                    type="checkbox"
-                                    aria-label={title}
-                                    className="toggle toggle-sm bg-gray-200 dark:bg-base-300 border-gray-300 dark:border-base-300 checked:bg-blue-600 checked:border-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                                    checked={enabled}
-                                    onChange={(e) => onToggle(e.target.checked)}
-                                />
-                            </div>
-                        )}
-                    </div>
-                )}
-            </div>
-
-            <div
-                id={panelId}
-                className={`transition-all duration-300 ease-in-out border-t border-gray-200/80 dark:border-base-200 ${isExpanded ? 'max-h-[2000px] opacity-100' : 'max-h-0 opacity-0 overflow-hidden'
-                    }`}
-            >
-                <div className="p-5 relative">
-                    {/* Overlay when disabled */}
-                    {enabled === false && !allowInteractionWhenDisabled && (
-                        <div className="absolute inset-0 bg-gray-900/10 dark:bg-black/40 backdrop-blur-[0.5px] z-10 cursor-not-allowed" />
-                    )}
-                    <div className={enabled === false && !allowInteractionWhenDisabled ? 'opacity-50 pointer-events-none select-none' : ''}>
-                        {children}
-                    </div>
-                </div>
-            </div>
-        </div>
-    );
-}
-
 export default function ApiProxy() {
     const { t } = useTranslation();
 
@@ -199,12 +105,20 @@ export default function ApiProxy() {
     const [appConfig, setAppConfig] = useState<AppConfig | null>(null);
     const sharedConfig = useConfigStore(state => state.config);
     const configBase = useRef<AppConfig | null>(null);
+    const mountedRef = useRef(true);
     useEffect(() => {
         if (!sharedConfig) return;
+        // 与 Settings.tsx (#4303) 保持一致：在状态更新器外捕获基线并更新 ref，避免 StrictMode 回放污染；
+        // 若远端配置与本地草稿冲突则回退至最新共享快照，避免页面永久卡死在 CONFIG_CONFLICT。
+        const previous = configBase.current;
+        configBase.current = sharedConfig;
         setAppConfig(current => {
-            const next = rebaseConfigDraft({ base: configBase.current, draft: current ?? sharedConfig, conflict: null }, sharedConfig);
-            configBase.current = next.base;
-            return next.draft;
+            if (!previous || !current) return sharedConfig;
+            const next = rebaseConfigDraft(
+                { base: previous, draft: current, conflict: null },
+                sharedConfig
+            );
+            return next.conflict ? sharedConfig : next.draft;
         });
     }, [sharedConfig]);
     const [activeMenuTab, setActiveMenuTab] = useState<'settings' | 'models' | 'guard' | 'cli' | 'protocols'>('settings');
@@ -323,6 +237,7 @@ export default function ApiProxy() {
 
     // 初始化加载
     useEffect(() => {
+        mountedRef.current = true;
         loadConfig();
         loadStatus();
         loadAccounts();
@@ -349,6 +264,8 @@ export default function ApiProxy() {
         };
         document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
+            mountedRef.current = false;
+            stopTestingRef.current = true;
             clearInterval(interval);
             clearInterval(cfInterval);
             document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -487,11 +404,20 @@ export default function ApiProxy() {
         }
     };
 
-    // Cloudflared: 检查状态
+    // Cloudflared: 检查状态（浅比较避免每 5s 无变化轮询触发整页重渲染）
     const loadCfStatus = async () => {
         try {
-            const status = await invoke<typeof cfStatus>('cloudflared_get_status');
-            setCfStatus(status);
+            const next = await invoke<typeof cfStatus>('cloudflared_get_status');
+            if (!mountedRef.current) return;
+            setCfStatus(prev =>
+                prev.installed === next.installed &&
+                prev.running === next.running &&
+                prev.version === next.version &&
+                prev.url === next.url &&
+                prev.error === next.error
+                    ? prev
+                    : next
+            );
         } catch (error) {
             // 忽略错误，可能是manager未初始化
         }
@@ -668,13 +594,20 @@ export default function ApiProxy() {
     const loadStatus = async () => {
         try {
             const s = await invoke<ProxyStatus>('get_proxy_status');
-            // 如果后端返回 starting 或 busy，则在 UI 上表现为加载中
-            if (s.base_url === 'starting' || s.base_url === 'busy') {
-                // 如果当前已经是运行状态，不要被覆盖为 false
-                setStatus(prev => ({ ...s, running: prev.running }));
-            } else {
-                setStatus(s);
-            }
+            if (!mountedRef.current) return;
+            setStatus(prev => {
+                // 如果后端返回 starting 或 busy，保留当前 running 标志避免闪烁
+                const next =
+                    s.base_url === 'starting' || s.base_url === 'busy'
+                        ? { ...s, running: prev.running }
+                        : s;
+                return prev.running === next.running &&
+                    prev.port === next.port &&
+                    prev.base_url === next.base_url &&
+                    prev.active_accounts === next.active_accounts
+                    ? prev
+                    : next;
+            });
         } catch (error) {
             console.error('获取状态失败:', error);
         }
@@ -687,9 +620,13 @@ export default function ApiProxy() {
         setAppConfig(newConfig);
         try {
             await useConfigStore.getState().saveConfig(newConfig, true);
-            setAppConfig(useConfigStore.getState().config);
+            const latest = useConfigStore.getState().config;
+            configBase.current = latest;
+            setAppConfig(latest);
         } catch (error) {
-            setAppConfig(useConfigStore.getState().config ?? prevConfig);
+            const fallback = useConfigStore.getState().config ?? prevConfig;
+            configBase.current = fallback;
+            setAppConfig(fallback);
             console.error('保存配置失败:', error);
             showToast(`${t('common.error')}: ${error}`, 'error');
         }
