@@ -8,23 +8,10 @@ import { isLinux } from '../../utils/env';
 export default function ThemeManager() {
     const { config, loadConfig } = useConfigStore();
 
-    // Load config on mount
+    // Load config on mount. Main window visibility is owned by src/main.tsx
+    // via invoke('show_main_window') so Rust's quiet autostart latch is respected.
     useEffect(() => {
-        const init = async () => {
-            await loadConfig();
-            // Show window after a short delay to ensure React has painted (main window only)
-            setTimeout(async () => {
-                if (typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__) {
-                    const win = getCurrentWindow();
-                    if (win.label !== 'mini') {
-                        await win.show();
-                        await win.unminimize().catch(() => {});
-                        await win.setFocus().catch(() => {});
-                    }
-                }
-            }, 100);
-        };
-        init();
+        void loadConfig();
     }, [loadConfig]);
 
     // Apply theme when config changes
