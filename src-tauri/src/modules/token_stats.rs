@@ -495,6 +495,39 @@ fn split_hourly_window(cutoff: i64) -> Option<HourlyWindowSplit> {
     })
 }
 
+fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> Result<Vec<T>, String> {
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
+fn hourly_tail_where(tail_bucket: Option<&str>) -> &'static str {
+    if tail_bucket.is_some() {
+        "WHERE hour_bucket >= ?1"
+    } else {
+        ""
+    }
+}
+
+fn for_each_hourly_row<T>(
+    conn: &Connection,
+    sql: &str,
+    tail_bucket: Option<&str>,
+    row_mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    mut on_row: impl FnMut(T),
+) -> Result<(), String> {
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = match tail_bucket {
+        Some(bucket) => stmt
+            .query_map([bucket], row_mapper)
+            .map_err(|e| e.to_string())?,
+        None => stmt.query_map([], row_mapper).map_err(|e| e.to_string())?,
+    };
+    for row in rows {
+        on_row(row.map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
+
 fn merge_aggregated_row(
     map: &mut std::collections::BTreeMap<String, TokenStatsAggregated>,
     item: TokenStatsAggregated,
@@ -554,11 +587,6 @@ fn query_aggregated_hybrid(
         }
     }
 
-    let where_clause = if split.tail_bucket.is_some() {
-        "WHERE hour_bucket >= ?1"
-    } else {
-        ""
-    };
     let hourly_sql = format!(
         "SELECT {period} as period_bucket,
             SUM(total_input_tokens) as input,
@@ -570,20 +598,16 @@ fn query_aggregated_hybrid(
          FROM token_stats_hourly
          {where_clause}
          GROUP BY period_bucket",
-        period = hourly_period_expr
+        period = hourly_period_expr,
+        where_clause = hourly_tail_where(split.tail_bucket.as_deref())
     );
-    let mut stmt = conn.prepare(&hourly_sql).map_err(|e| e.to_string())?;
-    let rows = match &split.tail_bucket {
-        Some(bucket) => stmt
-            .query_map([bucket], read_aggregated_row)
-            .map_err(|e| e.to_string())?,
-        None => stmt
-            .query_map([], read_aggregated_row)
-            .map_err(|e| e.to_string())?,
-    };
-    for row in rows {
-        merge_aggregated_row(&mut map, row.map_err(|e| e.to_string())?);
-    }
+    for_each_hourly_row(
+        conn,
+        &hourly_sql,
+        split.tail_bucket.as_deref(),
+        read_aggregated_row,
+        |row| merge_aggregated_row(&mut map, row),
+    )?;
 
     Ok(map.into_values().collect())
 }
@@ -645,11 +669,6 @@ fn query_account_stats_hybrid(
         }
     }
 
-    let where_clause = if split.tail_bucket.is_some() {
-        "WHERE hour_bucket >= ?1"
-    } else {
-        ""
-    };
     let hourly_sql = format!(
         "SELECT account_email,
             SUM(total_input_tokens) as input,
@@ -660,20 +679,16 @@ fn query_account_stats_hybrid(
             SUM(request_count) as count
          FROM token_stats_hourly
          {where_clause}
-         GROUP BY account_email"
+         GROUP BY account_email",
+        where_clause = hourly_tail_where(split.tail_bucket.as_deref())
     );
-    let mut stmt = conn.prepare(&hourly_sql).map_err(|e| e.to_string())?;
-    let rows = match &split.tail_bucket {
-        Some(bucket) => stmt
-            .query_map([bucket], read_account_row)
-            .map_err(|e| e.to_string())?,
-        None => stmt
-            .query_map([], read_account_row)
-            .map_err(|e| e.to_string())?,
-    };
-    for row in rows {
-        merge_account_row(&mut map, row.map_err(|e| e.to_string())?);
-    }
+    for_each_hourly_row(
+        conn,
+        &hourly_sql,
+        split.tail_bucket.as_deref(),
+        read_account_row,
+        |row| merge_account_row(&mut map, row),
+    )?;
 
     let mut result: Vec<AccountTokenStats> = map.into_values().collect();
     result.sort_by(|a, b| {
@@ -741,11 +756,6 @@ fn query_account_trend_hybrid(
         }
     }
 
-    let where_clause = if split.tail_bucket.is_some() {
-        "WHERE hour_bucket >= ?1"
-    } else {
-        ""
-    };
     let hourly_sql = format!(
         "SELECT {period} as period_bucket,
             account_email,
@@ -753,21 +763,16 @@ fn query_account_trend_hybrid(
          FROM token_stats_hourly
          {where_clause}
          GROUP BY period_bucket, account_email",
-        period = hourly_period_expr
+        period = hourly_period_expr,
+        where_clause = hourly_tail_where(split.tail_bucket.as_deref())
     );
-    let mut stmt = conn.prepare(&hourly_sql).map_err(|e| e.to_string())?;
-    let rows = match &split.tail_bucket {
-        Some(bucket) => stmt
-            .query_map([bucket], read_trend_row)
-            .map_err(|e| e.to_string())?,
-        None => stmt
-            .query_map([], read_trend_row)
-            .map_err(|e| e.to_string())?,
-    };
-    for row in rows {
-        let (period, account, total) = row.map_err(|e| e.to_string())?;
-        merge_trend(period, account, total);
-    }
+    for_each_hourly_row(
+        conn,
+        &hourly_sql,
+        split.tail_bucket.as_deref(),
+        read_trend_row,
+        |(period, account, total)| merge_trend(period, account, total),
+    )?;
 
     Ok(collect_account_trend_points(trend_map))
 }
@@ -818,11 +823,7 @@ pub(crate) fn get_minute_stats_with_conn(
         .query_map(params![cutoff, step_secs], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get hourly aggregated stats for a time range
@@ -872,11 +873,7 @@ pub(crate) fn get_hourly_stats_with_conn(
         .query_map([cutoff], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get daily aggregated stats for a time range
@@ -926,11 +923,7 @@ pub(crate) fn get_daily_stats_with_conn(
         .query_map([cutoff], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get weekly aggregated stats
@@ -980,11 +973,7 @@ pub(crate) fn get_weekly_stats_with_conn(
         .query_map([cutoff_timestamp], read_aggregated_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get per-account statistics for a time range
@@ -1029,11 +1018,7 @@ pub(crate) fn get_account_stats_with_conn(
         .query_map([cutoff], read_account_row)
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 /// Get summary statistics for a time range
@@ -1174,11 +1159,7 @@ pub(crate) fn get_model_stats_with_conn(
         })
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(result)
+    collect_rows(rows)
 }
 
 fn collect_model_trend_points(

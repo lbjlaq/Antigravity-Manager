@@ -35,6 +35,22 @@ Notes:
 - The proxy API key is **not** forwarded upstream to providers.
 - Health may remain open depending on the selected mode.
 
+## CORS origin allowlist (`ABV_CORS_ORIGINS`)
+
+By default, the CORS middleware (`src-tauri/src/proxy/middleware/cors.rs`) allows only:
+- Tauri desktop webview origins (`tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`)
+- Local loopback origins (`http`/`https` on `localhost`, `127.0.0.1`, `[::1]`)
+
+Same-origin requests (for example, serving the bundled Web UI directly from `http://<host>:8045`) continue to work without extra configuration.
+
+If you host a remote Web UI on a different origin or access the API across origins behind a reverse proxy, set `ABV_CORS_ORIGINS` to a comma-separated list of allowed origins:
+
+```bash
+ABV_CORS_ORIGINS="https://panel.example.com,https://admin.internal:8443"
+```
+
+Trailing slashes and ASCII case differences are normalized when matching.
+
 ## Validation
 1) Set `proxy.auth_mode=all_except_health` and `proxy.api_key` in the UI (`src/pages/ApiProxy.tsx`).
    - UI: [`src/pages/ApiProxy.tsx`](../../src/pages/ApiProxy.tsx)

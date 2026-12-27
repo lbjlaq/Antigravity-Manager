@@ -1,6 +1,7 @@
 use crate::models::AccountBanInfo;
 use crate::models::QuotaData;
 use crate::modules::config;
+use crate::proxy::upstream::business_ai_code;
 use once_cell::sync::Lazy;
 use rquest;
 use serde::{Deserialize, Serialize};
@@ -249,11 +250,80 @@ pub async fn probe_account_ban(
     // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
     let client = create_chrome_client(account_id).await;
 
+    if let Some(license) =
+        business_ai_code::resolve_license(&client, account_id, access_token).await
+    {
+        return probe_enterprise_ban(
+            &client,
+            business_ai_code::API_BASE_URL,
+            access_token,
+            account_id,
+            &license,
+            payload,
+        )
+        .await;
+    }
+    probe_ban_endpoints(
+        &client,
+        &BAN_PROBE_ENDPOINTS,
+        access_token,
+        account_id,
+        // [Issue #4357] 消费级账号（aicode-consumers）探针请求同样必须携带轨道头，
+        // 否则 Unified(884) 双通道账号会被误判为 403 封禁；企业/GCP 账号保持原样。
+        crate::modules::credential_contract::is_consumer_project(project_id),
+        &payload,
+    )
+    .await
+}
+
+/// 持证账号在 `BAN_PROBE_ENDPOINTS` 上恒为 403，探针必须走推理实际使用的企业端点，
+/// 否则账号一旦被 403 锁定就永远等不到 `Healthy` 来解锁。
+/// 默认探针模型不在许可证目录内时改用目录中的模型，避免模型级拒绝被当成无法判断。
+async fn probe_enterprise_ban(
+    client: &rquest::Client,
+    api_base_url: &str,
+    access_token: &str,
+    account_id: Option<&str>,
+    license: &business_ai_code::EnterpriseLicense,
+    mut payload: serde_json::Value,
+) -> BanProbeOutcome {
+    match business_ai_code::fetch_models(client, api_base_url, access_token, license).await {
+        Ok(models) => {
+            let is_available = models.iter().any(|model| payload["model"] == model.name);
+            let substitute = models.iter().find(|model| model.recommended == Some(true));
+            if let (false, Some(model)) = (is_available, substitute) {
+                payload["model"] = json!(model.name);
+            }
+        }
+        Err(error) => {
+            tracing::debug!(%error, "Enterprise catalog unavailable, using the default probe model")
+        }
+    }
+    let url = format!("{}:generateContent", license.endpoint_at(api_base_url));
+    probe_ban_endpoints(
+        client,
+        &[&url],
+        access_token,
+        account_id,
+        false,
+        &license.build_request(&payload),
+    )
+    .await
+}
+
+async fn probe_ban_endpoints(
+    client: &rquest::Client,
+    endpoints: &[&str],
+    access_token: &str,
+    account_id: Option<&str>,
+    consumer_track: bool,
+    payload: &serde_json::Value,
+) -> BanProbeOutcome {
     let mut last_outcome = BanProbeOutcome::Unknown;
 
-    for ep_url in BAN_PROBE_ENDPOINTS {
+    for ep_url in endpoints {
         let request = client
-            .post(ep_url)
+            .post(*ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .bearer_auth(access_token)
             .header(
@@ -263,15 +333,8 @@ pub async fn probe_account_ban(
             // 显式声明 Connection: close，禁止复用 Google 403 封号后被切断的 TCP 连接，
             // 彻底根除短时连续探测时的 UNEXPECTED_EOF / 假 Unknown 异常
             .header(rquest::header::CONNECTION, "close")
-            .json(&payload);
-        // [Issue #4357] 消费级账号（aicode-consumers）探针请求同样必须携带轨道头，
-        // 否则 Unified(884) 双通道账号会被误判为 403 封禁；企业/GCP 账号保持原样。
-        let response = with_consumer_track(
-            request,
-            crate::modules::credential_contract::is_consumer_project(project_id),
-        )
-        .send()
-        .await;
+            .json(payload);
+        let response = with_consumer_track(request, consumer_track).send().await;
 
         match response {
             Ok(response) => {
@@ -429,18 +492,17 @@ async fn fetch_project_id(
     account_id: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let client = create_standard_client(account_id).await;
+    let account = account_id.and_then(|id| crate::modules::load_account(id).ok());
     // Explicit GCP projects keep their original business context.
-    let consumer = account_id
-        .and_then(|id| crate::modules::load_account(id).ok())
-        .is_some_and(|a| {
-            crate::modules::credential_contract::is_consumer_project(a.token.project_id.as_deref())
-                || (!a.token.is_gcp_tos
-                    && (a.token.key() == crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY
-                        || a.quota
-                            .as_ref()
-                            .and_then(|q| q.raw_tier.as_deref())
-                            .is_some_and(|id| id.starts_with("ws-"))))
-        });
+    let consumer = account.as_ref().is_some_and(|a| {
+        crate::modules::credential_contract::is_consumer_project(a.token.project_id.as_deref())
+            || (!a.token.is_gcp_tos
+                && (a.token.key() == crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY
+                    || a.quota
+                        .as_ref()
+                        .and_then(|q| q.raw_tier.as_deref())
+                        .is_some_and(|id| id.starts_with("ws-"))))
+    });
     fetch_project_from_endpoints(
         &client,
         get_quota_endpoint_health(),
@@ -448,10 +510,13 @@ async fn fetch_project_id(
         access_token,
         email,
         consumer,
+        business_ai_code::API_BASE_URL,
+        account.as_ref().and_then(|a| a.token.project_id.as_deref()),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_project_from_endpoints(
     client: &rquest::Client,
     health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
@@ -459,6 +524,8 @@ async fn fetch_project_from_endpoints(
     access_token: &str,
     email: &str,
     consumer: bool,
+    enterprise_api_base_url: &str,
+    bound_project: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let meta = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
     let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
@@ -492,11 +559,45 @@ async fn fetch_project_from_endpoints(
                         // without `X-Aicode-Account-Track: consumer` to return an empty project
                         // and `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT`. Retry once on the consumer
                         // track and adopt it only if the server returns a consumer/Workspace project.
-                        if !consumer
+                        let mut retry_consumer_track = !consumer
                             && crate::proxy::project_resolver::should_retry_load_project_with_consumer_track(
                                 &raw_value,
+                            );
+                        // Licensed Gemini Enterprise accounts receive the same empty response, and
+                        // the consumer track would answer them with a personal free tier. The
+                        // license is the only signal that tells the two apart.
+                        if retry_consumer_track {
+                            match business_ai_code::lookup_license(
+                                client,
+                                enterprise_api_base_url,
+                                access_token,
+                                bound_project,
                             )
-                        {
+                            .await
+                            {
+                                Ok(Some(license)) => {
+                                    let tier = "ENTERPRISE".to_string();
+                                    return (
+                                        Some(license.project_id),
+                                        Some(tier.clone()),
+                                        Some(tier),
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    // An unknown license state must not overwrite an explicit GCP project.
+                                    retry_consumer_track =
+                                        !crate::modules::credential_contract::is_custom_gcp_project(
+                                            bound_project,
+                                        );
+                                    crate::modules::logger::log_warn(&format!(
+                                        "⚠️  [{}] Gemini Enterprise license lookup failed: {}",
+                                        email, error
+                                    ));
+                                }
+                            }
+                        }
+                        if retry_consumer_track {
                             let retry_req = client
                                 .post(*ep_url)
                                 .timeout(std::time::Duration::from_secs(15))
@@ -691,7 +792,7 @@ pub async fn fetch_quota_with_cache(
     let raw_tier = fresh_raw_tier.or(existing_raw_tier);
 
     let client = create_standard_client(account_id).await;
-    fetch_quota_from_endpoints(
+    let (mut quota, project_id) = fetch_quota_from_endpoints(
         &client,
         get_quota_endpoint_health(),
         &QUOTA_API_ENDPOINTS,
@@ -703,7 +804,71 @@ pub async fn fetch_quota_with_cache(
         subscription_tier,
         raw_tier,
     )
-    .await
+    .await?;
+
+    if !quota.is_forbidden {
+        if let Some(license) =
+            business_ai_code::resolve_license(&client, account_id, access_token).await
+        {
+            let previous = existing_account
+                .and_then(|account| account.quota)
+                .map(|quota| quota.models)
+                .unwrap_or_default();
+            apply_enterprise_models(
+                &client,
+                business_ai_code::API_BASE_URL,
+                access_token,
+                email,
+                &license,
+                previous,
+                &mut quota,
+            )
+            .await;
+        }
+    }
+    Ok((quota, project_id))
+}
+
+/// 用许可证的模型目录替换 `cloudcode-pa` 返回的模型列表：持证账号的推理只走企业端点，
+/// 模型门禁必须以该端点的目录为准。两边都有的模型保留已解析的额度。
+/// 目录查询失败或为空时沿用上次快照，避免一次网络抖动让企业模型整体下线。
+async fn apply_enterprise_models(
+    client: &rquest::Client,
+    api_base_url: &str,
+    access_token: &str,
+    email: &str,
+    license: &business_ai_code::EnterpriseLicense,
+    previous: Vec<crate::models::quota::ModelQuota>,
+    quota: &mut QuotaData,
+) {
+    let result = business_ai_code::fetch_models(client, api_base_url, access_token, license).await;
+    match result {
+        Ok(models) if !models.is_empty() => {
+            quota.models = models
+                .into_iter()
+                .map(
+                    |model| match quota.models.iter().find(|known| known.name == model.name) {
+                        Some(known) => crate::models::quota::ModelQuota {
+                            percentage: known.percentage,
+                            reset_time: known.reset_time.clone(),
+                            ..model
+                        },
+                        None => model,
+                    },
+                )
+                .collect();
+        }
+        outcome => {
+            crate::modules::logger::log_warn(&format!(
+                "⚠️  [{}] Gemini Enterprise model catalog unavailable: {}",
+                email,
+                outcome.err().unwrap_or_else(|| "empty catalog".to_string())
+            ));
+            if !previous.is_empty() {
+                quota.models = previous;
+            }
+        }
+    }
 }
 
 fn with_consumer_track(request: rquest::RequestBuilder, enabled: bool) -> rquest::RequestBuilder {
@@ -2822,6 +2987,8 @@ mod tests {
                     "fixture",
                     "workspace@example.invalid",
                     true,
+                    "http://127.0.0.1:9/unreachable",
+                    None,
                 )
                 .await;
                 assert_eq!(tier.as_deref(), Some(expected), "{case}");
@@ -4002,6 +4169,20 @@ mod tests {
                 }),
             )
             .route(
+                "/:call",
+                axum::routing::get(|Path(call): Path<String>| async move {
+                    match call.as_str() {
+                        "unlicensed:fetchLicenses" => Ok(axum::Json(json!({ "licenses": [] }))),
+                        "licensed:fetchLicenses" => Ok(axum::Json(json!({ "licenses": [{
+                            "userTier": "gcp-ge-plus-tier",
+                            "projectId": "licensed-project",
+                            "location": "global"
+                        }]}))),
+                        _ => Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+                    }
+                }),
+            )
+            .route(
                 "/models",
                 post(|headers: HeaderMap| async move {
                     assert_eq!(
@@ -4061,6 +4242,8 @@ mod tests {
         let health =
             crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
 
+        let unlicensed = format!("http://{addr}/unlicensed");
+
         let result = tokio::time::timeout(Duration::from_secs(12), async {
             let unified_url = format!("http://{addr}/load/unified");
             let (project, tier, raw_tier) = fetch_project_from_endpoints(
@@ -4070,6 +4253,8 @@ mod tests {
                 "fixture-token",
                 "unified@example.invalid",
                 false,
+                &unlicensed,
+                None,
             )
             .await;
             assert_eq!(project.as_deref(), Some("aicode-consumers"));
@@ -4109,6 +4294,8 @@ mod tests {
                 "fixture-token",
                 "workspace@example.invalid",
                 false,
+                &unlicensed,
+                None,
             )
             .await;
             assert_eq!(ws_project.as_deref(), Some("aicode-consumers"));
@@ -4124,6 +4311,8 @@ mod tests {
                 "fixture-token",
                 "corp@example.invalid",
                 false,
+                &unlicensed,
+                None,
             )
             .await;
             assert_eq!(corp_project.as_deref(), Some("corp-gcp-project"));
@@ -4138,14 +4327,240 @@ mod tests {
                 "fixture-token",
                 "unassigned@example.invalid",
                 false,
+                &unlicensed,
+                None,
             )
             .await;
             assert_eq!(unassigned_project, None);
             assert_eq!(unassigned_tier.as_deref(), Some("FREE"));
             assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 3);
+
+            // The consumer track would accept this account, so only the license keeps it enterprise.
+            let resolve = |license_api: &'static str, bound: Option<&'static str>| {
+                let (client, health, url) = (&client, &health, &unified_url);
+                async move {
+                    fetch_project_from_endpoints(
+                        client,
+                        health,
+                        &[url.as_str()],
+                        "fixture-token",
+                        "licensed@example.invalid",
+                        false,
+                        &format!("http://{addr}/{license_api}"),
+                        bound,
+                    )
+                    .await
+                }
+            };
+            for bound in [None, Some("licensed-project")] {
+                let (project, tier, raw_tier) = resolve("licensed", bound).await;
+                assert_eq!(project.as_deref(), Some("licensed-project"));
+                assert_eq!(tier.as_deref(), Some("ENTERPRISE"));
+                assert_eq!(raw_tier.as_deref(), Some("ENTERPRISE"));
+            }
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 3);
+
+            // A failed lookup never replaces an explicit GCP project ...
+            let (project, _, _) = resolve("failing", Some("licensed-project")).await;
+            assert_eq!(project, None);
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 3);
+            // ... but must not block personal accounts from reaching the consumer track.
+            let (project, tier, _) = resolve("failing", None).await;
+            assert_eq!(project.as_deref(), Some("aicode-consumers"));
+            assert_eq!(tier.as_deref(), Some("PRO"));
+            assert_eq!(consumer_load_calls.load(Ordering::SeqCst), 4);
         })
         .await;
         server.abort();
         result.expect("quota consumer-track regression test timed out");
+    }
+    #[tokio::test]
+    async fn enterprise_models_replace_legacy_catalog_and_survive_lookup_failures() {
+        use axum::{extract::RawQuery, routing::get, Router};
+
+        let app = Router::new()
+            .route(
+                "/ok/projects/corp/locations/:call",
+                get(|RawQuery(query): RawQuery| async move {
+                    assert_eq!(
+                        query.as_deref(),
+                        Some("entitlement.userTier=gcp-ge-plus-tier")
+                    );
+                    axum::Json(json!({
+                        "availableExperiences": [
+                            {
+                                "name": "gemini-4-carbon-medium",
+                                "model": {
+                                    "displayName": "Gemini Carbon (Medium)",
+                                    "inputTokenLimit": 1048576,
+                                    "outputTokenLimit": 65536,
+                                    "supportedFeatures": ["IMAGE_INPUT", "THINKING"],
+                                    "supportedMimeTypes": ["image/png"]
+                                },
+                                "surfaceConfig": { "clientModelEnumName": "MODEL_PLACEHOLDER_M437" }
+                            },
+                            { "name": "gemini-3.8-flash-high" },
+                            { "name": "gemini-2.5-pro" },
+                            { "unexpected": true }
+                        ],
+                        "agySurfaceConfig": {
+                            "agentExperiences": { "experienceNames": ["gemini-4-carbon-medium"] }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/empty/projects/corp/locations/:call",
+                get(|| async { axum::Json(json!({})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let license = business_ai_code::EnterpriseLicense {
+            project_id: "corp".into(),
+            user_tier: "gcp-ge-plus-tier".into(),
+            location: "global".into(),
+        };
+        let model = |name: &str, percentage: i32| crate::models::quota::ModelQuota {
+            name: name.into(),
+            percentage,
+            reset_time: "2026-12-28T05:48:40Z".into(),
+            display_name: None,
+            supports_images: None,
+            supports_thinking: None,
+            thinking_budget: None,
+            recommended: None,
+            max_tokens: None,
+            max_output_tokens: None,
+            model: None,
+            supported_mime_types: None,
+        };
+        let refresh = |api: &'static str, previous: Vec<crate::models::quota::ModelQuota>| {
+            let (client, license, model) = (&client, &license, &model);
+            async move {
+                let mut quota = QuotaData::new();
+                quota.add_model(model("gemini-3.8-flash-high", 40));
+                quota.add_model(model("claude-opus-5-5-medium", 90));
+                apply_enterprise_models(
+                    client,
+                    &format!("http://{addr}/{api}"),
+                    "fixture-token",
+                    "corp@example.invalid",
+                    license,
+                    previous,
+                    &mut quota,
+                )
+                .await;
+                quota.models
+            }
+        };
+        let names = |models: &[crate::models::quota::ModelQuota]| {
+            models.iter().map(|m| m.name.clone()).collect::<Vec<_>>()
+        };
+
+        let models = refresh("ok", vec![]).await;
+        assert_eq!(
+            names(&models),
+            ["gemini-4-carbon-medium", "gemini-3.8-flash-high"]
+        );
+        let carbon = &models[0];
+        assert_eq!(carbon.percentage, 100);
+        assert_eq!(carbon.max_tokens, Some(1048576));
+        assert_eq!(carbon.supports_images, Some(true));
+        assert_eq!(carbon.recommended, Some(true));
+        assert_eq!(carbon.model.as_deref(), Some("MODEL_PLACEHOLDER_M437"));
+        assert_eq!(models[1].percentage, 40, "known quota must be kept");
+        assert_eq!(models[1].recommended, Some(false));
+
+        for unavailable in ["empty", "missing"] {
+            let kept = refresh(unavailable, vec![model("gemini-4-carbon-medium", 70)]).await;
+            assert_eq!(names(&kept), ["gemini-4-carbon-medium"]);
+            assert_eq!(kept[0].percentage, 70);
+            assert_eq!(
+                names(&refresh(unavailable, vec![]).await),
+                ["gemini-3.8-flash-high", "claude-opus-5-5-medium"]
+            );
+        }
+        server.abort();
+    }
+    #[tokio::test]
+    async fn enterprise_ban_probe_uses_the_licensed_endpoint_and_an_available_model() {
+        use axum::{extract::Path, http::StatusCode, routing::get, Json, Router};
+
+        // `/:api` selects the catalog; only experiences in it may be used for the probe.
+        let app = Router::new().route(
+            "/:api/projects/corp/locations/:call",
+            get(|Path((api, _)): Path<(String, String)>| async move {
+                if api == "down" {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Ok(Json(json!({
+                    "availableExperiences": [
+                        { "name": "gemini-3-pro-image" },
+                        { "name": "gemini-4-carbon-medium" },
+                        { "name": "gemini-3.8-flash-low" }
+                    ],
+                    "agySurfaceConfig": { "agentExperiences": {
+                        "experienceNames": ["gemini-4-carbon-medium", "gemini-3.8-flash-low"]
+                    }}
+                })))
+            })
+            .post(
+                |Path((_, call)): Path<(String, String)>, Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(call, "global:generateContent");
+                    assert!(body.get("request").is_none(), "envelope must be converted");
+                    assert_eq!(body["entitlement"]["userTier"], "gcp-ge-plus-tier");
+                    match body["aicode"]["experience"].as_str() {
+                        Some("gemini-4-carbon-medium" | "gemini-3.8-flash-low") => {
+                            Ok(Json(json!({ "candidates": [] })))
+                        }
+                        _ => Err((
+                            StatusCode::FORBIDDEN,
+                            Json(json!({ "error": { "code": 403, "status": "PERMISSION_DENIED" } })),
+                        )),
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let license = business_ai_code::EnterpriseLicense {
+            project_id: "corp".into(),
+            user_tier: "gcp-ge-plus-tier".into(),
+            location: "global".into(),
+        };
+        let probe = |api: &'static str, model: &'static str| {
+            let (client, license) = (&client, &license);
+            async move {
+                probe_enterprise_ban(
+                    client,
+                    &format!("http://{addr}/{api}"),
+                    "fixture-token",
+                    None,
+                    license,
+                    json!({ "model": model, "project": "corp", "request": { "contents": [] } }),
+                )
+                .await
+            }
+        };
+
+        for (api, model, healthy) in [
+            ("up", "gemini-3.8-flash-low", true),
+            ("up", "not-licensed", true),
+            ("down", "gemini-3.8-flash-low", true),
+            // A plain 403 is still inconclusive and must never unlock an account.
+            ("down", "not-licensed", false),
+        ] {
+            let outcome = probe(api, model).await;
+            assert_eq!(
+                matches!(outcome, BanProbeOutcome::Healthy),
+                healthy,
+                "{api}/{model}: {outcome:?}"
+            );
+        }
+        server.abort();
     }
 }

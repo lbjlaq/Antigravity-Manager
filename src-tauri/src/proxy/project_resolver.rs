@@ -1,4 +1,5 @@
 use crate::proxy::proxy_pool::AddAccountProxyOptions;
+use crate::proxy::upstream::business_ai_code;
 use serde_json::Value;
 
 // loadCodeAssist 端点（fallback order: Daily → Sandbox → Prod）
@@ -127,6 +128,7 @@ pub async fn fetch_project_id_with_options(
         &LOAD_PROJECT_ENDPOINTS,
         access_token,
         strict_proxy_label.as_deref(),
+        business_ai_code::API_BASE_URL,
     )
     .await
 }
@@ -137,6 +139,7 @@ pub(crate) async fn fetch_project_id_from_endpoints(
     endpoints: &[&str],
     access_token: &str,
     strict_proxy_label: Option<&str>,
+    enterprise_api_base_url: &str,
 ) -> Result<String, String> {
     let request_body = serde_json::json!({
         "metadata": {
@@ -171,6 +174,22 @@ pub(crate) async fn fetch_project_id_from_endpoints(
                         .map_err(|e| format!("解析响应失败: {}", e))?;
 
                     if should_retry_load_project_with_consumer_track(&data) {
+                        // Licensed Gemini Enterprise accounts receive the same empty response;
+                        // the consumer track would bind them to the shared personal project.
+                        match business_ai_code::lookup_license(
+                            client,
+                            enterprise_api_base_url,
+                            access_token,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(Some(license)) => return Ok(license.project_id),
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "Gemini Enterprise license lookup failed");
+                            }
+                        }
                         let retry = client
                             .post(*url)
                             .timeout(std::time::Duration::from_secs(12))
@@ -394,12 +413,28 @@ mod tests {
                 }
             }),
         );
+        let app = app.route(
+            "/:call",
+            axum::routing::get(|Path(call): Path<String>| async move {
+                axum::Json(if call == "licensed:fetchLicenses" {
+                    serde_json::json!({ "licenses": [{
+                        "userTier": "gcp-ge-plus-tier",
+                        "projectId": "licensed-project",
+                        "location": "global"
+                    }]})
+                } else {
+                    serde_json::json!({ "licenses": [] })
+                })
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = rquest::Client::builder().no_proxy().build().unwrap();
         let health =
             crate::proxy::upstream::client::EndpointHealthTracker::new(Duration::from_secs(60));
+
+        let unlicensed = format!("http://{addr}/unlicensed");
 
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             let unified_url = format!("http://{addr}/load/unified");
@@ -409,6 +444,7 @@ mod tests {
                 &[&unified_url],
                 "fixture-token",
                 None,
+                &unlicensed,
             )
             .await
             .unwrap();
@@ -422,6 +458,7 @@ mod tests {
                 &[&corp_url],
                 "fixture-token",
                 None,
+                &unlicensed,
             )
             .await
             .unwrap();
@@ -436,10 +473,25 @@ mod tests {
                 &[&unassigned_url],
                 "fixture-token",
                 None,
+                &unlicensed,
             )
             .await
             .unwrap_err();
             assert!(err.contains("cloudaicompanionProject"));
+            assert_eq!(consumer_calls.load(Ordering::SeqCst), 2);
+
+            // The consumer track would accept this account; the license must win.
+            let licensed_project = fetch_project_id_from_endpoints(
+                &client,
+                &health,
+                &[&unified_url],
+                "fixture-token",
+                None,
+                &format!("http://{addr}/licensed"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(licensed_project, "licensed-project");
             assert_eq!(consumer_calls.load(Ordering::SeqCst), 2);
         })
         .await;

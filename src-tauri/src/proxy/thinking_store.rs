@@ -34,6 +34,7 @@ fn max_turns_per_session() -> usize {
     crate::proxy::config::get_thinking_max_memory_turns()
 }
 const MAX_BYTES_PER_SESSION: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 /// Persist last_accessed at most this often. Fill/hydrate is memory-only between writes.
 const TOUCH_PERSIST_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
@@ -182,6 +183,10 @@ impl ThinkingStore {
     }
 
     fn maybe_evict(&self, keep_key: &str) {
+        self.maybe_evict_with_limits(keep_key, MAX_SESSIONS, MAX_TOTAL_BYTES);
+    }
+
+    fn maybe_evict_with_limits(&self, keep_key: &str, max_sessions: usize, max_total_bytes: usize) {
         // [FIX #3697] 水位标与压缩事件 TTL 淘汰必须独立执行，严禁被 sessions.len() <= MAX_SESSIONS 提前截断导致无界内存泄漏。
         // 会话水位线仅用于两轮之间宏观压缩检测，保留 2 小时 (7200s) 即可，无须保留数周堆积 DashMap。
         self.watermarks
@@ -189,22 +194,24 @@ impl ThinkingStore {
         self.compaction_events
             .retain(|_, (_, t)| t.elapsed() < Duration::from_secs(60));
 
-        if self.sessions.len() <= MAX_SESSIONS {
-            return;
-        }
         self.sessions
             .retain(|_, e| e.last_access.elapsed() < idle_ttl());
-        if self.sessions.len() <= MAX_SESSIONS {
-            return;
-        }
-        if let Some(oldest_key) = self
-            .sessions
-            .iter()
-            .min_by_key(|e| e.last_access)
-            .map(|e| e.key().clone())
-        {
-            if oldest_key != keep_key {
-                self.sessions.remove(&oldest_key);
+
+        let mut total_bytes: usize = self.sessions.iter().map(|e| e.bytes).sum();
+        while self.sessions.len() > max_sessions || total_bytes > max_total_bytes {
+            let Some(oldest_key) = self
+                .sessions
+                .iter()
+                .filter(|e| e.key().as_str() != keep_key)
+                .min_by_key(|e| e.last_access)
+                .map(|e| e.key().clone())
+            else {
+                break;
+            };
+            if let Some((_, removed)) = self.sessions.remove(&oldest_key) {
+                total_bytes = total_bytes.saturating_sub(removed.bytes);
+            } else {
+                break;
             }
         }
     }
@@ -7226,5 +7233,57 @@ mod signature_placement_tests {
         assert_eq!(est, 225);
 
         let _ = crate::modules::proxy_db::delete_thinking_records_for_session(&store_key);
+    }
+
+    #[test]
+    fn test_maybe_evict_enforces_total_bytes_cap_and_preserves_keep_key() {
+        let store = ThinkingStore::new();
+        let now = Instant::now();
+
+        let make_entry = |bytes: usize, age_secs: u64| SessionEntry {
+            turns: Vec::new(),
+            last_access: now - Duration::from_secs(age_secs),
+            last_persist_touch: now,
+            bytes,
+            l2_loaded: true,
+        };
+
+        // keep_key is intentionally the oldest session to verify it is never evicted.
+        store
+            .sessions
+            .insert("keep".to_string(), make_entry(40, 300));
+        store
+            .sessions
+            .insert("old".to_string(), make_entry(40, 200));
+        store
+            .sessions
+            .insert("mid".to_string(), make_entry(40, 100));
+        store.sessions.insert("new".to_string(), make_entry(40, 10));
+
+        // Total is 160 bytes; cap is 80 bytes -> evicts "old" then "mid", keeps "keep" and "new".
+        store.maybe_evict_with_limits("keep", 10, 80);
+
+        assert!(store.sessions.contains_key("keep"));
+        assert!(store.sessions.contains_key("new"));
+        assert!(!store.sessions.contains_key("old"));
+        assert!(!store.sessions.contains_key("mid"));
+        let remaining: usize = store.sessions.iter().map(|e| e.bytes).sum();
+        assert!(remaining <= 80);
+    }
+
+    #[test]
+    fn test_maybe_evict_stops_when_only_keep_key_remains() {
+        let store = ThinkingStore::new();
+        let entry = SessionEntry {
+            turns: Vec::new(),
+            last_access: Instant::now(),
+            last_persist_touch: Instant::now(),
+            bytes: 100,
+            l2_loaded: true,
+        };
+        store.sessions.insert("only-keep".to_string(), entry);
+
+        store.maybe_evict_with_limits("only-keep", 0, 10);
+        assert!(store.sessions.contains_key("only-keep"));
     }
 }

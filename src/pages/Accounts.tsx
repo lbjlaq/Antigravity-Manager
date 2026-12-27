@@ -38,13 +38,14 @@ import { Account, getAccountTier, ImportAccountEntry } from "../types/account";
 import { parseTags } from "../utils/tagUtils";
 import {
   hasAnyDedicatedArgonQuota,
-  isValidQuotaSortMetric,
   nextSortStateOnMetricChange,
   nextSortStateOnToggle,
+  parseSavedAccountSortState,
   sortAccounts,
   type AccountSortState,
   type QuotaSortMetric,
 } from "../utils/accountSort";
+import { useNowTick } from "../hooks/useNowTick";
 import { isAccountAbnormal } from "../utils/accountStatus";
 import { cn } from "../utils/cn";
 import { isTauri } from "../utils/env";
@@ -206,17 +207,35 @@ function Accounts() {
   }, [viewMode]);
 
   const [sortState, setSortState] = useState<AccountSortState>(() => {
-    const savedMetric = localStorage.getItem('accounts_quota_sort_metric');
-    return {
-      key: null,
-      direction: null,
-      quotaMetric: isValidQuotaSortMetric(savedMetric) ? savedMetric : 'gemini_5h',
-    };
+    try {
+      return parseSavedAccountSortState(
+        localStorage.getItem('accounts_sort_key'),
+        localStorage.getItem('accounts_sort_direction'),
+        localStorage.getItem('accounts_quota_sort_metric'),
+      );
+    } catch {
+      return {
+        key: null,
+        direction: null,
+        quotaMetric: 'gemini_5h',
+      };
+    }
   });
 
   useEffect(() => {
-    localStorage.setItem('accounts_quota_sort_metric', sortState.quotaMetric);
-  }, [sortState.quotaMetric]);
+    try {
+      localStorage.setItem('accounts_quota_sort_metric', sortState.quotaMetric);
+      if (sortState.key && sortState.direction) {
+        localStorage.setItem('accounts_sort_key', sortState.key);
+        localStorage.setItem('accounts_sort_direction', sortState.direction);
+      } else {
+        localStorage.removeItem('accounts_sort_key');
+        localStorage.removeItem('accounts_sort_direction');
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [sortState]);
 
   const handleSortToggle = (key: 'quota' | 'last_used') => {
     setSortState((prev) => nextSortStateOnToggle(prev, key));
@@ -504,9 +523,11 @@ function Accounts() {
     [filteredAccounts],
   );
 
+  const sortNowMs = useNowTick(30_000, sortState.key === "quota");
+
   const sortedAccounts = useMemo(
-    () => sortAccounts(filteredAccounts, sortState),
-    [filteredAccounts, sortState],
+    () => sortAccounts(filteredAccounts, sortState, sortNowMs),
+    [filteredAccounts, sortState, sortNowMs],
   );
 
   // Pagination Logic (applied after global sort across all filtered accounts)
@@ -1178,6 +1199,7 @@ function Accounts() {
               {(hasDedicatedArgonGroup || sortState.quotaMetric === "argon_weekly") && (
                 <option value="argon_weekly">{t("accounts.table.sort_metric_argon_weekly", "Gemini 4 · Weekly")}</option>
               )}
+              <option value="weekly_reset_time">{t("accounts.table.sort_metric_weekly_reset_time", "Weekly Reset")}</option>
               <option value="reset_time">{t("accounts.table.sort_metric_reset_time", "Earliest Reset")}</option>
             </select>
             <button
