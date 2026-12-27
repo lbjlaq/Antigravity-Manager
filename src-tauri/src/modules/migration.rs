@@ -11,6 +11,7 @@ pub struct ImportedOAuthState {
     pub refresh_token: String,
     pub is_gcp_tos: bool,
     pub project_id: Option<String>,
+    pub oauth_client_key: Option<String>,
 }
 
 /// Scan and import V1 data
@@ -256,7 +257,12 @@ pub async fn import_from_custom_db_path(path_str: String) -> Result<Account, Str
 
     // 3. Use Refresh Token to get latest Access Token and user info
     crate::modules::logger::log_info("Getting user info using Refresh Token...");
-    let token_resp = oauth::refresh_access_token(&refresh_token, None).await?;
+    let token_resp = oauth::refresh_access_token_with_client(
+        &refresh_token,
+        None,
+        oauth_state.oauth_client_key.as_deref(),
+    )
+    .await?;
     let user_info = oauth::get_user_info(&token_resp.access_token, None).await?;
 
     let email = user_info.email;
@@ -273,7 +279,7 @@ pub async fn import_from_custom_db_path(path_str: String) -> Result<Account, Str
         oauth_state.is_gcp_tos,
         token_resp.id_token,
     )
-    .with_oauth_client_key(token_resp.oauth_client_key);
+    .with_oauth_client_key(token_resp.oauth_client_key.or(oauth_state.oauth_client_key));
     token_data.normalize_consumer_unified_client();
     // 4. Add or update account
     account::upsert_account(email.clone(), user_info.name, token_data)
@@ -294,7 +300,13 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                 crate::modules::logger::log_info(
                     "Discovered OAuth state in System Keyring/Keychain",
                 );
-                if let Ok(token_resp) = oauth::refresh_access_token(&refresh_token, None).await {
+                if let Ok(token_resp) = oauth::refresh_access_token_with_client(
+                    &refresh_token,
+                    None,
+                    oauth_state.oauth_client_key.as_deref(),
+                )
+                .await
+                {
                     let email = match oauth::get_user_info(&token_resp.access_token, None).await {
                         Ok(info) => info.email,
                         Err(_) => "Unknown".to_string(),
@@ -309,7 +321,9 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                         oauth_state.is_gcp_tos,
                         token_resp.id_token,
                     )
-                    .with_oauth_client_key(token_resp.oauth_client_key);
+                    .with_oauth_client_key(
+                        token_resp.oauth_client_key.or(oauth_state.oauth_client_key),
+                    );
                     token_data.normalize_consumer_unified_client();
 
                     if let Ok(acc) = account::upsert_account(email, None, token_data) {
@@ -327,7 +341,13 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
             crate::modules::logger::log_info(
                 "Discovered OAuth state in Antigravity CLI credentials",
             );
-            if let Ok(token_resp) = oauth::refresh_access_token(&refresh_token, None).await {
+            if let Ok(token_resp) = oauth::refresh_access_token_with_client(
+                &refresh_token,
+                None,
+                oauth_state.oauth_client_key.as_deref(),
+            )
+            .await
+            {
                 let email = match oauth::get_user_info(&token_resp.access_token, None).await {
                     Ok(info) => info.email,
                     Err(_) => "Unknown".to_string(),
@@ -342,7 +362,9 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                     oauth_state.is_gcp_tos,
                     token_resp.id_token,
                 )
-                .with_oauth_client_key(token_resp.oauth_client_key);
+                .with_oauth_client_key(
+                    token_resp.oauth_client_key.or(oauth_state.oauth_client_key),
+                );
                 token_data.normalize_consumer_unified_client();
 
                 if let Ok(acc) = account::upsert_account(email, None, token_data) {
@@ -359,7 +381,13 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
             crate::modules::logger::log_info(
                 "Discovered OAuth state in Antigravity ACP IDE Plugin credentials",
             );
-            if let Ok(token_resp) = oauth::refresh_access_token(&refresh_token, None).await {
+            if let Ok(token_resp) = oauth::refresh_access_token_with_client(
+                &refresh_token,
+                None,
+                oauth_state.oauth_client_key.as_deref(),
+            )
+            .await
+            {
                 let email = match oauth::get_user_info(&token_resp.access_token, None).await {
                     Ok(info) => info.email,
                     Err(_) => "Unknown".to_string(),
@@ -374,7 +402,9 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                     oauth_state.is_gcp_tos,
                     token_resp.id_token,
                 )
-                .with_oauth_client_key(token_resp.oauth_client_key);
+                .with_oauth_client_key(
+                    token_resp.oauth_client_key.or(oauth_state.oauth_client_key),
+                );
                 token_data.normalize_consumer_unified_client();
 
                 if let Ok(acc) = account::upsert_account(email, None, token_data) {
@@ -534,6 +564,7 @@ pub fn extract_oauth_state_from_file(db_path: &PathBuf) -> Result<ImportedOAuthS
             refresh_token,
             is_gcp_tos,
             project_id,
+            oauth_client_key: None,
         });
     }
 
@@ -571,6 +602,7 @@ pub fn extract_oauth_state_from_file(db_path: &PathBuf) -> Result<ImportedOAuthS
         refresh_token,
         is_gcp_tos: true,
         project_id: extract_enterprise_project_id_from_conn(&conn)?,
+        oauth_client_key: None,
     })
 }
 
