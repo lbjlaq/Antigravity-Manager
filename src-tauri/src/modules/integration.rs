@@ -2741,7 +2741,10 @@ fn delete_windows_generic_credential(target: &str) -> Result<(), String> {
         if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
             return Ok(());
         }
-        return Err(format!("Cannot delete Windows credential '{}': {}", target, err));
+        return Err(format!(
+            "Cannot delete Windows credential '{}': {}",
+            target, err
+        ));
     }
     Ok(())
 }
