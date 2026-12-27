@@ -35,6 +35,8 @@ pub enum QuotaFetchResult {
 pub struct QuotaClient {
     client: reqwest::Client,
     ua: String,
+    #[cfg(test)]
+    base_url_override: Option<String>,
 }
 
 impl QuotaClient {
@@ -42,6 +44,8 @@ impl QuotaClient {
         Self {
             client: crate::runtime::shared_http_client().clone(),
             ua: fingerprint::get_official_user_agent(),
+            #[cfg(test)]
+            base_url_override: None,
         }
     }
 
@@ -50,7 +54,33 @@ impl QuotaClient {
         Self {
             client,
             ua: "am-core-test".to_string(),
+            base_url_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_base_url(client: reqwest::Client, base_url: String) -> Self {
+        Self {
+            client,
+            ua: "am-core-test".to_string(),
+            base_url_override: Some(base_url),
+        }
+    }
+
+    fn resolve_endpoint(&self, endpoint: &str) -> String {
+        #[cfg(test)]
+        if let Some(ref base) = self.base_url_override {
+            if let Some(path) = endpoint
+                .strip_prefix("https://daily-cloudcode-pa.googleapis.com")
+                .or_else(|| {
+                    endpoint.strip_prefix("https://daily-cloudcode-pa.sandbox.googleapis.com")
+                })
+                .or_else(|| endpoint.strip_prefix("https://cloudcode-pa.googleapis.com"))
+            {
+                return format!("{}{}", base.trim_end_matches('/'), path);
+            }
+        }
+        endpoint.to_string()
     }
 
     /// 第一步：通过 loadCodeAssist 拉取账号激活的项目 Project ID 与订阅等级 (paidTier / currentTier)
@@ -60,9 +90,10 @@ impl QuotaClient {
     ) -> (Option<String>, Option<String>, Option<String>) {
         let meta = serde_json::json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
         for endpoint in LOAD_PROJECT_ENDPOINTS {
+            let url = self.resolve_endpoint(endpoint);
             if let Ok(res) = self
                 .client
-                .post(endpoint)
+                .post(&url)
                 .timeout(std::time::Duration::from_secs(15))
                 .bearer_auth(access_token)
                 .header(reqwest::header::USER_AGENT, &self.ua)
@@ -154,9 +185,10 @@ impl QuotaClient {
         let mut last_net_err: Option<String> = None;
 
         for endpoint in endpoints {
+            let url = self.resolve_endpoint(endpoint);
             let mut req = self
                 .client
-                .post(*endpoint)
+                .post(&url)
                 .timeout(std::time::Duration::from_secs(15))
                 .bearer_auth(access_token)
                 .header(reqwest::header::USER_AGENT, &self.ua)

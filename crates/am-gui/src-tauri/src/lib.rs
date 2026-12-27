@@ -16,6 +16,14 @@ use updater::{UpdateController, UpdateSnapshot};
 
 struct DaemonWakeup(Arc<tokio::sync::Notify>);
 
+fn emit_accounts_changed(app: &tauri::AppHandle) {
+    let _ = app.emit("tray://accounts-changed", ());
+}
+
+fn refresh_error_mutated_account(msg: &str) -> bool {
+    msg.contains("Account Disabled") || msg.contains("invalid_grant") || msg.contains("revoked")
+}
+
 #[tauri::command]
 async fn get_stats_report(
     state: tauri::State<'_, AntigravityManager>,
@@ -143,27 +151,46 @@ async fn smart_pick_account(
 
 #[tauri::command]
 async fn refresh_account_quota(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AntigravityManager>,
     account_id: String,
 ) -> Result<QuotaSummary, String> {
-    state
-        .refresh_account_quota(&account_id)
-        .await
-        .map_err(|e| e.to_string())
+    match state.refresh_account_quota(&account_id).await {
+        Ok(summary) => {
+            emit_accounts_changed(&app);
+            Ok(summary)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if refresh_error_mutated_account(&msg) {
+                emit_accounts_changed(&app);
+            }
+            Err(msg)
+        }
+    }
 }
 
 #[tauri::command]
 async fn refresh_all_quotas(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AntigravityManager>,
 ) -> Result<Vec<(String, bool)>, String> {
     let raw = state
         .refresh_all_quotas()
         .await
         .map_err(|e| e.to_string())?;
-    Ok(raw
+    let should_emit = raw.iter().any(|(_, res)| match res {
+        Ok(_) => true,
+        Err(e) => refresh_error_mutated_account(&e.to_string()),
+    });
+    let results: Vec<(String, bool)> = raw
         .into_iter()
         .map(|(email, res)| (email, res.is_ok()))
-        .collect())
+        .collect();
+    if should_emit {
+        emit_accounts_changed(&app);
+    }
+    Ok(results)
 }
 
 #[tauri::command]
@@ -175,20 +202,28 @@ fn reorder_accounts(
     state
         .reorder_accounts(&account_ids)
         .map_err(|e| e.to_string())?;
-    let _ = app.emit("tray://accounts-changed", ());
+    emit_accounts_changed(&app);
     Ok(())
 }
 
 #[tauri::command]
 fn delete_account(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AntigravityManager>,
     account_id: String,
 ) -> Result<bool, String> {
-    state.delete_account(&account_id).map_err(|e| e.to_string())
+    let deleted = state
+        .delete_account(&account_id)
+        .map_err(|e| e.to_string())?;
+    if deleted {
+        emit_accounts_changed(&app);
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
 fn delete_accounts(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AntigravityManager>,
     account_ids: Vec<String>,
 ) -> Result<usize, String> {
@@ -198,18 +233,24 @@ fn delete_accounts(
             count += 1;
         }
     }
+    if count > 0 {
+        emit_accounts_changed(&app);
+    }
     Ok(count)
 }
 
 #[tauri::command]
 fn set_account_tags(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AntigravityManager>,
     account_id: String,
     tags: Vec<String>,
 ) -> Result<Account, String> {
-    state
+    let acc = state
         .set_account_tags(&account_id, &tags)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    emit_accounts_changed(&app);
+    Ok(acc)
 }
 
 #[tauri::command]
@@ -315,31 +356,42 @@ fn regenerate_device_profile(
 
 #[tauri::command]
 fn clear_account_forbidden(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AntigravityManager>,
     account_id: String,
 ) -> Result<Account, String> {
-    state
+    let acc = state
         .clear_account_forbidden(&account_id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    emit_accounts_changed(&app);
+    Ok(acc)
 }
 
 #[tauri::command]
 fn disable_account(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AntigravityManager>,
     account_id: String,
     reason: Option<String>,
 ) -> Result<Account, String> {
-    state
+    let acc = state
         .disable_account(&account_id, reason.as_deref())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    emit_accounts_changed(&app);
+    Ok(acc)
 }
 
 #[tauri::command]
 fn enable_account(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AntigravityManager>,
     account_id: String,
 ) -> Result<Account, String> {
-    state.enable_account(&account_id).map_err(|e| e.to_string())
+    let acc = state
+        .enable_account(&account_id)
+        .map_err(|e| e.to_string())?;
+    emit_accounts_changed(&app);
+    Ok(acc)
 }
 
 #[tauri::command]
@@ -358,15 +410,21 @@ async fn export_accounts_backup(
 
 #[tauri::command]
 async fn import_accounts_backup(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AntigravityManager>,
     backup_json: String,
     overwrite: bool,
 ) -> Result<ImportReport, String> {
     let manager = state.inner().clone();
-    tokio::task::spawn_blocking(move || manager.import_accounts_json(&backup_json, overwrite))
-        .await
-        .map_err(|e| format!("Task join error: {}", e))?
-        .map_err(|e| e.to_string())
+    let report =
+        tokio::task::spawn_blocking(move || manager.import_accounts_json(&backup_json, overwrite))
+            .await
+            .map_err(|e| format!("Task join error: {}", e))?
+            .map_err(|e| e.to_string())?;
+    if report.imported > 0 || report.overwritten > 0 {
+        emit_accounts_changed(&app);
+    }
+    Ok(report)
 }
 
 #[tauri::command]
@@ -380,6 +438,7 @@ fn save_app_config(
     wakeup: tauri::State<'_, DaemonWakeup>,
     config: AppConfig,
 ) -> Result<(), String> {
+    let mut should_wake_daemon = false;
     let saved = AppConfig::update(|existing| {
         let preserved_ui = if config.ui_state.is_empty() && !existing.ui_state.is_empty() {
             existing.ui_state.clone()
@@ -397,14 +456,18 @@ fn save_app_config(
             .clone()
             .or_else(|| existing.update.skipped_version.clone());
 
-        *existing = config;
-        existing.ui_state = preserved_ui;
-        existing.update.last_check_time = preserved_last_check;
-        existing.update.skipped_version = preserved_skipped;
+        let mut next = config;
+        next.ui_state = preserved_ui;
+        next.update.last_check_time = preserved_last_check;
+        next.update.skipped_version = preserved_skipped;
+        should_wake_daemon = am_core::CoreDaemonService::config_changes_schedule(existing, &next);
+        *existing = next;
     })
     .map_err(|e| e.to_string())?;
     tray::sync_tray_config(&app, &saved);
-    wakeup.0.notify_one();
+    if should_wake_daemon {
+        wakeup.0.notify_one();
+    }
     let _ = app.emit("tray://ui-state-changed", ());
     Ok(())
 }
@@ -1153,7 +1216,11 @@ pub fn run() {
             }
             tray::apply_startup_launch_policy(app.handle());
             updater::spawn_auto_check_scheduler(app.handle().clone());
-            if let Some(daemon) = daemon_cell.lock().ok().and_then(|mut g| g.take()) {
+            if let Some(mut daemon) = daemon_cell.lock().ok().and_then(|mut g| g.take()) {
+                let app_handle = app.handle().clone();
+                daemon.set_on_accounts_changed(Arc::new(move || {
+                    emit_accounts_changed(&app_handle);
+                }));
                 tauri::async_runtime::spawn(async move {
                     daemon.run_loop().await;
                 });

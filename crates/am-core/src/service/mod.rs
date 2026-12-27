@@ -19,6 +19,20 @@ pub struct CoreDaemonService {
     quota_client: Arc<QuotaClient>,
     running: Arc<AtomicBool>,
     wakeup: Arc<Notify>,
+    on_accounts_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct AccountsChangedGuard<'a> {
+    service: &'a CoreDaemonService,
+    changed: bool,
+}
+
+impl Drop for AccountsChangedGuard<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            self.service.notify_accounts_changed();
+        }
+    }
 }
 
 impl CoreDaemonService {
@@ -41,7 +55,28 @@ impl CoreDaemonService {
             quota_client,
             running: Arc::new(AtomicBool::new(false)),
             wakeup: Arc::new(Notify::new()),
+            on_accounts_changed: None,
         }
+    }
+
+    /// 设置后台账号数据变更（配额刷新落盘或自动切号）后的通知回调
+    pub fn set_on_accounts_changed(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        self.on_accounts_changed = Some(callback);
+    }
+
+    fn notify_accounts_changed(&self) {
+        if let Some(cb) = &self.on_accounts_changed {
+            cb();
+        }
+    }
+
+    /// 判断配置变更是否影响了 `run_loop` 的睡眠调度或启用状态，避免修改无关偏好时意外重置轮询倒计时
+    pub fn config_changes_schedule(before: &AppConfig, after: &AppConfig) -> bool {
+        before.quota_polling.enabled != after.quota_polling.enabled
+            || before.auto_switch.enabled != after.auto_switch.enabled
+            || (after.quota_polling.enabled
+                && before.quota_polling.interval_minutes.max(5)
+                    != after.quota_polling.interval_minutes.max(5))
     }
 
     /// 返回配置变更唤醒句柄（保存设置后调用 `notify_one()` 立即重算调度周期，无需 60s 忙等轮询）
@@ -122,6 +157,10 @@ impl CoreDaemonService {
         .await
         .unwrap_or_else(|_| SwitchEngine::detect_active_hosts());
         let full_accounts = self.storage.list_full_accounts()?;
+        let mut notify_guard = AccountsChangedGuard {
+            service: self,
+            changed: false,
+        };
 
         for target in &cfg.targets {
             let is_running = match target {
@@ -230,6 +269,7 @@ impl CoreDaemonService {
                         let _ = self
                             .storage
                             .set_active_account_id(target_str, &next_account.id);
+                        notify_guard.changed = true;
 
                         if cfg.desktop_notification {
                             Self::send_desktop_notification(
@@ -364,6 +404,10 @@ impl CoreDaemonService {
     async fn poll_quotas_internal(&self, force_active_only: bool) -> Result<()> {
         let cfg = AppConfig::load();
         let active_only = force_active_only || cfg.quota_polling.active_only;
+        self.poll_quotas_with_active_only(active_only).await
+    }
+
+    async fn poll_quotas_with_active_only(&self, active_only: bool) -> Result<()> {
         let storage = Arc::clone(&self.storage);
         let full_accounts = tokio::task::spawn_blocking(move || -> Result<Vec<Account>> {
             if !active_only {
@@ -406,6 +450,7 @@ impl CoreDaemonService {
         .await??;
 
         let mut polled_idx = 0usize;
+        let mut updated_count = 0usize;
         for mut acc in full_accounts {
             if acc.disabled || acc.banned {
                 continue;
@@ -457,10 +502,177 @@ impl CoreDaemonService {
                 }
                 acc.quota = Some(summary);
                 acc.token.project_id = pid;
-                let _ = self.storage.save_account(&acc);
+                if self.storage.save_account(&acc).is_ok() {
+                    updated_count += 1;
+                }
             }
         }
 
+        if updated_count > 0 {
+            self.notify_accounts_changed();
+        }
+
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    async fn spawn_mock_quota_server(fail_quota: bool) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut request_line = String::new();
+                if stream.read_line(&mut request_line).await.unwrap() == 0 {
+                    continue;
+                }
+                let mut body_len = 0usize;
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap() > 2 {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            body_len = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    line.clear();
+                }
+                if body_len > 0 {
+                    let mut buf = vec![0u8; body_len];
+                    let _ = stream.read_exact(&mut buf).await;
+                }
+
+                let (status, body) = if request_line.contains("loadCodeAssist") {
+                    (
+                        "200 OK",
+                        r#"{"cloudaicompanionProject":"proj-1","currentTier":{"id":"standard-tier"}}"#,
+                    )
+                } else if fail_quota {
+                    ("503 Service Unavailable", r#"{"error":"unavailable"}"#)
+                } else if request_line.contains("retrieveUserQuotaSummary") {
+                    (
+                        "200 OK",
+                        r#"{"groups":[{"displayName":"Claude","buckets":[{"window":"5h","remainingFraction":0.75}]},{"displayName":"Gemini","buckets":[{"window":"5h","remainingFraction":0.9}]}]}"#,
+                    )
+                } else {
+                    ("200 OK", r#"{"models":{}}"#)
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        base_url
+    }
+
+    fn seed_valid_account(storage: &StorageManager, id: &str, email: &str) {
+        let future_exp = chrono::Utc::now().timestamp() + 3600;
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "email": email,
+            "token": {
+                "access_token": "valid-at",
+                "refresh_token": "valid-rt",
+                "expiry_timestamp": future_exp
+            }
+        }))
+        .unwrap();
+        storage.save_account(&account).unwrap();
+    }
+
+    #[tokio::test]
+    async fn poll_quotas_notifies_once_when_accounts_saved_and_skips_when_unchanged() {
+        let root = std::env::temp_dir().join(format!("am-daemon-poll-{}", uuid::Uuid::new_v4()));
+        let storage = Arc::new(StorageManager::with_dir(root.clone()).unwrap());
+        seed_valid_account(&storage, "acc-1", "one@example.test");
+        seed_valid_account(&storage, "acc-2", "two@example.test");
+
+        let ok_base = spawn_mock_quota_server(false).await;
+        let mut daemon = CoreDaemonService::from_shared(
+            Arc::clone(&storage),
+            Arc::new(OAuthClient::new()),
+            Arc::new(QuotaClient::with_base_url(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                ok_base,
+            )),
+        );
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&notifications);
+        daemon.set_on_accounts_changed(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        daemon.poll_quotas_with_active_only(false).await.unwrap();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        let saved = storage.get_account("acc-1").unwrap().unwrap();
+        assert_eq!(saved.quota.unwrap().claude_percentage, Some(75.0));
+
+        // 配额接口均失败且无账号落盘时，不应触发无意义通知
+        let err_base = spawn_mock_quota_server(true).await;
+        let mut failing_daemon = CoreDaemonService::from_shared(
+            Arc::clone(&storage),
+            Arc::new(OAuthClient::new()),
+            Arc::new(QuotaClient::with_base_url(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                err_base,
+            )),
+        );
+        let fail_counter = Arc::clone(&notifications);
+        failing_daemon.set_on_accounts_changed(Arc::new(move || {
+            fail_counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        failing_daemon
+            .poll_quotas_with_active_only(false)
+            .await
+            .unwrap();
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn config_changes_schedule_ignores_unrelated_preferences() {
+        let mut base = AppConfig::default();
+        base.quota_polling.enabled = true;
+        base.quota_polling.interval_minutes = 5;
+
+        let mut unrelated = base.clone();
+        unrelated.tray.lightweight_mode = !base.tray.lightweight_mode;
+        unrelated.update.auto_check = !base.update.auto_check;
+        unrelated.quota_polling.active_only = !base.quota_polling.active_only;
+        assert!(!CoreDaemonService::config_changes_schedule(
+            &base, &unrelated
+        ));
+
+        let mut interval_changed = base.clone();
+        interval_changed.quota_polling.interval_minutes = 15;
+        assert!(CoreDaemonService::config_changes_schedule(
+            &base,
+            &interval_changed
+        ));
+
+        let mut auto_switch_toggled = base.clone();
+        auto_switch_toggled.auto_switch.enabled = true;
+        assert!(CoreDaemonService::config_changes_schedule(
+            &base,
+            &auto_switch_toggled
+        ));
+
+        let mut polling_toggled = base.clone();
+        polling_toggled.quota_polling.enabled = false;
+        assert!(CoreDaemonService::config_changes_schedule(
+            &base,
+            &polling_toggled
+        ));
     }
 }
