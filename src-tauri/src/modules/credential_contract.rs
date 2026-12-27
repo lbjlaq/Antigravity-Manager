@@ -22,6 +22,50 @@ pub const GO_KEYRING_BASE64_PREFIX: &str = "go-keyring-base64:";
 /// Secret Service collection path required by `agy` CLI on Linux GNOME Keyring.
 pub const LINUX_LOGIN_COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
 
+/// System keyring service/account names shared by Antigravity 2.40+, Antigravity IDE (`agy --hub`),
+/// and `agy` CLI via native `slottedTokenStorage` (Slot 0 = legacy `107`, Slot 1 = Unified `884`).
+pub const KEYRING_SERVICE: &str = "gemini";
+pub const LEGACY_KEYRING_ACCOUNT: &str = "antigravity";
+pub const UNIFIED_KEYRING_ACCOUNT: &str = "antigravity-unified";
+
+/// Files under `~/.gemini/` controlling native `slottedTokenStorage` slot selection and fallback.
+pub const UNIFIED_SESSION_MARKER: &str = "antigravity-unified-session";
+pub const STANDALONE_TOKEN_FILE: &str = "jetski-standalone-oauth-token";
+pub const UNIFIED_STANDALONE_TOKEN_FILE: &str = "jetski-standalone-oauth-token-unified";
+
+/// Go `os.UserConfigDir()` scope file written by `language_server` / `agy`.
+pub const CREDENTIAL_USER_SCOPE_FILE: &str = "credential-user-scope";
+
+/// Returns `true` when an OAuth client key belongs to the `884354919052` Unified/GCP client
+/// used by native `slottedTokenStorage` Slot 1.
+pub fn is_unified_oauth_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "antigravity_unified" | "antigravity_gcp"
+    )
+}
+
+/// Returns deduplicated candidate paths for `credential-user-scope`.
+///
+/// Native `language_server` / `agy` use Go's `os.UserConfigDir() + "antigravity/credential-user-scope"`
+/// (lowercase `antigravity` on case-sensitive macOS APFS and `$XDG_CONFIG_HOME` / `~/.config` on Linux).
+/// Both `antigravity` and `Antigravity` variants across `config_dir` and `data_dir` are checked.
+pub fn credential_user_scope_candidates(
+    config_dir: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    for base in [config_dir, data_dir].into_iter().flatten() {
+        for app_dir in ["antigravity", "Antigravity"] {
+            let path = base.join(app_dir).join(CREDENTIAL_USER_SCOPE_FILE);
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates
+}
+
 /// Returns `true` when `project_id` represents the consumer account track.
 pub fn is_consumer_project(project_id: Option<&str>) -> bool {
     project_id == Some(CONSUMER_PROJECT_ID)
@@ -129,6 +173,13 @@ pub fn linux_secret_tool_lookup_args(attributes: &[&str]) -> Vec<String> {
     args
 }
 
+/// Builds `secret-tool clear` arguments for removing a keyring slot entry.
+pub fn linux_secret_tool_clear_args(attributes: &[&str]) -> Vec<String> {
+    let mut args = vec!["clear".to_string()];
+    args.extend(attributes.iter().map(|s| (*s).to_string()));
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +279,36 @@ mod tests {
         assert_eq!(lookup[0], "lookup");
         assert!(!lookup.iter().any(|a| a.starts_with("--collection")));
         assert_eq!(&lookup[1..], &attrs);
+
+        let clear = linux_secret_tool_clear_args(&attrs);
+        assert_eq!(clear[0], "clear");
+        assert!(!clear.iter().any(|a| a.starts_with("--collection")));
+        assert_eq!(&clear[1..], &attrs);
+    }
+
+    #[test]
+    fn unified_oauth_key_and_scope_candidates_cover_case_and_xdg_dirs() {
+        assert!(is_unified_oauth_key("antigravity_unified"));
+        assert!(is_unified_oauth_key(" ANTIGRAVITY_GCP "));
+        assert!(!is_unified_oauth_key("antigravity_enterprise"));
+        assert!(!is_unified_oauth_key("antigravity"));
+        assert!(!is_unified_oauth_key(""));
+
+        let cfg = std::path::Path::new("/tmp/cfg");
+        let data = std::path::Path::new("/tmp/data");
+        assert_eq!(
+            credential_user_scope_candidates(Some(cfg), Some(data)),
+            vec![
+                cfg.join("antigravity").join(CREDENTIAL_USER_SCOPE_FILE),
+                cfg.join("Antigravity").join(CREDENTIAL_USER_SCOPE_FILE),
+                data.join("antigravity").join(CREDENTIAL_USER_SCOPE_FILE),
+                data.join("Antigravity").join(CREDENTIAL_USER_SCOPE_FILE),
+            ]
+        );
+        // Deduplicate when config_dir == data_dir (e.g. macOS & Windows)
+        assert_eq!(
+            credential_user_scope_candidates(Some(cfg), Some(cfg)).len(),
+            2
+        );
     }
 }
