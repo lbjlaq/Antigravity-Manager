@@ -448,9 +448,13 @@ impl StorageManager {
         token: &ChannelTokenInfo,
     ) -> Result<bool> {
         self.update_token(id, |saved| {
-            saved
+            let channels = saved
                 .entry("channel_tokens")
-                .or_insert_with(|| serde_json::json!({}))
+                .or_insert_with(|| serde_json::json!({}));
+            if channels.is_null() {
+                *channels = serde_json::json!({});
+            }
+            channels
                 .as_object_mut()
                 .context("channel_tokens is not an object")?
                 .insert(channel_key.to_string(), serde_json::to_value(token)?);
@@ -710,6 +714,43 @@ mod tests {
             let dir_mode = fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(dir_mode, 0o700);
         }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn save_channel_token_initializes_null_channel_tokens() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("am-storage-ch-null-{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::with_dir(tmp_dir.clone()).unwrap();
+        let acc_path = storage.account_file_path("acc-null");
+        atomic_write_secure(
+            &acc_path,
+            &serde_json::json!({
+                "id": "acc-null",
+                "email": "user@example.test",
+                "token": {
+                    "access_token": "primary-at",
+                    "refresh_token": "primary-rt",
+                    "channel_tokens": null
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let channel = ChannelTokenInfo {
+            access_token: "ch-at".into(),
+            refresh_token: "ch-rt".into(),
+            ..Default::default()
+        };
+        assert!(storage
+            .save_channel_token("acc-null", "antigravity_unified", &channel)
+            .unwrap());
+        let saved = storage.get_account("acc-null").unwrap().unwrap();
+        let channels = saved.token.channel_tokens.unwrap();
+        assert_eq!(channels["antigravity_unified"].access_token, "ch-at");
+        assert_eq!(channels["antigravity_unified"].refresh_token, "ch-rt");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
