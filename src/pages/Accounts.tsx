@@ -4,7 +4,6 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
-  AlertTriangle,
   BookCopy,
   Download,
   LayoutGrid,
@@ -22,6 +21,7 @@ import AccountGrid from "../components/accounts/AccountGrid";
 import AccountTable from "../components/accounts/AccountTable";
 import AddAccountDialog from "../components/accounts/AddAccountDialog";
 import RefreshMenuControl from "../components/accounts/RefreshMenuControl";
+import UnreadableAccountsWarning from "../components/accounts/UnreadableAccountsWarning";
 import DeviceFingerprintDialog from "../components/accounts/DeviceFingerprintDialog";
 import ModalDialog from "../components/common/ModalDialog";
 import Pagination from "../components/common/Pagination";
@@ -971,23 +971,7 @@ function Accounts() {
       transition={{ duration: 0.2, ease: "easeOut" }}
       className="h-full flex flex-col p-5 gap-4 max-w-7xl mx-auto w-full"
     >
-      {(unreadableAccounts.length > 0 || unreadableCheckFailed) && (
-        <div role="alert" className="flex-none flex gap-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-100">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <div className="min-w-0">
-            {unreadableCheckFailed ? (
-              <p>{t('accounts.unreadable_check_failed', { defaultValue: 'Could not check for unreadable accounts. Check the logs and retry.' })}</p>
-            ) : (
-              <>
-                <p>{t('accounts.unreadable_warning', { accountCount: unreadableAccounts.length, defaultValue: '{{accountCount}} account(s) could not be read. Restore a backup or reauthorize them; do not delete their files before checking for recovery.' })}</p>
-                <ul className="mt-1 list-inside list-disc break-all">
-                  {unreadableAccounts.map((account) => <li key={account.id}>{account.email} ({account.id})</li>)}
-                </ul>
-              </>
-            )}
-          </div>
-        </div>
-      )}
+      <UnreadableAccountsWarning accounts={unreadableAccounts} checkFailed={unreadableCheckFailed} />
       {/* 测试按钮 - 在最顶部 */}
       <input
         ref={fileInputRef}
