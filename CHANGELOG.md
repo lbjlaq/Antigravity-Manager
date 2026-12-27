@@ -5,6 +5,34 @@
 
 ---
 
+## am-v0.0.26 (2026-12-27)
+
+### English
+
+- **Windows Account Switching & `credential-user-scope` Cleanup** ([Issue #4435](https://github.com/lbjlaq/Antigravity-Manager/issues/4435)):
+  - Clean up `("gemini", "credential-user-scope")` from the system keyring when switching back to legacy `107` Slot 0 (`removeUnified`) so stale Unified state no longer triggers `unauthorized_client`.
+  - Add a bounded process-exit wait (up to 5s, polling every 100ms) in `restart_host` after `stop()` so Electron releases its single-instance lock before `launch()` starts the new process.
+- **VS Code `agy` CLI Live Switch, Process Detection & Windows TLS Roots** ([PR #4434](https://github.com/lbjlaq/Antigravity-Manager/pull/4434), thanks to `@Dan32452`):
+  - Restart standalone `agy` processes cleanly on live `switch_cli_agy`, clear stale `credential-user-scope` caches, and sync `agy.onboarding.lastLoginUsername` / `lastLoginIsGcpTos` in `state.vscdb` when VS Code is closed.
+  - Narrow `is_classic_process` matching to actual Antigravity app binaries to avoid false positives on subdirectories containing `\antigravity\`.
+  - Enable `rustls-tls-native-roots` in `am-core` for corporate SSL inspection proxies on Windows and switch `open::that` to `open::that_detached`.
+- **Configurable Quota Reset Time Display (`off` / `tooltip` / `full`)** ([PR #4436](https://github.com/lbjlaq/Antigravity-Manager/pull/4436), thanks to `@xin-code`):
+  - Add `quota_reset_time_mode` (`"off" | "tooltip" | "full"`, default `off`) to `UiStateConfig` in `am-core` and a segmented selector in `am-gui` Settings.
+  - Support hover tooltip and full inline reset date/time + weekday badge + live SVG countdown ring across 13 UI languages with zero timer overhead when `off`.
+
+### 中文
+
+- **修复 Windows 切号 `credential-user-scope` 残留与重启竞态**（[Issue #4435](https://github.com/lbjlaq/Antigravity-Manager/issues/4435)）：
+  - 在切回传统 `107` Slot 0（`removeUnified`）时同步清理系统凭据中的 `("gemini", "credential-user-scope")`，避免残留状态导致 `unauthorized_client`。
+  - 在 `restart_host` 调用 `stop()` 后增加最多 5 秒（每 `100ms` 轮询）的进程退出等待，确保旧 Electron 进程完全释放单实例锁后再拉起新进程。
+- **修复 VS Code `agy` CLI 热切换、进程误判与 Windows 企业根证书信任**（[PR #4434](https://github.com/lbjlaq/Antigravity-Manager/pull/4434)，感谢 `@Dan32452`）：
+  - 在 `switch_cli_agy` 中清理过期 `credential-user-scope` 缓存并重启独立 `agy` 进程；VS Code 未运行时同步更新 `state.vscdb` 中的 `agy.onboarding` 状态。
+  - 收紧 `is_classic_process` 匹配规则，仅匹配真正的 Antigravity 应用二进制文件，避免路径含 `\antigravity\` 的子目录进程被误判。
+  - 为 `am-core` 启用 `rustls-tls-native-roots` 以支持 Windows 企业 SSL 代理，并将 `open::that` 替换为 `open::that_detached`。
+- **新增可配置的配额刷新时间显示（关闭 / 悬停提示 / 完全展示）**（[PR #4436](https://github.com/lbjlaq/Antigravity-Manager/pull/4436)，感谢 `@xin-code`）：
+  - 在 `am-core` 的 `UiStateConfig` 中新增 `quota_reset_time_mode`（`"off" | "tooltip" | "full"`，默认关闭），并在设置页提供三档分段选择器。
+  - 支持悬停气泡与行内完整刷新日期、周几标签及每秒更新的 SVG 倒计时圆环，补齐 13 份语言包，默认关闭时零额外定时器开销。
+
 ## am-v0.0.25 (2026-12-27)
 
 ### English

@@ -84,6 +84,15 @@ impl SwitchEngine {
         launch: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         stop();
+        let is_running = || match host {
+            "Antigravity" => Self::is_classic_running(),
+            "Antigravity IDE" => Self::is_ide_running(),
+            _ => false,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while is_running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         Self::apply_host_credentials(host, account, false)?;
         Self::clean_stale_session_caches();
         launch()

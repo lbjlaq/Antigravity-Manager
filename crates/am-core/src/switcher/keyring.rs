@@ -810,6 +810,12 @@ where
             err
         );
     }
+    if let Err(err) = delete_keyring("gemini", "credential-user-scope") {
+        tracing::warn!(
+            "[Keyring] Best-effort credential-user-scope cleanup warning: {}",
+            err
+        );
+    }
 
     Ok(ActiveSlot::Legacy)
 }
