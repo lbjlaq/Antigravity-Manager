@@ -621,7 +621,9 @@ mod tests {
                     std::sync::Arc<tokio::sync::RwLock<crate::proxy::ProxySecurityConfig>>,
                 >,
                  req: Request,
-                 next: Next| async move { ip_filter_with_security(&sec, req, next).await },
+                 next: Next| async move {
+                    ip_filter_with_security(&sec, req, next).await
+                },
             ));
 
         let mut req = Request::builder()
