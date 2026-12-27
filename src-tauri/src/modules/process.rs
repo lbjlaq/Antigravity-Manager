@@ -949,8 +949,9 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
             thread::sleep(Duration::from_millis(300));
         }
 
-        // Extra cleanup: 终止目标客户端对应的孤儿 language_server，防止端口/互斥锁占有阻塞重启。
-        sweep_orphan_language_servers(target_ide);
+        // Fall through to the unified exit-wait poll loop before sweeping orphan
+        // `language_server` processes so a still-exiting main process cannot respawn
+        // or race credential/slot updates.
     }
 
     #[cfg(target_os = "macos")]
@@ -1211,9 +1212,23 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
         }
     }
 
-    // Final check with polling retry window (max 3 seconds, 150ms interval) to tolerate OS cleanup latency
+    // Final check with polling retry window to tolerate OS cleanup latency.
+    // Windows `taskkill /F /T` can lag releasing processes/locks under load, so poll longer at 100ms.
     let final_check_start = std::time::Instant::now();
-    let final_check_timeout = Duration::from_secs(3);
+    let (final_check_timeout, final_check_interval, final_sweep_wait) =
+        if cfg!(target_os = "windows") {
+            (
+                Duration::from_secs(5),
+                Duration::from_millis(100),
+                Duration::from_millis(500),
+            )
+        } else {
+            (
+                Duration::from_secs(3),
+                Duration::from_millis(150),
+                Duration::from_millis(300),
+            )
+        };
 
     while final_check_start.elapsed() < final_check_timeout {
         if !is_antigravity_running(target_ide) {
@@ -1221,10 +1236,10 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
             crate::modules::logger::log_info("Antigravity closed successfully");
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(final_check_interval);
     }
 
-    // If still running after 3 seconds, perform one last sweep kill on all remaining PIDs
+    // If still running after the wait window, perform one last sweep kill on all remaining PIDs
     let remaining_pids = get_antigravity_pids(target_ide);
     if !remaining_pids.is_empty() {
         crate::modules::logger::log_warn(&format!(
@@ -1241,7 +1256,7 @@ pub fn close_antigravity(timeout_secs: u64, target_ide: Option<&str>) -> Result<
             #[cfg(not(target_os = "windows"))]
             let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
         }
-        thread::sleep(Duration::from_millis(300));
+        thread::sleep(final_sweep_wait);
     }
 
     if is_antigravity_running(target_ide) {
