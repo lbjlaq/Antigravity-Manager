@@ -377,7 +377,7 @@ am update                                         # 检查 antigravity-manager �
 | 子命令 | 别名 | 核心参数 / 选项 | 功能说明 |
 | :--- | :---: | :--- | :--- |
 | `am list` | `ls` | `--tag`, `--healthy`, `--sort`, `--json` | 列出所有账号及 `5h/7d` 双池配额（支持按 `quota\|priority\|last-used\|recent\|created\|email` 排序）。 |
-| `am current` | `whoami` | — | 查看 `App`、`IDE`、`ACP 插件`、`CLI` 四大宿主当前激活的账号。 |
+| `am current` | `whoami` | `--json` | 查看 `App`、`IDE`、`ACP 插件`、`CLI` 四大宿主当前激活的账号。 |
 | `am switch [acc]` | `use` | `-t/--target`, `--email`, `--auto`, `--strategy`, `--prefer`, `--tag`, `--restart` | 针对 `ide`、`app`、`plugin`、`cli` 或 `all` 执行热切或智能选号（策略支持 `max-quota\|least-used\|priority\|random`）。 |
 | `am login` | — | `-m/--manual` | 通过 Google OAuth 授权新增账号（`--manual` 适配无浏览器 SSH 环境）。 |
 | `am add` | — | `-t/--token <rt>`, `--tags a,b` | 直接使用 Google OAuth Refresh Token 录入账号并绑定初始标签。 |
