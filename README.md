@@ -381,7 +381,7 @@ am update                                         # Check for updates on the ant
 | `am switch [acc]` | `use` | `-t/--target`, `--email`, `--auto`, `--strategy`, `--prefer`, `--tag`, `--restart` | Switch account for `ide`, `app`, `plugin`, `cli`, or `all` (`--strategy max-quota\|least-used\|priority\|random`). |
 | `am login` | — | `-m/--manual` | Add account via official Google OAuth (`--manual` for headless/SSH servers). |
 | `am add` | — | `-t/--token <rt>`, `--tags a,b` | Add account directly using an existing Google OAuth Refresh Token. |
-| `am refresh [acc]` | `sync` | `[account]` | Refresh quota for a single account or omit argument to sync all accounts. |
+| `am refresh [acc]` | `sync` | `[account]` | Refresh quota for a single account or omit argument to sync all accounts. Exits with code `1` if the given account, or any enabled account in a full sync, was not refreshed. |
 | `am tag <acc>` | — | `add` \| `remove` (`rm`) \| `set` \| `list` (`ls`) | Add, remove, overwrite, or list tags on an account. |
 | `am disable <acc>` | — | `-r/--reason <text>` | Manually disable an account from smart-pick rotation. |
 | `am enable <acc>` | — | — | Re-enable a manually disabled account. |
