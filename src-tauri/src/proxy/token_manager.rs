@@ -3262,6 +3262,22 @@ impl TokenManager {
         Self::get_model_quota_from_json(account_path, model_name)
     }
 
+    fn ensure_protected_models_array(
+        account_json: &mut serde_json::Value,
+    ) -> Result<&mut Vec<serde_json::Value>, String> {
+        if account_json
+            .get("protected_models")
+            .and_then(|value| value.as_array())
+            .is_none()
+        {
+            account_json["protected_models"] = serde_json::Value::Array(Vec::new());
+        }
+        account_json
+            .get_mut("protected_models")
+            .and_then(|value| value.as_array_mut())
+            .ok_or_else(|| "protected_models is not an array".to_string())
+    }
+
     /// 触发配额保护，限制特定模型 (Issue #621)
     /// 返回 true 如果发生了改变
     async fn trigger_quota_protection(
@@ -3273,12 +3289,8 @@ impl TokenManager {
         threshold: i32,
         model_name: &str,
     ) -> Result<bool, String> {
-        // 1. 初始化 protected_models 数组（如果不存在）
-        if account_json.get("protected_models").is_none() {
-            account_json["protected_models"] = serde_json::Value::Array(Vec::new());
-        }
-
-        let protected_models = account_json["protected_models"].as_array_mut().unwrap();
+        // 1. 初始化 protected_models 数组（如果不存在或非数组）
+        let protected_models = Self::ensure_protected_models_array(account_json)?;
 
         // 2. 检查是否已存在
         if !protected_models
@@ -3298,19 +3310,13 @@ impl TokenManager {
             // 3. 写入磁盘
             let model_name_owned = model_name.to_string();
             update_account_json(account_path, move |latest| {
-                if latest
-                    .get("protected_models")
-                    .and_then(|value| value.as_array())
-                    .is_none()
-                {
-                    latest["protected_models"] = serde_json::Value::Array(Vec::new());
-                }
-                let protected_models = latest["protected_models"].as_array_mut().unwrap();
-                if !protected_models
-                    .iter()
-                    .any(|model| model.as_str() == Some(&model_name_owned))
-                {
-                    protected_models.push(serde_json::Value::String(model_name_owned));
+                if let Ok(protected_models) = Self::ensure_protected_models_array(latest) {
+                    if !protected_models
+                        .iter()
+                        .any(|model| model.as_str() == Some(&model_name_owned))
+                    {
+                        protected_models.push(serde_json::Value::String(model_name_owned));
+                    }
                 }
             })
             .await?;
@@ -17219,5 +17225,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_ensure_protected_models_array_handles_missing_null_and_non_array() {
+        let mut missing = serde_json::json!({});
+        let arr = TokenManager::ensure_protected_models_array(&mut missing).unwrap();
+        assert!(arr.is_empty());
+
+        let mut null_val = serde_json::json!({ "protected_models": null });
+        let arr = TokenManager::ensure_protected_models_array(&mut null_val).unwrap();
+        assert!(arr.is_empty());
+
+        let mut wrong_type = serde_json::json!({ "protected_models": "corrupted" });
+        let arr = TokenManager::ensure_protected_models_array(&mut wrong_type).unwrap();
+        assert!(arr.is_empty());
+
+        let mut existing = serde_json::json!({ "protected_models": ["gemini-2.5-pro"] });
+        let arr = TokenManager::ensure_protected_models_array(&mut existing).unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0], "gemini-2.5-pro");
     }
 }
