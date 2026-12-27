@@ -720,4 +720,111 @@ impl SwitchEngine {
         }
         Ok(())
     }
+
+    /// 更新指定 VS Code state.vscdb 中 `google.google-antigravity` 扩展的 onboarding 账号字段
+    pub(super) fn sync_vscode_extension_onboarding_to_db(
+        db_path: &Path,
+        email: &str,
+        is_gcp_tos: bool,
+    ) -> Result<bool> {
+        if !db_path.exists() {
+            return Ok(false);
+        }
+
+        let conn = Connection::open(db_path)?;
+        conn.busy_timeout(Duration::from_millis(2000))?;
+
+        let raw: String = match conn.query_row(
+            "SELECT value FROM ItemTable WHERE key = 'google.google-antigravity'",
+            [],
+            |row| row.get(0),
+        ) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut root: serde_json::Value = serde_json::from_str(&raw)?;
+        let Some(root_obj) = root.as_object_mut() else {
+            return Ok(false);
+        };
+
+        let storage = root_obj
+            .entry("antigravity-storage".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        let Some(storage_obj) = storage.as_object_mut() else {
+            return Ok(false);
+        };
+
+        let tos_str = if is_gcp_tos { "true" } else { "false" };
+        storage_obj.insert(
+            "agy.onboarding.lastLoginUsername".to_string(),
+            serde_json::json!(email),
+        );
+        storage_obj.insert(
+            "agy.onboarding.lastLoginIsGcpTos".to_string(),
+            serde_json::json!(tos_str),
+        );
+
+        let updated = serde_json::to_string(&root)?;
+        conn.execute(
+            "UPDATE ItemTable SET value = ?1 WHERE key = 'google.google-antigravity'",
+            [&updated],
+        )?;
+
+        Ok(true)
+    }
+
+    /// 在标准 VS Code 未运行时同步 `google.google-antigravity` 扩展的 onboarding 状态，
+    /// 避免下次打开 VS Code 切号后反复弹出 "One last thing before getting started..."
+    pub(super) fn sync_vscode_extension_onboarding(email: &str, is_gcp_tos: bool) {
+        if Self::is_vscode_running() {
+            tracing::debug!(
+                "[CLI] Skipping VS Code state.vscdb onboarding sync while VS Code is running"
+            );
+            return;
+        }
+
+        let base_dir: Option<PathBuf> = {
+            #[cfg(target_os = "macos")]
+            {
+                dirs::home_dir().map(|h| h.join("Library/Application Support"))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                dirs::config_dir()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                dirs::config_dir()
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            {
+                None
+            }
+        };
+
+        let Some(base) = base_dir else {
+            return;
+        };
+
+        let db_path = base
+            .join("Code")
+            .join("User")
+            .join("globalStorage")
+            .join("state.vscdb");
+        match Self::sync_vscode_extension_onboarding_to_db(&db_path, email, is_gcp_tos) {
+            Ok(true) => tracing::info!(
+                "[CLI] Synchronized VS Code extension onboarding state in {:?} for {}",
+                db_path,
+                email
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                "[CLI] Failed to sync VS Code extension onboarding state in {:?}: {}",
+                db_path,
+                e
+            ),
+        }
+    }
 }

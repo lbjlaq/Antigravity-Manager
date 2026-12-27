@@ -268,6 +268,25 @@ impl SwitchEngine {
         // 2. 同步写入 CLI 专属文件凭据（antigravity-cli/antigravity-oauth-token、oauth_creds.json、google_accounts.json、active_account.json）
         Self::write_to_file_credentials(account, true)?;
 
+        // 3. 清理旧会话 scope 缓存，防止切换后出现 credential-user-scope 冲突
+        Self::clean_stale_session_caches();
+
+        // 4. 若后台运行着 agy / agy.exe（如 VS Code 扩展拉起的后端），先干净终止并复写凭据，
+        // 让宿主以新凭据冷启动，避免热写触发 `loadCodeAssist: context canceled` 导致 UI 降级
+        let killed = Self::kill_running_agy_processes();
+        if killed > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = Self::sync_desktop_slots_for_host("agy", account, false);
+            let _ = Self::write_to_file_credentials(account, true);
+            Self::clean_stale_session_caches();
+        }
+
+        // 5. 若 VS Code 未运行，同步其 state.vscdb 中的 onboarding 账号标记，消除切号弹窗
+        Self::sync_vscode_extension_onboarding(
+            &account.email,
+            account.token.is_gcp_tos.unwrap_or(false),
+        );
+
         Ok(())
     }
 
@@ -1109,5 +1128,55 @@ mod tests {
             "c:\\users\\me\\bin\\agy.exe",
             "agy.exe"
         ));
+    }
+
+    #[test]
+    fn sync_vscode_extension_onboarding_updates_nested_json() {
+        let db_path = std::env::temp_dir().join(format!(
+            "am_vscode_onboarding_test_{}.vscdb",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let conn = Connection::open(&db_path).expect("create temp db");
+            conn.execute(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+                [],
+            )
+            .expect("create ItemTable");
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES ('google.google-antigravity', ?1)",
+                [r#"{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"old@example.com","keep":1}}"#],
+            )
+            .expect("insert extension state");
+        }
+
+        let updated = SwitchEngine::sync_vscode_extension_onboarding_to_db(
+            &db_path,
+            "new@example.com",
+            false,
+        )
+        .expect("sync ok");
+        assert!(updated);
+
+        let conn = Connection::open(&db_path).expect("reopen temp db");
+        let raw: String = conn
+            .query_row(
+                "SELECT value FROM ItemTable WHERE key = 'google.google-antigravity'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read updated value");
+        let val: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(
+            val["antigravity-storage"]["agy.onboarding.lastLoginUsername"],
+            "new@example.com"
+        );
+        assert_eq!(
+            val["antigravity-storage"]["agy.onboarding.lastLoginIsGcpTos"],
+            "false"
+        );
+        assert_eq!(val["antigravity-storage"]["keep"], 1);
+
+        let _ = fs::remove_file(&db_path);
     }
 }
