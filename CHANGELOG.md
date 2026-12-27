@@ -3,6 +3,26 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.9-beta.1 (2026-12-27)**:
+        -   **[版本序列修正] 预览版标签由 `v5.0.8-beta.*` 衔接至 `v5.0.9-beta.1`**:
+            -   **SemVer 顺序修正**: 正式版 `v5.0.8` 已在 `main` 发布，自本次预览版起切换为 `v5.0.9-beta.1`（紧接 `v5.0.8-beta.11` 演进），避免预发布版本号低于已发布的 `v5.0.8` 正式版导致更新判定倒挂，并同步对齐 `Settings.tsx` 中的初始版本默认值。
+        -   **[企业配额与封禁自愈] 持证 Gemini Enterprise 账号在配额刷新、模型目录与封禁探针中统一保持企业轨 (Ref #4380; PR #4424, Thanks to @seaperson999)**:
+            -   **防误降级为个人账号**: 在 `loadCodeAssist` 触发 consumer 轨道重试前优先查询 `business_ai_code::lookup_license`，持有许可证的账号保留企业项目与 `ENTERPRISE` 等级；查询失败时保护已绑定自定义 GCP 项目的账号且不影响个人账号重试。
+            -   **企业模型目录与探针解锁**: 持证账号改取 `:fetchConfig` 的 `availableExperiences` 替换旧端点模型目录（保留共有模型已解析额度，异常时沿用上次快照）；封禁探针改走企业端点并优先选用目录推荐模型，解决因旧端点 403 锁定后无法解锁的问题。
+        -   **[双通道 OAuth 与切号体验] 双通道 `invalid_grant` 自动故障转移、终态停用与解除后台刷新阻塞切号 (PR #4401, Thanks to @Maotechh)**:
+            -   **双通道故障转移与终态识别**: 主 OAuth 通道返回 `invalid_grant` 时自动在同轨道独立副通道间故障转移并清理失效主槽位（严防跨 `is_gcp_tos` 轨混提）；全部通道确认 `invalid_grant` 时标记终态并一致停用，且 `prepare_account_for_switch` 不再对终态 `invalid_grant` 误写 10 分钟 `VALIDATION_REQUIRED` 锁。
+            -   **切号交互解阻与即时同步**: 移除 `Accounts` 与 `Dashboard` 中 `handleSwitch` 对全局 `loading` 的拦截（保留单次防连点守卫），避免后台刷新配额期间吞掉切号点击，并在切号成功与失败后静默刷新账号列表。
+        -   **[桌面外观与静默启动] 修复「跟随系统」锁死原生外观并恢复静默自启动门禁 (Fixes #4427; PR #4421, #4428, Thanks to @fxzer, @UnnamedPeople-Chin)**:
+            -   **系统主题持续跟随**: 解耦原生主题偏好同步与 DOM 视觉渲染，仅向 `set_window_theme` 传递配置偏好（`system` 映射为 `None`），通过主线程有界同步更新应用与各窗口主题偏好，根治 macOS `NSApplication.appearance`（及 Windows `preferred_theme`）被锁死导致不随系统深浅色切换与竞态回读的问题，并修复顶栏主题快捷按钮在 `system` 模式下的图标与切换逻辑（Fixes #4427, PR #4428）。
+            -   **修复静默自启动被击穿**: 移除 `ThemeManager` 挂载 100ms 后重复调用 `win.show()` 的逻辑，统一交由 `src/main.tsx` -> `show_main_window` 受 Rust `startup_quiet` 闩锁管理（PR #4421）。
+        -   **[网关并发、安全加固与稳定性] 释放 IP 过滤跨请求读锁、消除 `protected_models` panic 并加固调试日志与导入校验 (PR #4411, #4413, #4415, #4419, Thanks to @beerhunters)**:
+            -   **消除长连接读锁阻塞**: `ip_filter` 在读取白名单/黑名单配置标志后立即释放 `security.read().await` 读锁，避免白名单放行路径上的长 SSE 流与同步 SQLite 查询阻塞后续 `security.write().await` 配置热更新（PR #4415）。
+            -   **配额保护防 panic**: 新增 `ensure_protected_models_array` 处理缺失、`null` 或非数组脏数据，消除 `trigger_quota_protection` 中的 `.as_array_mut().unwrap()` panic（PR #4419）。
+            -   **调试日志权限与原子重写**: Unix 下新建调试载荷文件与 manifest 强制 `0o600` 私有权限，并将 `prune_manifest_entries` 改为通过 `write_atomic` 原子替换（PR #4411）。
+            -   **自定义 DB 导入路径校验**: `admin_import_custom_db` 经 `spawn_blocking` 执行路径规范化与普通文件校验，提前以 `400 Bad Request` 拒绝缺失路径、目录及非普通文件（PR #4413）。
+        -   **[统计分析重构] 混合查询复用小时尾部辅助逻辑 (Ref #4342, #4353, #4355, #4363, #4372, #4385, #4391, #4422; PR #4430, Thanks to @cubelikeplayDaniel)**:
+            -   **去冗余重构**: 在 `token_stats.rs` 中抽取 `hourly_tail_where` 与 `for_each_hourly_row` 并在 `query_aggregated_hybrid`、`query_account_stats_hybrid` 与 `query_account_trend_hybrid` 中统一复用，保持查询与错误处理语义不变。
+
     *   **v5.0.8-beta.11 (2026-12-26)**:
         -   **[账号管理与排序] 修复配额与重置时间排序、持久化排序状态并支持按周配额重置时间排序 (PR #4400, #4402, Thanks to @Maotechh)**:
             -   **排序与拖拽修复**: 修复配额/重置时间排序逻辑，持久化排序状态，并在子集筛选模式下保留拖拽排序顺序（PR #4400）。
