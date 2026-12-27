@@ -1075,15 +1075,17 @@ impl AntigravityManager {
                 .filter(|k| !k.is_empty())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_else(|| crate::auth::BUILTIN_STANDARD_CLIENT_KEY.to_string());
-            merged_channels.entry(old_key).or_insert(crate::types::ChannelTokenInfo {
-                access_token: acc.token.access_token.clone(),
-                refresh_token: acc.token.refresh_token.clone(),
-                expires_in: acc.token.expires_in,
-                token_type: acc.token.token_type.clone(),
-                expiry_timestamp: acc.token.expiry_timestamp,
-                id_token: acc.token.id_token.clone(),
-                is_gcp_tos: acc.token.is_gcp_tos,
-            });
+            merged_channels
+                .entry(old_key)
+                .or_insert(crate::types::ChannelTokenInfo {
+                    access_token: acc.token.access_token.clone(),
+                    refresh_token: acc.token.refresh_token.clone(),
+                    expires_in: acc.token.expires_in,
+                    token_type: acc.token.token_type.clone(),
+                    expiry_timestamp: acc.token.expiry_timestamp,
+                    id_token: acc.token.id_token.clone(),
+                    is_gcp_tos: acc.token.is_gcp_tos,
+                });
             let new_key = token_info
                 .oauth_client_key
                 .as_deref()

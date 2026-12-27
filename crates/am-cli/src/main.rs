@@ -2411,10 +2411,7 @@ fn handle_config(
     }
 
     if let Some(args_str) = launch_args {
-        cfg.launch_args = args_str
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
+        cfg.launch_args = args_str.split_whitespace().map(|s| s.to_string()).collect();
         modified = true;
         println!(
             "Launch args: {}",
