@@ -74,7 +74,6 @@ function Accounts() {
     deleteAccount,
     deleteAccounts,
     switchAccount,
-    loading,
     refreshQuota,
     toggleProxyStatus,
     reorderAccounts,
@@ -586,7 +585,7 @@ function Accounts() {
   );
 
   const handleSwitch = async (accountId: string, targetIde?: string) => {
-    if (loading || switchingAccountId) return;
+    if (switchingAccountId) return;
 
     setSwitchingAccountId(accountId);
     console.log("[Accounts] handleSwitch called for:", accountId, "targetIde:", targetIde);
