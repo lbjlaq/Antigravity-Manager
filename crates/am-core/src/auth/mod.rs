@@ -56,13 +56,20 @@ pub struct GoogleUserInfo {
 
 pub struct OAuthClient {
     client: reqwest::Client,
+    token_url: String,
 }
 
 impl OAuthClient {
     pub fn new() -> Self {
         Self {
             client: crate::runtime::shared_http_client().clone(),
+            token_url: GOOGLE_TOKEN_URL.to_string(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_token_url(client: reqwest::Client, token_url: String) -> Self {
+        Self { client, token_url }
     }
 
     /// 从用户粘贴的完整回调 URL 或裸授权码中提取并解码 code 参数
@@ -179,7 +186,7 @@ impl OAuthClient {
 
         let res = self
             .client
-            .post(GOOGLE_TOKEN_URL)
+            .post(&self.token_url)
             .form(&params)
             .send()
             .await?;
@@ -231,7 +238,7 @@ impl OAuthClient {
 
         let res = self
             .client
-            .post(GOOGLE_TOKEN_URL)
+            .post(&self.token_url)
             .form(&params)
             .send()
             .await
