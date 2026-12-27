@@ -84,8 +84,7 @@ impl SwitchEngine {
         launch: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         stop();
-        std::thread::sleep(Duration::from_millis(500));
-        let _ = Self::apply_host_credentials(host, account, false);
+        Self::apply_host_credentials(host, account, false)?;
         Self::clean_stale_session_caches();
         launch()
     }
@@ -262,14 +261,12 @@ impl SwitchEngine {
     pub fn switch_cli_agy(account: &crate::types::Account) -> Result<()> {
         tracing::info!("[CLI] Switching Antigravity CLI to {}", account.email);
 
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        Self::sync_unified_app_keyring(account)?;
+        // 1. 与 Classic / IDE 共享 slottedTokenStorage 双槽位语义同步系统 Keyring 与会话 marker
+        // （不触碰 jetski-standalone-oauth-token，仅当切回 107 时执行 removeUnified 清理残留 -unified 槽位）
+        Self::sync_desktop_slots_for_host("agy", account, false)?;
 
-        // 1. 同步写入 CLI 专属文件凭据（antigravity-cli/antigravity-oauth-token、oauth_creds.json、google_accounts.json、active_account.json）
+        // 2. 同步写入 CLI 专属文件凭据（antigravity-cli/antigravity-oauth-token、oauth_creds.json、google_accounts.json、active_account.json）
         Self::write_to_file_credentials(account, true)?;
-
-        // 2. 写入系统 Keyring
-        let _ = Self::write_to_system_keyring(account);
 
         Ok(())
     }
@@ -393,7 +390,7 @@ mod tests {
     use base64::{engine::general_purpose, Engine as _};
     use rusqlite::Connection;
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn make_test_account(email: &str, project_id: Option<&str>, is_gcp_tos: bool) -> Account {
         let json = serde_json::json!({
@@ -425,32 +422,55 @@ mod tests {
     }
 
     #[test]
-    fn unified_app_keyring_sync_preserves_metadata_and_rejects_failed_writes() {
+    fn unified_app_keyring_sync_preserves_metadata_and_rejects_legacy_cross_write() {
         use super::keyring::{
-            requires_unified_app_keyring, sync_unified_with, uses_unified_app_keyring,
+            requires_unified_app_keyring, sync_slotted_credentials_with, sync_unified_with,
+            uses_unified_app_keyring, ActiveSlot,
         };
         use std::cell::RefCell;
+
+        // 1. 纯 107 传统账号：当 unified marker 存在时，必须明确拒绝写进 Unified 槽位
+        let mut legacy_only = make_test_account("legacy@example.com", None, false);
+        legacy_only.token.oauth_client_key = Some("antigravity_enterprise".to_string());
+        let legacy_err = sync_unified_with(
+            &legacy_only,
+            true,
+            false,
+            || Ok(None),
+            |_| panic!("must not write 107 token into unified slot"),
+        )
+        .unwrap_err();
+        assert!(legacy_err.to_string().contains("107"));
+
+        // 2. 消费级 884 账号：支持创建与更新，且保留原有元数据
         let mut account = make_test_account("new@example.com", None, false);
-        // 旧个人通道在 unified marker 存在时也允许切换，并在槽位缺失时自动重建
-        account.token.oauth_client_key = Some("antigravity_enterprise".to_string());
-        let rebuilt = RefCell::new(None);
+        account.token.oauth_client_key = Some("antigravity_unified".to_string());
+
+        let created = RefCell::new(None);
         sync_unified_with(
             &account,
             true,
             false,
-            || Ok(rebuilt.borrow().clone()),
+            || Ok(created.borrow().clone()),
             |value| {
-                *rebuilt.borrow_mut() = Some(value.to_owned());
+                *created.borrow_mut() = Some(value.to_owned());
                 Ok(())
             },
         )
         .unwrap();
-        assert!(rebuilt.borrow().is_some());
-        // 使用 884354919052-... 通道时正常同步并保留原有元数据
-        account.token.oauth_client_key = Some("antigravity_unified".to_string());
+        let created_raw = created.borrow().clone().unwrap();
+        let created_json_str = created_raw
+            .strip_prefix("go-keyring-base64:")
+            .map(|b| String::from_utf8(general_purpose::STANDARD.decode(b).unwrap()).unwrap())
+            .unwrap_or(created_raw);
+        let created_val: serde_json::Value = serde_json::from_str(&created_json_str).unwrap();
+        assert_eq!(created_val["unified"], true);
+        assert_eq!(created_val["auth_method"], "consumer");
+
         let original = serde_json::json!({
             "token": {"access_token":"old", "refresh_token":"old", "extra":"keep"},
-            "id_token_email":"old@example.com", "unified":true, "writer_id":"client"
+            "id_token_email":"old@example.com", "unified":true, "writer_id":"client",
+            "auth_method": "enterprise_keep", "wif_provider": "wif-1"
         })
         .to_string();
         let state = RefCell::new(Some(original));
@@ -468,18 +488,37 @@ mod tests {
         let raw = state.borrow().clone().unwrap();
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(value["writer_id"], "client");
+        assert_eq!(value["auth_method"], "enterprise_keep");
+        assert_eq!(value["wif_provider"], "wif-1");
         assert_eq!(value["token"]["extra"], "keep");
         assert_eq!(value["token"]["refresh_token"], "1//test-refresh");
         assert_eq!(value["id_token_email"], "new@example.com");
-        assert!(sync_unified_with(
-            &account,
+
+        // 3. Decision 2: antigravity_gcp 新建不臆造 auth_method，更新已有条目保留既有字段
+        let mut gcp_account = make_test_account("gcp@corp.com", Some("proj-gcp"), true);
+        gcp_account.token.oauth_client_key = Some("antigravity_gcp".to_string());
+        let gcp_created = RefCell::new(None);
+        sync_unified_with(
+            &gcp_account,
             true,
             false,
-            || Ok(state.borrow().clone()),
-            |_| Ok(())
+            || Ok(gcp_created.borrow().clone()),
+            |value| {
+                *gcp_created.borrow_mut() = Some(value.to_owned());
+                Ok(())
+            },
         )
-        .is_ok());
-        assert!(sync_unified_with(&account, true, false, || Ok(None), |_| Ok(())).is_err());
+        .unwrap();
+        let gcp_raw = gcp_created.borrow().clone().unwrap();
+        let gcp_json_str = gcp_raw
+            .strip_prefix("go-keyring-base64:")
+            .map(|b| String::from_utf8(general_purpose::STANDARD.decode(b).unwrap()).unwrap())
+            .unwrap_or(gcp_raw);
+        let gcp_val: serde_json::Value = serde_json::from_str(&gcp_json_str).unwrap();
+        assert_eq!(gcp_val["unified"], true);
+        assert!(gcp_val.get("auth_method").is_none());
+
+        // 4. 失败校验路径
         assert!(sync_unified_with(
             &account,
             false,
@@ -488,25 +527,6 @@ mod tests {
             |_| panic!("must not write")
         )
         .is_ok());
-        assert!(sync_unified_with(
-            &account,
-            false,
-            true,
-            || Ok(None),
-            |_| panic!("must not write unified entry when absent")
-        )
-        .is_ok());
-        let marker_error = sync_unified_with(
-            &account,
-            true,
-            false,
-            || Ok(None),
-            |_| panic!("must not write unified entry when absent"),
-        )
-        .unwrap_err();
-        assert!(marker_error
-            .to_string()
-            .contains("antigravity-unified-session"));
         assert!(sync_unified_with(
             &account,
             true,
@@ -515,15 +535,6 @@ mod tests {
             |_| panic!("must not write")
         )
         .is_err());
-        assert!(!uses_unified_app_keyring("2.37.0"));
-        assert!(uses_unified_app_keyring("2.40.0"));
-        assert!(uses_unified_app_keyring("2.41.1"));
-        assert!(!requires_unified_app_keyring(Some("2.37.0"), true, false));
-        assert!(!requires_unified_app_keyring(Some("2.37.0"), false, true));
-        assert!(requires_unified_app_keyring(Some("2.40.0"), true, false));
-        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, true));
-        assert!(requires_unified_app_keyring(None, true, false));
-        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, false));
         assert!(sync_unified_with(
             &account,
             true,
@@ -540,6 +551,197 @@ mod tests {
             |_| Ok(())
         )
         .is_err());
+
+        // 5. 版本判定规则
+        assert!(!uses_unified_app_keyring("2.37.0"));
+        assert!(uses_unified_app_keyring("2.40.0"));
+        assert!(uses_unified_app_keyring("2.43.1"));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), true, false));
+        assert!(!requires_unified_app_keyring(Some("2.37.0"), false, true));
+        assert!(requires_unified_app_keyring(Some("2.40.0"), true, false));
+        assert!(!requires_unified_app_keyring(Some("2.40.0"), false, true));
+        assert!(requires_unified_app_keyring(None, true, false));
+
+        // 6. 端到端 slottedTokenStorage 互切状态机（884 <-> 107 <-> 双通道）
+        let gemini_dir =
+            std::env::temp_dir().join(format!("am-slotted-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&gemini_dir).unwrap();
+        let store: RefCell<std::collections::HashMap<(String, String), String>> =
+            RefCell::new(std::collections::HashMap::new());
+        let read_k = |s: &str, a: &str| Ok(store.borrow().get(&(s.into(), a.into())).cloned());
+        let write_k = |s: &str, a: &str, v: &str| {
+            store.borrow_mut().insert((s.into(), a.into()), v.into());
+            Ok(())
+        };
+        let del_k = |s: &str, a: &str| {
+            store.borrow_mut().remove(&(s.into(), a.into()));
+            Ok(())
+        };
+
+        // 先切到纯 884 Unified 账号（Antigravity 2.43.1）-> 写 Slot 1 + -unified 文件 + marker，清 Slot 0
+        let slot1 = sync_slotted_credentials_with(
+            &account,
+            Some(true),
+            &gemini_dir,
+            true,
+            false,
+            false,
+            read_k,
+            write_k,
+            del_k,
+        )
+        .unwrap();
+        assert_eq!(slot1, ActiveSlot::Unified);
+        assert!(gemini_dir.join("antigravity-unified-session").exists());
+        assert!(gemini_dir
+            .join("jetski-standalone-oauth-token-unified")
+            .exists());
+        assert!(store
+            .borrow()
+            .contains_key(&("gemini".into(), "antigravity-unified".into())));
+        assert!(!store
+            .borrow()
+            .contains_key(&("gemini".into(), "antigravity".into())));
+
+        // 再从 Unified 切入纯 107 传统账号（Issue #4431 核心场景）-> 写 Slot 0 + removeUnified 删净三件套
+        let slot0 = sync_slotted_credentials_with(
+            &legacy_only,
+            Some(true),
+            &gemini_dir,
+            true,
+            false,
+            false,
+            read_k,
+            write_k,
+            del_k,
+        )
+        .unwrap();
+        assert_eq!(slot0, ActiveSlot::Legacy);
+        assert!(!gemini_dir.join("antigravity-unified-session").exists());
+        assert!(!gemini_dir
+            .join("jetski-standalone-oauth-token-unified")
+            .exists());
+        assert!(!store
+            .borrow()
+            .contains_key(&("gemini".into(), "antigravity-unified".into())));
+        assert!(gemini_dir.join("jetski-standalone-oauth-token").exists());
+        assert!(store
+            .borrow()
+            .contains_key(&("gemini".into(), "antigravity".into())));
+
+        // 读取端按 marker 正确分流，不被残留 antigravity-unified 误导
+        store.borrow_mut().insert(
+            ("gemini".into(), "antigravity-unified".into()),
+            serde_json::json!({
+                "token": {"refresh_token": "1//stale-unified"},
+                "id_token_email": "stale@example.com"
+            })
+            .to_string(),
+        );
+        let active_when_unmarked = SwitchEngine::read_active_keyring_in_dir(&gemini_dir, |s, a| {
+            store
+                .borrow()
+                .get(&(s.into(), a.into()))
+                .and_then(|v| SwitchEngine::parse_credential_payload(v))
+        })
+        .unwrap();
+        assert_eq!(
+            active_when_unmarked.1.as_deref(),
+            Some("legacy@example.com")
+        );
+
+        // 双通道账号（主 107 + channel_tokens 含 884）在支持 Unified 的宿主上激活 Slot 1 并分别写 884/107
+        let mut dual = make_test_account("dual@example.com", None, false);
+        dual.token.oauth_client_key = Some("antigravity".to_string());
+        dual.token.refresh_token = "1//dual-107-rt".to_string();
+        let mut channels = std::collections::HashMap::new();
+        channels.insert(
+            crate::auth::BUILTIN_UNIFIED_CLIENT_KEY.to_string(),
+            crate::types::ChannelTokenInfo {
+                access_token: "ya29.dual-884".to_string(),
+                refresh_token: "1//dual-884-rt".to_string(),
+                expires_in: Some(3600),
+                token_type: Some("Bearer".to_string()),
+                expiry_timestamp: Some(1_900_000_000),
+                id_token: None,
+                is_gcp_tos: Some(false),
+            },
+        );
+        dual.token.channel_tokens = Some(channels);
+
+        let dual_slot = sync_slotted_credentials_with(
+            &dual,
+            Some(true),
+            &gemini_dir,
+            true,
+            false,
+            false,
+            read_k,
+            write_k,
+            del_k,
+        )
+        .unwrap();
+        assert_eq!(dual_slot, ActiveSlot::Unified);
+        assert!(gemini_dir.join("antigravity-unified-session").exists());
+        let unified_kr = store
+            .borrow()
+            .get(&("gemini".into(), "antigravity-unified".into()))
+            .cloned()
+            .unwrap();
+        assert!(unified_kr.contains("1//dual-884-rt"));
+        let legacy_kr = store
+            .borrow()
+            .get(&("gemini".into(), "antigravity".into()))
+            .cloned()
+            .unwrap();
+        assert!(legacy_kr.contains("1//dual-107-rt"));
+
+        // < 2.40.0 客户端若遇到纯 884 账号且无 107 通道，直接拒绝并报错
+        let old_client_err = sync_slotted_credentials_with(
+            &account,
+            Some(false),
+            &gemini_dir,
+            true,
+            false,
+            false,
+            read_k,
+            write_k,
+            del_k,
+        )
+        .unwrap_err();
+        assert!(old_client_err.to_string().contains("< 2.40.0"));
+
+        let _ = fs::remove_dir_all(&gemini_dir);
+    }
+
+    #[test]
+    fn stale_session_cache_paths_cover_win_linux_macos_and_case_variants() {
+        use super::keyring::collect_stale_session_cache_paths;
+
+        let home = Path::new("/home/dev");
+        let cfg = Path::new("/home/dev/.config");
+        let data = Path::new("/home/dev/.local/share");
+        let custom_ide = Path::new("/opt/custom/Antigravity IDE/User/globalStorage");
+        let paths = collect_stale_session_cache_paths(
+            Some(home),
+            Some(cfg),
+            Some(data),
+            None,
+            None,
+            Some(custom_ide),
+        );
+        assert!(paths.contains(&PathBuf::from(
+            "/home/dev/.config/antigravity/credential-user-scope"
+        )));
+        assert!(paths.contains(&PathBuf::from(
+            "/home/dev/.config/Antigravity/credential-user-scope"
+        )));
+        assert!(paths.contains(&PathBuf::from(
+            "/home/dev/.gemini/antigravity/credential-user-scope"
+        )));
+        assert!(paths.contains(&PathBuf::from(
+            "/opt/custom/Antigravity IDE/credential-user-scope"
+        )));
     }
 
     #[cfg(target_os = "macos")]
@@ -570,29 +772,24 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let mut account = make_test_account("new@example.com", None, false);
-        account.token.oauth_client_key = Some("antigravity_unified".to_string());
-        let unsupported =
-            SwitchEngine::sync_unified_app_keyring_in(&account, true, false, Some(&guard.0))
-                .unwrap_err();
-        assert!(unsupported
-            .to_string()
-            .contains("antigravity-unified-session"));
-        let absent = Command::new("security")
-            .args([
-                "find-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity-unified",
-                "-w",
-            ])
-            .arg(&guard.0)
-            .output()
-            .unwrap();
-        assert_eq!(absent.status.code(), Some(44));
 
-        let fixture = general_purpose::STANDARD.encode(r#"{"token":{"access_token":"old","refresh_token":"old"},"unified":true,"writer_id":"client"}"#);
+        // 1. 纯 107 账号在 Unified marker 激活时不得写入 macOS Unified Keychain
+        let mut legacy = make_test_account("legacy@example.com", None, false);
+        legacy.token.oauth_client_key = Some("antigravity_enterprise".to_string());
+        let rejected =
+            SwitchEngine::sync_unified_app_keyring_in(&legacy, true, false, Some(&guard.0))
+                .unwrap_err();
+        assert!(rejected.to_string().contains("107"));
+        assert!(
+            SwitchEngine::read_keyring_raw_in("gemini", "antigravity-unified", Some(&guard.0))
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. 更新带旧元数据（哪怕最初创建方式不同）的条目：保留 writer_id 且以 -A/-U 成功写入与读取
+        let fixture = general_purpose::STANDARD.encode(
+            r#"{"token":{"access_token":"old","refresh_token":"old"},"unified":true,"writer_id":"client"}"#,
+        );
         assert!(Command::new("security")
             .args([
                 "add-generic-password",
@@ -602,30 +799,41 @@ mod tests {
                 "antigravity-unified",
                 "-w",
                 &format!("go-keyring-base64:{}", fixture),
-                "-A"
             ])
             .arg(&guard.0)
             .status()
             .unwrap()
             .success());
+
+        let mut account = make_test_account("new@example.com", None, false);
+        account.token.oauth_client_key = Some("antigravity_unified".to_string());
         SwitchEngine::sync_unified_app_keyring_in(&account, true, false, Some(&guard.0)).unwrap();
-        let output = Command::new("security")
-            .args([
-                "find-generic-password",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity-unified",
-                "-w",
-            ])
-            .arg(&guard.0)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let raw = String::from_utf8(output.stdout).unwrap();
+
+        let raw =
+            SwitchEngine::read_keyring_raw_in("gemini", "antigravity-unified", Some(&guard.0))
+                .unwrap()
+                .unwrap();
         let parsed = SwitchEngine::parse_credential_payload(&raw).unwrap();
         assert_eq!(parsed.0.as_deref(), Some("1//test-refresh"));
         assert_eq!(parsed.1.as_deref(), Some("new@example.com"));
+        let decoded = String::from_utf8(
+            general_purpose::STANDARD
+                .decode(raw.trim().strip_prefix("go-keyring-base64:").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(decoded.contains("\"writer_id\":\"client\""));
+
+        // 3. 验证 delete_keyring_raw_in 能干净清理 Slot 1 并保持幂等
+        SwitchEngine::delete_keyring_raw_in("gemini", "antigravity-unified", Some(&guard.0))
+            .unwrap();
+        SwitchEngine::delete_keyring_raw_in("gemini", "antigravity-unified", Some(&guard.0))
+            .unwrap();
+        assert!(
+            SwitchEngine::read_keyring_raw_in("gemini", "antigravity-unified", Some(&guard.0))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

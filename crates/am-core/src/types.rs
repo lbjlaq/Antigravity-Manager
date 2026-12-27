@@ -166,6 +166,21 @@ pub struct Account {
 }
 
 impl Account {
+    /// 检查账号主令牌或任一关联子通道令牌是否匹配给定 `refresh_token`
+    pub fn matches_refresh_token(&self, trimmed_rt: &str) -> bool {
+        if trimmed_rt.is_empty() {
+            return false;
+        }
+        if self.token.refresh_token.trim() == trimmed_rt {
+            return true;
+        }
+        self.token.channel_tokens.as_ref().is_some_and(|channels| {
+            channels
+                .values()
+                .any(|c| c.refresh_token.trim() == trimmed_rt)
+        })
+    }
+
     /// 账号本身是否受限不可用（不包含旧版反代网关的 `proxy_disabled` 调度标记）
     pub fn is_restricted(&self) -> bool {
         self.disabled

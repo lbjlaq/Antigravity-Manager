@@ -529,35 +529,19 @@ impl StorageManager {
         let index_path = self.index_path();
         let mut index = self.read_index()?;
 
-        let unified_session_active = dirs::home_dir()
-            .map(|h| h.join(".gemini/antigravity-unified-session").exists())
-            .unwrap_or(false);
-
         index.current_account_id = Some(id.to_string());
         match target {
             "app" | "classic" => {
                 index.current_target_ide = Some("classic".to_string());
                 index.current_classic_account_id = Some(id.to_string());
-                if unified_session_active {
-                    index.current_ide_account_id = Some(id.to_string());
-                    index.current_agy_account_id = Some(id.to_string());
-                }
             }
             "ide" => {
                 index.current_target_ide = Some("ide".to_string());
                 index.current_ide_account_id = Some(id.to_string());
-                if unified_session_active {
-                    index.current_classic_account_id = Some(id.to_string());
-                    index.current_agy_account_id = Some(id.to_string());
-                }
             }
             "agy" | "cli" => {
                 index.current_target_ide = Some("agy".to_string());
                 index.current_agy_account_id = Some(id.to_string());
-                if unified_session_active {
-                    index.current_classic_account_id = Some(id.to_string());
-                    index.current_ide_account_id = Some(id.to_string());
-                }
             }
             "acp" | "plugin" => {
                 index.current_target_ide = Some("acp".to_string());
@@ -751,6 +735,31 @@ mod tests {
         let channels = saved.token.channel_tokens.unwrap();
         assert_eq!(channels["antigravity_unified"].access_token, "ch-at");
         assert_eq!(channels["antigravity_unified"].refresh_token, "ch-rt");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn set_active_account_id_keeps_hosts_isolated() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("am-storage-hosts-{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::with_dir(tmp_dir.clone()).unwrap();
+        let a1 = sample_account("id-app", "app@example.test");
+        let a2 = sample_account("id-ide", "ide@example.test");
+        let a3 = sample_account("id-agy", "agy@example.test");
+        storage.save_account(&a1).unwrap();
+        storage.save_account(&a2).unwrap();
+        storage.save_account(&a3).unwrap();
+
+        storage.set_active_account_id("app", "id-app").unwrap();
+        storage.set_active_account_id("ide", "id-ide").unwrap();
+        storage.set_active_account_id("agy", "id-agy").unwrap();
+
+        let (app_id, ide_id, acp_id, agy_id) = storage.get_active_account_ids().unwrap();
+        assert_eq!(app_id.as_deref(), Some("id-app"));
+        assert_eq!(ide_id.as_deref(), Some("id-ide"));
+        assert_eq!(acp_id, None);
+        assert_eq!(agy_id.as_deref(), Some("id-agy"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

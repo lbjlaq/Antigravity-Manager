@@ -685,9 +685,8 @@ impl SwitchEngine {
         account: &crate::types::Account,
         require_sqlite: bool,
     ) -> Result<()> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if app_folder == "Antigravity" || app_folder == "Antigravity IDE" {
-            Self::sync_unified_app_keyring(account)?;
+            Self::sync_desktop_slots_for_host(app_folder, account, true)?;
         }
 
         if let Some(ref profile) = account.device_profile {
@@ -715,8 +714,10 @@ impl SwitchEngine {
             }
         }
 
-        Self::write_to_system_keyring(account)?;
-        Self::write_to_file_credentials(account, false)?;
+        if app_folder != "Antigravity" && app_folder != "Antigravity IDE" {
+            Self::write_to_system_keyring(account)?;
+            Self::write_to_file_credentials(account, false)?;
+        }
         Ok(())
     }
 }

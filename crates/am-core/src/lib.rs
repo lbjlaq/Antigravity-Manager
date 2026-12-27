@@ -781,16 +781,12 @@ impl AntigravityManager {
                 .flatten()
                 .chain(summaries.iter().map(|s| s.id.as_str()))
             {
-                let credential = cache.entry(id.to_owned()).or_insert_with(|| {
-                    storage
-                        .get_account(id)
-                        .ok()
-                        .flatten()
-                        .map(|a| (a.token.refresh_token, a.id, a.email))
-                });
-                if let Some((token, account_id, email)) = credential {
-                    if token.trim() == trimmed {
-                        return Some((account_id.clone(), email.clone()));
+                let cached_acc = cache
+                    .entry(id.to_owned())
+                    .or_insert_with(|| storage.get_account(id).ok().flatten());
+                if let Some(acc) = cached_acc {
+                    if acc.matches_refresh_token(trimmed) {
+                        return Some((acc.id.clone(), acc.email.clone()));
                     }
                 }
             }
@@ -1228,26 +1224,40 @@ impl AntigravityManager {
 
     /// 从本地客户端 (Antigravity / Antigravity IDE / Keyring / CLI) 只读扫描并导入账号
     pub async fn import_accounts_from_local_db(&self) -> Result<Vec<Account>> {
-        let candidates: Vec<Option<String>> = tokio::task::spawn_blocking(|| {
-            vec![
+        let candidates: Vec<(String, Option<&'static str>)> = tokio::task::spawn_blocking(|| {
+            let mut list = switcher::SwitchEngine::read_desktop_import_tokens();
+            for rt in [
                 switcher::SwitchEngine::extract_refresh_token_from_sqlite("Antigravity"),
                 switcher::SwitchEngine::extract_refresh_token_from_sqlite("Antigravity IDE"),
-                switcher::SwitchEngine::read_system_keyring_credential().and_then(|(rt, _)| rt),
-                switcher::SwitchEngine::read_jetski_standalone_credential().and_then(|(rt, _)| rt),
                 switcher::SwitchEngine::read_cli_exclusive_credential().and_then(|(rt, _)| rt),
                 switcher::SwitchEngine::read_gemini_cli_fallback_credential()
                     .and_then(|(rt, _)| rt),
                 switcher::SwitchEngine::read_acp_plugin_credential().and_then(|(rt, _)| rt),
             ]
+            .into_iter()
+            .flatten()
+            {
+                list.push((rt, None));
+            }
+            list
         })
         .await
         .map_err(|e| anyhow!("Local DB scan task join error: {}", e))?;
 
-        let mut unique_tokens = Vec::new();
-        for rt in candidates.into_iter().flatten() {
+        let mut unique_tokens: Vec<(String, Option<&'static str>)> = Vec::new();
+        for (rt, hint) in candidates {
             let trimmed = rt.trim().to_string();
-            if !trimmed.is_empty() && !unique_tokens.contains(&trimmed) {
-                unique_tokens.push(trimmed);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((_, existing_hint)) =
+                unique_tokens.iter_mut().find(|(tok, _)| *tok == trimmed)
+            {
+                if existing_hint.is_none() && hint.is_some() {
+                    *existing_hint = hint;
+                }
+            } else {
+                unique_tokens.push((trimmed, hint));
             }
         }
 
@@ -1257,9 +1267,9 @@ impl AntigravityManager {
 
         let mut imported = Vec::new();
         let mut last_err: Option<anyhow::Error> = None;
-        for rt in unique_tokens {
+        for (rt, client_hint) in unique_tokens {
             match self
-                .add_account_by_token_with_client(&rt, vec![], None)
+                .add_account_by_token_with_client(&rt, vec![], client_hint)
                 .await
             {
                 Ok(acc) => imported.push(acc),
@@ -2152,5 +2162,28 @@ mod tests {
 
         assert_eq!(status.app_account.as_deref(), Some("app@gmail.com"));
         assert_eq!(status.agy_account.as_deref(), Some("cli@gmail.com"));
+    }
+
+    #[test]
+    fn find_account_tokens_include_channel_tokens() {
+        let acc: Account = serde_json::from_value(serde_json::json!({
+            "id": "dual-id",
+            "email": "dual@example.com",
+            "token": {
+                "access_token": "at-107",
+                "refresh_token": "1//rt-107",
+                "oauth_client_key": auth::BUILTIN_STANDARD_CLIENT_KEY,
+                "channel_tokens": {
+                    auth::BUILTIN_UNIFIED_CLIENT_KEY: {
+                        "access_token": "at-884",
+                        "refresh_token": "1//rt-884"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(acc.matches_refresh_token("1//rt-107"));
+        assert!(acc.matches_refresh_token("1//rt-884"));
+        assert!(!acc.matches_refresh_token("1//other"));
     }
 }

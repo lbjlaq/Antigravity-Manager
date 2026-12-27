@@ -127,17 +127,29 @@ impl SwitchEngine {
 
     /// 强制终止单个进程（Windows 用 taskkill /F /PID，Unix 用 kill -9）
     pub(super) fn force_kill_pid(pid: u32) {
+        Self::force_kill_pid_impl(pid, false);
+    }
+
+    fn force_kill_pid_impl(pid: u32, tree: bool) {
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
+            let pid_str = pid.to_string();
+            let mut args = vec!["/F"];
+            if tree {
+                args.push("/T");
+            }
+            args.push("/PID");
+            args.push(&pid_str);
             let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
+                .args(&args)
                 .creation_flags(0x08000000) // CREATE_NO_WINDOW
                 .output();
         }
 
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = tree;
             let _ = std::process::Command::new("kill")
                 .args(["-9", &pid.to_string()])
                 .output();
@@ -519,63 +531,112 @@ impl SwitchEngine {
         Self::wait_for_ide_language_server_respawn_excluding(timeout_secs, &[])
     }
 
-    /// 关闭经典版所有进程
-    pub fn kill_classic_app() {
+    fn is_ide_process_entry(pid: u32, name: &str, exe: &str, cmd: &str) -> bool {
+        if Self::is_manager_or_tools_process(pid, name, exe, cmd) {
+            return false;
+        }
+        is_antigravity_ide_str(name) || is_antigravity_ide_str(exe) || is_antigravity_ide_str(cmd)
+    }
+
+    fn kill_matching_processes_and_wait<F>(matcher: F, timeout: Duration)
+    where
+        F: Fn(u32, &str, &str, &str) -> bool,
+    {
         let mut sys = System::new();
         Self::refresh_processes_minimal(&mut sys, false);
 
-        for (pid, process) in sys.processes() {
-            let pid_u32 = pid.as_u32();
-            let name = process.name().to_string_lossy().to_lowercase();
-            let exe = process
-                .exe()
-                .map(|p| p.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let cmd = process
-                .cmd()
-                .iter()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ");
+        let collect_targets = |sys_ref: &System| -> (Vec<u32>, Vec<u32>) {
+            let mut roots = Vec::new();
+            let mut matched = Vec::new();
+            for (pid, process) in sys_ref.processes() {
+                let pid_u32 = pid.as_u32();
+                let name = process.name().to_string_lossy().to_lowercase();
+                let exe = process
+                    .exe()
+                    .map(|p| p.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let cmd = process
+                    .cmd()
+                    .iter()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(" ");
 
-            if Self::is_classic_process(pid_u32, &name, &exe, &cmd) {
+                if matcher(pid_u32, &name, &exe, &cmd) {
+                    matched.push(pid_u32);
+                    if !Self::is_helper_process(&name, &cmd, &exe) {
+                        roots.push(pid_u32);
+                    }
+                }
+            }
+            for desc_pid in Self::expand_descendants(sys_ref, &roots) {
+                if !matched.contains(&desc_pid) {
+                    if let Some(p) = sys_ref.process(sysinfo::Pid::from_u32(desc_pid)) {
+                        let name = p.name().to_string_lossy().to_lowercase();
+                        let exe = p
+                            .exe()
+                            .map(|v| v.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        let cmd = p
+                            .cmd()
+                            .iter()
+                            .map(|s| s.to_string_lossy().to_lowercase())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !Self::is_manager_or_tools_process(desc_pid, &name, &exe, &cmd) {
+                            matched.push(desc_pid);
+                        }
+                    }
+                }
+            }
+            (roots, matched)
+        };
+
+        let (roots, initial_matched) = collect_targets(&sys);
+        if initial_matched.is_empty() {
+            Self::invalidate_active_hosts_cache();
+            return;
+        }
+
+        // 先对主进程（Windows 下含 /T 进程树）发起终止，再补齐所有匹配到的子/孤儿进程
+        for &root_pid in &roots {
+            Self::force_kill_pid_impl(root_pid, true);
+        }
+        for &pid_u32 in &initial_matched {
+            if !roots.contains(&pid_u32) {
                 Self::force_kill_pid(pid_u32);
+            }
+        }
+
+        // 有界轮询，确保主进程、Electron Helper 与 language_server/agy 彻底退出并释放单实例锁
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(80));
+            Self::refresh_processes_minimal(&mut sys, false);
+            let (rem_roots, remaining) = collect_targets(&sys);
+            if remaining.is_empty() {
+                break;
+            }
+            for &root_pid in &rem_roots {
+                Self::force_kill_pid_impl(root_pid, true);
+            }
+            for &pid_u32 in &remaining {
+                if !rem_roots.contains(&pid_u32) {
+                    Self::force_kill_pid(pid_u32);
+                }
             }
         }
         Self::invalidate_active_hosts_cache();
     }
 
-    /// 关闭 IDE 所有进程
+    /// 关闭经典版所有进程并有界等待彻底退出（跨平台避免单实例锁冲突与句柄抢跑）
+    pub fn kill_classic_app() {
+        Self::kill_matching_processes_and_wait(Self::is_classic_process, Duration::from_secs(4));
+    }
+
+    /// 关闭 IDE 所有进程并有界等待彻底退出
     pub fn kill_ide_app() {
-        let mut sys = System::new();
-        Self::refresh_processes_minimal(&mut sys, false);
-
-        for (pid, process) in sys.processes() {
-            let pid_u32 = pid.as_u32();
-            let name = process.name().to_string_lossy().to_lowercase();
-            let exe = process
-                .exe()
-                .map(|p| p.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let cmd = process
-                .cmd()
-                .iter()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            if Self::is_manager_or_tools_process(pid_u32, &name, &exe, &cmd) {
-                continue;
-            }
-
-            if is_antigravity_ide_str(&name)
-                || is_antigravity_ide_str(&exe)
-                || is_antigravity_ide_str(&cmd)
-            {
-                Self::force_kill_pid(pid_u32);
-            }
-        }
-        Self::invalidate_active_hosts_cache();
+        Self::kill_matching_processes_and_wait(Self::is_ide_process_entry, Duration::from_secs(4));
     }
 
     /// 根据特征匹配关闭单个进程（如 agy_acp_server）
@@ -612,21 +673,18 @@ impl SwitchEngine {
         Self::invalidate_active_hosts_cache();
     }
 
-    /// 从当前运行中的主进程按严格白名单采集需要保留的启动参数（如 `--remote-debugging-port`、`--user-data-dir`）
-    fn collect_inherited_launch_args(app_name: &str) -> Vec<String> {
+    /// 从当前运行中的主进程按严格白名单采集启动参数与真实可执行文件路径
+    fn collect_inherited_launch_info(app_name: &str) -> (Vec<String>, Option<PathBuf>) {
         let is_ide = app_name.contains("IDE");
         let mut sys = System::new();
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            ProcessRefreshKind::new()
-                .with_cmd(UpdateKind::OnlyIfNotSet)
-                .with_exe(UpdateKind::OnlyIfNotSet),
-        );
+        Self::refresh_processes_minimal(&mut sys, false);
 
+        let mut captured_exe: Option<PathBuf> = None;
         for process in sys.processes().values() {
             let name = process.name().to_string_lossy().to_lowercase();
-            let exe = process
-                .exe()
+            let exe_path = process.exe().map(|p| p.to_path_buf());
+            let exe = exe_path
+                .as_ref()
                 .map(|p| p.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             let cmd: Vec<String> = process
@@ -657,19 +715,102 @@ impl SwitchEngine {
                 continue;
             }
 
+            if captured_exe.is_none() {
+                if let Some(p) = exe_path.filter(|p| p.exists()) {
+                    captured_exe = Some(p);
+                }
+            }
             let extracted = extract_allowlisted_launch_args(&cmd);
             if !extracted.is_empty() {
-                return extracted;
+                return (extracted, captured_exe);
             }
         }
-        Vec::new()
+        (Vec::new(), captured_exe)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn resolve_macos_bundle_target(app_name: &str, captured_exe: Option<&PathBuf>) -> String {
+        if let Some(exe) = captured_exe {
+            for ancestor in exe.ancestors() {
+                if ancestor.extension().and_then(|e| e.to_str()) == Some("app") && ancestor.exists()
+                {
+                    return ancestor.to_string_lossy().into_owned();
+                }
+            }
+        }
+        if app_name.contains("IDE") {
+            "Antigravity IDE.app".to_string()
+        } else {
+            "Antigravity.app".to_string()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_linux_launch_bin(app_name: &str, captured_exe: Option<&PathBuf>) -> String {
+        let is_ide = app_name.contains("IDE");
+        if let Some(exe) = captured_exe {
+            if exe.is_file() {
+                return exe.to_string_lossy().into_owned();
+            }
+        }
+        let bin_names: &[&str] = if is_ide {
+            &["antigravity-ide", "antigravity_ide"]
+        } else {
+            &["antigravity", "Antigravity"]
+        };
+        let resolve_dir_or_file = |path: PathBuf| -> Option<String> {
+            if path.is_file() {
+                return Some(path.to_string_lossy().into_owned());
+            }
+            bin_names
+                .iter()
+                .map(|b| path.join(b))
+                .find(|candidate| candidate.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+
+        let cfg = crate::config::AppConfig::load();
+        let custom = if is_ide {
+            cfg.custom_paths.ide.as_deref()
+        } else {
+            cfg.custom_paths.app.as_deref()
+        };
+        if let Some(found) = custom
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .and_then(resolve_dir_or_file)
+        {
+            return found;
+        }
+        let target = if is_ide {
+            am_proxy::TargetApp::AntigravityIde
+        } else {
+            am_proxy::TargetApp::AntigravityApp
+        };
+        if let Ok(resolved) = am_proxy::resolve_target_binary(target) {
+            if resolved.is_file() {
+                return resolved.to_string_lossy().into_owned();
+            }
+        }
+        let version_target = if is_ide {
+            TargetHost::Ide
+        } else {
+            TargetHost::App
+        };
+        if let Some(found) =
+            crate::version::locate_target_executable(version_target).and_then(resolve_dir_or_file)
+        {
+            return found;
+        }
+        bin_names[0].to_string()
     }
 
     /// 跨平台优雅激活/唤起目标应用窗口至前台 (冷启动或前台聚焦，自动回收子进程防止 `<defunct>` 僵尸)
     pub(super) fn application_launcher(
         app_name: &'static str,
     ) -> Result<impl FnOnce() -> Result<()>> {
-        let inherited_args = Self::collect_inherited_launch_args(app_name);
+        let (inherited_args, captured_exe) = Self::collect_inherited_launch_info(app_name);
         let mut configured_args = crate::config::AppConfig::load().launch_args;
         if let Ok(env_args) = std::env::var("AM_LAUNCH_ARGS") {
             let parsed: Vec<String> = env_args.split_whitespace().map(|s| s.to_string()).collect();
@@ -681,12 +822,16 @@ impl SwitchEngine {
 
         #[cfg(windows)]
         let executable = {
-            let target = if app_name == "Antigravity IDE" {
-                am_proxy::TargetApp::AntigravityIde
+            if let Some(exe) = captured_exe.filter(|p| p.exists()) {
+                exe
             } else {
-                am_proxy::TargetApp::AntigravityApp
-            };
-            am_proxy::resolve_target_binary(target)?
+                let target = if app_name == "Antigravity IDE" {
+                    am_proxy::TargetApp::AntigravityIde
+                } else {
+                    am_proxy::TargetApp::AntigravityApp
+                };
+                am_proxy::resolve_target_binary(target)?
+            }
         };
         Ok(move || {
             #[cfg(windows)]
@@ -705,22 +850,21 @@ impl SwitchEngine {
                     .spawn()?;
             }
             #[cfg(not(windows))]
-            Self::activate_application(app_name, &launch_args);
+            Self::activate_application(app_name, &launch_args, captured_exe.as_ref());
             Ok(())
         })
     }
 
     #[cfg(not(windows))]
-    fn activate_application(app_name: &str, launch_args: &[String]) {
+    fn activate_application(
+        app_name: &str,
+        launch_args: &[String],
+        captured_exe: Option<&PathBuf>,
+    ) {
         #[cfg(target_os = "macos")]
         {
-            let is_ide = app_name.contains("IDE");
-            let target_bundle = if is_ide {
-                "Antigravity IDE.app"
-            } else {
-                "Antigravity.app"
-            };
-
+            // macOS 下 `open -a` 本身会唤醒并置前应用；避免再并发异步执行 osascript 触发双拉起竞态或 TCC 权限依赖
+            let target_bundle = Self::resolve_macos_bundle_target(app_name, captured_exe);
             let mut cmd = std::process::Command::new("open");
             cmd.env_remove("ELECTRON_RUN_AS_NODE");
             cmd.arg("-a").arg(target_bundle);
@@ -728,33 +872,23 @@ impl SwitchEngine {
                 cmd.arg("--args").args(launch_args);
             }
             crate::runtime::spawn_and_reap(cmd);
-
-            let target_app = if is_ide {
-                "Antigravity IDE"
-            } else {
-                "Antigravity"
-            };
-            let script = format!("tell application \"{}\" to activate", target_app);
-            let mut osa = std::process::Command::new("osascript");
-            osa.arg("-e").arg(&script);
-            crate::runtime::spawn_and_reap(osa);
         }
 
         #[cfg(target_os = "linux")]
         {
-            // 使用位置参数 `$1` 安全后台脱钩，1ms 内同步回收 `sh`，由 init 接管长期运行的 GUI 进程（零僵尸、零线程滞留）
-            let bin = app_name.to_lowercase();
+            let bin = Self::resolve_linux_launch_bin(app_name, captured_exe);
             let mut cmd = std::process::Command::new("sh");
-            cmd.args([
-                "-c",
-                "bin=\"$1\"; shift; \"$bin\" \"$@\" >/dev/null 2>&1 &",
-                "--",
-                &bin,
-            ])
-            .args(launch_args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            cmd.env_remove("ELECTRON_RUN_AS_NODE")
+                .args([
+                    "-c",
+                    "bin=\"$1\"; shift; nohup \"$bin\" \"$@\" >/dev/null 2>&1 &",
+                    "--",
+                    &bin,
+                ])
+                .args(launch_args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
             let _ = cmd.status();
         }
     }

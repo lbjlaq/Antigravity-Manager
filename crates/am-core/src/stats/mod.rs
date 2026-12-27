@@ -267,7 +267,7 @@ impl StatsEngine {
                 .and_then(|rt| {
                     accounts
                         .iter()
-                        .find(|a| a.token.refresh_token.trim() == rt.trim())
+                        .find(|a| a.matches_refresh_token(rt.trim()))
                         .map(|a| a.email.clone())
                 })
                 .or_else(|| {
@@ -280,7 +280,7 @@ impl StatsEngine {
                                 .and_then(|rt| {
                                     accounts
                                         .iter()
-                                        .find(|a| a.token.refresh_token.trim() == rt.trim())
+                                        .find(|a| a.matches_refresh_token(rt.trim()))
                                         .map(|a| a.email.clone())
                                 })
                                 .or(em_opt)

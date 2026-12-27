@@ -281,6 +281,14 @@ impl OAuthClient {
             .await
     }
 
+    fn fallback_client_key(primary_key: &str, primary_client_id: &str) -> &'static str {
+        if uses_flexible_api_scope(primary_key, primary_client_id) {
+            BUILTIN_STANDARD_CLIENT_KEY
+        } else {
+            BUILTIN_GCP_CLIENT_KEY
+        }
+    }
+
     /// 按指定客户端刷新 Access Token；若客户端不匹配则自动回退尝试另一内置官方客户端
     pub async fn refresh_access_token_with_client(
         &self,
@@ -288,11 +296,8 @@ impl OAuthClient {
         client_key: Option<&str>,
     ) -> Result<TokenInfo> {
         let primary = Self::resolve_client_credentials(client_key);
-        let fallback = if primary.0 == BUILTIN_GCP_CLIENT_KEY {
-            Self::resolve_client_credentials(Some(BUILTIN_STANDARD_CLIENT_KEY))
-        } else {
-            Self::resolve_client_credentials(Some(BUILTIN_GCP_CLIENT_KEY))
-        };
+        let fallback =
+            Self::resolve_client_credentials(Some(Self::fallback_client_key(primary.0, primary.1)));
 
         match self
             .refresh_with_credentials(refresh_token, primary.0, primary.1, primary.2, primary.3)
@@ -435,6 +440,26 @@ mod tests {
                 "Personal client must keep include_granted_scopes=true"
             );
         }
+    }
+
+    #[test]
+    fn fallback_client_key_switches_between_884_and_107_families() {
+        assert_eq!(
+            OAuthClient::fallback_client_key(BUILTIN_GCP_CLIENT_KEY, GCP_CLIENT_ID),
+            BUILTIN_STANDARD_CLIENT_KEY
+        );
+        assert_eq!(
+            OAuthClient::fallback_client_key(BUILTIN_UNIFIED_CLIENT_KEY, GCP_CLIENT_ID),
+            BUILTIN_STANDARD_CLIENT_KEY
+        );
+        assert_eq!(
+            OAuthClient::fallback_client_key("custom_key", GCP_CLIENT_ID),
+            BUILTIN_STANDARD_CLIENT_KEY
+        );
+        assert_eq!(
+            OAuthClient::fallback_client_key(BUILTIN_STANDARD_CLIENT_KEY, OFFICIAL_CLIENT_ID),
+            BUILTIN_GCP_CLIENT_KEY
+        );
     }
 
     fn parse_auth_scopes(auth_url: &url::Url) -> Vec<String> {
