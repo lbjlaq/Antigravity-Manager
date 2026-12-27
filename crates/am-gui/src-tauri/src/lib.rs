@@ -606,7 +606,7 @@ fn open_external_url(url: String) -> Result<(), String> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err("Only http:// and https:// URLs are allowed".to_string());
     }
-    open::that(&url).map_err(|e| format!("Failed to open browser URL: {}", e))
+    open::that_detached(&url).map_err(|e| format!("Failed to open browser URL: {}", e))
 }
 
 #[tauri::command]

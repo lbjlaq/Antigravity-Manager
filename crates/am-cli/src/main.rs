@@ -1710,7 +1710,7 @@ async fn handle_login(manager: &AntigravityManager, manual: bool) -> Result<()> 
     let acc = manager
         .login_via_oauth_loopback(|auth_url| {
             println!("Opening browser for authentication...");
-            if open::that(auth_url).is_err() {
+            if open::that_detached(auth_url).is_err() {
                 println!("Please open this URL manually:\n{}", auth_url);
             }
             println!("Waiting up to 120s for OAuth callback...");
