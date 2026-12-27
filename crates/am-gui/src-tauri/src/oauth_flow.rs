@@ -309,7 +309,7 @@ async fn finish_flow_with_manager(
     let auth_url = ensure_oauth_flow_prepared(app_handle, oauth_client_key).await?;
 
     if open_browser {
-        open::that(&auth_url).map_err(|e| format!("failed_to_open_browser: {}", e))?;
+        open::that_detached(&auth_url).map_err(|e| format!("failed_to_open_browser: {}", e))?;
     }
 
     let (mut code_rx, redirect_uri, client_key) = {
