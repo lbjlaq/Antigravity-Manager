@@ -74,14 +74,22 @@ impl SwitchEngine {
         {
             return false;
         }
+        let in_antigravity_dir = exe.contains("\\antigravity\\") || exe.contains("/antigravity/");
+        let is_antigravity_subdir_binary = in_antigravity_dir
+            && (name.contains("antigravity")
+                || name.contains("language_server")
+                || name.contains("crashpad")
+                || exe.contains("\\antigravity\\resources\\")
+                || exe.contains("/antigravity/resources/")
+                || exe.contains("\\antigravity\\helpers\\")
+                || exe.contains("/antigravity/helpers/"));
         exe.contains("antigravity.app")
             || cmd.contains("antigravity.app")
             || name == "antigravity"
             || name == "antigravity.exe"
             || exe.ends_with("/antigravity")
             || exe.ends_with("\\antigravity.exe")
-            || exe.contains("\\antigravity\\")
-            || exe.contains("/antigravity/")
+            || is_antigravity_subdir_binary
     }
 
     /// 跨平台判定是否为 language_server / agy 语言服务子进程
@@ -1210,5 +1218,45 @@ mod launch_args_tests {
                 "--lang=en".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn classic_process_ignores_non_app_subdirectories() {
+        assert!(!SwitchEngine::is_classic_process(
+            99999,
+            "node.exe",
+            "d:\\antigravity\\runtime\\nodejs\\node.exe",
+            "node.exe server.js",
+        ));
+        assert!(!SwitchEngine::is_classic_process(
+            99999,
+            "python.exe",
+            "d:\\antigravity\\runtime\\local-python\\python.exe",
+            "python.exe",
+        ));
+        assert!(!SwitchEngine::is_classic_process(
+            99999,
+            "agy.exe",
+            "d:\\antigravity\\data\\.gemini\\bin\\agy.exe",
+            "agy.exe --hub --hub-port=57165 --app_data_dir=antigravity",
+        ));
+        assert!(SwitchEngine::is_classic_process(
+            99999,
+            "agy.exe",
+            "d:\\antigravity\\apps\\antigravity\\resources\\bin\\agy.exe",
+            "agy.exe --hub",
+        ));
+        assert!(SwitchEngine::is_classic_process(
+            99999,
+            "antigravity.exe",
+            "d:\\antigravity\\apps\\antigravity\\antigravity.exe",
+            "antigravity.exe",
+        ));
+        assert!(SwitchEngine::is_classic_process(
+            99999,
+            "language_server_windows_x64.exe",
+            "d:\\antigravity\\apps\\antigravity\\resources\\app\\bin\\language_server_windows_x64.exe",
+            "language_server_windows_x64.exe",
+        ));
     }
 }
