@@ -749,6 +749,14 @@ pub async fn save_config(
         tracing::warn!("Failed to apply internal error log retention: {}", e);
     }
 
+    // 在跨窗口广播主题事件前先在主线程同步原生窗口/应用主题偏好，
+    // 确保收到 app://theme-changed / config://updated 时 macOS NSApp.appearance
+    // 与各窗口 current_theme 已经反映最新偏好（Fixes #4427）
+    #[cfg(not(target_os = "android"))]
+    if let Err(err) = sync_native_theme_on_main_thread(&app, &config.theme).await {
+        tracing::warn!("Failed to sync native theme after saving config: {}", err);
+    }
+
     // 通知所有窗口配置已更新，并跨窗口广播主题与语言变更
     let _ = app.emit("config://updated", ());
     let _ = app.emit(
@@ -1547,20 +1555,69 @@ pub async fn show_mini_view(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 设置窗口主题（用于同步 Windows 标题栏按钮颜色）
+/// 将配置中的主题偏好映射为 Tauri 原生主题。
+///
+/// 契约：只有显式 `"dark"` / `"light"` 才可覆盖系统外观；`"system"` 及其他回退值必须映射为
+/// `None`，以确保 macOS 恢复 `[NSApplication sharedApplication].appearance = nil`、Windows
+/// 恢复 `preferred_theme = None`，允许系统深浅色变更持续同步到窗口与 WebView（Fixes #4427）。
+#[cfg(not(target_os = "android"))]
+fn parse_tauri_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None, // system default
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn await_main_thread_theme_sync(
+    rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("Native theme update task dropped before completion".to_string()),
+        Err(_) => Err("Timed out waiting for native theme update on main thread".to_string()),
+    }
+}
+
+/// 在主线程同步应用原生应用与既有窗口的主题偏好，确保返回时 macOS `NSApp.appearance`
+/// 以及所有窗口的 `current_theme` / Windows `preferred_theme` 均已更新。
+#[cfg(not(target_os = "android"))]
+async fn sync_native_theme_on_main_thread(
+    app: &tauri::AppHandle,
+    theme: &str,
+) -> Result<(), String> {
+    let tauri_theme = parse_tauri_theme(theme);
+    let app_handle = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+
+    app.run_on_main_thread(move || {
+        app_handle.set_theme(tauri_theme);
+        let mut first_err: Option<String> = None;
+        for window in app_handle.webview_windows().values() {
+            if let Err(err) = window.set_theme(tauri_theme) {
+                if first_err.is_none() {
+                    first_err = Some(err.to_string());
+                }
+            }
+        }
+        let _ = tx.send(match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        });
+    })
+    .map_err(|e| e.to_string())?;
+
+    await_main_thread_theme_sync(rx, std::time::Duration::from_secs(2)).await
+}
+
+/// 设置窗口/应用主题偏好（"dark" | "light" | "system"）
 #[tauri::command]
 pub async fn set_window_theme(window: tauri::Window, theme: String) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     {
-        use tauri::Theme;
-
-        let tauri_theme = match theme.as_str() {
-            "dark" => Some(Theme::Dark),
-            "light" => Some(Theme::Light),
-            _ => None, // system default
-        };
-
-        window.set_theme(tauri_theme).map_err(|e| e.to_string())
+        sync_native_theme_on_main_thread(window.app_handle(), &theme).await
     }
     #[cfg(target_os = "android")]
     {
@@ -2749,5 +2806,61 @@ mod targeted_refresh_pedal_recovery_tests {
             Some(value) => std::env::set_var("ABV_DATA_DIR", value),
             None => std::env::remove_var("ABV_DATA_DIR"),
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod window_theme_tests {
+    use super::{await_main_thread_theme_sync, parse_tauri_theme};
+    use std::time::Duration;
+    use tauri::Theme;
+
+    #[test]
+    fn parse_tauri_theme_preserves_system_as_none() {
+        assert_eq!(parse_tauri_theme("dark"), Some(Theme::Dark));
+        assert_eq!(parse_tauri_theme(" DARK "), Some(Theme::Dark));
+        assert_eq!(parse_tauri_theme("light"), Some(Theme::Light));
+        assert_eq!(parse_tauri_theme(" Light "), Some(Theme::Light));
+        assert_eq!(parse_tauri_theme("system"), None);
+        assert_eq!(parse_tauri_theme("SYSTEM"), None);
+        assert_eq!(parse_tauri_theme(""), None);
+        assert_eq!(parse_tauri_theme("unexpected"), None);
+    }
+
+    #[test]
+    fn await_main_thread_theme_sync_handles_success_error_drop_and_timeout() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(Ok(())).unwrap();
+            assert_eq!(
+                await_main_thread_theme_sync(rx, Duration::from_millis(200)).await,
+                Ok(())
+            );
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(Err("boom".to_string())).unwrap();
+            assert_eq!(
+                await_main_thread_theme_sync(rx, Duration::from_millis(200)).await,
+                Err("boom".to_string())
+            );
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            drop(tx);
+            let dropped_err = await_main_thread_theme_sync(rx, Duration::from_millis(200))
+                .await
+                .unwrap_err();
+            assert!(dropped_err.contains("dropped"));
+
+            let (_tx, rx) = tokio::sync::oneshot::channel();
+            let timeout_err = await_main_thread_theme_sync(rx, Duration::from_millis(20))
+                .await
+                .unwrap_err();
+            assert!(timeout_err.contains("Timed out"));
+        });
     }
 }
