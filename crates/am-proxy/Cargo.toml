@@ -1,6 +1,6 @@
 [package]
 name = "am-proxy"
-version = "0.0.25"
+version = "0.0.26"
 edition = "2021"
 description = "Cross-platform No-TUN transparent proxy & launcher SDK for Antigravity"
 

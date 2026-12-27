@@ -392,7 +392,10 @@ mod tests {
         };
         let raw = serde_json::to_string(&cfg).unwrap();
         let restored: AppConfig = serde_json::from_str(&raw).unwrap();
-        assert_eq!(restored.ui_state.quota_reset_time_mode.as_deref(), Some("tooltip"));
+        assert_eq!(
+            restored.ui_state.quota_reset_time_mode.as_deref(),
+            Some("tooltip")
+        );
 
         let mut next = restored.ui_state;
         next.merge_from(UiStateConfig {
