@@ -3510,17 +3510,42 @@ fn write_to_file_credentials(
 fn read_from_file_credentials_from_dir(
     gemini_dir: &std::path::Path,
 ) -> Result<crate::modules::migration::ImportedOAuthState, String> {
-    // 1. 优先尝试从 Antigravity CLI (agy) 原生文件凭据或 Standalone 回退凭据读取
-    let candidate_paths = [
-        gemini_dir
-            .join("antigravity-cli")
-            .join("antigravity-oauth-token"),
-        gemini_dir.join("jetski-standalone-oauth-token"),
-    ];
-    for path in &candidate_paths {
+    let marker_exists = gemini_dir
+        .join(crate::modules::credential_contract::UNIFIED_SESSION_MARKER)
+        .is_file();
+    read_from_file_credentials_from_dir_for_slot(gemini_dir, marker_exists)
+}
+
+fn read_from_file_credentials_from_dir_for_slot(
+    gemini_dir: &std::path::Path,
+    marker_exists: bool,
+) -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    use crate::modules::credential_contract::{
+        STANDALONE_TOKEN_FILE, UNIFIED_STANDALONE_TOKEN_FILE,
+    };
+    let unified_key = Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY);
+    let legacy_key = Some("antigravity");
+
+    // 1. Strictly align file fallback order with native `slottedTokenStorage.active`:
+    //    when `antigravity-unified-session` exists, prefer Slot 1 (`-unified`) over Slot 0.
+    let cli_path = gemini_dir
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    let unified_path = gemini_dir.join(UNIFIED_STANDALONE_TOKEN_FILE);
+    let legacy_path = gemini_dir.join(STANDALONE_TOKEN_FILE);
+    let candidate_paths: Vec<(&std::path::Path, Option<&str>)> = if marker_exists {
+        vec![
+            (&unified_path, unified_key),
+            (&cli_path, None),
+            (&legacy_path, legacy_key),
+        ]
+    } else {
+        vec![(&cli_path, None), (&legacy_path, legacy_key)]
+    };
+    for (path, default_key) in candidate_paths {
         if path.exists() {
             if let Ok(content) = fs::read_to_string(path) {
-                if let Ok(state) = parse_keyring_payload(&content) {
+                if let Ok(state) = parse_keyring_payload_with_default_key(&content, default_key) {
                     return Ok(state);
                 }
             }
@@ -3548,6 +3573,7 @@ fn read_from_file_credentials_from_dir(
         refresh_token,
         is_gcp_tos: true,
         project_id: None,
+        oauth_client_key: None,
     })
 }
 
@@ -3567,17 +3593,29 @@ pub fn read_antigravity_cli_credentials() -> Vec<crate::modules::migration::Impo
 
     let cli_dir = home.join(".gemini").join("antigravity-cli");
     let candidate_files = [
-        cli_dir.join("antigravity-oauth-token"),
-        cli_dir.join("antigravity-oauth-token.antigravity.bak"),
-        cli_dir.join("antigravity-oauth-token.bak"),
-        home.join(".gemini").join("jetski-standalone-oauth-token"),
+        (cli_dir.join("antigravity-oauth-token"), None),
+        (
+            cli_dir.join("antigravity-oauth-token.antigravity.bak"),
+            None,
+        ),
+        (cli_dir.join("antigravity-oauth-token.bak"), None),
+        (
+            home.join(".gemini")
+                .join(crate::modules::credential_contract::UNIFIED_STANDALONE_TOKEN_FILE),
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY),
+        ),
+        (
+            home.join(".gemini")
+                .join(crate::modules::credential_contract::STANDALONE_TOKEN_FILE),
+            Some("antigravity"),
+        ),
     ];
 
     let mut seen_tokens = std::collections::HashSet::new();
-    for path in &candidate_files {
+    for (path, default_key) in &candidate_files {
         if path.exists() {
             if let Ok(content) = fs::read_to_string(path) {
-                if let Ok(state) = parse_keyring_payload(&content) {
+                if let Ok(state) = parse_keyring_payload_with_default_key(&content, *default_key) {
                     if !state.refresh_token.is_empty()
                         && seen_tokens.insert(state.refresh_token.clone())
                     {
@@ -3625,32 +3663,56 @@ fn verify_agy_credentials(expected: &str, stored: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn active_keyring_slot(marker_exists: bool) -> (&'static str, &'static str) {
+    use crate::modules::credential_contract::{LEGACY_KEYRING_ACCOUNT, UNIFIED_KEYRING_ACCOUNT};
+    if marker_exists {
+        (
+            UNIFIED_KEYRING_ACCOUNT,
+            crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY,
+        )
+    } else {
+        (LEGACY_KEYRING_ACCOUNT, "antigravity")
+    }
+}
+
 fn read_system_credentials(
     allow_file_fallback: bool,
     bypass_cache: bool,
 ) -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    use crate::modules::credential_contract::KEYRING_SERVICE;
+
     #[cfg(target_os = "windows")]
     let _ = bypass_cache;
 
+    // Mirror native `slottedTokenStorage.active`: select Slot 1 iff `antigravity-unified-session`
+    // exists, otherwise Slot 0 so a leftover Slot 1 entry never shadows an active legacy login.
+    let marker_exists = unified_marker_path().is_some_and(|p| p.is_file());
+    let (target_account, default_client_key) = active_keyring_slot(marker_exists);
+
     #[cfg(target_os = "macos")]
     {
-        let secret_str =
-            match read_macos_keychain_generic_password("gemini", "antigravity", bypass_cache) {
-                KeychainLookupOutcome::Found(secret) => secret,
-                KeychainLookupOutcome::NotFound | KeychainLookupOutcome::Denied(_) => {
-                    if allow_file_fallback {
-                        if let Ok(file_state) = read_from_file_credentials() {
-                            return Ok(file_state);
-                        }
+        let secret_str = match read_macos_keychain_generic_password(
+            KEYRING_SERVICE,
+            target_account,
+            bypass_cache,
+        ) {
+            KeychainLookupOutcome::Found(secret) => secret,
+            KeychainLookupOutcome::NotFound | KeychainLookupOutcome::Denied(_) => {
+                if allow_file_fallback {
+                    if let Ok(file_state) = read_from_file_credentials() {
+                        return Ok(file_state);
                     }
-                    return Err("No credential found in macOS Keychain".to_string());
                 }
-            };
+                return Err(format!(
+                    "No credential found in macOS Keychain for {KEYRING_SERVICE}:{target_account}"
+                ));
+            }
+        };
 
         let (payload_str, _) =
             crate::modules::credential_contract::decode_keyring_payload(&secret_str)?;
 
-        return parse_keyring_payload(&payload_str);
+        return parse_keyring_payload_with_default_key(&payload_str, Some(default_client_key));
     }
 
     #[cfg(target_os = "windows")]
@@ -3691,8 +3753,8 @@ fn read_system_credentials(
             fn CredFree(buffer: *mut std::ffi::c_void);
         }
 
-        let target = "gemini:antigravity";
-        let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
+        let target = format!("{KEYRING_SERVICE}:{target_account}");
+        let target_wide: Vec<u16> = std::ffi::OsStr::new(&target)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -3706,7 +3768,9 @@ fn read_system_credentials(
                         return Ok(file_state);
                     }
                 }
-                return Err("No credential found in Windows Credential Manager".to_string());
+                return Err(format!(
+                    "No credential found in Windows Credential Manager for {target}"
+                ));
             }
 
             let cred = &*cred_ptr;
@@ -3716,48 +3780,54 @@ fn read_system_credentials(
             );
             let payload_str = String::from_utf8_lossy(blob).to_string();
             CredFree(cred_ptr as *mut std::ffi::c_void);
+            let (decoded, _) =
+                crate::modules::credential_contract::decode_keyring_payload(&payload_str)?;
 
-            return parse_keyring_payload(&payload_str);
+            return parse_keyring_payload_with_default_key(&decoded, Some(default_client_key));
         }
     }
 
     #[cfg(target_os = "linux")]
     {
+        let attrs = ["service", KEYRING_SERVICE, "username", target_account];
         let outcome = system_keychain_coordinator().read_with(
-            "gemini",
-            "antigravity",
+            KEYRING_SERVICE,
+            target_account,
             bypass_cache,
-            || match Command::new("secret-tool")
-                .args(["lookup", "service", "gemini", "username", "antigravity"])
-                .output()
-            {
-                Ok(out) if out.status.success() => {
-                    KeychainLookupOutcome::Found(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            || {
+                let args =
+                    crate::modules::credential_contract::linux_secret_tool_lookup_args(&attrs);
+                match Command::new("secret-tool").args(&args).output() {
+                    Ok(out) if out.status.success() => KeychainLookupOutcome::Found(
+                        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    ),
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        classify_linux_secret_tool_failure(out.status.code(), &stderr)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        KeychainLookupOutcome::Denied(
+                            "Linux Secret Service utility 'secret-tool' not found (未检测到 secret-tool 工具).\n\
+                             Please install libsecret-tools to enable Keyring storage:\n\
+                             • Ubuntu / Debian: sudo apt install -y libsecret-tools\n\
+                             • Fedora / RHEL: sudo dnf install -y libsecret\n\
+                             • Arch Linux: sudo pacman -S libsecret"
+                                .to_string(),
+                        )
+                    }
+                    Err(e) => KeychainLookupOutcome::Denied(format!(
+                        "Failed to execute secret-tool: {}",
+                        e
+                    )),
                 }
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    classify_linux_secret_tool_failure(out.status.code(), &stderr)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    KeychainLookupOutcome::Denied(
-                        "Linux Secret Service utility 'secret-tool' not found (未检测到 secret-tool 工具).\n\
-                         Please install libsecret-tools to enable Keyring storage:\n\
-                         • Ubuntu / Debian: sudo apt install -y libsecret-tools\n\
-                         • Fedora / RHEL: sudo dnf install -y libsecret\n\
-                         • Arch Linux: sudo pacman -S libsecret"
-                            .to_string(),
-                    )
-                }
-                Err(e) => KeychainLookupOutcome::Denied(format!(
-                    "Failed to execute secret-tool: {}",
-                    e
-                )),
             },
         );
 
         match outcome {
             KeychainLookupOutcome::Found(payload_str) => {
-                return parse_keyring_payload(&payload_str)
+                let (decoded, _) =
+                    crate::modules::credential_contract::decode_keyring_payload(&payload_str)?;
+                return parse_keyring_payload_with_default_key(&decoded, Some(default_client_key));
             }
             KeychainLookupOutcome::NotFound => {
                 if allow_file_fallback {
@@ -3765,7 +3835,9 @@ fn read_system_credentials(
                         return Ok(file_state);
                     }
                 }
-                return Err("No credential found in Linux secret-tool".to_string());
+                return Err(format!(
+                    "No credential found in Linux secret-tool for {KEYRING_SERVICE}:{target_account}"
+                ));
             }
             KeychainLookupOutcome::Denied(reason) => {
                 if allow_file_fallback {
@@ -3787,6 +3859,13 @@ fn read_system_credentials(
 fn parse_keyring_payload(
     payload_str: &str,
 ) -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    parse_keyring_payload_with_default_key(payload_str, None)
+}
+
+fn parse_keyring_payload_with_default_key(
+    payload_str: &str,
+    default_client_key: Option<&str>,
+) -> Result<crate::modules::migration::ImportedOAuthState, String> {
     let json: serde_json::Value = serde_json::from_str(payload_str)
         .map_err(|e| format!("Failed to parse keyring payload JSON: {}", e))?;
 
@@ -3804,10 +3883,17 @@ fn parse_keyring_payload(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let oauth_client_key = if json.get("unified").and_then(|v| v.as_bool()) == Some(true) {
+        Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.to_string())
+    } else {
+        default_client_key.map(str::to_string)
+    };
+
     Ok(crate::modules::migration::ImportedOAuthState {
         refresh_token,
         is_gcp_tos: true,
         project_id,
+        oauth_client_key,
     })
 }
 
@@ -6271,5 +6357,96 @@ mod tests {
             std::fs::read_to_string(dir.path().join("jetski-standalone-oauth-token")).unwrap();
         let legacy_json: serde_json::Value = serde_json::from_str(&legacy_raw).unwrap();
         assert!(legacy_json.get("unified").is_none());
+    }
+
+    #[test]
+    fn marker_driven_reads_and_payload_client_key_detection() {
+        assert_eq!(
+            active_keyring_slot(true),
+            (
+                crate::modules::credential_contract::UNIFIED_KEYRING_ACCOUNT,
+                crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY
+            )
+        );
+        assert_eq!(
+            active_keyring_slot(false),
+            (
+                crate::modules::credential_contract::LEGACY_KEYRING_ACCOUNT,
+                "antigravity"
+            )
+        );
+
+        let clear = unified_linux_args::clear_args();
+        assert_eq!(
+            clear,
+            vec![
+                "clear",
+                "service",
+                "gemini",
+                "username",
+                "antigravity-unified"
+            ]
+        );
+        assert!(!clear.iter().any(|a| a.starts_with("--collection")));
+
+        let unified_payload = r#"{"token":{"refresh_token":"rt-u"},"unified":true}"#;
+        let parsed_unified =
+            parse_keyring_payload_with_default_key(unified_payload, Some("antigravity")).unwrap();
+        assert_eq!(parsed_unified.refresh_token, "rt-u");
+        assert_eq!(
+            parsed_unified.oauth_client_key.as_deref(),
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY)
+        );
+
+        let plain_payload = r#"{"token":{"refresh_token":"rt-l"}}"#;
+        let parsed_legacy =
+            parse_keyring_payload_with_default_key(plain_payload, Some("antigravity")).unwrap();
+        assert_eq!(parsed_legacy.refresh_token, "rt-l");
+        assert_eq!(
+            parsed_legacy.oauth_client_key.as_deref(),
+            Some("antigravity")
+        );
+
+        let parsed_no_default =
+            parse_keyring_payload_with_default_key(plain_payload, None).unwrap();
+        assert_eq!(parsed_no_default.oauth_client_key, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join(".gemini");
+        std::fs::create_dir_all(gemini.join("antigravity-cli")).unwrap();
+        std::fs::write(
+            gemini.join(crate::modules::credential_contract::UNIFIED_STANDALONE_TOKEN_FILE),
+            r#"{"token":{"refresh_token":"rt-slot1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            gemini.join(crate::modules::credential_contract::STANDALONE_TOKEN_FILE),
+            r#"{"token":{"refresh_token":"rt-slot0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            gemini
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token"),
+            r#"{"token":{"refresh_token":"rt-cli"}}"#,
+        )
+        .unwrap();
+
+        let slot1 = read_from_file_credentials_from_dir_for_slot(&gemini, true).unwrap();
+        assert_eq!(slot1.refresh_token, "rt-slot1");
+        assert_eq!(
+            slot1.oauth_client_key.as_deref(),
+            Some(crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY)
+        );
+
+        std::fs::remove_file(
+            gemini
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token"),
+        )
+        .unwrap();
+        let slot0 = read_from_file_credentials_from_dir_for_slot(&gemini, false).unwrap();
+        assert_eq!(slot0.refresh_token, "rt-slot0");
+        assert_eq!(slot0.oauth_client_key.as_deref(), Some("antigravity"));
     }
 }

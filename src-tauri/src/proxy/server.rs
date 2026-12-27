@@ -4808,7 +4808,7 @@ async fn admin_sync_account_from_db(
     })?;
 
     if let Some(acc) = curr_account {
-        if acc.token.refresh_token == db_refresh_token {
+        if acc.token.matches_refresh_token(&db_refresh_token) {
             return Ok(Json(None));
         }
     }
