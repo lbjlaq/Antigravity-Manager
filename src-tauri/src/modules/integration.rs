@@ -2576,7 +2576,8 @@ fn sync_unified_app_keyring(
         return Ok(());
     }
     let marker = unified_marker_path().ok_or("Cannot resolve Unified session home")?;
-    let host_uses_unified = detect_slotted_host_uses_unified(active_exe_path, is_ide, is_agy_cli);
+    let host_uses_unified =
+        detect_slotted_host_uses_unified(active_exe_path, is_ide, is_agy_cli).or(Some(true));
     sync_unified_session(&marker, host_uses_unified, || {
         #[cfg(target_os = "windows")]
         let res = sync_unified_app_keyring_windows(account);
@@ -2719,7 +2720,7 @@ fn sync_unified_app_keyring_windows(account: &crate::models::Account) -> Result<
 }
 
 #[cfg(target_os = "windows")]
-fn delete_unified_app_keyring_windows() -> Result<(), String> {
+fn delete_windows_generic_credential(target: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
 
     const CRED_TYPE_GENERIC: u32 = 1;
@@ -2730,7 +2731,7 @@ fn delete_unified_app_keyring_windows() -> Result<(), String> {
         fn CredDeleteW(target_name: *const u16, type_: u32, flags: u32) -> i32;
     }
 
-    let target_wide: Vec<u16> = std::ffi::OsStr::new("gemini:antigravity-unified")
+    let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -2740,7 +2741,19 @@ fn delete_unified_app_keyring_windows() -> Result<(), String> {
         if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
             return Ok(());
         }
-        return Err(format!("Cannot delete unified Windows credential: {}", err));
+        return Err(format!("Cannot delete Windows credential '{}': {}", target, err));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn delete_unified_app_keyring_windows() -> Result<(), String> {
+    delete_windows_generic_credential("gemini:antigravity-unified")?;
+    if let Err(err) = delete_windows_generic_credential("gemini:credential-user-scope") {
+        crate::modules::logger::log_warn(&format!(
+            "[Desktop] Best-effort credential-user-scope keyring cleanup warning: {}",
+            err
+        ));
     }
     Ok(())
 }
