@@ -1434,11 +1434,19 @@ fn apply_account_credentials(
             account.token.is_gcp_tos,
         );
 
-        // 1.2.2 同步 macOS / Windows Antigravity 2.40.0+ 统一凭据 (Ref #4269, #4283, #4312; PR #4280)
+        // 1.2.2 同步双槽位凭据（Slot 0 = 107，Slot 1 = 884）：
+        // Antigravity IDE 2.10+ 通过 ~/.gemini/bin/agy --hub --app_data_dir=antigravity
+        // 与 Classic Antigravity 2.40+ 共享同一套 slottedTokenStorage（Ref #4431）。
+        // - 持有 884 凭据时先写 Slot 1（失败则提前返回，不破坏运行中客户端），再写 Slot 0 兼容槽位；
+        // - 仅持有 107 凭据时先写 Slot 0，确认就绪后再执行 removeUnified 清理 Slot 1。
+        let unified_action =
+            resolve_unified_slot_action_for_host(account, active_exe_path, true, false);
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        sync_unified_app_keyring(account, active_exe_path)?;
+        if unified_action == UnifiedSlotAction::SaveUnified {
+            sync_unified_app_keyring(account, active_exe_path, true, false)?;
+        }
 
-        // 1.3 同步写入系统 Keyring (针对 IDE 2.6.0+ agy 后台语言服务鉴权真理源)
+        // 1.3 同步写入系统 Keyring (针对 IDE 2.6.0+ agy 后台语言服务鉴权真理源，Slot 0)
         if let Err(keyring_err) = write_to_system_keyring(account) {
             crate::modules::logger::log_warn(&format!(
                 "[Desktop] Warning: Failed to write system Keyring for IDE: {}",
@@ -1446,13 +1454,18 @@ fn apply_account_credentials(
             ));
         }
 
-        // 1.4 同步写入本地文件凭据回退 (~/.gemini/jetski-standalone-oauth-token 与 oauth_creds.json)
+        // 1.4 同步写入本地文件凭据回退 (~/.gemini/jetski-standalone-oauth-token[-unified] 与 oauth_creds.json)
         if let Err(file_err) = write_to_file_credentials(account, FileCredentialTarget::Shared) {
             crate::modules::logger::log_warn(&format!(
                 "[Desktop] Warning: Failed to write file credentials for IDE: {}",
                 file_err
             ));
         }
+
+        if unified_action == UnifiedSlotAction::RemoveUnified {
+            remove_unified_session();
+        }
+        clear_credential_user_scope();
 
         return Ok(());
     }
@@ -1519,9 +1532,15 @@ fn apply_account_credentials(
         account.token.is_gcp_tos,
     );
 
-    // 2.1.2 同步 macOS / Windows Antigravity 2.40.0+ 统一凭据 (Ref #4269, #4283, #4312; PR #4280)
+    // 2.1.2 同步双槽位凭据（Ref #4269, #4283, #4312, #4431）：
+    // 仅在目标账号真正持有 884 凭据时才写 Slot 1（saveUnified）；
+    // 纯 107 账号先完成 Slot 0 写入，随后执行 removeUnified 清理 Slot 1。
+    let unified_action =
+        resolve_unified_slot_action_for_host(account, active_exe_path, false, false);
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    sync_unified_app_keyring(account, active_exe_path)?;
+    if unified_action == UnifiedSlotAction::SaveUnified {
+        sync_unified_app_keyring(account, active_exe_path, false, false)?;
+    }
 
     // 2.2 双写同步：若经典版存储路径下存在 SQLite state.vscdb，执行数据库 Token 注入
     // 确保原生桌面端与扩展会话状态在所有 Antigravity 变体中保持严格一致 (Fixes #3829)
@@ -1620,17 +1639,68 @@ fn apply_account_credentials(
         }
     }
 
+    // Slot 0 已确认落盘后再执行 removeUnified，确保失败前不销毁既有可用会话。
+    if unified_action == UnifiedSlotAction::RemoveUnified {
+        remove_unified_session();
+    }
+    clear_credential_user_scope();
+
     Ok(())
 }
 
 fn unified_marker_path() -> Option<std::path::PathBuf> {
-    dirs::home_dir().map(|home| home.join(".gemini/antigravity-unified-session"))
+    dirs::home_dir().map(|home| {
+        home.join(".gemini")
+            .join(crate::modules::credential_contract::UNIFIED_SESSION_MARKER)
+    })
+}
+
+fn credential_user_scope_paths() -> Vec<std::path::PathBuf> {
+    crate::modules::credential_contract::credential_user_scope_candidates(
+        dirs::config_dir().as_deref(),
+        dirs::data_dir().as_deref(),
+    )
+}
+
+fn clear_credential_user_scope_paths(paths: &[std::path::PathBuf]) {
+    for path in paths {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Desktop] Failed to inspect credential-user-scope {:?}: {}",
+                    path, e
+                ));
+                continue;
+            }
+        };
+        let res = if meta.file_type().is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match res {
+            Ok(()) => crate::modules::logger::log_info(&format!(
+                "[Desktop] Cleared stale credential-user-scope at {:?}",
+                path
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => crate::modules::logger::log_warn(&format!(
+                "[Desktop] Failed to clear credential-user-scope {:?}: {}",
+                path, e
+            )),
+        }
+    }
+}
+
+fn clear_credential_user_scope() {
+    clear_credential_user_scope_paths(&credential_user_scope_paths());
 }
 
 fn unified_classic_session_markers_exist() -> (bool, bool) {
     let marker = unified_marker_path().is_some_and(|p| p.is_file());
-    let scope =
-        dirs::data_dir().is_some_and(|p| p.join("Antigravity/credential-user-scope").exists());
+    let scope = credential_user_scope_paths().iter().any(|p| p.exists());
     (marker, scope)
 }
 
@@ -1671,14 +1741,22 @@ fn execute_desktop_account_switch(
     ));
 
     if target_ide == Some("agy") {
+        let unified_action = resolve_unified_slot_action_for_host(account, None, false, true);
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        sync_unified_app_keyring(account, None)?;
+        if unified_action == UnifiedSlotAction::SaveUnified {
+            sync_unified_app_keyring(account, None, false, true)?;
+        }
         write_to_system_keyring(account)?;
         let _ = write_to_file_credentials(account, FileCredentialTarget::AgyCli);
+        if unified_action == UnifiedSlotAction::RemoveUnified {
+            remove_unified_session();
+        }
+        clear_credential_user_scope();
         // A successful write (or a file fallback) is not proof that the CLI
         // will read this account from the system credential store.
         let stored = read_from_system_keyring_only()?;
-        verify_agy_credentials(&account.token.refresh_token, &stored.refresh_token)?;
+        let expected_rt = expected_refresh_token_for_active_slot(account);
+        verify_agy_credentials(&expected_rt, &stored.refresh_token)?;
 
         if let Ok(storage_path) = device::get_storage_path(target_ide) {
             if let Some(ref profile) = account.device_profile {
@@ -1848,10 +1926,11 @@ fn execute_desktop_account_switch(
     }
 
     // Fail before closing a healthy client when its credential store is locked.
-    // Re-assert after exit as the host can save a stale session on shutdown.
+    // Never remove the active Slot 1 marker before closing a running client;
+    // `apply_account_credentials` runs `removeUnified` only after exit & Slot 0 write.
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    if unified_classic_session && running {
-        sync_unified_app_keyring(account, active_exe_path.as_deref())?;
+    if unified_classic_session && running && account.token.select_unified_channel().is_some() {
+        sync_unified_app_keyring(account, active_exe_path.as_deref(), is_ide, false)?;
     }
     if (unified_classic_session || !hot_switch) && running {
         process::close_antigravity(20, effective_target)?;
@@ -2001,9 +2080,153 @@ fn uses_unified_app_keyring(version: &str) -> bool {
     version::compare_version(version, "2.40.0") != std::cmp::Ordering::Less
 }
 
+/// Minimum verified `agy` CLI version embedding `slottedTokenStorage` (observed on 1.6.1).
+const MIN_UNIFIED_AGY_VERSION: &str = "1.6.0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnifiedSlotAction {
+    /// Target account holds an `884` grant and host supports `slottedTokenStorage`.
+    SaveUnified,
+    /// Target account only holds a legacy `107` grant; remove Slot 1 marker, file, and keyring item.
+    RemoveUnified,
+    /// Pre-2.40 host without an existing unified session marker; leave Slot 1 untouched.
+    Noop,
+}
+
+fn resolve_unified_slot_action(
+    has_unified_grant: bool,
+    host_uses_unified: Option<bool>,
+    marker_exists: bool,
+) -> UnifiedSlotAction {
+    if has_unified_grant {
+        if host_uses_unified.unwrap_or(marker_exists) {
+            UnifiedSlotAction::SaveUnified
+        } else {
+            UnifiedSlotAction::Noop
+        }
+    } else if marker_exists || host_uses_unified == Some(true) {
+        UnifiedSlotAction::RemoveUnified
+    } else {
+        UnifiedSlotAction::Noop
+    }
+}
+
+fn read_agy_cli_version_from_file(version_file: &std::path::Path) -> Option<String> {
+    let raw = fs::read_to_string(version_file).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn detect_slotted_host_uses_unified(
+    active_exe_path: Option<&std::path::Path>,
+    is_ide: bool,
+    is_agy_cli: bool,
+) -> Option<bool> {
+    if is_ide || is_agy_cli {
+        if let Some(home) = dirs::home_dir() {
+            if let Some(ver) =
+                read_agy_cli_version_from_file(&home.join(".gemini/bin/agy.version.json"))
+            {
+                return Some(
+                    version::compare_version(&ver, MIN_UNIFIED_AGY_VERSION)
+                        != std::cmp::Ordering::Less,
+                );
+            }
+        }
+    }
+    let classic_path = active_exe_path.filter(|p| !process::is_antigravity_ide_path(p));
+    version::get_antigravity_version_with_path(Some("classic"), classic_path)
+        .ok()
+        .map(|v| uses_unified_app_keyring(&v.short_version))
+}
+
+fn resolve_unified_slot_action_for_host(
+    account: &crate::models::Account,
+    active_exe_path: Option<&std::path::Path>,
+    is_ide: bool,
+    is_agy_cli: bool,
+) -> UnifiedSlotAction {
+    let marker_exists = unified_marker_path().is_some_and(|p| p.is_file());
+    let host_uses_unified = detect_slotted_host_uses_unified(active_exe_path, is_ide, is_agy_cli);
+    let has_unified_grant = account.token.select_unified_channel().is_some();
+    resolve_unified_slot_action(has_unified_grant, host_uses_unified, marker_exists)
+}
+
+/// Returns the refresh token expected in the currently active keyring slot after switching.
+fn expected_refresh_token_for_active_slot(account: &crate::models::Account) -> String {
+    let marker_exists = unified_marker_path().is_some_and(|p| p.is_file());
+    if marker_exists {
+        if let Some((_, ch)) = account.token.select_unified_channel() {
+            return ch.refresh_token;
+        }
+    }
+    account.token.refresh_token.clone()
+}
+
+fn remove_file_if_exists(path: &std::path::Path, label: &str) {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            crate::modules::logger::log_info(&format!("[Desktop] Removed {} at {:?}", label, path))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => crate::modules::logger::log_warn(&format!(
+            "[Desktop] Failed to remove {} at {:?}: {}",
+            label, path, e
+        )),
+    }
+}
+
+/// Mirror native `slottedTokenStorage.removeUnified`:
+/// 1. Delete `antigravity-unified-session` first so clients immediately route to Slot 0;
+/// 2. Delete `jetski-standalone-oauth-token-unified`;
+/// 3. Delete `gemini:antigravity-unified` from the system keyring (non-fatal warning on error).
+fn remove_unified_session_at(
+    gemini_dir: &std::path::Path,
+    delete_keyring: impl FnOnce() -> Result<(), String>,
+) {
+    use crate::modules::credential_contract::{
+        UNIFIED_SESSION_MARKER, UNIFIED_STANDALONE_TOKEN_FILE,
+    };
+    remove_file_if_exists(
+        &gemini_dir.join(UNIFIED_SESSION_MARKER),
+        "Unified session marker",
+    );
+    remove_file_if_exists(
+        &gemini_dir.join(UNIFIED_STANDALONE_TOKEN_FILE),
+        "Unified standalone token file",
+    );
+    if let Err(err) = delete_keyring() {
+        crate::modules::logger::log_warn(&format!(
+            "[Desktop] Failed to delete Unified keyring entry during removeUnified (marker already cleared): {}",
+            err
+        ));
+    }
+}
+
+fn remove_unified_session() {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    remove_unified_session_at(&home.join(".gemini"), || {
+        #[cfg(target_os = "windows")]
+        let res = delete_unified_app_keyring_windows();
+        #[cfg(target_os = "macos")]
+        let res = delete_unified_app_keyring_in(None);
+        #[cfg(target_os = "linux")]
+        let res = unified_linux::clear();
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        let res = Ok(());
+        res
+    });
+}
+
 fn sync_unified_session(
     marker: &std::path::Path,
-    version: Option<&str>,
+    host_uses_unified: Option<bool>,
     sync: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let exists = match marker.symlink_metadata() {
@@ -2012,7 +2235,7 @@ fn sync_unified_session(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(format!("Cannot inspect Unified session marker: {e}")),
     };
-    if !version.map(uses_unified_app_keyring).unwrap_or(exists) {
+    if !host_uses_unified.unwrap_or(exists) {
         return Ok(());
     }
     if !exists {
@@ -2029,13 +2252,10 @@ fn sync_unified_session(
             .create_new(true)
             .open(marker)
         {
-            Ok(_) => (),
+            Ok(_) => {}
             Err(e)
                 if e.kind() == std::io::ErrorKind::AlreadyExists
-                    && marker.symlink_metadata().is_ok_and(|m| m.is_file()) =>
-            {
-                ()
-            }
+                    && marker.symlink_metadata().is_ok_and(|m| m.is_file()) => {}
             Err(e) => return Err(format!("Cannot create Unified session marker: {e}")),
         }
     }
@@ -2059,15 +2279,19 @@ fn unified_app_payload(
         .get_mut("token")
         .and_then(|v| v.as_object_mut())
         .ok_or_else(|| "Unified credential has no token object".to_string())?;
-    // Unified sessions consume one complete grant. Never combine an alternate
-    // access token with the primary refresh token, expiry or ID token.
-    let primary = account.token.snapshot();
-    let selected = account
+    // Non-negotiable invariant (Ref #4431):
+    // Slot 1 MUST ONLY store an `884` Unified/GCP grant. Never fall back to a `107` primary token.
+    let (selected_key, selected) = account
         .token
-        .unified_channel()
-        .map(|(_, c)| c)
-        .unwrap_or(&primary);
-    tracing::debug!(target: "account_channels", "[channels] unified payload alternate={} remaining={}", account.token.unified_channel().is_some(), selected.expiry_timestamp - chrono::Utc::now().timestamp());
+        .select_unified_channel()
+        .ok_or_else(|| "Account does not hold a Unified (884) credential".to_string())?;
+    tracing::debug!(
+        target: "account_channels",
+        "[channels] unified payload key={} is_gcp_tos={} remaining={}",
+        selected_key,
+        selected.is_gcp_tos,
+        selected.expiry_timestamp - chrono::Utc::now().timestamp()
+    );
     if selected.refresh_token.trim().is_empty() || selected.access_token.trim().is_empty() {
         return Err("Incomplete Unified credentials".into());
     }
@@ -2094,6 +2318,7 @@ fn unified_app_payload(
         serde_json::to_value(&selected.id_token)
             .map_err(|e| format!("Failed to serialize id_token: {}", e))?,
     );
+    object.insert("unified".into(), serde_json::Value::Bool(true));
     let json = serde_json::to_string(&value)
         .map_err(|e| format!("Failed to serialize unified credential: {}", e))?;
     Ok(crate::modules::credential_contract::encode_keyring_payload(
@@ -2200,6 +2425,10 @@ mod unified_linux_args {
         crate::modules::credential_contract::linux_secret_tool_lookup_args(&ATTRIBUTES)
     }
 
+    pub(super) fn clear_args() -> Vec<String> {
+        crate::modules::credential_contract::linux_secret_tool_clear_args(&ATTRIBUTES)
+    }
+
     pub(super) fn store_with_fallback<F>(
         value: &str,
         mut write_collection: F,
@@ -2260,6 +2489,43 @@ mod unified_linux {
         }
         Ok(())
     }
+
+    pub(super) fn clear() -> Result<(), String> {
+        let mut cmd = Command::new("secret-tool");
+        cmd.args(unified_linux_args::clear_args());
+        let out = credential_command_output(cmd, None)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if out.status.code() == Some(1) && out.stderr.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "Unified Secret Service clear failed ({:?})",
+            out.status.code()
+        ))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn build_new_unified_keyring_template(
+    account: &crate::models::Account,
+    selected_key: &str,
+    selected: &crate::models::token::ChannelToken,
+    macos: bool,
+) -> String {
+    let mut obj = serde_json::Map::new();
+    // Only stamp `auth_method: "consumer"` for consumer Unified grants.
+    // For `antigravity_gcp` / `is_gcp_tos == true`, omit `auth_method` on fresh templates
+    // rather than fabricating an unverified enum literal (existing items keep their value).
+    if !selected.is_gcp_tos && selected_key != crate::modules::oauth::BUILTIN_GCP_CLIENT_KEY {
+        obj.insert("auth_method".into(), serde_json::json!("consumer"));
+    }
+    obj.insert("unified".into(), serde_json::json!(true));
+    obj.insert("id_token_email".into(), serde_json::json!(account.email));
+    obj.insert("token".into(), serde_json::json!({}));
+    let template = serde_json::Value::Object(obj).to_string();
+    crate::modules::credential_contract::encode_keyring_payload(&template, macos)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -2271,32 +2537,31 @@ fn sync_unified_with<F, W>(
 ) -> Result<(), String>
 where
     F: Fn() -> Result<Option<String>, String>,
-    W: Fn(&str) -> Result<(), String>,
+    W: Fn(&str, bool) -> Result<(), String>,
 {
+    let (selected_key, selected) = account
+        .token
+        .select_unified_channel()
+        .ok_or_else(|| "Account does not hold a Unified (884) credential".to_string())?;
     // Only an authoritative missing-item result permits creation. Decode
     // historical wrapped records on all platforms but never write a wrapper
     // to Windows Credential Manager or Linux Secret Service (#4354).
-    let old = read()?.unwrap_or_else(|| {
-        let template = serde_json::json!({
-            "auth_method": "consumer",
-            "unified": true,
-            "id_token_email": account.email,
-            "token": {}
-        })
-        .to_string();
-        crate::modules::credential_contract::encode_keyring_payload(&template, macos)
+    let existing = read()?;
+    let existed = existing.is_some();
+    let old = existing.unwrap_or_else(|| {
+        build_new_unified_keyring_template(account, selected_key, &selected, macos)
     });
     let updated = unified_app_payload(&old, account, macos)
         .map_err(|e| format!("Unsupported unified credential format: {}", e))?;
     if old.trim() != updated {
-        write(&updated)?;
+        write(&updated, existed)?;
     }
     let actual = read()?
         .ok_or_else(|| "Unified Keychain credential disappeared after writing".to_string())?;
     if actual.trim() != updated {
         return Err("Unified Keychain credential verification failed".to_string());
     }
-    tracing::debug!(target: "account_channels", "[channels] unified write verified");
+    tracing::debug!(target: "account_channels", "[channels] unified write verified (existed={})", existed);
     Ok(())
 }
 
@@ -2304,27 +2569,40 @@ where
 fn sync_unified_app_keyring(
     account: &crate::models::Account,
     active_exe_path: Option<&std::path::Path>,
+    is_ide: bool,
+    is_agy_cli: bool,
 ) -> Result<(), String> {
+    if account.token.select_unified_channel().is_none() {
+        return Ok(());
+    }
     let marker = unified_marker_path().ok_or("Cannot resolve Unified session home")?;
-    // A running IDE's version does not describe the classic App.
-    let classic_path = active_exe_path.filter(|p| !process::is_antigravity_ide_path(p));
-    let detected = version::get_antigravity_version_with_path(Some("classic"), classic_path).ok();
-    sync_unified_session(
-        &marker,
-        detected.as_ref().map(|v| v.short_version.as_str()),
-        || {
-            #[cfg(target_os = "windows")]
-            let res = sync_unified_app_keyring_windows(account);
-            #[cfg(target_os = "macos")]
-            let res = sync_unified_app_keyring_in(account, None);
-            #[cfg(target_os = "linux")]
-            let res =
-                sync_unified_with(account, false, unified_linux::lookup, unified_linux::store);
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            invalidate_system_keychain_cache("gemini", "antigravity-unified");
-            res
-        },
-    )
+    let host_uses_unified = detect_slotted_host_uses_unified(active_exe_path, is_ide, is_agy_cli);
+    sync_unified_session(&marker, host_uses_unified, || {
+        #[cfg(target_os = "windows")]
+        let res = sync_unified_app_keyring_windows(account);
+        #[cfg(target_os = "macos")]
+        let res = sync_unified_app_keyring_in(account, None);
+        #[cfg(target_os = "linux")]
+        let res = sync_unified_with(account, false, unified_linux::lookup, |val, _| {
+            unified_linux::store(val)
+        });
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        invalidate_system_keychain_cache(
+            crate::modules::credential_contract::KEYRING_SERVICE,
+            crate::modules::credential_contract::UNIFIED_KEYRING_ACCOUNT,
+        );
+        res?;
+        // Write Slot 1 file fallback before flipping the session marker.
+        if let Some(gemini_dir) = marker.parent() {
+            if let Err(err) = write_unified_standalone_token_to_dir(gemini_dir, account) {
+                crate::modules::logger::log_warn(&format!(
+                    "[Desktop] Failed to write Unified standalone token fallback: {}",
+                    err
+                ));
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -2410,7 +2688,7 @@ fn sync_unified_app_keyring_windows(account: &crate::models::Account) -> Result<
         result.map(Some)
     };
 
-    let write = |value: &str| -> Result<(), String> {
+    let write = |value: &str, _existed: bool| -> Result<(), String> {
         let secret = value.as_bytes();
         let cred = CREDENTIALW {
             flags: 0,
@@ -2440,19 +2718,48 @@ fn sync_unified_app_keyring_windows(account: &crate::models::Account) -> Result<
     sync_unified_with(account, false, read, write)
 }
 
+#[cfg(target_os = "windows")]
+fn delete_unified_app_keyring_windows() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    const ERROR_NOT_FOUND: i32 = 1168;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredDeleteW(target_name: *const u16, type_: u32, flags: u32) -> i32;
+    }
+
+    let target_wide: Vec<u16> = std::ffi::OsStr::new("gemini:antigravity-unified")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe { CredDeleteW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
+            return Ok(());
+        }
+        return Err(format!("Cannot delete unified Windows credential: {}", err));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn sync_unified_app_keyring_in(
     account: &crate::models::Account,
     keychain: Option<&std::path::Path>,
 ) -> Result<(), String> {
+    use crate::modules::credential_contract::{KEYRING_SERVICE, UNIFIED_KEYRING_ACCOUNT};
+
     let read = || -> Result<Option<String>, String> {
         let mut cmd = std::process::Command::new("security");
         cmd.args([
             "find-generic-password",
             "-s",
-            "gemini",
+            KEYRING_SERVICE,
             "-a",
-            "antigravity-unified",
+            UNIFIED_KEYRING_ACCOUNT,
             "-w",
         ]);
         if let Some(path) = keychain {
@@ -2472,7 +2779,18 @@ fn sync_unified_app_keyring_in(
             output.status.code()
         ))
     };
-    let write = |value: &str| -> Result<(), String> {
+    let write = |value: &str, existed: bool| -> Result<(), String> {
+        // Creating a brand-new item without `-A` (or unrestricted `SecAccessRef`) locks its
+        // ACL to `/usr/bin/security`, causing the signed `language_server` / `agy` binary to
+        // be rejected and fall back to file storage. Updating an existing item keeps `-U`
+        // without changing ACLs to avoid `SSKey::changeAcl` prompts/deadlocks (Ref #4431).
+        if !existed && keychain.is_none() {
+            return write_macos_keychain_generic_password(
+                KEYRING_SERVICE,
+                UNIFIED_KEYRING_ACCOUNT,
+                value,
+            );
+        }
         let escaped = value
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
@@ -2488,9 +2806,11 @@ fn sync_unified_app_keyring_in(
                 )
             })
             .unwrap_or_default();
+        let mode_flag = if existed { "-U " } else { "" };
+        let acl_flag = if existed { "" } else { " -A" };
         let input = format!(
-            "add-generic-password -U -s \"gemini\" -a \"antigravity-unified\" -w \"{}\"{}\n",
-            escaped, path
+            "add-generic-password {}-s \"{}\" -a \"{}\" -w \"{}\"{}{}\n",
+            mode_flag, KEYRING_SERVICE, UNIFIED_KEYRING_ACCOUNT, escaped, acl_flag, path
         );
         let mut cmd = std::process::Command::new("security");
         cmd.arg("-i");
@@ -2504,6 +2824,62 @@ fn sync_unified_app_keyring_in(
         Ok(())
     };
     sync_unified_with(account, true, read, write)
+}
+
+#[cfg(target_os = "macos")]
+fn delete_unified_app_keyring_in(keychain: Option<&std::path::Path>) -> Result<(), String> {
+    use crate::modules::credential_contract::{KEYRING_SERVICE, UNIFIED_KEYRING_ACCOUNT};
+
+    if let Some(path) = keychain {
+        let mut cmd = std::process::Command::new("security");
+        cmd.args([
+            "delete-generic-password",
+            "-s",
+            KEYRING_SERVICE,
+            "-a",
+            UNIFIED_KEYRING_ACCOUNT,
+        ])
+        .arg(path);
+        let output = credential_command_output(cmd, None)?;
+        if output.status.success() || output.status.code() == Some(44) {
+            return Ok(());
+        }
+        return Err(format!(
+            "Cannot delete unified Keychain credential (status {:?})",
+            output.status.code()
+        ));
+    }
+
+    let deleted_or_absent = macos_keychain_ffi::delete_generic_password_silent(
+        KEYRING_SERVICE,
+        UNIFIED_KEYRING_ACCOUNT,
+    );
+    if !deleted_or_absent
+        && macos_keychain_ffi::can_read_via_security_cli_without_prompt(
+            KEYRING_SERVICE,
+            UNIFIED_KEYRING_ACCOUNT,
+        )
+    {
+        let mut cmd = Command::new("/usr/bin/security");
+        cmd.args([
+            "delete-generic-password",
+            "-s",
+            KEYRING_SERVICE,
+            "-a",
+            UNIFIED_KEYRING_ACCOUNT,
+        ]);
+        let output = credential_command_output(cmd, None)?;
+        invalidate_system_keychain_cache(KEYRING_SERVICE, UNIFIED_KEYRING_ACCOUNT);
+        if output.status.success() || output.status.code() == Some(44) {
+            return Ok(());
+        }
+        return Err(format!(
+            "Cannot delete unified Keychain credential (status {:?})",
+            output.status.code()
+        ));
+    }
+    invalidate_system_keychain_cache(KEYRING_SERVICE, UNIFIED_KEYRING_ACCOUNT);
+    Ok(())
 }
 
 pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), String> {
@@ -2809,6 +3185,59 @@ pub(crate) fn serialize_standalone_credentials(
     serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())
 }
 
+pub(crate) fn serialize_unified_standalone_credentials(
+    account: &crate::models::Account,
+) -> Result<Vec<u8>, String> {
+    let (selected_key, selected) = account
+        .token
+        .select_unified_channel()
+        .ok_or_else(|| "Account does not hold a Unified (884) credential".to_string())?;
+    let expiry_secs = if selected.expiry_timestamp > 10_000_000_000 {
+        selected.expiry_timestamp / 1000
+    } else {
+        selected.expiry_timestamp
+    };
+    let expiry = chrono::DateTime::from_timestamp(expiry_secs, 0)
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let mut payload = serde_json::json!({
+        "token": {
+            "access_token": selected.access_token,
+            "token_type": "Bearer",
+            "refresh_token": selected.refresh_token,
+            "expiry": expiry,
+            "expires_in": selected.expires_in,
+        },
+        "id_token_email": account.email,
+        "unified": true,
+    });
+    if !selected.is_gcp_tos && selected_key != crate::modules::oauth::BUILTIN_GCP_CLIENT_KEY {
+        payload["auth_method"] = serde_json::Value::String("consumer".to_string());
+    }
+    if let Some(id_token) = &selected.id_token {
+        payload["id_token"] = serde_json::Value::String(id_token.clone());
+    }
+    serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())
+}
+
+fn write_unified_standalone_token_to_dir(
+    gemini_dir: &std::path::Path,
+    account: &crate::models::Account,
+) -> Result<(), String> {
+    if !gemini_dir.exists() {
+        std::fs::create_dir_all(gemini_dir)
+            .map_err(|e| format!("Failed to create .gemini directory: {}", e))?;
+    }
+    let payload = serialize_unified_standalone_credentials(account)?;
+    let path = gemini_dir.join(crate::modules::credential_contract::UNIFIED_STANDALONE_TOKEN_FILE);
+    crate::utils::fs::write_atomic_restricted(&path, &payload, 0o600)?;
+    crate::modules::logger::log_info(&format!(
+        "[Desktop] Successfully synced Unified fallback credentials to {:?} for: {}",
+        path, account.email
+    ));
+    Ok(())
+}
+
 /// 辅助方法：向指定目录同步写入本地文件凭据
 pub(crate) fn write_to_file_credentials_to_dir(
     gemini_dir: &std::path::Path,
@@ -2829,7 +3258,8 @@ pub(crate) fn write_to_file_credentials_to_dir(
 
     // 1. 同步写入 Standalone / IDE 语言服务原生降级凭据: ~/.gemini/jetski-standalone-oauth-token
     // 当系统 Keyring 不可用或超时时，agy 语言服务以此文件作为首要回退
-    let standalone_token_path = gemini_dir.join("jetski-standalone-oauth-token");
+    let standalone_token_path =
+        gemini_dir.join(crate::modules::credential_contract::STANDALONE_TOKEN_FILE);
     if target != FileCredentialTarget::WslCompanions {
         if let Err(e) = std::fs::write(&standalone_token_path, &agy_payload) {
             crate::modules::logger::log_warn(&format!(
@@ -2849,6 +3279,16 @@ pub(crate) fn write_to_file_credentials_to_dir(
                 "[Desktop] Successfully synced fallback credentials to ~/.gemini/jetski-standalone-oauth-token for: {}",
                 account.email
             ));
+        }
+
+        // 1.1 若账号持有 884 凭据，同时同步 Slot 1 文件回退 ~/.gemini/jetski-standalone-oauth-token-unified
+        if account.token.select_unified_channel().is_some() {
+            if let Err(e) = write_unified_standalone_token_to_dir(gemini_dir, account) {
+                crate::modules::logger::log_warn(&format!(
+                    "[Desktop] Failed to write jetski-standalone-oauth-token-unified: {}",
+                    e
+                ));
+            }
         }
     }
 
@@ -2999,7 +3439,14 @@ fn ensure_file_credentials_flushed(account: &crate::models::Account) {
         Some(h) => h.join(".gemini"),
         None => return,
     };
-    let token_path = gemini_dir.join("jetski-standalone-oauth-token");
+    let use_unified_file = unified_marker_path().is_some_and(|p| p.is_file())
+        && account.token.select_unified_channel().is_some();
+    let token_filename = if use_unified_file {
+        crate::modules::credential_contract::UNIFIED_STANDALONE_TOKEN_FILE
+    } else {
+        crate::modules::credential_contract::STANDALONE_TOKEN_FILE
+    };
+    let token_path = gemini_dir.join(token_filename);
 
     // 读取并验证文件是否包含新账号凭据
     let verified = std::fs::read_to_string(&token_path)
@@ -3728,12 +4175,20 @@ impl SystemIntegration for CliIntegration {
         target_ide: Option<&str>,
     ) -> Result<(), String> {
         if target_ide == Some("agy") {
+            let unified_action = resolve_unified_slot_action_for_host(account, None, false, true);
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-            sync_unified_app_keyring(account, None)?;
+            if unified_action == UnifiedSlotAction::SaveUnified {
+                sync_unified_app_keyring(account, None, false, true)?;
+            }
             write_to_system_keyring(account)?;
             let _ = write_to_file_credentials(account, FileCredentialTarget::AgyCli);
+            if unified_action == UnifiedSlotAction::RemoveUnified {
+                remove_unified_session();
+            }
+            clear_credential_user_scope();
             let stored = read_from_system_keyring_only()?;
-            verify_agy_credentials(&account.token.refresh_token, &stored.refresh_token)?;
+            let expected_rt = expected_refresh_token_for_active_slot(account);
+            verify_agy_credentials(&expected_rt, &stored.refresh_token)?;
 
             if let Ok(storage_path) = device::get_storage_path(target_ide) {
                 if let Some(ref profile) = account.device_profile {
@@ -3773,8 +4228,11 @@ impl SystemIntegration for CliIntegration {
             account.token.is_gcp_tos,
         );
 
+        let unified_action = resolve_unified_slot_action_for_host(account, None, is_ide, false);
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        sync_unified_app_keyring(account, None)?;
+        if unified_action == UnifiedSlotAction::SaveUnified {
+            sync_unified_app_keyring(account, None, is_ide, false)?;
+        }
         let _ = write_to_system_keyring(account);
         if let Ok(db_path) = db::get_db_path(effective_target) {
             if db_path.exists()
@@ -3803,6 +4261,10 @@ impl SystemIntegration for CliIntegration {
             FileCredentialTarget::HubDesktop
         };
         let _ = write_to_file_credentials(account, credential_target);
+        if unified_action == UnifiedSlotAction::RemoveUnified {
+            remove_unified_session();
+        }
+        clear_credential_user_scope();
         Ok(())
     }
 
@@ -5187,7 +5649,8 @@ mod tests {
             &account,
             false,
             || Ok(Some(state.borrow().clone())),
-            |v| {
+            |v, existed| {
+                assert!(existed);
                 *state.borrow_mut() = v.to_owned();
                 Ok(())
             },
@@ -5206,14 +5669,38 @@ mod tests {
     fn unified_session_activation_requires_a_verified_credential() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".gemini/antigravity-unified-session");
-        for version in [None, Some("2.39.9")] {
-            sync_unified_session(&path, version, || {
+        for host_uses_unified in [None, Some(false)] {
+            sync_unified_session(&path, host_uses_unified, || {
                 panic!("legacy slot must remain untouched")
             })
             .unwrap();
         }
-        assert!(sync_unified_session(&path, Some("2.40.0"), || Err("locked".into())).is_err());
+        assert!(sync_unified_session(&path, Some(true), || Err("locked".into())).is_err());
         assert!(!path.exists());
+
+        // Legacy-only 107 accounts must NEVER be written into Slot 1.
+        let legacy_107 = crate::models::TokenData::new(
+            "legacy-at".into(),
+            "legacy-rt".into(),
+            3600,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .with_oauth_client_key(Some("antigravity_enterprise".into()));
+        let legacy_account =
+            Account::new("legacy".into(), "legacy@example.invalid".into(), legacy_107);
+        assert!(sync_unified_with(
+            &legacy_account,
+            false,
+            || Ok(None),
+            |_, _| panic!("must not write legacy 107 token into Slot 1")
+        )
+        .is_err());
+
+        // Real 884 Unified accounts create Slot 1 with `auth_method: "consumer"` and activate the marker last.
         let t = crate::models::TokenData::new(
             "mock-at".into(),
             "mock-rt".into(),
@@ -5223,15 +5710,19 @@ mod tests {
             None,
             false,
             None,
-        );
+        )
+        .with_oauth_client_key(Some(
+            crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.into(),
+        ));
         let account = Account::new("example".into(), "test@example.invalid".into(), t);
         let state = std::cell::RefCell::new(None::<String>);
-        sync_unified_session(&path, Some("2.40.0"), || {
+        sync_unified_session(&path, Some(true), || {
             sync_unified_with(
                 &account,
                 false,
                 || Ok(state.borrow().clone()),
-                |payload| {
+                |payload, existed| {
+                    assert!(!existed);
                     assert!(!path.exists());
                     *state.borrow_mut() = Some(payload.into());
                     Ok(())
@@ -5248,7 +5739,7 @@ mod tests {
         fs::write(&path, "keep").unwrap();
         sync_unified_session(&path, None, || Ok(())).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
-        sync_unified_session(&path, Some("2.39.9"), || panic!("old host")).unwrap();
+        sync_unified_session(&path, Some(false), || panic!("old host")).unwrap();
         assert!(requires_unified_classic_full_restart(
             Some("classic"),
             false,
@@ -5256,6 +5747,178 @@ mod tests {
             false,
             false
         ));
+
+        // GCP 884 fresh template omits unverified `auth_method` while stamping `unified: true`.
+        let gcp_token = crate::models::TokenData::new(
+            "gcp-at".into(),
+            "gcp-rt".into(),
+            3600,
+            None,
+            Some("corp-project".into()),
+            None,
+            true,
+            None,
+        )
+        .with_oauth_client_key(Some(crate::modules::oauth::BUILTIN_GCP_CLIENT_KEY.into()));
+        let gcp_account = Account::new("gcp".into(), "gcp@example.invalid".into(), gcp_token);
+        let gcp_state = std::cell::RefCell::new(None::<String>);
+        sync_unified_with(
+            &gcp_account,
+            false,
+            || Ok(gcp_state.borrow().clone()),
+            |payload, existed| {
+                assert!(!existed);
+                *gcp_state.borrow_mut() = Some(payload.into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let gcp_saved: serde_json::Value =
+            serde_json::from_str(gcp_state.borrow().as_ref().unwrap()).unwrap();
+        assert!(gcp_saved.get("auth_method").is_none());
+        assert_eq!(gcp_saved["unified"], true);
+    }
+
+    #[test]
+    fn slotted_storage_action_matrix_and_remove_unified_ordering() {
+        assert_eq!(
+            resolve_unified_slot_action(true, Some(true), false),
+            UnifiedSlotAction::SaveUnified
+        );
+        assert_eq!(
+            resolve_unified_slot_action(true, None, true),
+            UnifiedSlotAction::SaveUnified
+        );
+        assert_eq!(
+            resolve_unified_slot_action(true, Some(false), false),
+            UnifiedSlotAction::Noop
+        );
+        assert_eq!(
+            resolve_unified_slot_action(true, Some(false), true),
+            UnifiedSlotAction::Noop
+        );
+        assert_eq!(
+            resolve_unified_slot_action(false, Some(true), false),
+            UnifiedSlotAction::RemoveUnified
+        );
+        assert_eq!(
+            resolve_unified_slot_action(false, None, true),
+            UnifiedSlotAction::RemoveUnified
+        );
+        assert_eq!(
+            resolve_unified_slot_action(false, Some(false), true),
+            UnifiedSlotAction::RemoveUnified
+        );
+        assert_eq!(
+            resolve_unified_slot_action(false, Some(false), false),
+            UnifiedSlotAction::Noop
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join(".gemini");
+        fs::create_dir_all(&gemini).unwrap();
+        let marker = gemini.join(crate::modules::credential_contract::UNIFIED_SESSION_MARKER);
+        let unified_file =
+            gemini.join(crate::modules::credential_contract::UNIFIED_STANDALONE_TOKEN_FILE);
+        let legacy_file = gemini.join(crate::modules::credential_contract::STANDALONE_TOKEN_FILE);
+        fs::write(&marker, b"").unwrap();
+        fs::write(&unified_file, b"{}").unwrap();
+        fs::write(&legacy_file, b"keep-slot-0").unwrap();
+
+        let deleted = std::cell::Cell::new(false);
+        remove_unified_session_at(&gemini, || {
+            // Marker and Slot 1 fallback file MUST be gone before keyring deletion runs.
+            assert!(!marker.exists());
+            assert!(!unified_file.exists());
+            deleted.set(true);
+            Ok(())
+        });
+        assert!(deleted.get());
+        assert_eq!(fs::read_to_string(&legacy_file).unwrap(), "keep-slot-0");
+
+        // `credential-user-scope` cleanup handles file, case-variant alias, directory, and missing entries.
+        let scope_file = dir.path().join("antigravity/credential-user-scope");
+        let scope_case_alias = dir.path().join("Antigravity/credential-user-scope");
+        let scope_dir = dir
+            .path()
+            .join("scope_dir_case/Antigravity/credential-user-scope");
+        let missing = dir.path().join("missing/credential-user-scope");
+        fs::create_dir_all(scope_file.parent().unwrap()).unwrap();
+        fs::write(&scope_file, b"u1234").unwrap();
+        fs::create_dir_all(&scope_dir).unwrap();
+        fs::write(scope_dir.join("child"), b"x").unwrap();
+        clear_credential_user_scope_paths(&[
+            scope_file.clone(),
+            scope_case_alias.clone(),
+            scope_dir.clone(),
+            missing,
+        ]);
+        assert!(!scope_file.exists());
+        assert!(!scope_case_alias.exists());
+        assert!(!scope_dir.exists());
+
+        // `agy.version.json` parsing helper
+        let ver_file = dir.path().join("agy.version.json");
+        fs::write(&ver_file, r#"{"version":"1.6.1"}"#).unwrap();
+        assert_eq!(
+            read_agy_cli_version_from_file(&ver_file).as_deref(),
+            Some("1.6.1")
+        );
+
+        // `write_to_file_credentials_to_dir` writes `-unified` only when account holds an 884 grant.
+        let file_dir = dir.path().join("file_slots");
+        let legacy_acc = Account::new(
+            "l".into(),
+            "l@example.invalid".into(),
+            crate::models::TokenData::new(
+                "at-107".into(),
+                "rt-107".into(),
+                3600,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .with_oauth_client_key(Some("antigravity_enterprise".into())),
+        );
+        write_to_file_credentials_to_dir(&file_dir, &legacy_acc, FileCredentialTarget::HubDesktop)
+            .unwrap();
+        assert!(file_dir
+            .join(crate::modules::credential_contract::STANDALONE_TOKEN_FILE)
+            .exists());
+        assert!(!file_dir
+            .join(crate::modules::credential_contract::UNIFIED_STANDALONE_TOKEN_FILE)
+            .exists());
+
+        let unified_acc = Account::new(
+            "u".into(),
+            "u@example.invalid".into(),
+            crate::models::TokenData::new(
+                "at-884".into(),
+                "rt-884".into(),
+                3600,
+                None,
+                None,
+                None,
+                false,
+                Some("id-884".into()),
+            )
+            .with_oauth_client_key(Some(
+                crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.into(),
+            )),
+        );
+        write_to_file_credentials_to_dir(&file_dir, &unified_acc, FileCredentialTarget::HubDesktop)
+            .unwrap();
+        let unified_raw = fs::read_to_string(
+            file_dir.join(crate::modules::credential_contract::UNIFIED_STANDALONE_TOKEN_FILE),
+        )
+        .unwrap();
+        let unified_json: serde_json::Value = serde_json::from_str(&unified_raw).unwrap();
+        assert_eq!(unified_json["unified"], true);
+        assert_eq!(unified_json["auth_method"], "consumer");
+        assert_eq!(unified_json["token"]["refresh_token"], "rt-884");
+        assert_eq!(unified_json["id_token"], "id-884");
     }
 
     #[cfg(target_os = "macos")]
@@ -5273,7 +5936,10 @@ mod tests {
             None,
             false,
             None,
-        );
+        )
+        .with_oauth_client_key(Some(
+            crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.into(),
+        ));
         let account =
             crate::models::Account::new("acc-1".to_string(), "new@example.com".to_string(), token);
 
@@ -5293,7 +5959,8 @@ mod tests {
             &account,
             true,
             || Ok(state.borrow().clone()),
-            |val| {
+            |val, existed| {
+                assert!(existed);
                 *state.borrow_mut() = Some(val.to_string());
                 Ok(())
             },
@@ -5319,7 +5986,7 @@ mod tests {
             &account,
             true,
             || Err("denied".into()),
-            |_| panic!("must not write on denied read")
+            |_, _| panic!("must not write on denied read")
         )
         .is_err());
 
@@ -5327,7 +5994,7 @@ mod tests {
             &account,
             true,
             || Ok(Some("invalid".into())),
-            |_| panic!("must not write"),
+            |_, _| panic!("must not write"),
         )
         .is_err());
 
@@ -5338,7 +6005,7 @@ mod tests {
             &account,
             true,
             || Ok(Some(r#"{"token":{}}"#.to_owned())),
-            |_| Err("denied".to_string()),
+            |_, _| Err("denied".to_string()),
         )
         .is_err());
 
@@ -5346,7 +6013,7 @@ mod tests {
             &account,
             true,
             || Ok(Some("{\"token\":{}}".into())),
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
         .is_err());
     }
@@ -5392,7 +6059,10 @@ mod tests {
             None,
             false,
             None,
-        );
+        )
+        .with_oauth_client_key(Some(
+            crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY.into(),
+        ));
         let account =
             crate::models::Account::new("acc-2".to_string(), "new@example.com".to_string(), token);
 
@@ -5411,7 +6081,7 @@ mod tests {
         assert_eq!(absent.status.code(), Some(44));
         let temp = tempfile::tempdir().unwrap();
         let marker = temp.path().join(".gemini/antigravity-unified-session");
-        sync_unified_session(&marker, Some("2.40.0"), || {
+        sync_unified_session(&marker, Some(true), || {
             sync_unified_app_keyring_in(&account, Some(&guard.0))
         })
         .unwrap();
@@ -5481,6 +6151,23 @@ mod tests {
         assert_eq!(parsed["id_token_email"], "new@example.com");
         assert_eq!(parsed["unified"], true);
         assert_eq!(parsed["writer_id"], "client");
+
+        // Verify `delete_unified_app_keyring_in` removes the item cleanly and is idempotent.
+        delete_unified_app_keyring_in(Some(&guard.0)).expect("delete should succeed");
+        delete_unified_app_keyring_in(Some(&guard.0)).expect("second delete should be idempotent");
+        let after_del = Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity-unified",
+                "-w",
+            ])
+            .arg(&guard.0)
+            .output()
+            .unwrap();
+        assert_eq!(after_del.status.code(), Some(44));
     }
     #[test]
     fn unified_linux_targets_login_collection_with_safe_fallback() {
