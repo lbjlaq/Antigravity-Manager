@@ -708,5 +708,14 @@
   "notice_unified_p2": "Cliquez sur le badge de canal personnel à côté d'un compte pour autoriser le canal Entreprise / Unifié en un clic (fusionné sous le même e-mail sans doublon).",
   "notice_unified_ack": "Compris (ne plus afficher)",
   "team_quota_payg": "Quota équipe / Paiement à l'usage",
-  "hover_for_details": "Survoler pour les détails"
+  "hover_for_details": "Survoler pour les détails",
+  "settings_show_quota_reset_time": "Afficher l’heure de réinitialisation du quota",
+  "settings_show_quota_reset_time_desc": "Afficher la date/heure de réinitialisation, le jour et le compte à rebours pour 5H / 7D dans Comptes (infobulle ou affichage complet)",
+  "quota_reset_countdown_title": "Compte à rebours du quota",
+  "quota_reset_remain_days": "Réinitialisation dans {{d}}j {{h}}h {{m}}m {{s}}s",
+  "quota_reset_remain_hms": "Réinitialisation dans {{h}}h {{m}}m {{s}}s",
+  "quota_reset_arrived": "Heure atteinte, en attente de synchronisation",
+  "settings_quota_reset_mode_off": "Désactivé",
+  "settings_quota_reset_mode_tooltip": "Infobulle",
+  "settings_quota_reset_mode_full": "Complet"
 }

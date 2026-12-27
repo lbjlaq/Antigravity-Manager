@@ -5,6 +5,7 @@ export type DashboardPickStrategy = 'max-quota' | 'expiring-soon' | 'tier-first'
 export type DashboardPoolPreference = 'balanced' | 'claude' | 'gemini';
 export type AccountsSortMode = 'health_default' | 'name_asc' | 'tier_desc' | 'custom';
 export type AccountsViewMode = 'table' | 'card';
+export type QuotaResetTimeMode = 'off' | 'tooltip' | 'full';
 
 export const VALID_TABS: readonly TabId[] = ['dashboard', 'accounts', 'stats', 'toolbox', 'settings'];
 const VALID_HOSTS: readonly HostTarget[] = ['app', 'ide', 'plugin', 'cli'];
@@ -22,6 +23,7 @@ const VALID_SORT_MODES: readonly AccountsSortMode[] = [
   'custom',
 ];
 const VALID_VIEW_MODES: readonly AccountsViewMode[] = ['table', 'card'];
+const VALID_QUOTA_RESET_MODES: readonly QuotaResetTimeMode[] = ['off', 'tooltip', 'full'];
 
 const STORAGE_KEYS = {
   pendingTab: 'am_pending_tab',
@@ -33,6 +35,7 @@ const STORAGE_KEYS = {
   accountsSortMode: 'am_accounts_sort_mode',
   accountsViewMode: 'am_accounts_view_mode',
   uiZoom: 'app-ui-zoom',
+  quotaResetTimeMode: 'am_quota_reset_time_mode',
 } as const;
 
 const PENDING_TAB_TTL_MS = 5_000;
@@ -195,6 +198,18 @@ export function saveUiZoom(zoom: number): void {
   schedulePatchUiState({ ui_zoom: zoom });
 }
 
+export function readStoredQuotaResetTimeMode(): QuotaResetTimeMode | null {
+  const saved = readLs(STORAGE_KEYS.quotaResetTimeMode);
+  return saved && VALID_QUOTA_RESET_MODES.includes(saved as QuotaResetTimeMode)
+    ? (saved as QuotaResetTimeMode)
+    : null;
+}
+
+export function saveQuotaResetTimeMode(mode: QuotaResetTimeMode): void {
+  writeLs(STORAGE_KEYS.quotaResetTimeMode, mode);
+  schedulePatchUiState({ quota_reset_time_mode: mode });
+}
+
 export interface HydratedUiState {
   lastTab: TabId | null;
   dashboardHost: HostTarget | null;
@@ -203,6 +218,7 @@ export interface HydratedUiState {
   accountsSortMode: AccountsSortMode | null;
   accountsViewMode: AccountsViewMode | null;
   uiZoom: number | null;
+  quotaResetTimeMode: QuotaResetTimeMode | null;
 }
 
 let hydratePromise: Promise<HydratedUiState | null> | null = null;
@@ -249,6 +265,11 @@ export function hydrateUiStateFromConfig(): Promise<HydratedUiState | null> {
           : null;
       const uiZoom =
         typeof ui.ui_zoom === 'number' && Number.isFinite(ui.ui_zoom) ? ui.ui_zoom : null;
+      const quotaResetTimeMode =
+        ui.quota_reset_time_mode &&
+        VALID_QUOTA_RESET_MODES.includes(ui.quota_reset_time_mode as QuotaResetTimeMode)
+          ? (ui.quota_reset_time_mode as QuotaResetTimeMode)
+          : null;
 
       // 仅在 localStorage 尚未有本地记录时回填，保证磁盘持久化兜底生效
       if (!readStoredLastTab() && lastTab) writeLs(STORAGE_KEYS.lastTab, lastTab);
@@ -268,6 +289,9 @@ export function hydrateUiStateFromConfig(): Promise<HydratedUiState | null> {
       if (!readLs(STORAGE_KEYS.uiZoom) && uiZoom !== null) {
         writeLs(STORAGE_KEYS.uiZoom, String(uiZoom));
       }
+      if (!readStoredQuotaResetTimeMode() && quotaResetTimeMode) {
+        writeLs(STORAGE_KEYS.quotaResetTimeMode, quotaResetTimeMode);
+      }
 
       return {
         lastTab,
@@ -277,6 +301,7 @@ export function hydrateUiStateFromConfig(): Promise<HydratedUiState | null> {
         accountsSortMode,
         accountsViewMode,
         uiZoom,
+        quotaResetTimeMode,
       };
     })
     .catch(() => null);

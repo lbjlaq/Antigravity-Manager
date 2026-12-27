@@ -598,5 +598,14 @@
   "notice_unified_p2": "انقر على شارة القناة الشخصية بجانب أي حساب لتفويض قناة المؤسسة / Unified بنقرة واحدة (يتم الدمج تحت نفس البريد الإلكتروني).",
   "notice_unified_ack": "فهمت (عدم الإظهار مجدداً)",
   "team_quota_payg": "حصة الفريق / الدفع حسب الاستخدام (PAYG)",
-  "hover_for_details": "مرر المؤشر لعرض التفاصيل"
+  "hover_for_details": "مرر المؤشر لعرض التفاصيل",
+  "settings_show_quota_reset_time": "إظهار وقت تجديد الحصة",
+  "settings_show_quota_reset_time_desc": "عرض تاريخ ووقت التجديد ووسم اليوم والعد التنازلي لـ 5H / 7D في الحسابات (تلميح عند التمرير أو عرض كامل)",
+  "quota_reset_countdown_title": "العد التنازلي لتجديد الحصة",
+  "quota_reset_remain_days": "يتجدد خلال {{d}}ي {{h}}س {{m}}د {{s}}ث",
+  "quota_reset_remain_hms": "يتجدد خلال {{h}}س {{m}}د {{s}}ث",
+  "quota_reset_arrived": "حان وقت التجديد، بانتظار التحديث",
+  "settings_quota_reset_mode_off": "إيقاف",
+  "settings_quota_reset_mode_tooltip": "تلميح",
+  "settings_quota_reset_mode_full": "كامل"
 }

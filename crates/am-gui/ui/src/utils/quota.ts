@@ -1,8 +1,18 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { BackendAccount, QuotaBucket } from '../api';
+import {
+  hydrateUiStateFromConfig,
+  type QuotaResetTimeMode,
+  readStoredQuotaResetTimeMode,
+  saveQuotaResetTimeMode,
+} from './uiState';
 
 export const HIDE_CLAUDE_QUOTA_KEY = 'accounts_hide_claude_gpt_quota';
 const HIDE_CLAUDE_QUOTA_EVENT = 'hide-claude-quota-changed';
+
+export const QUOTA_RESET_TIME_MODE_KEY = 'am_quota_reset_time_mode';
+const QUOTA_RESET_TIME_MODE_EVENT = 'quota-reset-time-mode-changed';
+export type { QuotaResetTimeMode };
 
 export function getHideClaudeQuota(): boolean {
   try {
@@ -49,6 +59,68 @@ export function useHideClaudeQuota(): [boolean, (next: boolean) => void] {
   return [hidden, update];
 }
 
+export function getQuotaResetTimeMode(): QuotaResetTimeMode {
+  return readStoredQuotaResetTimeMode() ?? 'off';
+}
+
+export function setQuotaResetTimeModeStorage(next: QuotaResetTimeMode): void {
+  saveQuotaResetTimeMode(next);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(QUOTA_RESET_TIME_MODE_EVENT, { detail: next }));
+  }
+}
+
+/** 跨页面与 config.json 双写持久化的「额度刷新时间显示模式」状态 Hook（默认 off：关闭 / tooltip：悬停气泡 / full：完全展示） */
+export function useQuotaResetTimeMode(): [QuotaResetTimeMode, (next: QuotaResetTimeMode) => void] {
+  const initialStoredRef = useRef<QuotaResetTimeMode | null>(readStoredQuotaResetTimeMode());
+  const touchedRef = useRef(false);
+  const [mode, setMode] = useState<QuotaResetTimeMode>(() => initialStoredRef.current ?? 'off');
+
+  useEffect(() => {
+    let disposed = false;
+
+    const onCustom = (e: Event) => {
+      const detail = (e as CustomEvent<QuotaResetTimeMode>).detail;
+      touchedRef.current = true;
+      setMode(detail === 'off' || detail === 'tooltip' || detail === 'full' ? detail : getQuotaResetTimeMode());
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === QUOTA_RESET_TIME_MODE_KEY) {
+        touchedRef.current = true;
+        setMode(
+          e.newValue === 'tooltip' || e.newValue === 'full' || e.newValue === 'off'
+            ? e.newValue
+            : 'off'
+        );
+      }
+    };
+    window.addEventListener(QUOTA_RESET_TIME_MODE_EVENT, onCustom);
+    window.addEventListener('storage', onStorage);
+
+    if (initialStoredRef.current === null) {
+      void hydrateUiStateFromConfig().then((hydrated) => {
+        if (!disposed && !touchedRef.current && hydrated?.quotaResetTimeMode) {
+          setMode(hydrated.quotaResetTimeMode);
+        }
+      });
+    }
+
+    return () => {
+      disposed = true;
+      window.removeEventListener(QUOTA_RESET_TIME_MODE_EVENT, onCustom);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const update = useCallback((next: QuotaResetTimeMode) => {
+    touchedRef.current = true;
+    setMode(next);
+    setQuotaResetTimeModeStorage(next);
+  }, []);
+
+  return [mode, update];
+}
+
 export type QuotaWindow = '5h' | '7d';
 
 export type QuotaPaceStatus = 'safe' | 'warn' | 'fast';
@@ -57,6 +129,8 @@ export interface PoolWindowQuota {
   window: QuotaWindow;
   percentage: number;
   resetText: string;
+  /** 精确的刷新目标时间戳 (ms)，直接源自后端 ISO reset_time，避免由倒计时文案反推产生 ±1 分钟误差 */
+  resetAtMs?: number;
   /** 距离周期重置的剩余时间占比 (0..100)，用于在配额条上渲染 Apple 风格 1px 节奏标尺 */
   timeRemainingPct?: number;
   /** 基于官方剩余配额 % vs 周期剩余时间 % 的 100% 精确节奏状态 */
@@ -152,9 +226,63 @@ export function isAccountQuotaStale(
   return false;
 }
 
+/**
+ * 解析配额桶的刷新目标时间戳 (ms)：
+ * 1) 优先直接解析后端 ISO reset_time（秒级精确、无漂移）
+ * 2) 若缺失 reset_time 但 description 含 "refreshes in ..."，按加载时刻推算一次
+ * 3) 若均无未来刷新时间（满额未触发计时或缓存跨周期，与 formatBucketReset 的 4h 59m / 6d 23h 兜底保持一致），
+ *    以本次拉取时刻 + 周期基准时长锁定目标时刻，确保 Gemini / Claude 的 5h 与 7d 全部完整展示且不会随渲染漂移
+ */
+export function resolveBucketResetAtMs(
+  isoTime?: string,
+  desc?: string,
+  is5h: boolean = false
+): number {
+  const now = Date.now();
+  const baselineMs = is5h ? (4 * 60 + 59) * 60_000 : (6 * 24 + 23) * 3_600_000;
+
+  if (isoTime) {
+    const target = Date.parse(isoTime);
+    if (!Number.isNaN(target)) {
+      const diff = target - now;
+      if (diff > 0) {
+        if (is5h && diff > 24 * 60 * 60 * 1000) {
+          return now + baselineMs;
+        }
+        return target;
+      }
+      return now + baselineMs;
+    }
+  }
+
+  if (desc) {
+    const m = desc.match(/refresh(?:es)? in ([^.]+)/i);
+    if (m) {
+      let totalMs = 0;
+      const raw = m[1];
+      const dayMatch = raw.match(/(\d+)\s*d(?:ays?)?/i);
+      const hrMatch = raw.match(/(\d+)\s*h(?:ours?)?/i);
+      const minMatch = raw.match(/(\d+)\s*m(?:inutes?)?/i);
+      if (dayMatch) totalMs += Number(dayMatch[1]) * 86_400_000;
+      if (hrMatch) totalMs += Number(hrMatch[1]) * 3_600_000;
+      if (minMatch) totalMs += Number(minMatch[1]) * 60_000;
+      if (totalMs > 0) {
+        if (is5h && totalMs > 24 * 60 * 60 * 1000) {
+          return now + baselineMs;
+        }
+        return now + totalMs;
+      }
+    }
+  }
+
+  return now + baselineMs;
+}
+
 function buildWindowQuota(bucket: QuotaBucket, window: QuotaWindow): PoolWindowQuota {
   const pct = Math.max(0, Math.min(100, Math.round((bucket.remaining_fraction ?? 1) * 100)));
-  const resetText = formatBucketReset(bucket.reset_time, bucket.description, pct, window === '5h');
+  const is5h = window === '5h';
+  const resetText = formatBucketReset(bucket.reset_time, bucket.description, pct, is5h);
+  const resetAtMs = resolveBucketResetAtMs(bucket.reset_time, bucket.description, is5h);
 
   let timeRemainingPct: number | undefined;
   let paceStatus: QuotaPaceStatus | undefined;
@@ -163,7 +291,7 @@ function buildWindowQuota(bucket: QuotaBucket, window: QuotaWindow): PoolWindowQ
     const target = Date.parse(bucket.reset_time);
     if (!Number.isNaN(target)) {
       const diff = target - Date.now();
-      const windowMs = window === '5h' ? 5 * 3600_000 : 7 * 86400_000;
+      const windowMs = is5h ? 5 * 3600_000 : 7 * 86400_000;
       if (diff > windowMs * 0.02 && diff < windowMs * 0.98) {
         const remPct = Math.round((diff / windowMs) * 100);
         timeRemainingPct = remPct;
@@ -177,6 +305,7 @@ function buildWindowQuota(bucket: QuotaBucket, window: QuotaWindow): PoolWindowQ
     window,
     percentage: pct,
     resetText,
+    resetAtMs,
     timeRemainingPct,
     paceStatus,
   };
@@ -306,6 +435,7 @@ export function extractAccountPoolQuota(
       window: '5h',
       percentage: pct,
       resetText: formatBucketReset(m5h.reset_time, undefined, pct, true),
+      resetAtMs: resolveBucketResetAtMs(m5h.reset_time, undefined, true),
     };
   }
   if (m7d) {
@@ -314,6 +444,7 @@ export function extractAccountPoolQuota(
       window: '7d',
       percentage: pct,
       resetText: formatBucketReset(m7d.reset_time, undefined, pct, false),
+      resetAtMs: resolveBucketResetAtMs(m7d.reset_time, undefined, false),
     };
   }
 
@@ -324,6 +455,7 @@ export function extractAccountPoolQuota(
       window: '7d',
       percentage: pct,
       resetText: formatBucketReset(anyResetModel?.reset_time, undefined, pct, false),
+      resetAtMs: resolveBucketResetAtMs(anyResetModel?.reset_time, undefined, false),
     };
   }
 

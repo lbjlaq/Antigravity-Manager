@@ -26,8 +26,8 @@ import { api, APP_VERSION_FALLBACK, AppConfig, isTauri, SystemInfo, UpdateSnapsh
 import { tUi } from '../i18n/ui';
 import { ReleaseNotesView } from '../components/ReleaseNotesView';
 import { ZOOM_LEVELS, DEFAULT_ZOOM, getStoredZoom, applyZoom, snapToClosestZoom } from '../utils/zoom';
-import { saveUiZoom } from '../utils/uiState';
-import { useHideClaudeQuota } from '../utils/quota';
+import { readStoredQuotaResetTimeMode, saveUiZoom } from '../utils/uiState';
+import { useHideClaudeQuota, useQuotaResetTimeMode } from '../utils/quota';
 
 interface SettingsProps {
   lang: string;
@@ -101,6 +101,7 @@ const Toggle: React.FC<{ checked: boolean; onChange: (v: boolean) => void }> = (
 
 export const Settings: React.FC<SettingsProps> = ({ lang }) => {
   const [hideClaudeQuota, setHideClaudeQuota] = useHideClaudeQuota();
+  const [quotaResetTimeMode, setQuotaResetTimeMode] = useQuotaResetTimeMode();
   const [activeSection, setActiveSection] = useState<SettingsSection>('general');
   const [savedNotice, setSavedNotice] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -270,7 +271,14 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
           quiet_autostart: snapshot.quietAutostart,
           lightweight_mode: snapshot.lightweightMode,
         },
-        ui_state: existing?.ui_state,
+        ui_state: (() => {
+          const storedResetMode = readStoredQuotaResetTimeMode();
+          if (!storedResetMode) return existing?.ui_state;
+          return {
+            ...(existing?.ui_state || {}),
+            quota_reset_time_mode: storedResetMode,
+          };
+        })(),
         update: {
           auto_check: snapshot.autoCheckUpdates,
           check_interval_hours: existing?.update?.check_interval_hours ?? 24,
@@ -1079,6 +1087,41 @@ export const Settings: React.FC<SettingsProps> = ({ lang }) => {
                   checked={hideClaudeQuota}
                   onChange={(v) => setHideClaudeQuota(v)}
                 />
+              </div>
+
+              {/* 额度刷新时间显示 */}
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-gray-100 dark:border-white/5">
+                <div>
+                  <div className="text-[11.5px] font-semibold text-gray-800 dark:text-zinc-200">
+                    {tUi(lang, 'settings_show_quota_reset_time')}
+                  </div>
+                  <div className="text-[10px] text-gray-400">
+                    {tUi(lang, 'settings_show_quota_reset_time_desc')}
+                  </div>
+                </div>
+                <div className="inline-flex p-0.5 rounded-lg bg-gray-100 dark:bg-white/[0.05] shrink-0">
+                  {([
+                    { id: 'off', key: 'settings_quota_reset_mode_off' },
+                    { id: 'tooltip', key: 'settings_quota_reset_mode_tooltip' },
+                    { id: 'full', key: 'settings_quota_reset_mode_full' },
+                  ] as const).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setQuotaResetTimeMode(item.id);
+                        triggerSaved();
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-[10px] font-semibold transition-all cursor-pointer ${
+                        quotaResetTimeMode === item.id
+                          ? 'bg-white dark:bg-[#22242b] text-blue-600 dark:text-blue-400 shadow-2xs'
+                          : 'text-gray-500 dark:text-zinc-400'
+                      }`}
+                    >
+                      {tUi(lang, item.key)}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* 开机自启动 + 免打扰启动（留在托盘） */}

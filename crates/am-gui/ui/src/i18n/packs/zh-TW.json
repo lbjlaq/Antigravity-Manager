@@ -614,5 +614,14 @@
   "notice_unified_p2": "建議直接點擊帳號列表中的個人通道標籤，一鍵補齊企業 / Unified 通道授權（同一信箱會自動合併，不會重複）。",
   "notice_unified_ack": "我知道了（不再提示）",
   "team_quota_payg": "團隊統一配額 / 按量計費 (PAYG)",
-  "hover_for_details": "懸停查看說明"
+  "hover_for_details": "懸停查看說明",
+  "settings_show_quota_reset_time": "額度刷新時間顯示",
+  "settings_show_quota_reset_time_desc": "在帳號管理 5H / 7D 剩餘時長展示刷新日期時刻、星期標籤與倒數圓環（支援僅懸停提示或行內完全顯示）",
+  "settings_quota_reset_mode_off": "關閉",
+  "settings_quota_reset_mode_tooltip": "懸停提示",
+  "settings_quota_reset_mode_full": "完全顯示",
+  "quota_reset_countdown_title": "額度刷新倒數計時",
+  "quota_reset_remain_days": "距刷新還有 {{d}}天 {{h}}小時 {{m}}分 {{s}}秒",
+  "quota_reset_remain_hms": "距刷新還有 {{h}}小時 {{m}}分 {{s}}秒",
+  "quota_reset_arrived": "已到刷新時刻，等待資料輪詢更新"
 }

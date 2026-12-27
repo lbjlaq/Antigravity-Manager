@@ -598,5 +598,14 @@
   "notice_unified_p2": "Tek tıkla Kurumsal / Unified kanalını yetkilendirmek için hesabın yanındaki kişisel kanal rozetine tıklayın (aynı e-posta altında birleştirilir).",
   "notice_unified_ack": "Anladım (Tekrar gösterme)",
   "team_quota_payg": "Ekip Kotası / Kullandıkça Öde (PAYG)",
-  "hover_for_details": "Ayrıntılar için üzerine gelin"
+  "hover_for_details": "Ayrıntılar için üzerine gelin",
+  "settings_show_quota_reset_time": "Kota Yenilenme Zamanını Göster",
+  "settings_show_quota_reset_time_desc": "Hesaplar sayfasında 5H / 7D için yenilenme tarih/saati, gün etiketi ve geri sayımı gösterir (yalnızca ipucu veya tam görünüm)",
+  "quota_reset_countdown_title": "Kota Yenilenme Geri Sayımı",
+  "quota_reset_remain_days": "Yenilenmeye {{d}}g {{h}}s {{m}}d {{s}}sn kaldı",
+  "quota_reset_remain_hms": "Yenilenmeye {{h}}s {{m}}d {{s}}sn kaldı",
+  "quota_reset_arrived": "Yenilenme zamanı geldi, güncelleme bekleniyor",
+  "settings_quota_reset_mode_off": "Kapalı",
+  "settings_quota_reset_mode_tooltip": "İpucu",
+  "settings_quota_reset_mode_full": "Tam"
 }

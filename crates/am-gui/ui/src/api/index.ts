@@ -143,6 +143,7 @@ export interface UiStateConfig {
   accounts_sort_mode?: string;
   accounts_view_mode?: string;
   ui_zoom?: number;
+  quota_reset_time_mode?: string;
 }
 
 export interface UpdateConfig {
