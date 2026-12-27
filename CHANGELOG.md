@@ -5,6 +5,42 @@
 
 ---
 
+## am-v0.0.25 (2026-12-27)
+
+### English
+
+- **Cross-Platform Antigravity 2.43.1 `slottedTokenStorage` Dual-Slot Alignment (`macOS` / `Windows` / `Linux`)** ([Issue #4431](https://github.com/lbjlaq/Antigravity-Manager/issues/4431)):
+  - Enforce strict separation between legacy `107` credentials (Slot 0: `gemini:antigravity` and `jetski-standalone-oauth-token`) and Unified `884` credentials (Slot 1: `gemini:antigravity-unified`, `jetski-standalone-oauth-token-unified`, and `~/.gemini/antigravity-unified-session`), following native `saveUnified` / `removeUnified` ordering across Classic App, Antigravity IDE, and `agy` CLI while rejecting cross-writes of `107`-only tokens into Slot 1 (`unauthorized_client`).
+  - Preserve client-owned Slot 1 metadata (`auth_method`, `writer_id`, `user_tier`, `license_type`, `wif_provider`, `project_id`) on updates; set `"auth_method": "consumer"` for new `antigravity_unified` entries without fabricating unconfirmed fields for new `antigravity_gcp` entries.
+  - Add Linux `secret-tool` support for `gemini:antigravity-unified`, repair macOS Keychain ACL updates (`-A` + `-U`) and Keychain/file split reads, extend `credential-user-scope` cache cleanup across macOS/Windows/Linux XDG & case-variant paths, isolate per-host active-account tracking in `storage/mod.rs`, add multi-channel `refresh_token` matching (`Account::matches_refresh_token`), fix `884`/`107` fallback key selection, and harden bounded process termination + child tree waiting (`kill_classic_app` / `kill_ide_app` / launcher path resolution).
+- **Real-Time Tray & UI Sync for Background Quota Polling** ([Issue #4429](https://github.com/lbjlaq/Antigravity-Manager/issues/4429)):
+  - Wire `CoreDaemonService::set_on_accounts_changed` into `am-gui` so background quota refreshes (only when accounts are saved) and daemon auto-switches emit `tray://accounts-changed`, keeping tray popovers and pages in sync; also emit on quota refresh and account-mutating GUI commands (`reorder_accounts`, `delete_account`, `delete_accounts`, `set_account_tags`, `clear_account_forbidden`, `disable_account`, `enable_account`, `import_accounts_backup`), and skip resetting daemon polling timers on unrelated config changes (`config_changes_schedule`).
+- **Persist Refreshed OAuth Tokens Before Quota Requests** ([PR #4407](https://github.com/lbjlaq/Antigravity-Manager/pull/4407), thanks to `@kr4chinin`):
+  - Persist refreshed primary and per-channel tokens immediately after token exchange via isolated storage writes so rotated refresh tokens survive subsequent network errors and concurrent account updates are preserved; stop cleanly if the account was deleted mid-refresh and handle `null` `channel_tokens`.
+- **CLI Automation & Diagnostics** ([PR #4405](https://github.com/lbjlaq/Antigravity-Manager/pull/4405), [PR #4406](https://github.com/lbjlaq/Antigravity-Manager/pull/4406), thanks to `@kr4chinin`):
+  - Add `--json` output to `am current` (`whoami`) and make `am refresh` exit with code `1` when a target account or any enabled account in full sync fails (excluding already disabled/banned accounts).
+- **macOS Ad-Hoc Bundle Signing & Workspace Formatting** ([PR #4403](https://github.com/lbjlaq/Antigravity-Manager/pull/4403), [PR #4404](https://github.com/lbjlaq/Antigravity-Manager/pull/4404), thanks to `@kr4chinin`):
+  - Set `signingIdentity: "-"` (`hardenedRuntime: false`) in `crates/am-gui/src-tauri/tauri.conf.json` so macOS Gatekeeper does not report unsigned bundles as damaged (Ref #3287), and apply workspace `cargo fmt` alignment (Ref #4319, #4351, #4354).
+- **AM Channel Release Note & Tag Extraction Fix**:
+  - Fix `.github/workflows/release.yml` + `scripts/bump-version.mjs` to resolve `am-v<version>` changelog headings and commit tags consistently across both archived `am-v*` tags and rolling `antigravity-manager` dispatches.
+
+### 中文
+
+- **跨平台对齐 Antigravity 2.43.1 `slottedTokenStorage` 双槽位引擎（`macOS` / `Windows` / `Linux`）**（[Issue #4431](https://github.com/lbjlaq/Antigravity-Manager/issues/4431)）：
+  - 严格隔离旧版 `107` 传统凭据（Slot 0：`gemini:antigravity` + `jetski-standalone-oauth-token`）与 Unified `884` 凭据（Slot 1：`gemini:antigravity-unified` + `jetski-standalone-oauth-token-unified` + `~/.gemini/antigravity-unified-session`），在 Classic App、Antigravity IDE 与 `agy` CLI 切换时统一遵循官方 `saveUnified` / `removeUnified` 读写顺序，明确阻止将仅含 `107` 令牌的账号写入 Slot 1 导致 `unauthorized_client`。
+  - 更新已有 Slot 1 凭据时原样保留客户端字段（`auth_method`、`writer_id`、`user_tier`、`license_type`、`wif_provider`、`project_id`）；首次创建时仅对 `antigravity_unified` 写入 `"auth_method": "consumer"`，不对 `antigravity_gcp` 臆造未证实字段。
+  - 新增 Linux `secret-tool` 对 `gemini:antigravity-unified` 的超时保护读写、修复 macOS Keychain `-A`/`-U` ACL 修复与降级拆分读取、补齐三端及 XDG/大小写路径下的 `credential-user-scope` 会话缓存清理、在 `storage/mod.rs` 中隔离各宿主激活账号索引、支持多通道 `refresh_token` 匹配（`Account::matches_refresh_token`）与 `884`/`107` 回退键切换，并加固进程树关闭等待与三端重启唤醒时序。
+- **修复后台定时配额轮询与账号变更事件未同步刷新界面**（[Issue #4429](https://github.com/lbjlaq/Antigravity-Manager/issues/4429)）：
+  - 在 `am-gui` 中挂载 `CoreDaemonService::set_on_accounts_changed` 回调，后台配额落盘或自动切号后立即触发 `tray://accounts-changed`；同步为 `refresh_account_quota`、`refresh_all_quotas`、`reorder_accounts`、`delete_account`、`delete_accounts`、`set_account_tags`、`clear_account_forbidden`、`disable_account`、`enable_account`、`import_accounts_backup` 补齐事件广播，并新增 `config_changes_schedule` 避免修改无关偏好时重置轮询计时器。
+- **在请求配额前提前持久化已刷新的 OAuth 令牌**（[PR #4407](https://github.com/lbjlaq/Antigravity-Manager/pull/4407)，感谢 `@kr4chinin`）：
+  - OAuth 换取新令牌后立即按主通道/子通道独立写回存储，避免后续配额请求网络异常导致轮换后的 Refresh Token 丢失或覆盖并发修改；若账号刷新期间已被删除则安全中止，并兼容 `channel_tokens` 为 `null` 的旧数据。
+- **CLI 脚本化输出与错误退出码修复**（[PR #4405](https://github.com/lbjlaq/Antigravity-Manager/pull/4405)，[PR #4406](https://github.com/lbjlaq/Antigravity-Manager/pull/4406)，感谢 `@kr4chinin`）：
+  - 为 `am current`（`whoami`）新增 `--json` 结构化输出；修复 `am refresh` 失败时仍返回退出码 `0` 的问题（单账号失败或全量同步中存在已启用账号失败时返回非零退出码 `1`，已禁用/封禁账号不计入失败）。
+- **macOS Ad-Hoc 包签名与工作空间格式对齐**（[PR #4403](https://github.com/lbjlaq/Antigravity-Manager/pull/4403)，[PR #4404](https://github.com/lbjlaq/Antigravity-Manager/pull/4404)，感谢 `@kr4chinin`）：
+  - 在 `crates/am-gui/src-tauri/tauri.conf.json` 启用 `signingIdentity: "-"`（保持 `hardenedRuntime: false`）解决 macOS Gatekeeper 误报应用损坏问题（Ref #3287），统一工作空间 `cargo fmt` 格式检查（Ref #4319、#4351、#4354）。
+- **AM 通道发布说明与标签提取修正**：
+  - 修正 `.github/workflows/release.yml` 与 `scripts/bump-version.mjs` 对 `am-v<version>` 更新日志标题及版本提交标签的匹配逻辑，确保归档 `am-v*` 标签与滚动 `antigravity-manager` 触发均能准确提取发布说明。
+
 ## am-v0.0.24 (2026-12-25)
 
 ### English

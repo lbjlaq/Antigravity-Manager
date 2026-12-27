@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag name (e.g. antigravity-manager, v0.0.1-beta.1 on beta, or v0.0.1 on main). Leave empty to auto-detect.'
+        description: 'Release tag name (e.g. antigravity-manager or am-v0.0.25 on antigravity-manager, v0.0.1-beta.1 on beta, or v0.0.1 on main). Leave empty to auto-detect.'
         required: false
         default: ''
 
@@ -317,11 +317,16 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.verify-release-target.outputs.release_tag }}
           APP_VERSION: ${{ needs.verify-release-target.outputs.app_version }}
+          IS_AM_CHANNEL: ${{ needs.verify-release-target.outputs.is_am_channel }}
         run: |
-          VER_HEADING="v${APP_VERSION}"
+          if [ "$IS_AM_CHANNEL" = "true" ]; then
+            VER_HEADING="am-v${APP_VERSION}"
+          else
+            VER_HEADING="v${APP_VERSION}"
+          fi
           echo "Extracting bilingual release notes for ${VER_HEADING} (tag: ${RELEASE_TAG}) from CHANGELOG.md"
 
-          # 按字面精确匹配 `## vX.Y.Z` 标题（后面须为行尾或空白/括号，避免 v0.0.1 误匹配 v0.0.1-beta.1）
+          # 按字面精确匹配 `## vX.Y.Z` / `## am-vX.Y.Z` 标题（后面须为行尾或空白/括号，避免 v0.0.1 误匹配 v0.0.1-beta.1）
           EXTRACT_AWK='
             BEGIN { capture = 0; needle = "## " ver }
             {
@@ -337,6 +342,9 @@ jobs:
           > release_notes.md
           if [ -f CHANGELOG.md ]; then
             NOTES=$(awk -v ver="$VER_HEADING" "$EXTRACT_AWK" CHANGELOG.md)
+            if [ -z "$NOTES" ] && [ "$IS_AM_CHANNEL" = "true" ]; then
+              NOTES=$(awk -v ver="v${APP_VERSION}" "$EXTRACT_AWK" CHANGELOG.md)
+            fi
             if [ -z "$NOTES" ] && [ "$RELEASE_TAG" != "$VER_HEADING" ]; then
               NOTES=$(awk -v ver="$RELEASE_TAG" "$EXTRACT_AWK" CHANGELOG.md)
             fi

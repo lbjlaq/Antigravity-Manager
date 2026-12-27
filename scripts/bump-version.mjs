@@ -200,7 +200,7 @@ function main() {
 
   if (!isDryRun && autoCommit) {
     execFileSync('git', ['add', '-A'], { cwd: ROOT_DIR, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-m', `chore(release): bump version to v${newVersion}`], {
+    execFileSync('git', ['commit', '-m', `chore(release): bump version to am-v${newVersion}`], {
       cwd: ROOT_DIR,
       stdio: 'inherit',
     });
