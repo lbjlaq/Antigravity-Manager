@@ -1321,6 +1321,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_debug_payload_and_manifest_use_private_permissions_and_atomic_rewrite() {
+        let _data_dir_guard =
+            crate::modules::config::TestDataDirGuard::new("debug_logger_permissions");
         let tmp = tempfile::tempdir().unwrap();
         let cfg = DebugLoggingConfig {
             enabled: true,
@@ -1377,11 +1379,19 @@ mod tests {
             assert_eq!(manifest_mode, 0o600);
         }
 
-        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
-            .collect();
-        assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
+        let manifest_dir = manifest_path.parent().unwrap();
+        for dir in [tmp.path(), manifest_dir] {
+            let leftovers: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "leftover temp files in {}: {:?}",
+                dir.display(),
+                leftovers
+            );
+        }
     }
 }
