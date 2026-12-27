@@ -3,6 +3,12 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.9-beta.2 (2026-12-27)**:
+        -   **[双槽位切号与凭证隔离] 跨平台对齐 Antigravity 2.43.1 `slottedTokenStorage` 双槽位切号并修复 Windows 切号竞态与凭据残留 (Ref #4431, #4435; PR #4432)**:
+            -   **统一双槽位契约与默认通道**: 集中 `slottedTokenStorage` 契约与 `select_unified_channel` 辅助逻辑；双通道账号在宿主版本未明确为旧版时默认优先走 `884` 个人通道（Slot 1），纯 `107` 账号兼容走经典款（Slot 0）。
+            -   **`saveUnified` / `removeUnified` 对称性与会话清理**: 按 session marker 路由 keyring 与文件读取并在导入时保留 `oauth_client_key`；补齐 macOS `-A` 创建、`-unified` 文件槽位与 `credential-user-scope` 清理，并在 Windows 切回经典 `107` 槽位时同步清理系统凭据中的 `gemini:credential-user-scope`。
+            -   **Windows 进程退出等待**: 在清理残留 language server 前等待 Windows Antigravity 进程完全退出，避免重启竞态。
+
     *   **v5.0.9-beta.1 (2026-12-27)**:
         -   **[版本序列修正] 预览版标签由 `v5.0.8-beta.*` 衔接至 `v5.0.9-beta.1`**:
             -   **SemVer 顺序修正**: 正式版 `v5.0.8` 已在 `main` 发布，自本次预览版起切换为 `v5.0.9-beta.1`（紧接 `v5.0.8-beta.11` 演进），避免预发布版本号低于已发布的 `v5.0.8` 正式版导致更新判定倒挂，并同步对齐 `Settings.tsx` 中的初始版本默认值。

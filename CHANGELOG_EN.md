@@ -3,6 +3,12 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.9-beta.2 (2026-12-27)**:
+        -   **[Dual-Slot Switching & Credential Isolation] Align Cross-Platform `slottedTokenStorage` Contract and Fix Windows Switch Race & Keyring Residue (Ref #4431, #4435; PR #4432)**:
+            -   **Unified Contract & Default Channel**: Centralized `slottedTokenStorage` contract and `select_unified_channel` helper; dual-channel accounts default to the `884` Unified channel (Slot 1) unless an older legacy host is explicitly detected, while `107`-only accounts remain compatible with Slot 0.
+            -   **`saveUnified` / `removeUnified` Symmetry & Scope Cleanup**: Routed keyring/file reads by session marker and preserved `oauth_client_key` on import; enforced macOS `-A` create, `-unified` file slot, and `credential-user-scope` cleanup, including deleting `gemini:credential-user-scope` from Windows Credential Manager when switching back to legacy Slot 0.
+            -   **Windows Process Exit Wait**: Waited for Windows Antigravity process exit before sweeping orphan language servers to prevent restart races.
+
     *   **v5.0.9-beta.1 (2026-12-27)**:
         -   **[Release Versioning] Advance Beta Sequence from `v5.0.8-beta.*` to `v5.0.9-beta.1`**:
             -   **SemVer Alignment**: Because stable `v5.0.8` is already released on `main`, this preview continues from `v5.0.8-beta.11` under `v5.0.9-beta.1` so pre-release versions stay strictly newer than `v5.0.8` for SemVer and update checks, and aligns the fallback version constants in `Settings.tsx`.
