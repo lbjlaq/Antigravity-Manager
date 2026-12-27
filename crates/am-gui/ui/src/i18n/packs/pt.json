@@ -598,5 +598,14 @@
   "notice_unified_p2": "Clique no selo do canal pessoal ao lado da conta para autorizar o canal Empresa / Unified em um clique (mesclado automaticamente no mesmo e-mail).",
   "notice_unified_ack": "Entendi (Não mostrar novamente)",
   "team_quota_payg": "Cota de equipe / Pagamento conforme o uso (PAYG)",
-  "hover_for_details": "Passe o mouse para ver detalhes"
+  "hover_for_details": "Passe o mouse para ver detalhes",
+  "settings_show_quota_reset_time": "Exibir horário de renovação da cota",
+  "settings_show_quota_reset_time_desc": "Exibir data/hora de renovação, dia da semana e contagem regressiva para 5H / 7D em Contas (apenas tooltip ou completo)",
+  "quota_reset_countdown_title": "Contagem regressiva da cota",
+  "quota_reset_remain_days": "Renova em {{d}}d {{h}}h {{m}}m {{s}}s",
+  "quota_reset_remain_hms": "Renova em {{h}}h {{m}}m {{s}}s",
+  "quota_reset_arrived": "Horário atingido, aguardando atualização",
+  "settings_quota_reset_mode_off": "Desativado",
+  "settings_quota_reset_mode_tooltip": "Tooltip",
+  "settings_quota_reset_mode_full": "Completo"
 }

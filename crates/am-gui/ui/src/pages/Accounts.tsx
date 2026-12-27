@@ -36,13 +36,17 @@ import {
   extractAccountPoolQuota,
   formatBucketReset,
   PoolWindowQuota,
+  type QuotaResetTimeMode,
+  resolveBucketResetAtMs,
   useHideClaudeQuota,
+  useQuotaResetTimeMode,
 } from '../utils/quota';
 import {
   QuotaMatrixBar,
   QuotaWindowBadge,
   quotaPctTextClass,
 } from '../components/common/QuotaMatrixBar';
+import { QuotaResetBadge, QuotaResetTooltipTrigger } from '../components/common/QuotaResetBadge';
 import { AddAccountDialog } from '../components/accounts/AddAccountDialog';
 import {
   type AccountTier,
@@ -60,6 +64,7 @@ export type ViewMode = 'table' | 'card';
 export interface QuotaPeriod {
   percentage: number;
   resetText: string;
+  resetAtMs?: number;
 }
 
 export interface ModelGroupQuota {
@@ -138,6 +143,7 @@ interface QuotaPoolDisplayProps {
   quota?: ModelGroupQuota;
   lang: string;
   cols?: number;
+  resetTimeMode?: QuotaResetTimeMode;
 }
 
 const QuotaPoolDisplay: React.FC<QuotaPoolDisplayProps> = React.memo(({
@@ -145,7 +151,10 @@ const QuotaPoolDisplay: React.FC<QuotaPoolDisplayProps> = React.memo(({
   quota,
   lang,
   cols,
+  resetTimeMode = 'off',
 }) => {
+  const isFullResetMode = resetTimeMode === 'full';
+  const isTooltipResetMode = resetTimeMode === 'tooltip';
   const isGemini = pool === 'gemini';
   const rows: PoolWindowQuota[] = [];
   if (quota?.fiveHour) {
@@ -153,6 +162,7 @@ const QuotaPoolDisplay: React.FC<QuotaPoolDisplayProps> = React.memo(({
       window: '5h',
       percentage: Math.max(0, Math.min(100, quota.fiveHour.percentage)),
       resetText: quota.fiveHour.resetText || '4h 59m',
+      resetAtMs: quota.fiveHour.resetAtMs,
     });
   }
   if (quota?.sevenDay) {
@@ -160,6 +170,7 @@ const QuotaPoolDisplay: React.FC<QuotaPoolDisplayProps> = React.memo(({
       window: '7d',
       percentage: Math.max(0, Math.min(100, quota.sevenDay.percentage)),
       resetText: quota.sevenDay.resetText || '6d 23h',
+      resetAtMs: quota.sevenDay.resetAtMs,
     });
   }
 
@@ -222,17 +233,37 @@ const QuotaPoolDisplay: React.FC<QuotaPoolDisplayProps> = React.memo(({
                 window={item.window}
                 percentage={item.percentage}
                 cols={cols}
-                className="flex-1 min-w-[36px] h-[12px]"
+                className={`flex-1 ${isFullResetMode ? 'min-w-[20px]' : 'min-w-[36px]'} h-[12px]`}
               />
 
-              {/* 纯净右对齐数值与倒计时 */}
+              {/* 纯净右对齐数值与倒计时（支持关闭 / 仅悬停气泡 / 行内完全展示） */}
               <div className="flex items-center justify-end gap-1 font-mono tabular-nums shrink-0 leading-none">
                 <span className={`text-[10.5px] font-bold w-[31px] text-right ${quotaPctTextClass(item.percentage)}`}>
                   {item.percentage}%
                 </span>
-                <span className="text-[9px] w-[42px] text-right whitespace-nowrap truncate text-slate-400 dark:text-zinc-500">
-                  {item.resetText}
-                </span>
+                {isTooltipResetMode && item.resetAtMs !== undefined ? (
+                  <QuotaResetTooltipTrigger
+                    window={item.window}
+                    resetAtMs={item.resetAtMs}
+                    lang={lang}
+                    className="text-[9px] w-[42px] text-right whitespace-nowrap truncate text-slate-400 dark:text-zinc-500"
+                  >
+                    {item.resetText}
+                  </QuotaResetTooltipTrigger>
+                ) : (
+                  <span
+                    className={`text-[9px] text-right whitespace-nowrap text-slate-400 dark:text-zinc-500 ${
+                      isFullResetMode && item.resetAtMs !== undefined
+                        ? 'min-w-[34px]'
+                        : 'w-[42px] truncate'
+                    }`}
+                  >
+                    {item.resetText}
+                  </span>
+                )}
+                {isFullResetMode && item.resetAtMs !== undefined && (
+                  <QuotaResetBadge window={item.window} resetAtMs={item.resetAtMs} lang={lang} />
+                )}
               </div>
             </div>
           );
@@ -248,6 +279,8 @@ interface AccountsProps {
 
 export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
   const [hideClaudeQuota, setHideClaudeQuota] = useHideClaudeQuota();
+  const [quotaResetTimeMode] = useQuotaResetTimeMode();
+  const isFullResetTime = quotaResetTimeMode === 'full';
   // 1. 检索与分类状态
   const [searchQuery, setSearchQuery] = useState('');
   const [filterTab, setFilterTab] = useState<'all' | 'plus' | 'pro' | 'ultra' | 'enterprise' | 'free' | 'warning'>('all');
@@ -437,12 +470,14 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                   ? {
                       percentage: parsedGemini.fiveHour.percentage,
                       resetText: parsedGemini.fiveHour.resetText,
+                      resetAtMs: parsedGemini.fiveHour.resetAtMs,
                     }
                   : undefined,
                 sevenDay: parsedGemini.sevenDay
                   ? {
                       percentage: parsedGemini.sevenDay.percentage,
                       resetText: parsedGemini.sevenDay.resetText,
+                      resetAtMs: parsedGemini.sevenDay.resetAtMs,
                     }
                   : undefined,
               }
@@ -454,12 +489,14 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                   ? {
                       percentage: parsedClaude.fiveHour.percentage,
                       resetText: parsedClaude.fiveHour.resetText,
+                      resetAtMs: parsedClaude.fiveHour.resetAtMs,
                     }
                   : undefined,
                 sevenDay: parsedClaude.sevenDay
                   ? {
                       percentage: parsedClaude.sevenDay.percentage,
                       resetText: parsedClaude.sevenDay.resetText,
+                      resetAtMs: parsedClaude.sevenDay.resetAtMs,
                     }
                   : undefined,
               }
@@ -477,6 +514,7 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                 sevenDay: {
                   percentage: pw,
                   resetText: formatBucketReset(bw.reset_time, bw.description, pw, false),
+                  resetAtMs: resolveBucketResetAtMs(bw.reset_time, bw.description, false),
                 },
               };
             }
@@ -2023,10 +2061,18 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                           </span>
                         </div>
                       ) : (
-                        <div className={`grid ${!hideClaudeQuota && acc.claudeQuota ? 'grid-cols-2' : 'grid-cols-1'} gap-2 w-full min-w-0 pr-1 items-stretch`}>
-                          <QuotaPoolDisplay pool="gemini" quota={acc.geminiQuota} lang={lang} />
+                        <div
+                          className={`grid ${
+                            !hideClaudeQuota && acc.claudeQuota
+                              ? isFullResetTime
+                                ? 'grid-cols-1 min-[1400px]:grid-cols-2'
+                                : 'grid-cols-2'
+                              : 'grid-cols-1'
+                          } gap-2 w-full min-w-0 pr-1 items-stretch`}
+                        >
+                          <QuotaPoolDisplay pool="gemini" quota={acc.geminiQuota} lang={lang} resetTimeMode={quotaResetTimeMode} />
                           {!hideClaudeQuota && acc.claudeQuota && (
-                            <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} />
+                            <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} resetTimeMode={quotaResetTimeMode} />
                           )}
                         </div>
                       )}
@@ -2134,8 +2180,12 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
           </table>
         </div>
       ) : (
-        /* 4 轨胶囊卡片视图 (紧凑精炼，每行固定 3 列，对齐列表快捷控制台设计) */
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 w-full">
+        /* 4 轨胶囊卡片视图 (紧凑精炼，完全展示模式下在窄屏自适应 2 列避免裁切) */
+        <div
+          className={`grid grid-cols-1 md:grid-cols-2 ${
+            isFullResetTime ? 'min-[1400px]:grid-cols-3' : 'lg:grid-cols-3'
+          } gap-3 w-full`}
+        >
           {filteredAccounts.map((acc) => {
             const isSelected = selectedIds.includes(acc.id);
             const isDragged = draggedId === acc.id;
@@ -2375,9 +2425,9 @@ export const Accounts: React.FC<AccountsProps> = ({ lang }) => {
                       </div>
                     ) : (
                       <>
-                        <QuotaPoolDisplay pool="gemini" quota={acc.geminiQuota} lang={lang} />
+                        <QuotaPoolDisplay pool="gemini" quota={acc.geminiQuota} lang={lang} resetTimeMode={quotaResetTimeMode} />
                         {!hideClaudeQuota && acc.claudeQuota && (
-                          <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} />
+                          <QuotaPoolDisplay pool="claude" quota={acc.claudeQuota} lang={lang} resetTimeMode={quotaResetTimeMode} />
                         )}
                       </>
                     )}

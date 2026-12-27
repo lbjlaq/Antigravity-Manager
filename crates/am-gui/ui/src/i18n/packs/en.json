@@ -708,5 +708,14 @@
   "notice_unified_p2": "Click the personal channel badge next to any account to authorize the Enterprise / Unified channel in one click (merged under the same email without duplicates).",
   "notice_unified_ack": "Got it (Don't show again)",
   "team_quota_payg": "Team Quota / Pay-as-you-go",
-  "hover_for_details": "Hover for details"
+  "hover_for_details": "Hover for details",
+  "settings_show_quota_reset_time": "Quota Reset Time Display",
+  "settings_show_quota_reset_time_desc": "Show exact reset date/time, weekday tag, and countdown ring for 5H / 7D in Accounts (hover tooltip or inline full display)",
+  "settings_quota_reset_mode_off": "Off",
+  "settings_quota_reset_mode_tooltip": "Tooltip",
+  "settings_quota_reset_mode_full": "Full",
+  "quota_reset_countdown_title": "Quota Reset Countdown",
+  "quota_reset_remain_days": "Resets in {{d}}d {{h}}h {{m}}m {{s}}s",
+  "quota_reset_remain_hms": "Resets in {{h}}h {{m}}m {{s}}s",
+  "quota_reset_arrived": "Reset time reached, waiting for poll update"
 }

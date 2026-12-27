@@ -598,5 +598,14 @@
   "notice_unified_p2": "アカウント一覧の個人チャネルバッジをクリックして、企業 / Unified チャネルを追加認証してください（同じメールに自動統合されます）。",
   "notice_unified_ack": "了解しました（今後表示しない）",
   "team_quota_payg": "チーム共通クォータ / 従量課金 (PAYG)",
-  "hover_for_details": "ホバーで詳細を表示"
+  "hover_for_details": "ホバーで詳細を表示",
+  "settings_show_quota_reset_time": "クォータ更新時刻を表示",
+  "settings_show_quota_reset_time_desc": "アカウント管理の 5H / 7D 残り時間に更新日時・曜日タグ・カウントダウンを表示します（ツールチップのみ / 完全表示）",
+  "quota_reset_countdown_title": "クォータ更新カウントダウン",
+  "quota_reset_remain_days": "更新まであと {{d}}日 {{h}}時間 {{m}}分 {{s}}秒",
+  "quota_reset_remain_hms": "更新まであと {{h}}時間 {{m}}分 {{s}}秒",
+  "quota_reset_arrived": "更新時刻に到達しました（次回ポーリング待機中）",
+  "settings_quota_reset_mode_off": "オフ",
+  "settings_quota_reset_mode_tooltip": "ホバー表示",
+  "settings_quota_reset_mode_full": "完全表示"
 }

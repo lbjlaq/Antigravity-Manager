@@ -225,6 +225,9 @@ pub struct UiStateConfig {
     /// 界面与字体整体等比例缩放百分比（85..=150，默认 120）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_zoom: Option<u16>,
+    /// 账号管理页配额刷新时间显示模式 ("off" | "tooltip" | "full"，默认 "off")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_reset_time_mode: Option<String>,
 }
 
 impl UiStateConfig {
@@ -236,6 +239,7 @@ impl UiStateConfig {
             && self.accounts_sort_mode.is_none()
             && self.accounts_view_mode.is_none()
             && self.ui_zoom.is_none()
+            && self.quota_reset_time_mode.is_none()
     }
 
     pub fn merge_from(&mut self, patch: UiStateConfig) {
@@ -259,6 +263,9 @@ impl UiStateConfig {
         }
         if patch.ui_zoom.is_some() {
             self.ui_zoom = patch.ui_zoom;
+        }
+        if patch.quota_reset_time_mode.is_some() {
+            self.quota_reset_time_mode = patch.quota_reset_time_mode;
         }
     }
 }
@@ -364,5 +371,34 @@ mod tests {
         let raw = serde_json::to_string(&cfg).unwrap();
         let restored: AppConfig = serde_json::from_str(&raw).unwrap();
         assert_eq!(restored.ui_state.ui_zoom, Some(120));
+    }
+
+    #[test]
+    fn quota_reset_time_mode_defaults_to_none_and_merges_roundtrip() {
+        let mut state = UiStateConfig::default();
+        assert!(state.is_empty());
+        assert_eq!(state.quota_reset_time_mode, None);
+
+        state.merge_from(UiStateConfig {
+            quota_reset_time_mode: Some("tooltip".to_string()),
+            ..Default::default()
+        });
+        assert!(!state.is_empty());
+        assert_eq!(state.quota_reset_time_mode.as_deref(), Some("tooltip"));
+
+        let cfg = AppConfig {
+            ui_state: state,
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let restored: AppConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.ui_state.quota_reset_time_mode.as_deref(), Some("tooltip"));
+
+        let mut next = restored.ui_state;
+        next.merge_from(UiStateConfig {
+            quota_reset_time_mode: Some("full".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(next.quota_reset_time_mode.as_deref(), Some("full"));
     }
 }
