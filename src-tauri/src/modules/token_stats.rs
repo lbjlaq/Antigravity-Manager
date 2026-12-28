@@ -838,6 +838,31 @@ pub(crate) fn get_minute_stats_with_conn(
     collect_rows(rows)
 }
 
+fn query_aggregated_raw(
+    conn: &Connection,
+    cutoff: i64,
+    period_expr: &str,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    let sql = format!(
+        "SELECT {period_expr} as bucket,
+            SUM(input_tokens) as input,
+            SUM(output_tokens) as output,
+            SUM(cached_tokens) as cached,
+            SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
+            SUM(total_tokens) as total,
+            COUNT(*) as count
+         FROM token_usage
+         WHERE timestamp >= ?1
+         GROUP BY bucket
+         ORDER BY bucket ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([cutoff], read_aggregated_row)
+        .map_err(|e| e.to_string())?;
+    collect_rows(rows)
+}
+
 /// Get hourly aggregated stats for a time range
 pub fn get_hourly_stats(
     hours: i64,
@@ -865,27 +890,11 @@ pub(crate) fn get_hourly_stats_with_conn(
         }
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime')) as hour_bucket,
-                SUM(input_tokens) as input,
-                SUM(output_tokens) as output,
-                SUM(cached_tokens) as cached,
-                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
-                SUM(total_tokens) as total,
-                COUNT(*) as count
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY hour_bucket
-         ORDER BY hour_bucket ASC",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff], read_aggregated_row)
-        .map_err(|e| e.to_string())?;
-
-    collect_rows(rows)
+    query_aggregated_raw(
+        conn,
+        cutoff,
+        "strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime'))",
+    )
 }
 
 /// Get daily aggregated stats for a time range
@@ -915,27 +924,11 @@ pub(crate) fn get_daily_stats_with_conn(
         }
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime')) as day_bucket,
-                SUM(input_tokens) as input,
-                SUM(output_tokens) as output,
-                SUM(cached_tokens) as cached,
-                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
-                SUM(total_tokens) as total,
-                COUNT(*) as count
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY day_bucket
-         ORDER BY day_bucket ASC",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff], read_aggregated_row)
-        .map_err(|e| e.to_string())?;
-
-    collect_rows(rows)
+    query_aggregated_raw(
+        conn,
+        cutoff,
+        "strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime'))",
+    )
 }
 
 /// Get weekly aggregated stats
@@ -965,27 +958,11 @@ pub(crate) fn get_weekly_stats_with_conn(
         }
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT strftime('%Y-W%W', datetime(timestamp, 'unixepoch', 'localtime')) as week_bucket,
-                SUM(input_tokens) as input, 
-                SUM(output_tokens) as output,
-                SUM(cached_tokens) as cached,
-                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
-                SUM(total_tokens) as total,
-                COUNT(*) as count
-         FROM token_usage 
-         WHERE timestamp >= ?1
-         GROUP BY week_bucket
-         ORDER BY week_bucket ASC",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff_timestamp], read_aggregated_row)
-        .map_err(|e| e.to_string())?;
-
-    collect_rows(rows)
+    query_aggregated_raw(
+        conn,
+        cutoff_timestamp,
+        "strftime('%Y-W%W', datetime(timestamp, 'unixepoch', 'localtime'))",
+    )
 }
 
 /// Get per-account statistics for a time range
