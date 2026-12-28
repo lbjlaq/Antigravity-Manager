@@ -637,14 +637,115 @@ impl SwitchEngine {
         Self::invalidate_active_hosts_cache();
     }
 
+    fn detect_ide_dir_from_running_processes(app_dir: Option<&str>) -> Option<String> {
+        let mut sys = System::new();
+        Self::refresh_processes_minimal(&mut sys, false);
+
+        for (pid, process) in sys.processes() {
+            let name = process.name().to_string_lossy().to_lowercase();
+            if name != "antigravity.exe" && name != "antigravity ide.exe" {
+                continue;
+            }
+            let Some(exe_path) = process.exe() else {
+                continue;
+            };
+            let exe = exe_path.to_string_lossy().to_lowercase();
+            let cmd_str = process
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            if Self::is_manager_or_tools_process(pid.as_u32(), &name, &exe, &cmd_str)
+                || Self::is_helper_process(&name, &cmd_str, &exe)
+                || cmd_str.contains("--type=")
+            {
+                continue;
+            }
+            if let Some(app) = app_dir {
+                if exe.starts_with(app) {
+                    continue;
+                }
+            }
+            if let Some(parent) = exe_path.parent() {
+                let mut s = parent.to_string_lossy().to_lowercase();
+                if !s.ends_with('\\') && !s.ends_with('/') {
+                    s.push(std::path::MAIN_SEPARATOR);
+                }
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn resolve_distinct_install_dirs() -> (Option<String>, Option<String>) {
+        let cfg = crate::config::AppConfig::load();
+        let dir_of = |custom: Option<String>, target: am_proxy::TargetApp| -> Option<String> {
+            let p = custom
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .or_else(|| am_proxy::resolve_target_binary(target).ok())?;
+            let parent = if p.is_dir() { p.as_path() } else { p.parent()? };
+            let mut s = parent.to_string_lossy().to_lowercase();
+            if !s.ends_with('\\') && !s.ends_with('/') {
+                s.push(std::path::MAIN_SEPARATOR);
+            }
+            Some(s)
+        };
+        let app_dir = dir_of(cfg.custom_paths.app, am_proxy::TargetApp::AntigravityApp);
+        let ide_dir = dir_of(cfg.custom_paths.ide, am_proxy::TargetApp::AntigravityIde)
+            .or_else(|| Self::detect_ide_dir_from_running_processes(app_dir.as_deref()));
+        if app_dir.is_some() && app_dir == ide_dir {
+            return (None, None);
+        }
+        (app_dir, ide_dir)
+    }
+
     /// 关闭经典版所有进程并有界等待彻底退出（跨平台避免单实例锁冲突与句柄抢跑）
     pub fn kill_classic_app() {
-        Self::kill_matching_processes_and_wait(Self::is_classic_process, Duration::from_secs(4));
+        let (app_dir, ide_dir) = Self::resolve_distinct_install_dirs();
+        Self::kill_matching_processes_and_wait(
+            move |pid, name, exe, cmd| {
+                if let Some(ref ide) = ide_dir {
+                    if exe.starts_with(ide.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(ref app) = app_dir {
+                    if !exe.is_empty() && !exe.starts_with(app.as_str()) {
+                        return false;
+                    }
+                }
+                Self::is_classic_process(pid, name, exe, cmd)
+            },
+            Duration::from_secs(4),
+        );
     }
 
     /// 关闭 IDE 所有进程并有界等待彻底退出
     pub fn kill_ide_app() {
-        Self::kill_matching_processes_and_wait(Self::is_ide_process_entry, Duration::from_secs(4));
+        let (app_dir, ide_dir) = Self::resolve_distinct_install_dirs();
+        Self::kill_matching_processes_and_wait(
+            move |pid, name, exe, cmd| {
+                if let Some(ref app) = app_dir {
+                    if exe.starts_with(app.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(ref ide) = ide_dir {
+                    if exe.starts_with(ide.as_str())
+                        && !Self::is_manager_or_tools_process(pid, name, exe, cmd)
+                    {
+                        return true;
+                    }
+                }
+                Self::is_ide_process_entry(pid, name, exe, cmd)
+            },
+            Duration::from_secs(4),
+        );
     }
 
     /// 根据特征匹配关闭单个进程（如 agy_acp_server）
@@ -777,14 +878,30 @@ impl SwitchEngine {
         killed
     }
 
+    /// 仅匹配目标应用的主可执行文件（入参均已 lower-case）
+    fn is_main_launch_process(app_name: &str, name: &str, exe: &str) -> bool {
+        if app_name.contains("IDE") {
+            name == "antigravity ide.exe"
+                || name == "antigravity.exe"
+                || exe.ends_with("/antigravity ide.app/contents/macos/electron")
+                || exe.ends_with("/antigravity-ide")
+                || exe.ends_with("/antigravity_ide")
+        } else {
+            name == "antigravity.exe"
+                || exe.ends_with("/antigravity.app/contents/macos/antigravity")
+                || exe.ends_with("/antigravity")
+        }
+    }
+
     /// 从当前运行中的主进程按严格白名单采集启动参数与真实可执行文件路径
     fn collect_inherited_launch_info(app_name: &str) -> (Vec<String>, Option<PathBuf>) {
+        let (app_dir, ide_dir) = Self::resolve_distinct_install_dirs();
         let is_ide = app_name.contains("IDE");
         let mut sys = System::new();
         Self::refresh_processes_minimal(&mut sys, false);
 
         let mut captured_exe: Option<PathBuf> = None;
-        for process in sys.processes().values() {
+        for (pid, process) in sys.processes() {
             let name = process.name().to_string_lossy().to_lowercase();
             let exe_path = process.exe().map(|p| p.to_path_buf());
             let exe = exe_path
@@ -799,28 +916,33 @@ impl SwitchEngine {
             if cmd.is_empty() {
                 continue;
             }
+            let cmd_str = cmd.join(" ").to_lowercase();
 
-            let is_target = if is_ide {
-                is_antigravity_ide_str(&name) || is_antigravity_ide_str(&exe)
-            } else {
-                (name.contains("antigravity") || exe.contains("antigravity"))
-                    && !is_antigravity_ide_str(&name)
-                    && !is_antigravity_ide_str(&exe)
-            };
-            if !is_target {
+            if Self::is_manager_or_tools_process(pid.as_u32(), &name, &exe, &cmd_str) {
                 continue;
             }
-
-            // 排除 Electron Renderer/GPU/Helper 等子进程
-            if name.contains("helper")
-                || exe.contains("helper")
+            if Self::is_helper_process(&name, &cmd_str, &exe)
                 || cmd.iter().any(|arg| arg.starts_with("--type="))
             {
                 continue;
             }
+            if is_ide {
+                if let Some(ref app) = app_dir {
+                    if exe.starts_with(app.as_str()) {
+                        continue;
+                    }
+                }
+            } else if let Some(ref ide) = ide_dir {
+                if exe.starts_with(ide.as_str()) {
+                    continue;
+                }
+            }
+            if !Self::is_main_launch_process(app_name, &name, &exe) {
+                continue;
+            }
 
             if captured_exe.is_none() {
-                if let Some(p) = exe_path.filter(|p| p.exists()) {
+                if let Some(p) = exe_path.filter(|p| p.is_file()) {
                     captured_exe = Some(p);
                 }
             }
@@ -926,7 +1048,26 @@ impl SwitchEngine {
 
         #[cfg(windows)]
         let executable = {
-            if let Some(exe) = captured_exe.filter(|p| p.exists()) {
+            let cfg = crate::config::AppConfig::load();
+            let custom_exe = if app_name == "Antigravity IDE" {
+                cfg.custom_paths.ide
+            } else {
+                cfg.custom_paths.app
+            }
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+
+            let valid_captured = captured_exe.filter(|p| {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let exe = p.to_string_lossy().to_lowercase();
+                p.is_file() && Self::is_main_launch_process(app_name, &name, &exe)
+            });
+            if let Some(exe) = custom_exe.or(valid_captured) {
                 exe
             } else {
                 let target = if app_name == "Antigravity IDE" {
@@ -1257,6 +1398,55 @@ mod launch_args_tests {
             "language_server_windows_x64.exe",
             "d:\\antigravity\\apps\\antigravity\\resources\\app\\bin\\language_server_windows_x64.exe",
             "language_server_windows_x64.exe",
+        ));
+    }
+
+    #[test]
+    fn main_launch_process_matches_only_main_executables() {
+        assert!(!SwitchEngine::is_main_launch_process(
+            "Antigravity",
+            "am-gui.exe",
+            "c:\\program files\\antigravity manager\\am-gui.exe",
+        ));
+        assert!(!SwitchEngine::is_main_launch_process(
+            "Antigravity",
+            "language_server_windows_x64.exe",
+            "c:\\users\\test\\appdata\\local\\programs\\antigravity\\resources\\bin\\language_server_windows_x64.exe",
+        ));
+        assert!(!SwitchEngine::is_main_launch_process(
+            "Antigravity",
+            "crashpad_handler.exe",
+            "c:\\users\\test\\appdata\\local\\programs\\antigravity\\crashpad_handler.exe",
+        ));
+        assert!(!SwitchEngine::is_main_launch_process(
+            "Antigravity",
+            "agy.exe",
+            "c:\\users\\test\\appdata\\local\\programs\\antigravity\\resources\\bin\\agy.exe",
+        ));
+        assert!(SwitchEngine::is_main_launch_process(
+            "Antigravity",
+            "antigravity.exe",
+            "c:\\users\\test\\appdata\\local\\programs\\antigravity\\antigravity.exe",
+        ));
+        assert!(SwitchEngine::is_main_launch_process(
+            "Antigravity",
+            "antigravity.exe",
+            "d:\\antigravity\\apps\\antigravity\\antigravity.exe",
+        ));
+        assert!(SwitchEngine::is_main_launch_process(
+            "Antigravity IDE",
+            "antigravity ide.exe",
+            "d:\\antigravity ide\\antigravity ide.exe",
+        ));
+        assert!(SwitchEngine::is_main_launch_process(
+            "Antigravity IDE",
+            "electron",
+            "/applications/antigravity ide.app/contents/macos/electron",
+        ));
+        assert!(!SwitchEngine::is_main_launch_process(
+            "Antigravity IDE",
+            "language_server_windows_x64.exe",
+            "d:\\antigravity ide\\resources\\bin\\language_server_windows_x64.exe",
         ));
     }
 }

@@ -5,6 +5,22 @@
 
 ---
 
+## am-v0.0.27 (2026-12-28)
+
+### English
+
+- **Windows Launch Target Matching & Classic/IDE Process Isolation** ([Issue #4435](https://github.com/lbjlaq/Antigravity-Manager/issues/4435)):
+  - Replace broad `antigravity` substring matching in `collect_inherited_launch_info` with strict main-executable matching (`is_main_launch_process`) and explicit `is_manager_or_tools_process` / `is_helper_process` / `--type=` filtering, preventing `am-gui.exe`, `language_server`, `crashpad`, or `agy` from being captured as the relaunch target.
+  - Validate captured executables with `is_file()` + `is_main_launch_process` in `application_launcher` on Windows, and prioritize `custom_paths.app` / `custom_paths.ide` before falling back to `resolve_target_binary`.
+  - Isolate Classic App and Antigravity IDE processes by installation directory (`resolve_distinct_install_dirs` + `detect_ide_dir_from_running_processes`) so switching one no longer terminates or misidentifies the other when both share the `Antigravity.exe` binary name.
+
+### 中文
+
+- **修复 Windows 切号拉起目标误判与经典版/IDE 进程隔离**（[Issue #4435](https://github.com/lbjlaq/Antigravity-Manager/issues/4435)）：
+  - 将 `collect_inherited_launch_info` 中的宽泛 `antigravity` 子串匹配替换为严格的主程序判定（`is_main_launch_process`），并按顺序过滤 `is_manager_or_tools_process`、`is_helper_process` 与 `--type=` 子进程，彻底避免误捕获 `am-gui.exe`、`language_server`、`crashpad` 或 `agy`。
+  - 在 `application_launcher` 的 Windows 分支增加 `is_file()` 与 `is_main_launch_process` 二次校验，并优先读取 `custom_paths.app` / `custom_paths.ide`，无效时再回退到 `resolve_target_binary`。
+  - 按安装目录隔离经典版与 Antigravity IDE 进程（`resolve_distinct_install_dirs` 结合 `detect_ide_dir_from_running_processes` 自动识别），解决两者同为 `Antigravity.exe` 时切换其一会误杀或错启另一端的问题。
+
 ## am-v0.0.26 (2026-12-27)
 
 ### English
