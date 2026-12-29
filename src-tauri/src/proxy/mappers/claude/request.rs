@@ -3745,7 +3745,12 @@ mod tests {
         let body =
             transform_claude_request_in(&req, "test-project", false, None, "test-session", None)
                 .expect("Request should transform");
-        let thinking = &body["request"]["generationConfig"]["thinkingConfig"];
+        let generation_config = &body["request"]["generationConfig"];
+        assert!(
+            generation_config.get("effortLevel").is_none(),
+            "Gemini rejects generationConfig.effortLevel (issue #611)"
+        );
+        let thinking = &generation_config["thinkingConfig"];
         assert_eq!(thinking["includeThoughts"], true);
         assert_eq!(thinking["thinkingLevel"], "HIGH");
 
