@@ -118,6 +118,16 @@ impl QuotaGroup {
         })
     }
 
+    /// Returns true for groups reported by the Gemini Enterprise endpoint
+    /// (e.g. bucket `gemini-enterprise-weekly`), which are unrelated to the `cloudcode-pa` pools.
+    pub fn is_enterprise(&self) -> bool {
+        self.display_name.to_lowercase().contains("enterprise")
+            || self
+                .buckets
+                .iter()
+                .any(|b| b.bucket_id.to_lowercase().contains("enterprise"))
+    }
+
     /// Extracts the dedicated Gemini 4+ codename (e.g. "argon", "neon", "carbon")
     /// if this group is a dedicated codename group rather than the shared Gemini pool.
     pub fn dedicated_g4_codename(&self, known_codenames: &[String]) -> Option<String> {

@@ -1193,7 +1193,13 @@ impl Account {
         if let Some(existing) = &self.quota {
             if let Some(old_groups) = &existing.quota_groups {
                 let groups = quota.quota_groups.get_or_insert_with(Vec::new);
+                let fresh_is_enterprise = groups.iter().any(|g| g.is_enterprise());
                 for old_group in old_groups {
+                    // Enterprise and `cloudcode-pa` quotas measure different pools: a fresh summary
+                    // from one source supersedes everything the other source reported.
+                    if has_fresh_groups && old_group.is_enterprise() != fresh_is_enterprise {
+                        continue;
+                    }
                     let fresh_index = groups
                         .iter()
                         .position(|g| g.display_name == old_group.display_name);
@@ -2776,6 +2782,61 @@ mod tests {
         assert!(!deny_rule.allows("gemini-2.5-pro"));
         assert!(deny_rule.allows("claude-3-5-sonnet"));
         assert!(deny_rule.allows("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn test_update_quota_does_not_mix_enterprise_and_personal_groups() {
+        let reset = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339();
+        let snapshot = |name: &str, bucket_id: &str, fraction: f64| {
+            let mut quota = QuotaData::new();
+            quota.quota_groups = Some(vec![crate::models::quota::QuotaGroup {
+                display_name: name.to_string(),
+                description: None,
+                buckets: vec![crate::models::quota::QuotaBucket {
+                    bucket_id: bucket_id.to_string(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: fraction,
+                    reset_time: reset.clone(),
+                    observed_at: Some(chrono::Utc::now().timestamp_millis()),
+                    cycle_tokens: None,
+                    display_name: None,
+                    description: None,
+                }],
+            }]);
+            quota
+        };
+        let personal = || snapshot("Gemini Models", "gemini-weekly", 1.0);
+        let enterprise = || snapshot("Gemini Enterprise Quota", "gemini-enterprise-weekly", 0.25);
+
+        for (old, fresh, expected) in [
+            (personal(), enterprise(), "gemini-enterprise-weekly"),
+            (enterprise(), personal(), "gemini-weekly"),
+        ] {
+            let mut account = Account::new(
+                "acc-enterprise".to_string(),
+                "corp@example.invalid".to_string(),
+                TokenData::new(
+                    "access".to_string(),
+                    "refresh".to_string(),
+                    3600,
+                    Some("corp@example.invalid".to_string()),
+                    None,
+                    None,
+                    true,
+                    None,
+                ),
+            );
+            account.update_quota(old);
+            account.update_quota(fresh);
+            // A refresh without any summary keeps the last known group.
+            account.update_quota(QuotaData::new());
+            let groups = account.quota.unwrap().quota_groups.unwrap();
+            let ids: Vec<_> = groups
+                .iter()
+                .flat_map(|g| g.buckets.iter().map(|b| b.bucket_id.as_str()))
+                .collect();
+            assert_eq!(ids, [expected]);
+        }
     }
 
     #[test]
