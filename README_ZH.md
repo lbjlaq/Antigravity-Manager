@@ -77,6 +77,14 @@ Antigravity Tools 是一款桌面应用，用于管理 Antigravity 账号；它�
 | :---: | :---: | :---: |
 | ![Alipay](./docs/images/donate_alipay.png) | ![WeChat](./docs/images/donate_wechat.png) | ![Coffee](./docs/images/donate_coffee.png) |
 
+#### 支持 Daniel 的维护工作
+
+如果你想单独感谢 [Daniel (@cubelikeplayDaniel)](https://github.com/cubelikeplayDaniel) 的维护工作，可以自愿扫码打赏。
+
+| 支付宝 | 微信支付 |
+| :---: | :---: |
+| <img src="./docs/images/daniel-support-alipay.png" width="152" alt="Daniel · Alipay" /> | <img src="./docs/images/daniel-support-wechat.png" width="152" alt="Daniel · WeChat Pay" /> |
+
 ## 🚀 推荐项目 (Recommended Projects)
 
 如果您喜欢本项目，可能也会对以下项目感兴趣：

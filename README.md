@@ -77,6 +77,14 @@ If you find this project helpful, feel free to support ongoing development via [
 | :---: | :---: | :---: |
 | ![Alipay](./docs/images/donate_alipay.png) | ![WeChat](./docs/images/donate_wechat.png) | ![Coffee](./docs/images/donate_coffee.png) |
 
+#### Support Daniel’s maintenance work
+
+These are optional personal tips for [Daniel (@cubelikeplayDaniel)](https://github.com/cubelikeplayDaniel).
+
+| Alipay | WeChat Pay |
+| :---: | :---: |
+| <img src="./docs/images/daniel-support-alipay.png" width="152" alt="Daniel · Alipay" /> | <img src="./docs/images/daniel-support-wechat.png" width="152" alt="Daniel · WeChat Pay" /> |
+
 ## 🚀 Recommended Projects
 
 If you like this project, you might also be interested in:
