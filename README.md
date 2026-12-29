@@ -690,7 +690,7 @@ This project has referenced or learned from the ideas or code of the following e
 </details>
 
 *   **License**: **CC BY-NC-SA 4.0**. Strictly for non-commercial use.
-*   **Security**: All account data is encrypted and stored locally in a SQLite database. Data never leaves your device unless sync is enabled.
+*   **Security**: Account metadata and OAuth tokens are stored as plaintext JSON files in the local app data directory, and operational data is stored in local SQLite databases. Tokens are not encrypted at rest. Data never leaves your device unless sync is enabled.
 
 ---
 
