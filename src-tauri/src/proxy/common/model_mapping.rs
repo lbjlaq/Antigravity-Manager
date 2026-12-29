@@ -845,7 +845,11 @@ pub fn resolve_custom_model_route(
                 || wildcard_match(&pattern.to_lowercase(), &original_lower))
         {
             let specificity = pattern.chars().count() - pattern.matches('*').count();
-            if best_match.is_none() || specificity > best_match.unwrap().2 {
+            // Use a stable tie-break so reloading the same rules cannot change the route.
+            if best_match.is_none_or(|(best_pattern, _, best_specificity)| {
+                specificity > best_specificity
+                    || (specificity == best_specificity && pattern.as_str() < best_pattern)
+            }) {
                 best_match = Some((pattern.as_str(), target.as_str(), specificity));
             }
         }
