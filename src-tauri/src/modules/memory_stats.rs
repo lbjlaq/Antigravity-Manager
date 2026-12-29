@@ -80,37 +80,22 @@ pub fn parse_proc_status_memory(content: &str) -> Option<ProcStatusMemory> {
             continue;
         };
         let val = raw_val.trim();
-        match key.trim() {
-            "VmRSS" => {
-                out.vm_rss_bytes = parse_kib_field(val);
-                saw_any |= out.vm_rss_bytes.is_some();
-            }
-            "RssAnon" => {
-                out.rss_anon_bytes = parse_kib_field(val);
-                saw_any |= out.rss_anon_bytes.is_some();
-            }
-            "RssFile" => {
-                out.rss_file_bytes = parse_kib_field(val);
-                saw_any |= out.rss_file_bytes.is_some();
-            }
-            "RssShmem" => {
-                out.rss_shmem_bytes = parse_kib_field(val);
-                saw_any |= out.rss_shmem_bytes.is_some();
-            }
-            "VmSize" => {
-                out.vm_size_bytes = parse_kib_field(val);
-                saw_any |= out.vm_size_bytes.is_some();
-            }
-            "VmSwap" => {
-                out.vm_swap_bytes = parse_kib_field(val);
-                saw_any |= out.vm_swap_bytes.is_some();
-            }
+        let field = match key.trim() {
+            "VmRSS" => &mut out.vm_rss_bytes,
+            "RssAnon" => &mut out.rss_anon_bytes,
+            "RssFile" => &mut out.rss_file_bytes,
+            "RssShmem" => &mut out.rss_shmem_bytes,
+            "VmSize" => &mut out.vm_size_bytes,
+            "VmSwap" => &mut out.vm_swap_bytes,
             "Threads" => {
                 out.threads = val.split_whitespace().next().and_then(|s| s.parse().ok());
                 saw_any |= out.threads.is_some();
+                continue;
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        *field = parse_kib_field(val);
+        saw_any |= field.is_some();
     }
     saw_any.then_some(out)
 }
