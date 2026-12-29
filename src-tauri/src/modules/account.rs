@@ -7100,6 +7100,10 @@ pub fn update_account_quota_internal(
                         .cloned()
                         .unwrap_or(100);
 
+                    if max_pct < 0 {
+                        // 配额未知：维持现有保护状态
+                        continue;
+                    }
                     if max_pct < threshold {
                         if !account.protected_models.contains(&lookup_key) {
                             crate::modules::logger::log_info(&format!(
@@ -7448,6 +7452,7 @@ fn apply_ban_state(account: &mut Account, info: &AccountBanInfo, now: i64) {
             forbidden_reason: Some(info.message.clone()),
             model_forwarding_rules: std::collections::HashMap::new(),
             quota_groups: None,
+            enterprise_quota_unknown: false,
         });
     }
 }
@@ -7683,6 +7688,7 @@ pub fn mark_account_forbidden_with_models(
                 forbidden_reason: Some(reason.to_string()),
                 model_forwarding_rules: std::collections::HashMap::new(),
                 quota_groups: None,
+                enterprise_quota_unknown: false,
             });
         }
 

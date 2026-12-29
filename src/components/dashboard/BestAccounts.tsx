@@ -2,7 +2,7 @@ import { useState, useMemo } from 'react';
 import { TrendingUp, ArrowRightLeft, Zap, Laptop, Code2, Terminal, Blocks, Tag } from 'lucide-react';
 import { Account, ActiveClientsStatus, getAccountTier } from '../../types/account';
 import { isAccountAbnormal } from '../../utils/accountStatus';
-import { extractGroupQuotaPercentage, findQuotaModel } from '../../config/modelConfig';
+import { extractGroupQuotaPercentage, findQuotaModel, getKnownPercentage } from '../../config/modelConfig';
 import { useTranslation } from 'react-i18next';
 import { ClientTarget } from '../../utils/dashboardGreeting';
 import { parseTags } from '../../utils/tagUtils';
@@ -43,12 +43,12 @@ function get5HourQuota(
     }
 
     if (category === 'gemini') {
-        const pro5h = findQuotaModel(account.quota?.models, 'gemini-pro')?.percentage ?? null;
+        const pro5h = getKnownPercentage(findQuotaModel(account.quota?.models, 'gemini-pro'));
         if (pro5h !== null) return pro5h;
-        const flash5h = findQuotaModel(account.quota?.models, 'gemini-flash')?.percentage ?? null;
+        const flash5h = getKnownPercentage(findQuotaModel(account.quota?.models, 'gemini-flash'));
         if (flash5h !== null) return flash5h;
     } else {
-        const claude5h = findQuotaModel(account.quota?.models, 'claude')?.percentage ?? null;
+        const claude5h = getKnownPercentage(findQuotaModel(account.quota?.models, 'claude'));
         if (claude5h !== null) return claude5h;
     }
 

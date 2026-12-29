@@ -724,7 +724,7 @@ pub fn get_category_percentage(quota: &QuotaData, category: &str) -> Option<i32>
                 let nl = m.name.trim().to_lowercase();
                 !nl.contains("-disabled") && !nl.ends_with("_disabled") && nl.contains("gemini")
             })
-            .map(|m| m.percentage)
+            .filter_map(|m| m.known_percentage())
             .min()
         {
             return Some(min_pct);
@@ -739,7 +739,7 @@ pub fn get_category_percentage(quota: &QuotaData, category: &str) -> Option<i32>
                     && !nl.ends_with("_disabled")
                     && (nl.contains("claude") || nl.contains("gpt"))
             })
-            .map(|m| m.percentage)
+            .filter_map(|m| m.known_percentage())
             .min()
         {
             return Some(min_pct);
@@ -794,21 +794,21 @@ pub fn find_model_percentage(quota: &QuotaData, model_pattern: &str) -> Option<i
     // 2. 查找模型列表中的百分比，并与所属算力池双窗口约束取最小值
     // 2.1 精确匹配
     let model_pct = if let Some(m) = quota.models.iter().find(|m| m.name.to_lowercase() == pat) {
-        Some(m.percentage)
+        m.known_percentage()
     // 2.2 子串包含匹配 (如 model_pattern = "gemini-3.8-flash" 匹配 "gemini-3.8-flash-high")
     } else if let Some(m) = quota
         .models
         .iter()
         .find(|m| m.name.to_lowercase().contains(&pat))
     {
-        Some(m.percentage)
+        m.known_percentage()
     // 2.3 反向包含匹配 (如 model.name = "gemini-3.8-flash" 包含在 "gemini-3.8-flash-tiered" 中)
     } else {
         quota
             .models
             .iter()
             .find(|m| pat.contains(&m.name.to_lowercase()))
-            .map(|m| m.percentage)
+            .and_then(|m| m.known_percentage())
     };
 
     if let Some(pct) = model_pct {
@@ -881,16 +881,17 @@ pub fn is_account_depleted(account: &Account, threshold: i32, monitored_models: 
         })
         .collect();
 
+    // 配额未知的模型不作为耗尽证据
     if !gemini_models.is_empty() {
         let has_available_gemini = gemini_models.iter().any(|m| {
-            find_model_percentage(q, &m.name).is_some_and(|percentage| percentage > threshold)
+            find_model_percentage(q, &m.name).is_none_or(|percentage| percentage > threshold)
         });
         if !has_available_gemini {
             return true;
         }
     } else if !q.models.is_empty() {
         let has_any = q.models.iter().any(|m| {
-            find_model_percentage(q, &m.name).is_some_and(|percentage| percentage > threshold)
+            find_model_percentage(q, &m.name).is_none_or(|percentage| percentage > threshold)
         });
         if !has_any {
             return true;
@@ -948,7 +949,7 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
                 let max_pct = q
                     .models
                     .iter()
-                    .map(|m| m.percentage)
+                    .filter_map(|m| m.known_percentage())
                     .max()
                     .or_else(|| get_category_percentage(q, "gemini"))
                     .unwrap_or(0);
@@ -958,7 +959,7 @@ pub fn calculate_candidate_score(account: &Account, monitored_models: &[String])
             let max_pct = q
                 .models
                 .iter()
-                .map(|m| m.percentage)
+                .filter_map(|m| m.known_percentage())
                 .max()
                 .or_else(|| get_category_percentage(q, "gemini"))
                 .unwrap_or(0);
@@ -1295,6 +1296,27 @@ mod tests {
 
         // 阈值 10%: 15% > 10% -> 未耗尽
         assert!(!is_account_depleted(&acc, 10, &monitored));
+    }
+
+    #[test]
+    fn unknown_quota_is_neither_depleted_nor_preferred() {
+        let gemini = ["gemini-3.8-flash".to_string()];
+        let mut unknown = make_test_account("unknown", "u@test.com", 100, 100, None);
+        for model in &mut unknown.quota.as_mut().unwrap().models {
+            model.percentage = crate::models::quota::ModelQuota::UNKNOWN_PERCENTAGE;
+        }
+        let quota = unknown.quota.as_ref().unwrap();
+        assert_eq!(find_model_percentage(quota, &gemini[0]), None);
+        assert_eq!(get_category_percentage(quota, "gemini"), None);
+
+        let known = make_test_account("known", "k@test.com", 40, 40, None);
+        for monitored in [&[][..], &gemini[..]] {
+            assert!(!is_account_depleted(&unknown, 10, monitored));
+            assert!(
+                calculate_candidate_score(&unknown, monitored)
+                    < calculate_candidate_score(&known, monitored)
+            );
+        }
     }
 
     #[test]

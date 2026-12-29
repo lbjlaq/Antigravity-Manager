@@ -5,7 +5,7 @@ import { Account, getAccountTier, getTierLabel, ModelPriorities, ModelAccessMode
 import { formatDate, formatTimeRemaining } from '../../utils/format';
 import { useNowTick } from '../../hooks/useNowTick';
 import { useTranslation } from 'react-i18next';
-import { MODEL_CONFIG, sortModels } from '../../config/modelConfig';
+import { MODEL_CONFIG, getKnownPercentage, sortModels } from '../../config/modelConfig';
 import { isSupportedDisplayModel } from '../../utils/quotaDisplay';
 import { showToast } from '../common/ToastContainer';
 import { copyToClipboard } from '../../utils/clipboard';
@@ -1111,7 +1111,8 @@ export default function AccountDetailsDialog({
                                         uniqueLabels.add(m.label);
                                         return true;
                                     }).map(({ model, label }) => {
-                                        const p = model.percentage;
+                                        const knownPercentage = getKnownPercentage(model);
+                                        const p = knownPercentage ?? 0;
                                         const modelKey = normalizeModelPriorityKey(model.name || '');
                                         const effectiveP = resolveEffectiveModelPriorityDetail(draftAccountForPreview, modelKey);
                                         const hasExactOverride = Object.prototype.hasOwnProperty.call(
@@ -1147,7 +1148,9 @@ export default function AccountDetailsDialog({
                                                             : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 border-indigo-200/60 dark:border-indigo-800/50'
                                                         : 'bg-gray-100 text-gray-500 dark:bg-base-200 dark:text-gray-400 border-gray-200/70 dark:border-base-300';
                                         const progressColor = p >= 50 ? 'bg-emerald-500' : p >= 20 ? 'bg-amber-500' : 'bg-rose-500';
-                                        const badgeColor = p >= 50
+                                        const badgeColor = knownPercentage === null
+                                            ? 'bg-gray-100 text-gray-500 dark:bg-base-200 dark:text-gray-400 border border-gray-200/70 dark:border-base-300'
+                                            : p >= 50
                                             ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200/50 dark:border-emerald-800/40'
                                             : p >= 20
                                                 ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400 border border-amber-200/50 dark:border-amber-800/40'
@@ -1241,7 +1244,7 @@ export default function AccountDetailsDialog({
                                                             </button>
                                                         )}
                                                         <span className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded-md shrink-0 ${badgeColor}`}>
-                                                            {model.percentage}%
+                                                            {knownPercentage === null ? '-' : `${knownPercentage}%`}
                                                         </span>
                                                     </div>
                                                 </div>
@@ -1250,7 +1253,7 @@ export default function AccountDetailsDialog({
                                                 <div className="h-1.5 w-full bg-gray-100 dark:bg-base-200 rounded-full overflow-hidden mb-2">
                                                     <div
                                                         className={`h-full rounded-full transition-all duration-500 ${progressColor}`}
-                                                        style={{ width: `${Math.min(100, Math.max(0, model.percentage))}%` }}
+                                                        style={{ width: `${Math.min(100, p)}%` }}
                                                     />
                                                 </div>
 

@@ -86,6 +86,11 @@ export function getModelDisplayName(
 /**
  * 按优先级查找配额模型：先精确匹配首选名，再按类别 fallback。
  */
+/** 模型剩余百分比；上游没有给出可用配额（后端写入负数）时返回 null。 */
+export function getKnownPercentage(model: { percentage: number } | undefined): number | null {
+    return model && model.percentage >= 0 ? model.percentage : null;
+}
+
 export function findQuotaModel<T extends { name: string }>(
     models: T[] | undefined,
     category: ModelCategory,

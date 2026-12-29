@@ -899,7 +899,7 @@ async fn apply_enterprise_models(
 }
 
 /// 用企业端点的周配额替换 `cloudcode-pa` 返回的分组：后者统计的是个人通道，与持证账号的用量无关。
-/// 查询失败时沿用上次未过期的企业配额，绝不回退到个人通道的数值。
+/// 查询失败时沿用上次未过期的企业配额；没有可沿用的数据时标记为未知，绝不回退到个人通道的数值。
 async fn apply_enterprise_quota(
     client: &rquest::Client,
     api_base_url: &str,
@@ -922,8 +922,10 @@ async fn apply_enterprise_quota(
             let now = chrono::Utc::now().timestamp();
             previous
                 .into_iter()
-                .filter(|group| {
-                    group.is_enterprise() && group.buckets.iter().any(|b| !b.is_expired(now))
+                .filter(|group| group.is_enterprise())
+                .filter_map(|mut group| {
+                    group.buckets.retain(|bucket| !bucket.is_expired(now));
+                    (!group.buckets.is_empty()).then_some(group)
                 })
                 .collect()
         }
@@ -933,13 +935,21 @@ async fn apply_enterprise_quota(
         .iter()
         .flat_map(|group| &group.buckets)
         .min_by(|a, b| a.remaining_fraction.total_cmp(&b.remaining_fraction));
-    if let Some(bucket) = limiting {
-        let percentage = enterprise_model_percentage(bucket.remaining_fraction);
-        for model in &mut quota.models {
-            model.percentage = percentage;
-            model.reset_time = bucket.reset_time.clone();
-        }
+    let (percentage, reset_time) = match limiting {
+        Some(bucket) => (
+            enterprise_model_percentage(bucket.remaining_fraction),
+            bucket.reset_time.clone(),
+        ),
+        None => (
+            crate::models::quota::ModelQuota::UNKNOWN_PERCENTAGE,
+            String::new(),
+        ),
+    };
+    for model in &mut quota.models {
+        model.percentage = percentage;
+        model.reset_time = reset_time.clone();
     }
+    quota.enterprise_quota_unknown = limiting.is_none();
     quota.quota_groups = (!groups.is_empty()).then_some(groups);
 }
 
@@ -4670,7 +4680,129 @@ mod tests {
             for stale in [personal.clone(), enterprise("2020-01-01T00:00:00Z")] {
                 let unknown = refresh(unavailable, vec![stale]).await;
                 assert!(unknown.quota_groups.is_none());
-                assert_eq!(unknown.models[0].percentage, 100);
+                assert_eq!(unknown.models[0].known_percentage(), None);
+                assert!(unknown.models[0].reset_time.is_empty());
+            }
+        }
+        server.abort();
+    }
+
+    /// 从刷新到保存的完整链路：企业配额查询失败时，落盘结果不得包含个人通道分组、
+    /// 过期的企业桶，也不得把未知写成具体百分比。
+    #[tokio::test]
+    async fn enterprise_quota_failure_never_persists_personal_or_expired_quota() {
+        use axum::{routing::get, Router};
+
+        let app = Router::new().route(
+            "/empty/projects/corp/locations/global:fetchQuotaStatus",
+            get(|| async { axum::Json(json!({ "groups": [] })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = rquest::Client::builder().no_proxy().build().unwrap();
+        let license = business_ai_code::EnterpriseLicense {
+            project_id: "corp".into(),
+            user_tier: "gcp-ge-plus-tier".into(),
+            location: "global".into(),
+        };
+        let active = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339();
+        let expired = "2020-01-01T00:00:00Z".to_string();
+        let group =
+            |name: &str, buckets: &[(&str, f64, &String)]| crate::models::quota::QuotaGroup {
+                display_name: name.into(),
+                description: None,
+                buckets: buckets
+                    .iter()
+                    .map(|(id, fraction, reset)| crate::models::quota::QuotaBucket {
+                        bucket_id: (*id).into(),
+                        window: "weekly".into(),
+                        remaining_fraction: *fraction,
+                        reset_time: (*reset).clone(),
+                        observed_at: Some(1),
+                        cycle_tokens: None,
+                        display_name: None,
+                        description: None,
+                    })
+                    .collect(),
+            };
+        let personal = group("Gemini Models", &[("gemini-weekly", 1.0, &active)]);
+        let mixed = group(
+            "Gemini Enterprise Quota",
+            &[
+                ("gemini-enterprise-old", 0.0, &expired),
+                ("gemini-enterprise-weekly", 0.42, &active),
+            ],
+        );
+        let all_expired = group(
+            "Gemini Enterprise Quota",
+            &[("gemini-enterprise-weekly", 0.0, &expired)],
+        );
+
+        for unavailable in ["empty", "missing"] {
+            for (stored, expected_buckets, expected_percentage) in [
+                (vec![personal.clone()], vec![], None),
+                (vec![all_expired.clone()], vec![], None),
+                (
+                    vec![personal.clone(), mixed.clone()],
+                    vec!["gemini-enterprise-weekly"],
+                    Some(42),
+                ),
+            ] {
+                let mut account = crate::models::Account::new(
+                    "acc-corp".to_string(),
+                    "corp@example.invalid".to_string(),
+                    crate::models::TokenData::new(
+                        "at".into(),
+                        "rt".into(),
+                        3600,
+                        None,
+                        None,
+                        None,
+                        true,
+                        None,
+                    ),
+                );
+                let mut snapshot = QuotaData::new();
+                snapshot.models = vec![make_test_model_quota("gemini-4-carbon-medium", 100)];
+                snapshot.quota_groups = Some(stored.clone());
+                account.quota = Some(snapshot);
+
+                // 许可证刚被识别：本次刷新先从 `cloudcode-pa` 拿到个人分组和 100% 的模型。
+                let mut refreshed = QuotaData::new();
+                refreshed.models = vec![make_test_model_quota("gemini-4-carbon-medium", 100)];
+                refreshed.quota_groups = Some(vec![personal.clone()]);
+                apply_enterprise_quota(
+                    &client,
+                    &format!("http://{addr}/{unavailable}"),
+                    "fixture-token",
+                    "corp@example.invalid",
+                    &license,
+                    stored,
+                    &mut refreshed,
+                )
+                .await;
+                account.update_quota(refreshed);
+
+                // 与真实保存一致：经过 JSON 往返后再检查。
+                let saved: QuotaData =
+                    serde_json::from_value(serde_json::to_value(account.quota.unwrap()).unwrap())
+                        .unwrap();
+                let buckets: Vec<_> = saved
+                    .quota_groups
+                    .iter()
+                    .flatten()
+                    .flat_map(|g| g.buckets.iter().map(|b| b.bucket_id.as_str()))
+                    .collect();
+                assert_eq!(buckets, expected_buckets, "{unavailable}");
+                assert_eq!(
+                    saved.models[0].known_percentage(),
+                    expected_percentage,
+                    "{unavailable}"
+                );
+                if expected_percentage.is_none() {
+                    assert!(saved.quota_groups.is_none());
+                }
             }
         }
         server.abort();

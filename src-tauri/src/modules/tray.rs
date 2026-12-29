@@ -450,7 +450,7 @@ fn extract_key_model_quotas(models: &[ModelQuota]) -> KeyModelQuotas {
                 || name == "claude-opus-4-6-thinking"
                 || name == "claude-sonnet-4-5")
         {
-            claude = Some(m.percentage);
+            claude = m.known_percentage();
         }
         if gemini_pro.is_none()
             && (name == "gemini-4-neon-high"
@@ -465,7 +465,7 @@ fn extract_key_model_quotas(models: &[ModelQuota]) -> KeyModelQuotas {
                 || name == "gemini-3-pro-high"
                 || name == "gemini-3.1-pro")
         {
-            gemini_pro = Some(m.percentage);
+            gemini_pro = m.known_percentage();
         }
         if gemini_flash.is_none()
             && (name == "gemini-3.8-flash-high"
@@ -474,12 +474,12 @@ fn extract_key_model_quotas(models: &[ModelQuota]) -> KeyModelQuotas {
                 || name == "gemini-3-flash"
                 || name == "gemini-3.5-flash")
         {
-            gemini_flash = Some(m.percentage);
+            gemini_flash = m.known_percentage();
         }
         if gemini_image.is_none()
             && (name == "gemini-3.1-flash-image" || name == "gemini-3-pro-image")
         {
-            gemini_image = Some(m.percentage);
+            gemini_image = m.known_percentage();
         }
     }
 
@@ -495,10 +495,10 @@ fn extract_key_model_quotas(models: &[ModelQuota]) -> KeyModelQuotas {
             || name.starts_with("imagen");
 
         if gemini_image.is_none() && is_image {
-            gemini_image = Some(m.percentage);
+            gemini_image = m.known_percentage();
         } else if is_gemini && name.contains("flash") {
             if gemini_flash.is_none() {
-                gemini_flash = Some(m.percentage);
+                gemini_flash = m.known_percentage();
             }
         } else if is_gemini
             && (name.contains("pro")
@@ -506,7 +506,7 @@ fn extract_key_model_quotas(models: &[ModelQuota]) -> KeyModelQuotas {
                 || crate::proxy::common::model_mapping::extract_gemini4_codename(&name).is_some())
         {
             if gemini_pro.is_none() {
-                gemini_pro = Some(m.percentage);
+                gemini_pro = m.known_percentage();
             }
         } else if claude.is_none()
             && (name.contains("claude")
@@ -514,7 +514,7 @@ fn extract_key_model_quotas(models: &[ModelQuota]) -> KeyModelQuotas {
                 || name.contains("opus")
                 || name.contains("haiku"))
         {
-            claude = Some(m.percentage);
+            claude = m.known_percentage();
         }
     }
 

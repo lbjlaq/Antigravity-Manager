@@ -110,7 +110,7 @@ export interface QuotaData {
 
 export interface ModelQuota {
     name: string;
-    percentage: number;
+    percentage: number; // 0-100；配额未知时为负数，读取请用 getKnownPercentage
     reset_time: string;
     display_name?: string;
     supports_images?: boolean;

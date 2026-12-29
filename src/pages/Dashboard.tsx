@@ -17,7 +17,7 @@ import { useNavigate } from 'react-router-dom';
 import AddAccountDialog from '../components/accounts/AddAccountDialog';
 import { showToast } from '../components/common/ToastContainer';
 import BestAccounts from '../components/dashboard/BestAccounts';
-import { extractGroupQuotaPercentage, findImageQuotaModel, findQuotaModel } from '../config/modelConfig';
+import { extractGroupQuotaPercentage, findImageQuotaModel, findQuotaModel, getKnownPercentage } from '../config/modelConfig';
 import CurrentAccount from '../components/dashboard/CurrentAccount';
 import { useAccountStore } from '../stores/useAccountStore';
 import { useConfigStore } from '../stores/useConfigStore';
@@ -164,9 +164,9 @@ function Dashboard() {
                 return group5h;
             }
             if (modelKey === 'gemini-image') {
-                return findImageQuotaModel(a.quota?.models)?.percentage ?? null;
+                return getKnownPercentage(findImageQuotaModel(a.quota?.models));
             }
-            return findQuotaModel(a.quota?.models, modelKey)?.percentage ?? null;
+            return getKnownPercentage(findQuotaModel(a.quota?.models, modelKey));
         };
 
         const getWeeklyQuota = (a: Account, modelKey: 'gemini-pro' | 'gemini-image' | 'claude'): number | null => {
@@ -290,11 +290,15 @@ function Dashboard() {
         };
     }, [accounts, onlyProxyPool]);
 
-    const geminiQuotaValue = quotaView === '5h'
-        ? stats.gemini.avg5h
-        : quotaView === 'weekly'
-            ? stats.gemini.avgWeekly
-            : stats.gemini.weightedEffective;
+    // 池内有账号但配额全部未知时留空，避免把未知显示成 0%
+    const hasGeminiQuota = stats.gemini.hasActivePool !== false;
+    const geminiQuotaValue = !hasGeminiQuota
+        ? null
+        : quotaView === '5h'
+            ? stats.gemini.avg5h
+            : quotaView === 'weekly'
+                ? stats.gemini.avgWeekly
+                : stats.gemini.weightedEffective;
     const geminiQuotaLabel = quotaView === '5h'
         ? t('dashboard.view_mode_5h', '5小时滚动可用')
         : quotaView === 'weekly'
@@ -612,11 +616,13 @@ function Dashboard() {
                                             </span>
                                         </div>
                                         <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                            geminiQuotaValue >= 50
-                                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border dark:border-emerald-500/30'
-                                                : 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300 dark:border dark:border-amber-500/30'
+                                            geminiQuotaValue === null
+                                                ? 'bg-gray-100 text-gray-600 dark:bg-white/10 dark:text-zinc-400'
+                                                : geminiQuotaValue >= 50
+                                                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border dark:border-emerald-500/30'
+                                                    : 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300 dark:border dark:border-amber-500/30'
                                         }`}>
-                                            {geminiQuotaValue >= 50 ? t('dashboard.quota_sufficient_short', '充足') : t('dashboard.quota_tight_short', '偏紧')}
+                                            {geminiQuotaValue === null ? '-' : (geminiQuotaValue >= 50 ? t('dashboard.quota_sufficient_short', '充足') : t('dashboard.quota_tight_short', '偏紧'))}
                                         </span>
                                     </div>
 
@@ -624,7 +630,7 @@ function Dashboard() {
                                     <div className="flex items-baseline justify-between">
                                         <div>
                                             <span className="text-3xl font-black font-mono tabular-nums tracking-tight text-gray-900 dark:text-white">
-                                                {geminiQuotaValue}%
+                                                {geminiQuotaValue !== null ? `${geminiQuotaValue}%` : '-'}
                                             </span>
                                             <span className="text-[11px] text-gray-600 dark:text-zinc-400 block mt-0.5">
                                                 {geminiQuotaLabel}
@@ -651,7 +657,7 @@ function Dashboard() {
                                                         {t('dashboard.view_mode_5h', '5H 滚动')}
                                                     </span>
                                                     <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === '5h' ? 'text-emerald-700 dark:text-emerald-300' : 'text-gray-700 dark:text-zinc-200'}`}>
-                                                        {stats.gemini.avg5h}%
+                                                        {hasGeminiQuota ? `${stats.gemini.avg5h}%` : '-'}
                                                     </span>
                                                 </div>
                                                 <div className="h-1.5 w-full bg-gray-200/80 dark:bg-white/10 rounded-full overflow-hidden">
@@ -678,7 +684,7 @@ function Dashboard() {
                                                         {t('dashboard.view_mode_weekly', '7天周配额')}
                                                     </span>
                                                     <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === 'weekly' ? 'text-teal-700 dark:text-teal-300' : 'text-gray-700 dark:text-zinc-200'}`}>
-                                                        {stats.gemini.avgWeekly}%
+                                                        {hasGeminiQuota ? `${stats.gemini.avgWeekly}%` : '-'}
                                                     </span>
                                                 </div>
                                                 <div className="h-1.5 w-full bg-gray-200/80 dark:bg-white/10 rounded-full overflow-hidden">

@@ -10,7 +10,8 @@ use crate::proxy::TokenManager;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QuotaModelSummary {
-    pub remaining_percent: i32,
+    /// 配额未知时为 `null`
+    pub remaining_percent: Option<i32>,
     pub reset_time: String,
 }
 
@@ -127,10 +128,11 @@ async fn build_quota_response(
         let mut quota_groups = Vec::new();
         if let Some(quota) = acc.quota {
             for m in quota.models {
+                let remaining_percent = m.known_percentage();
                 models.insert(
                     m.name,
                     QuotaModelSummary {
-                        remaining_percent: m.percentage,
+                        remaining_percent,
                         reset_time: m.reset_time,
                     },
                 );
@@ -315,7 +317,7 @@ mod tests {
         assert_eq!(full.accounts[0].label.as_deref(), Some("primary"));
         assert_eq!(
             full.accounts[0].models["gemini-3.8-flash-high"].remaining_percent,
-            85
+            Some(85)
         );
         assert_eq!(
             full.accounts[0].quota_groups[0].buckets[0].remaining_percent,

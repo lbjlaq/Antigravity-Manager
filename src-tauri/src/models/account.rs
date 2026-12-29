@@ -1173,10 +1173,12 @@ impl Account {
         // A failed/partial summary is not evidence that a previously observed active bucket recovered,
         // but already-expired buckets and retired groups omitted from a fresh summary must not resurrect (Fixes #4048).
         let now_ts = chrono::Utc::now().timestamp();
-        let has_fresh_groups = quota
-            .quota_groups
-            .as_ref()
-            .is_some_and(|groups| !groups.is_empty());
+        // An unknown enterprise quota still supersedes personal groups, unlike a missing summary.
+        let has_fresh_groups = quota.enterprise_quota_unknown
+            || quota
+                .quota_groups
+                .as_ref()
+                .is_some_and(|groups| !groups.is_empty());
         let active_g4_codenames: HashSet<String> = quota
             .models
             .iter()
@@ -1193,7 +1195,8 @@ impl Account {
         if let Some(existing) = &self.quota {
             if let Some(old_groups) = &existing.quota_groups {
                 let groups = quota.quota_groups.get_or_insert_with(Vec::new);
-                let fresh_is_enterprise = groups.iter().any(|g| g.is_enterprise());
+                let fresh_is_enterprise =
+                    quota.enterprise_quota_unknown || groups.iter().any(|g| g.is_enterprise());
                 for old_group in old_groups {
                     // Enterprise and `cloudcode-pa` quotas measure different pools: a fresh summary
                     // from one source supersedes everything the other source reported.
@@ -1267,6 +1270,11 @@ impl Account {
                     }
                 }
             }
+        }
+        if quota.enterprise_quota_unknown && quota.quota_groups.as_ref().is_some_and(Vec::is_empty)
+        {
+            // Consumers treat a present-but-empty summary as a full shared pool.
+            quota.quota_groups = None;
         }
         if quota.subscription_tier.is_none() {
             if let Some(ref existing) = self.quota {

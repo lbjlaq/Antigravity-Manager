@@ -162,7 +162,7 @@ impl QuotaGroup {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelQuota {
     pub name: String,
-    pub percentage: i32, // 剩余百分比 0-100
+    pub percentage: i32, // 剩余百分比 0-100；配额未知时为 UNKNOWN_PERCENTAGE
     pub reset_time: String,
 
     // -- 动态参数解析与持久化 --
@@ -184,6 +184,17 @@ pub struct ModelQuota {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_mime_types: Option<std::collections::HashMap<String, bool>>,
+}
+
+impl ModelQuota {
+    /// 上游没有给出可用配额时写入 `percentage` 的占位值。
+    /// 它不代表满额或耗尽，读取方应使用 [`ModelQuota::known_percentage`]。
+    pub const UNKNOWN_PERCENTAGE: i32 = -1;
+
+    /// 剩余百分比；配额未知时返回 `None`。
+    pub fn known_percentage(&self) -> Option<i32> {
+        (self.percentage >= 0).then_some(self.percentage)
+    }
 }
 
 /// 对外暴露的模型能力与元数据投影（用于 /v1/models 与模型检索）
@@ -289,6 +300,10 @@ pub struct QuotaData {
     /// 按模型组的配额摘要 (weekly + 5h 双窗口),来自 retrieveUserQuotaSummary
     #[serde(default)]
     pub quota_groups: Option<Vec<QuotaGroup>>,
+    /// 本次刷新确认账号持有企业许可证，但没有拿到可用的企业配额。
+    /// 只在刷新与保存之间传递，让 `Account::update_quota` 把它与普通的“摘要暂缺”区分开。
+    #[serde(skip)]
+    pub enterprise_quota_unknown: bool,
 }
 
 impl QuotaData {
@@ -302,6 +317,7 @@ impl QuotaData {
             raw_tier: None,
             model_forwarding_rules: std::collections::HashMap::new(),
             quota_groups: None,
+            enterprise_quota_unknown: false,
         }
     }
 
