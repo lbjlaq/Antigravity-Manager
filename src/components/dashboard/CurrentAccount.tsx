@@ -18,6 +18,7 @@ import { useTranslation } from 'react-i18next';
 import { getGroupQuotaSummaries, GroupQuotaSummary } from '../../utils/quotaDisplay';
 import { useNowTick } from '../../hooks/useNowTick';
 import { GroupQuotaCard } from '../accounts/GroupQuotaCard';
+import { workspaceLabel } from '../accounts/TeamQuota';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { parseTags } from '../../utils/tagUtils';
 import { isArgonModel } from '../../utils/modelCategory';
@@ -229,6 +230,13 @@ function CurrentAccount({
                                     <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-gradient-to-r from-purple-600 to-pink-600 text-white text-[10px] font-bold shadow-sm shrink-0">
                                         <Gem className="w-2.5 h-2.5 fill-current" />
                                         ULTRA
+                                    </span>
+                                );
+                            } else if (tier === 'enterprise') {
+                                return (
+                                    <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-gradient-to-r from-emerald-600 to-teal-600 text-white text-[10px] font-bold shadow-sm shrink-0">
+                                        <Diamond className="w-2.5 h-2.5 fill-current" />
+                                        {workspaceLabel(displayedAccount.quota) ?? 'ENTERPRISE'}
                                     </span>
                                 );
                             } else if (tier === 'pro') {
