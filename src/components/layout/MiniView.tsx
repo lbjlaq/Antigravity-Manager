@@ -648,15 +648,6 @@ export default function MiniView() {
             <div
                 className="flex-none flex items-center justify-between pl-2 pr-3 py-1.5 bg-gray-50/80 dark:bg-white/[0.03] rounded-t-2xl border-b border-gray-100 dark:border-white/[0.06] select-none cursor-default"
                 data-tauri-drag-region
-                onMouseDown={(e) => {
-                    const target = e.target as HTMLElement;
-                    if (target.closest('button, a, input, select, textarea, [data-no-drag="true"]')) {
-                        return;
-                    }
-                    if (isTauri()) {
-                        getCurrentWindow().startDragging().catch(() => {});
-                    }
-                }}
             >
                 {/* 3 应用客户端 Tab + 全池胶囊 */}
                 <div
@@ -708,14 +699,8 @@ export default function MiniView() {
 
                 {/* 居中透明拖拽区：按住可拖动整个悬浮窗 */}
                 <div
-                    className="flex-1 h-full min-w-[12px] cursor-move"
+                    className="flex-1 self-stretch min-w-[12px] min-h-[24px] cursor-move"
                     data-tauri-drag-region
-                    onMouseDown={(e) => {
-                        e.preventDefault();
-                        if (isTauri()) {
-                            getCurrentWindow().startDragging().catch(() => {});
-                        }
-                    }}
                 />
 
                 {/* 右侧核心操作：刷新 / 图钉固定 / 关闭收起 */}
@@ -1072,18 +1057,10 @@ export default function MiniView() {
                 <div
                     className="flex-none h-10 bg-gray-50/95 dark:bg-black/40 rounded-b-2xl flex items-center justify-between px-3 text-[11px] text-gray-500 dark:text-gray-400 border-t border-gray-100 dark:border-white/[0.06] select-none cursor-default"
                     data-tauri-drag-region
-                    onMouseDown={(e) => {
-                        const target = e.target as HTMLElement;
-                        if (target.closest('button, a, input, select, textarea, [data-no-drag="true"]')) {
-                            return;
-                        }
-                        if (isTauri()) {
-                            getCurrentWindow().startDragging().catch(() => {});
-                        }
-                    }}
                 >
                     {/* 左侧：托盘轻量模式开关 (退出时释放内存) */}
                     <div
+                        data-tauri-drag-region="false"
                         onClick={handleToggleLightweight}
                         className="flex items-center gap-1.5 cursor-pointer hover:opacity-80 transition-opacity"
                         title={t('settings.lightweight_mode_desc', '开启后退出或最小化到托盘将彻底释放 WebView 内存')}
