@@ -11,6 +11,10 @@ import BatchImportModal from './proxy/BatchImportModal';
 import ProxyBindingManager from './proxy/ProxyBindingManager';
 import ProxyLaneSponsorBanner from './proxy/ProxyLaneSponsorBanner';
 import { useAccountStore } from '../../stores/useAccountStore';
+import {
+    mergeProxyHealthStats,
+    normalizeHealthCheckInterval,
+} from './proxyPoolHealthMerge';
 
 interface ProxyPoolSettingsProps {
     config: ProxyPoolConfig;
@@ -27,10 +31,26 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
     const [isConfirmBatchDeleteOpen, setIsConfirmBatchDeleteOpen] = useState(false);
     const [accountBindings, setAccountBindings] = useState<Record<string, string>>({});
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+    const [intervalDraft, setIntervalDraft] = useState(
+        String(config?.health_check_interval ?? 300),
+    );
     const configRef = useRef(config);
     configRef.current = config;
     const onChangeRef = useRef(onChange);
     onChangeRef.current = onChange;
+    const isMountedRef = useRef(true);
+    const isTestingRef = useRef(false);
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
+
+    useEffect(() => {
+        setIntervalDraft(String(config?.health_check_interval ?? 300));
+    }, [config?.health_check_interval]);
 
     // Fetch bindings and accounts on mount
     useEffect(() => {
@@ -57,21 +77,12 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                 const liveConfig = await request<ProxyPoolConfig>('get_proxy_pool_config');
                 if (cancelled) return;
                 if (liveConfig && liveConfig.proxies) {
-                    const latestConfig = configRef.current;
-                    const liveMap = new Map(liveConfig.proxies.map(p => [p.id, p]));
-
-                    let hasChanges = false;
-                    const updatedProxies = latestConfig.proxies.map(p => {
-                        const live = liveMap.get(p.id);
-                        if (live && (live.is_healthy !== p.is_healthy || live.latency !== p.latency || live.last_check_time !== p.last_check_time)) {
-                            hasChanges = true;
-                            return { ...p, is_healthy: live.is_healthy, latency: live.latency, last_check_time: live.last_check_time };
-                        }
-                        return p;
-                    });
-
+                    const { config: mergedConfig, hasChanges } = mergeProxyHealthStats(
+                        configRef.current,
+                        liveConfig.proxies,
+                    );
                     if (hasChanges) {
-                        onChangeRef.current({ ...latestConfig, proxies: updatedProxies }, true);
+                        onChangeRef.current(mergedConfig, true);
                     }
                 }
             } catch (e) {
@@ -118,15 +129,17 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
         });
     };
 
-    const handleBatchImport = async (newProxies: ProxyEntry[]) => {
+    const handleBatchImport = (newProxies: ProxyEntry[]) => {
         const updatedProxies = [...safeConfig.proxies, ...newProxies];
-        await onChange({
+        const nextConfig: ProxyPoolConfig = {
             ...safeConfig,
-            proxies: updatedProxies
-        });
+            proxies: updatedProxies,
+        };
+        configRef.current = nextConfig;
+        onChangeRef.current(nextConfig);
 
-        // Auto-trigger test after import is fully committed
-        handleTestAll();
+        // Auto-trigger test after configRef reflects the imported proxies
+        void handleTestAll();
     };
 
     const handleBatchDelete = () => {
@@ -153,35 +166,32 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
     };
 
     const handleTestAll = async () => {
+        if (isTestingRef.current) return;
+        isTestingRef.current = true;
         setIsTesting(true);
         try {
             const liveConfig = await request<ProxyPoolConfig>('check_proxy_health');
+            if (!isMountedRef.current) return;
             if (liveConfig && liveConfig.proxies) {
-                // [FIX] Use incremental merge to prevent race condition rollbacks
-                const liveMap = new Map(liveConfig.proxies.map(p => [p.id, p]));
-
-                const updatedProxies = config.proxies.map(p => {
-                    const live = liveMap.get(p.id);
-                    if (live) {
-                        return {
-                            ...p,
-                            is_healthy: live.is_healthy,
-                            latency: live.latency,
-                            last_check_time: live.last_check_time
-                        };
-                    }
-                    return p;
-                });
-
-                // Update local UI state silently (syncing health stats only)
-                onChange({ ...config, proxies: updatedProxies }, true);
+                const { config: mergedConfig, hasChanges } = mergeProxyHealthStats(
+                    configRef.current,
+                    liveConfig.proxies,
+                );
+                if (hasChanges) {
+                    configRef.current = mergedConfig;
+                    onChangeRef.current(mergedConfig, true);
+                }
             }
             showToast(t('settings.proxy_pool.test_completed', 'Health check completed'), 'success');
         } catch (error) {
+            if (!isMountedRef.current) return;
             console.error('Test all failed:', error);
             showToast(t('settings.proxy_pool.test_failed', 'Health check failed'), 'error');
         } finally {
-            setIsTesting(false);
+            isTestingRef.current = false;
+            if (isMountedRef.current) {
+                setIsTesting(false);
+            }
         }
     };
 
@@ -235,9 +245,19 @@ export default function ProxyPoolSettings({ config, onChange }: ProxyPoolSetting
                             <div className="flex items-center gap-1">
                                 <input
                                     type="number"
-                                    defaultValue={safeConfig.health_check_interval}
-                                    onBlur={e => {
-                                        const val = parseInt(e.target.value) || 60;
+                                    min={1}
+                                    value={intervalDraft}
+                                    onChange={e => setIntervalDraft(e.target.value)}
+                                    onBlur={() => {
+                                        const fallback =
+                                            safeConfig.health_check_interval >= 1
+                                                ? safeConfig.health_check_interval
+                                                : 60;
+                                        const val = normalizeHealthCheckInterval(
+                                            intervalDraft,
+                                            fallback,
+                                        );
+                                        setIntervalDraft(String(val));
                                         if (val !== safeConfig.health_check_interval) {
                                             onChange({ ...safeConfig, health_check_interval: val });
                                         }
