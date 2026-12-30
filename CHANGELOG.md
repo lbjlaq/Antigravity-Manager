@@ -3,6 +3,16 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.9-beta.3 (2026-12-30)**:
+        -   **[macOS] 提高菜单栏图标的辨识度 (Ref #433; PR #4448, Thanks to @cubelikeplayDaniel)**:
+            -   按 Retina 菜单栏实际尺寸重绘图标，轮廓更对称，底部缺口更清楚。
+        -   **[统计与系统监控] 精简只读查询和 Linux 内存采集 (PR #4437, #4444, #4455, Thanks to @cubelikeplayDaniel)**:
+            -   复用 Token 用量趋势和小时、日、周回退聚合逻辑，统一 Linux 内存字段解析；保留统计口径和响应格式。
+        -   **[回归防护] 扩大关键路径 CI 覆盖 (PR #4450, #4458, #4460, #4462, #4464, Thanks to @cubelikeplayDaniel)**:
+            -   检查 Gemini 请求字段、OpenAI 流式响应收集、账号索引恢复、配额重置与恢复，以及 OAuth 回调监听。
+        -   **[构建] 恢复切号集成模块的 Rust 格式检查 (Ref #4431, #4435; PR #4438, Thanks to @cubelikeplayDaniel)**:
+            -   只调整格式，切号行为不变。
+
     *   **v5.0.9-beta.2 (2026-12-27)**:
         -   **[双槽位切号与凭证隔离] 跨平台对齐 Antigravity 2.43.1 `slottedTokenStorage` 双槽位切号并修复 Windows 切号竞态与凭据残留 (Ref #4431, #4435; PR #4432)**:
             -   **统一双槽位契约与默认通道**: 集中 `slottedTokenStorage` 契约与 `select_unified_channel` 辅助逻辑；双通道账号在宿主版本未明确为旧版时默认优先走 `884` 个人通道（Slot 1），纯 `107` 账号兼容走经典款（Slot 0）。
