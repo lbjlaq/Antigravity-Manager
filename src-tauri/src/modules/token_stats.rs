@@ -719,6 +719,27 @@ fn collect_trend_map(
     Ok(trend_map)
 }
 
+// The query fragments come only from the fixed time buckets and model_column_expr.
+fn query_raw_trend(
+    conn: &Connection,
+    period_expr: &str,
+    key_expr: &str,
+    bindings: impl rusqlite::Params,
+) -> Result<std::collections::BTreeMap<String, std::collections::HashMap<String, u64>>, String> {
+    let sql = format!(
+        "SELECT {period_expr}, {key_expr}, SUM(total_tokens)
+         FROM token_usage
+         WHERE timestamp >= ?1
+         GROUP BY 1, 2
+         ORDER BY 1 ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(bindings, read_trend_row)
+        .map_err(|e| e.to_string())?;
+    collect_trend_map(rows)
+}
+
 fn collect_account_trend_points(
     trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>>,
 ) -> Vec<AccountTrendPoint> {
@@ -1188,25 +1209,13 @@ pub(crate) fn get_model_trend_minute_with_conn(
     let step_secs = step_minutes.max(1) * 60;
     let cutoff = resolve_cutoff_from_minutes(minutes, start_ts, now_ts);
 
-    let model_expr = model_column_expr(view_mode);
-    let sql = format!(
-        "SELECT strftime('%Y-%m-%d %H:%M', datetime(timestamp - (timestamp % ?2), 'unixepoch', 'localtime')) as minute_bucket,
-                {col} as agg_model,
-                SUM(total_tokens) as total
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY minute_bucket, agg_model
-         ORDER BY minute_bucket ASC",
-        col = model_expr
-    );
-
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map(params![cutoff, step_secs], read_trend_row)
-        .map_err(|e| e.to_string())?;
-
-    Ok(collect_model_trend_points(collect_trend_map(rows)?))
+    let trend = query_raw_trend(
+        conn,
+        "strftime('%Y-%m-%d %H:%M', datetime(timestamp - (timestamp % ?2), 'unixepoch', 'localtime'))",
+        model_column_expr(view_mode),
+        params![cutoff, step_secs],
+    )?;
+    Ok(collect_model_trend_points(trend))
 }
 
 pub fn get_model_trend_hourly(
@@ -1233,25 +1242,13 @@ pub(crate) fn get_model_trend_hourly_with_conn(
 ) -> Result<Vec<ModelTrendPoint>, String> {
     let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
 
-    let model_expr = model_column_expr(view_mode);
-    let sql = format!(
-        "SELECT strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime')) as hour_bucket,
-                {col} as agg_model,
-                SUM(total_tokens) as total
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY hour_bucket, agg_model
-         ORDER BY hour_bucket ASC",
-        col = model_expr
-    );
-
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff], read_trend_row)
-        .map_err(|e| e.to_string())?;
-
-    Ok(collect_model_trend_points(collect_trend_map(rows)?))
+    let trend = query_raw_trend(
+        conn,
+        "strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime'))",
+        model_column_expr(view_mode),
+        [cutoff],
+    )?;
+    Ok(collect_model_trend_points(trend))
 }
 
 pub fn get_model_trend_daily(
@@ -1272,25 +1269,13 @@ pub(crate) fn get_model_trend_daily_with_conn(
 ) -> Result<Vec<ModelTrendPoint>, String> {
     let cutoff = resolve_cutoff_from_days(days, start_ts, now_local);
 
-    let model_expr = model_column_expr(view_mode);
-    let sql = format!(
-        "SELECT strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime')) as day_bucket,
-                {col} as agg_model,
-                SUM(total_tokens) as total
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY day_bucket, agg_model
-         ORDER BY day_bucket ASC",
-        col = model_expr
-    );
-
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff], read_trend_row)
-        .map_err(|e| e.to_string())?;
-
-    Ok(collect_model_trend_points(collect_trend_map(rows)?))
+    let trend = query_raw_trend(
+        conn,
+        "strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime'))",
+        model_column_expr(view_mode),
+        [cutoff],
+    )?;
+    Ok(collect_model_trend_points(trend))
 }
 
 pub fn get_account_trend_minute(
@@ -1318,23 +1303,13 @@ pub(crate) fn get_account_trend_minute_with_conn(
     let step_secs = step_minutes.max(1) * 60;
     let cutoff = resolve_cutoff_from_minutes(minutes, start_ts, now_ts);
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT strftime('%Y-%m-%d %H:%M', datetime(timestamp - (timestamp % ?2), 'unixepoch', 'localtime')) as minute_bucket,
-                account_email,
-                SUM(total_tokens) as total
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY minute_bucket, account_email
-         ORDER BY minute_bucket ASC",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map(params![cutoff, step_secs], read_trend_row)
-        .map_err(|e| e.to_string())?;
-
-    Ok(collect_account_trend_points(collect_trend_map(rows)?))
+    let trend = query_raw_trend(
+        conn,
+        "strftime('%Y-%m-%d %H:%M', datetime(timestamp - (timestamp % ?2), 'unixepoch', 'localtime'))",
+        "account_email",
+        params![cutoff, step_secs],
+    )?;
+    Ok(collect_account_trend_points(trend))
 }
 
 pub fn get_account_trend_hourly(
@@ -1363,23 +1338,13 @@ pub(crate) fn get_account_trend_hourly_with_conn(
         }
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime')) as hour_bucket,
-                account_email,
-                SUM(total_tokens) as total
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY hour_bucket, account_email
-         ORDER BY hour_bucket ASC",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff], read_trend_row)
-        .map_err(|e| e.to_string())?;
-
-    Ok(collect_account_trend_points(collect_trend_map(rows)?))
+    let trend = query_raw_trend(
+        conn,
+        "strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime'))",
+        "account_email",
+        [cutoff],
+    )?;
+    Ok(collect_account_trend_points(trend))
 }
 
 pub fn get_account_trend_daily(
@@ -1408,23 +1373,13 @@ pub(crate) fn get_account_trend_daily_with_conn(
         }
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime')) as day_bucket,
-                account_email,
-                SUM(total_tokens) as total
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY day_bucket, account_email
-         ORDER BY day_bucket ASC",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff], read_trend_row)
-        .map_err(|e| e.to_string())?;
-
-    Ok(collect_account_trend_points(collect_trend_map(rows)?))
+    let trend = query_raw_trend(
+        conn,
+        "strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime'))",
+        "account_email",
+        [cutoff],
+    )?;
+    Ok(collect_account_trend_points(trend))
 }
 
 #[cfg(test)]
