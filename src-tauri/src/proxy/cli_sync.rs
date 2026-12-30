@@ -2273,7 +2273,9 @@ fn sync_dsh_credentials_content(content: &str, api_key: &str) -> String {
     let re_key = regex::Regex::new(r#"(?m)^(\s*ANTIGRAVITY_API_KEY:\s*).*$"#).unwrap();
     if re_key.is_match(content) {
         return re_key
-            .replace(content, regex::NoExpand(&format!("${{1}}{}", api_key)))
+            .replace(content, |caps: &regex::Captures| {
+                format!("{}{}", &caps[1], api_key)
+            })
             .to_string();
     }
 
@@ -2359,8 +2361,7 @@ fn parse_dsh_patch_entries(content: &str) -> (Vec<String>, Vec<DshPatchEntry>) {
     let mut in_header = true;
 
     for line in content.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("- id:") {
+        if line.starts_with("- id:") {
             in_header = false;
             if let Some(id) = current_id.take() {
                 entries.push(DshPatchEntry {
@@ -2369,7 +2370,7 @@ fn parse_dsh_patch_entries(content: &str) -> (Vec<String>, Vec<DshPatchEntry>) {
                 });
                 current_lines.clear();
             }
-            let id_val = trimmed["- id:".len()..]
+            let id_val = line["- id:".len()..]
                 .trim()
                 .trim_matches(|c| c == '\'' || c == '"');
             current_id = Some(id_val.to_string());
@@ -2751,8 +2752,22 @@ refs:
   }
 "#;
         let res2 = sync_dsh_credentials_content(existing, "sk-new");
-        assert!(res2.contains("sk-new"), "新 key 必须写入: {res2}");
+        assert!(
+            res2.contains("    ANTIGRAVITY_API_KEY: sk-new"),
+            "key prefix and indentation must be preserved: {res2}"
+        );
+        assert!(
+            !res2.contains("${1}"),
+            "capture group placeholder must not leak literally: {res2}"
+        );
         assert!(res2.contains("sk-kimi"), "其他 key 必须保留: {res2}");
+
+        let res3 = sync_dsh_credentials_content(&res2, "sk-$1-$$-key");
+        assert!(
+            res3.contains("    ANTIGRAVITY_API_KEY: sk-$1-$$-key"),
+            "literal $ sequences in API key must not be expanded: {res3}"
+        );
+        assert!(res3.contains("sk-kimi"), "其他 key 必须保留: {res3}");
     }
 
     #[test]
@@ -2800,6 +2815,25 @@ refs:
         assert!(res3.contains("baseURL: http://127.0.0.1:9000/v1"));
         assert!(!res3.contains("baseURL: http://127.0.0.1:8045/v1"));
         assert!(res3.contains("kimi-k3:"));
+
+        for m in get_core_gateway_models() {
+            let needle = format!("          - id: {}\n", m.id);
+            assert_eq!(
+                res3.matches(&needle).count(),
+                1,
+                "model {} must appear exactly once after re-sync",
+                m.id
+            );
+        }
+        assert_eq!(res3.matches("- id: agent-default-model").count(), 1);
+        assert_eq!(res3.matches("- id: llm-pi-ai").count(), 1);
+
+        let res4 =
+            sync_dsh_cordis_patch_content(&res3, "http://127.0.0.1:9000/v1", "gpt-oss-120b-medium");
+        assert_eq!(
+            res4, res3,
+            "re-sync with identical settings must be idempotent"
+        );
     }
 
     #[test]
