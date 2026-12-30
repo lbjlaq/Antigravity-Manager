@@ -7,7 +7,7 @@
 //! 端点按 protobuf 严格校验字段，未知字段会直接返回 400，因此请求体按白名单构造。
 //! 响应是不带 `response` 外层的标准 Gemini 格式，下游解析器均已兼容。
 
-use crate::models::quota::ModelQuota;
+use crate::models::quota::{ModelQuota, QuotaGroup};
 use crate::proxy::common::model_mapping::is_model_compliant_with_baseline;
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
@@ -261,13 +261,7 @@ pub(crate) async fn fetch_models(
     access_token: &str,
     license: &EnterpriseLicense,
 ) -> Result<Vec<ModelQuota>, String> {
-    let mut url = url::Url::parse(&format!(
-        "{}:fetchConfig",
-        license.endpoint_at(api_base_url)
-    ))
-    .map_err(|e| e.to_string())?;
-    url.query_pairs_mut()
-        .append_pair("entitlement.userTier", &license.user_tier);
+    let url = license.control_url(api_base_url, "fetchConfig")?;
     let body: FetchConfigResponse = get_json(client, url.as_str(), access_token).await?;
     let agent_names = body.agy_surface_config.agent_experiences.experience_names;
     Ok(body
@@ -280,6 +274,21 @@ pub(crate) async fn fetch_models(
             experience.into_model_quota(recommended)
         })
         .collect())
+}
+
+/// 查询许可证所属项目的剩余配额。
+///
+/// 返回的是项目级配额；管理员设置的个人用量上限不在其中，仍以推理接口的 429 为准。
+pub(crate) async fn fetch_quota_groups(
+    client: &Client,
+    api_base_url: &str,
+    access_token: &str,
+    license: &EnterpriseLicense,
+) -> Result<Vec<QuotaGroup>, String> {
+    let url = license.control_url(api_base_url, "fetchQuotaStatus")?;
+    let body: crate::modules::quota::QuotaSummaryResponse =
+        get_json(client, url.as_str(), access_token).await?;
+    Ok(body.into_groups(chrono::Utc::now().timestamp_millis()))
 }
 
 /// 只有 GCP 授权的账号可能持有企业许可证。统一客户端默认服务个人账号，绑定 GCP 项目后才算；
@@ -356,6 +365,15 @@ impl EnterpriseLicense {
             "{api_base_url}/projects/{}/locations/{}",
             self.project_id, self.location
         )
+    }
+
+    /// 控制面查询的 URL；缺少 `entitlement` 时上游返回 400。
+    fn control_url(&self, api_base_url: &str, method: &str) -> Result<url::Url, String> {
+        let mut url = url::Url::parse(&format!("{}:{method}", self.endpoint_at(api_base_url)))
+            .map_err(|e| e.to_string())?;
+        url.query_pairs_mut()
+            .append_pair("entitlement.userTier", &self.user_tier);
+        Ok(url)
     }
 
     /// 把 v1internal 信封转换为 `GenerateContentRequest`。

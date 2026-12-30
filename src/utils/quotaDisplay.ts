@@ -6,6 +6,7 @@ import {
     isDedicatedG4Group,
     isThirdPartyQuotaGroup,
     limitingQuotaBucket,
+    getKnownPercentage,
 } from './modelCategory';
 
 function matchBucketsForModel(modelId: string, groups: QuotaGroup[] = []) {
@@ -97,7 +98,7 @@ export function getModelQuotaDisplay(
         .reduce<(typeof buckets)[number] | undefined>((chosen, bucket) =>
             !chosen || Date.parse(bucket.reset_time) > Date.parse(chosen.reset_time) ? bucket : chosen, undefined);
     return {
-        percentage: weekly ? 0 : fiveHour ? Math.round(fiveHour.remaining_fraction * 100) : (model?.percentage ?? 0),
+        percentage: weekly ? 0 : fiveHour ? Math.round(fiveHour.remaining_fraction * 100) : (getKnownPercentage(model) ?? 0),
         resetTime: weekly?.reset_time || fiveHour?.reset_time || model?.reset_time,
         isWeeklyConstrained: !!weekly,
         weeklyResetTime: weekly?.reset_time,
@@ -158,7 +159,7 @@ export function getModelConstrainedQuota(
     // 1. 提取原始值
     const raw5h = fiveHourBucket && typeof fiveHourBucket.remaining_fraction === 'number'
         ? Math.round(fiveHourBucket.remaining_fraction * 100)
-        : (typeof model?.percentage === 'number' ? model.percentage : null);
+        : getKnownPercentage(model);
 
     const rawWeekly = weeklyBucket && typeof weeklyBucket.remaining_fraction === 'number'
         ? Math.round(weeklyBucket.remaining_fraction * 100)
@@ -403,6 +404,7 @@ export function getGroupQuotaSummaries(
 
         if (fallbackModels.length > 0) {
             const matched = fallbackModels.filter(m => {
+                if (getKnownPercentage(m) === null) return false;
                 const n = (m?.name || '').toLowerCase();
                 if (!isSupportedDisplayModel(n) || (m as any)?.disabled) return false;
                 const isArgon = isArgonModel(n);
@@ -513,7 +515,9 @@ export function getGroupQuotaSummaries(
 
         // 企业账号（如传统 Vertex AI 组织资源池）在未下发具体 5H/Weekly 滑动窗口数值时，展示为 100% 满额可用；
         // 但若上游明确下发了数值配额（如 Gemini Team Standard/Premium 的独立 5H/Weekly 桶），则优先展示真实配额与重置时间。
-        if (isEnterpriseTier && raw5h === undefined && effectiveWeekly === undefined && matchedForSummary.length > 0) {
+        // 配额未知（查询失败）时留空，不能当作满额。
+        const hasUnknownQuota = matchedForSummary.some(m => getKnownPercentage(m) === null);
+        if (isEnterpriseTier && raw5h === undefined && effectiveWeekly === undefined && matchedForSummary.length > 0 && !hasUnknownQuota) {
             return {
                 key,
                 labelKey,

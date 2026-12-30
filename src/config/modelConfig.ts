@@ -753,6 +753,7 @@ export {
     getModelDisplayName,
     findQuotaModel,
     findImageQuotaModel,
+    getKnownPercentage,
     ensurePinnedImageSelector,
     DEFAULT_IMAGE_PIN_SELECTOR,
     resolveQuotaModels,

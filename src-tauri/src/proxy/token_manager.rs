@@ -1380,6 +1380,7 @@ impl TokenManager {
     /// - 有 per-model 配额：仅对 `> 0` 的模型清 `QuotaExhausted`；
     /// - 无 per-model 配额：回退到账号级聚合配额；
     /// - 任一模型正配额时，额外清账号级“全模型耗尽”锁；
+    /// - 配额未知（既无已知百分比，也无配额窗口）不是恢复证据，保留全部锁；
     /// - `RateLimitExceeded` 永不触碰。
     fn reconcile_recovered_quota_locks(&self, account_id: &str, token: &ProxyToken) {
         if token.model_quotas.is_empty() {
@@ -1387,6 +1388,10 @@ impl TokenManager {
                 self.rate_limit_tracker
                     .reconcile_all_quota_recovery_for_account(account_id);
             }
+            return;
+        }
+
+        if token.remaining_quota.is_none() && token.model_quota_windows.is_empty() {
             return;
         }
 
@@ -2477,7 +2482,7 @@ impl TokenManager {
                     model.get("name").and_then(|v| v.as_str()),
                     model.get("percentage").and_then(|v| v.as_i64()),
                 ) {
-                    let pct_val = pct as i32;
+                    let pct_val = Self::schedulable_percentage(pct as i32);
                     // Normalize name to standard ID
                     let standard_id =
                         crate::proxy::common::model_mapping::normalize_to_standard_id(name)
@@ -2835,6 +2840,10 @@ impl TokenManager {
                 .cloned()
                 .unwrap_or(100);
 
+            if max_pct < 0 {
+                // 配额未知：维持现有保护状态
+                continue;
+            }
             if max_pct < threshold {
                 // 只有组内所有模型都不行，才触发全组保护
                 if self
@@ -2897,7 +2906,11 @@ impl TokenManager {
         let mut has_data = false;
 
         for model in models {
-            if let Some(pct) = model.get("percentage").and_then(|v| v.as_i64()) {
+            if let Some(pct) = model
+                .get("percentage")
+                .and_then(|v| v.as_i64())
+                .filter(|pct| *pct >= 0)
+            {
                 let pct_i32 = pct as i32;
                 if pct_i32 > max_percentage {
                     max_percentage = pct_i32;
@@ -3747,6 +3760,18 @@ impl TokenManager {
         t.remaining_quota.unwrap_or(0)
     }
 
+    /// 余量未经上游确认的账号参与排序时使用的百分比：保持可调度，但不压制健康高配额账号。
+    const UNVERIFIED_QUOTA_PERCENTAGE: i32 = 20;
+
+    /// 快照中的百分比 → 调度用百分比。配额未知不等于耗尽，否则持证账号会因一次查询失败被停用。
+    fn schedulable_percentage(percentage: i32) -> i32 {
+        if percentage < 0 {
+            Self::UNVERIFIED_QUOTA_PERCENTAGE
+        } else {
+            percentage
+        }
+    }
+
     /// 判定候选账号是否具备目标模型的调度准入资格（准入与排序解耦，P1-4）
     pub fn has_candidate_quota_admission(t: &ProxyToken, normalized_target: &str) -> bool {
         let q = Self::get_raw_model_quota(t, normalized_target);
@@ -3766,8 +3791,8 @@ impl TokenManager {
             return q;
         }
         if q == 0 && Self::is_model_quota_depleted_expired(t, normalized_target) {
-            // 自愈账号：使用保守正向 sentinel (20)，参与调度竞争但排序不压制健康高配额 (80%~100%) 账号
-            return 20;
+            // 自愈账号：使用保守正向 sentinel，参与调度竞争但排序不压制健康高配额 (80%~100%) 账号
+            return Self::UNVERIFIED_QUOTA_PERCENTAGE;
         }
         q
     }
@@ -6932,7 +6957,7 @@ impl TokenManager {
                         let norm_name =
                             crate::proxy::common::model_mapping::normalize_to_standard_id(&m.name)
                                 .unwrap_or_else(|| m.name.clone());
-                        let pct_val = m.percentage as i32;
+                        let pct_val = Self::schedulable_percentage(m.percentage);
                         token
                             .model_quotas
                             .entry(norm_name)
@@ -10350,6 +10375,49 @@ mod tests {
                 .rate_limit_tracker
                 .is_rate_limited("expired", Some("gemini-3-pro-high")));
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_enterprise_quota_stays_schedulable_without_releasing_locks() {
+        use crate::proxy::rate_limit::RateLimitReason;
+
+        let model = "gemini-4-carbon-medium";
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir_all(&accounts).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let account = serde_json::json!({
+            "id":"corp", "email":"corp@example.invalid", "proxy_disabled":false,
+            "token":{"access_token":"a","refresh_token":"r","expires_in":3600,"expiry_timestamp":now+3600},
+            "quota":{"last_updated":now,"subscription_tier":"ENTERPRISE","quota_groups":null,"models":[
+                {"name":model,"percentage":crate::models::quota::ModelQuota::UNKNOWN_PERCENTAGE,"reset_time":""}
+            ]}
+        });
+        std::fs::write(accounts.join("corp.json"), account.to_string()).unwrap();
+        std::fs::write(dir.path().join("accounts.json"),r#"{"accounts":[{"id":"corp","email":"corp@example.invalid","disabled":false,"proxy_disabled":false}]}"#).unwrap();
+        let manager = TokenManager::new(dir.path().to_path_buf());
+        manager.load_accounts().await.unwrap();
+
+        assert_eq!(manager.accounts_with_positive_quota(model), 1);
+        {
+            let token = manager.tokens.get("corp").unwrap();
+            assert_eq!(token.remaining_quota, None);
+            assert!(TokenManager::has_candidate_quota_admission(&token, model));
+            assert!(TokenManager::get_candidate_quota(&token, model) < 100);
+        }
+
+        // 查询失败不是额度恢复的证据：上游 429 留下的配额锁必须保留。
+        manager.rate_limit_tracker.set_lockout_until_with_cap(
+            "corp",
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            RateLimitReason::QuotaExhausted,
+            Some(model.to_string()),
+            false,
+        );
+        manager.reload_account("corp").await.unwrap();
+        assert!(manager
+            .rate_limit_tracker
+            .is_rate_limited("corp", Some(model)));
     }
 
     #[tokio::test]

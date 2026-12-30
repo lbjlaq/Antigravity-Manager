@@ -54,7 +54,7 @@ fn max_model_percentage(account: &Account) -> i32 {
     account
         .quota
         .as_ref()
-        .and_then(|q| q.models.iter().map(|m| m.percentage).max())
+        .and_then(|q| q.models.iter().filter_map(|m| m.known_percentage()).max())
         .unwrap_or(0)
 }
 
