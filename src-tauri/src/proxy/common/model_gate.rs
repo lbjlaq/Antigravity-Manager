@@ -1308,6 +1308,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wildcard_route_ties_stay_stable_across_mapping_reloads() {
+        let guard = crate::modules::config::TestDataDirGuard::new("wildcard_route_ties");
+        let tm = TokenManager::new(guard.dir.clone());
+        let custom_mapping = tokio::sync::RwLock::new(HashMap::new());
+
+        // Both rules have the same number of literal characters and match the
+        // client model. Rebuild the map to exercise both hash iteration orders.
+        let rules = [
+            ("claude-local-*", "gemini-3.8-flash-high"),
+            ("claude-*-local", "gemini-3.8-flash-low"),
+        ];
+        let mut first_rules = HashSet::new();
+        for _ in 0..64 {
+            let mapping: HashMap<String, String> = rules
+                .into_iter()
+                .map(|(pattern, target)| (pattern.into(), target.into()))
+                .collect();
+            first_rules.insert(mapping.keys().next().unwrap().clone());
+            *custom_mapping.write().await = mapping;
+            let (gate, from_custom) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                gate_inbound_model_scoped_with_origin(
+                    Some("claude-local-test-local"),
+                    &custom_mapping,
+                    &tm,
+                    None,
+                ),
+            )
+            .await
+            .expect("model gate should return promptly");
+            assert!(from_custom);
+            assert_eq!(gate.allowed_model(), Some("gemini-3.8-flash-low"));
+            if first_rules.len() == rules.len() {
+                return;
+            }
+        }
+        panic!("did not exercise both wildcard iteration orders");
+    }
+
+    #[tokio::test]
     async fn test_issue_4019_bug06_deprecated_flash_lite_returns_404_not_503() {
         // [Issue #4019 BUG-06]
         // 验证 gemini-3.1-flash-lite 作为已下线旧模型，硬门禁必须直接判定为 NotFound (HTTP 404)，
