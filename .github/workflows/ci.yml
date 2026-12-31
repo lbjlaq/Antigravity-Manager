@@ -174,6 +174,15 @@ jobs:
             proxy::mappers::gemini::wrapper::tests::test_mixed_tools_injection_gemini_native \
             proxy::mappers::openai::request::tests::test_mixed_tools_injection_openai
 
+      - name: Run Claude history ordering regressions
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 \
+            proxy::mappers::claude::request::tests::test_thinking_blocks_ \
+            proxy::mappers::claude::request::tests::test_redacted_thinking_degradation
+
       - name: Run ThinkingStore regressions
         shell: bash
         timeout-minutes: 5
