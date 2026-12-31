@@ -25,6 +25,7 @@ import { isAccountAbnormal } from '../../utils/accountStatus';
 import { getLiveLimitForModel } from '../../utils/liveLimit';
 import { isArgonModel } from '../../utils/modelCategory';
 import { GroupQuotaCard } from '../accounts/GroupQuotaCard';
+import { workspaceLabel } from '../accounts/TeamQuota';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { useNowTick } from '../../hooks/useNowTick';
 
@@ -893,6 +894,11 @@ export default function MiniView() {
                                                     ULTRA
                                                 </span>
                                             )}
+                                            {accTier === 'enterprise' && (
+                                                <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-400">
+                                                    {workspaceLabel(acc.quota) ?? 'ENTERPRISE'}
+                                                </span>
+                                            )}
                                             {accTier === 'pro' && (
                                                 <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400">
                                                     PRO
@@ -968,6 +974,12 @@ export default function MiniView() {
                                         <span className="flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white text-[9px] font-bold shadow-xs">
                                             <Gem className="w-2.5 h-2.5 fill-current" />
                                             ULTRA
+                                        </span>
+                                    )}
+                                    {tier === 'enterprise' && (
+                                        <span className="flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-gradient-to-r from-emerald-600 to-teal-600 text-white text-[9px] font-bold shadow-xs">
+                                            <Diamond className="w-2.5 h-2.5 fill-current" />
+                                            {workspaceLabel(displayedAccount.quota) ?? 'ENTERPRISE'}
                                         </span>
                                     )}
                                     {tier === 'pro' && (
