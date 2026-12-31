@@ -60,6 +60,7 @@
     Never emit indiscriminate, unverified, or irrelevant thanks/attributions to arbitrary third parties.
 - **Contributor Respect & Attribution**:
   - **Merge From the Original PR First**: Integrate a contributor's original remote PR properly *before* applying any local modifications, then comment on that PR with the acceptance/merge points and any extra changes — never pull it locally, process it privately, and close the remote PR on your own; keep contribution credit and contributor goodwill intact.
+  - **Squash-Merge Contributor PRs on GitHub**: Prefer GitHub's "Squash and merge" for contributor PRs so the PR keeps its MERGED status and the author's contribution record; a local squash + push + close leaves the PR CLOSED and silently loses that credit. Ask the contributor to rebase when the PR conflicts, and apply conflict resolutions or follow-up fixes only as separate local commits after the GitHub merge — never local-squash a contributor PR into the base branch and then close the PR.
   - Preserve authorship by preferring the contributor's own PR for squash commits, or attaching explicit `Co-authored-by:` trailers on merge commits and proxy PRs.
   - Disclose costs before merging: highlight affected existing behaviors and unverified paths alongside improvements.
   - Own tooling and documentation gaps directly rather than attributing downstream frictions to contributors.
