@@ -61,6 +61,7 @@
         "update_success": "Cập nhật thành công",
         "delete_success": "Xóa thành công",
         "copied": "Đã sao chép vào bộ nhớ tạm",
+        "retry": "Thử lại",
         "reason": "Reason",
         "show_raw": "Show Raw",
         "show_parsed": "Show Parsed",

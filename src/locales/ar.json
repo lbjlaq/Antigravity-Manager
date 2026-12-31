@@ -60,6 +60,7 @@
         "update_success": "تم التحديث بنجاح",
         "delete_success": "تم الحذف بنجاح",
         "copied": "تم النسخ إلى الحافظة",
+        "retry": "إعادة المحاولة",
         "reason": "Reason",
         "show_raw": "Show Raw",
         "show_parsed": "Show Parsed",

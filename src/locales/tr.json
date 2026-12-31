@@ -59,6 +59,7 @@
         "update_success": "Başarıyla güncellendi",
         "delete_success": "Başarıyla silindi",
         "copied": "Panoya kopyalandı",
+        "retry": "Yeniden dene",
         "load_more": "Load More",
         "clearing": "Clearing...",
         "reason": "Reason",

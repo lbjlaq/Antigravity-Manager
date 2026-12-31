@@ -61,6 +61,7 @@
         "update_success": "更新成功",
         "delete_success": "刪除成功",
         "copied": "已複製到剪貼簿",
+        "retry": "重試",
         "reason": "Reason",
         "show_raw": "Show Raw",
         "show_parsed": "Show Parsed",
