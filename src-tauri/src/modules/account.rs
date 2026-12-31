@@ -7506,13 +7506,16 @@ pub fn mark_account_forbidden_with_models(
     target_model: Option<&str>,
     alt_model: Option<&str>,
 ) -> Result<ForbiddenApplyResult, String> {
-    // 非账号级 403 守卫：HTML 网关错误页、出口 IP 地区不支持、或端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）
+    // 非账号级 403 守卫：HTML 网关错误页、出口 IP 地区不支持、端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）、
+    // 或 WAF/网关临时限流 403（如 Cloud Armor 突发拦截）
     // 严禁写盘、写入 forbidden_models、或标记账号禁用/冻结
     if crate::models::account::is_non_account_403_error(reason) {
         let kind = if crate::models::account::is_location_unsupported_error(reason) {
             "location-unsupported"
         } else if crate::models::account::is_non_account_endpoint_forbidden(reason) {
             "non-account endpoint/gateway"
+        } else if crate::models::account::is_waf_rate_limit_forbidden(reason) {
+            "waf-rate-limit"
         } else {
             "html-error-page"
         };

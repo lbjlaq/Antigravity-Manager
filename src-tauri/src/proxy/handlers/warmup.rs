@@ -583,65 +583,32 @@ pub async fn handle_warmup(
                     req.email, req.model, status_code, error_text
                 );
 
-                // [FIX] 预热阶段检测到 403 时，排查是否属于真正的账号封禁
+                // [FIX] 预热阶段 403 统一委托 pipeline 403 策略（与四协议同口径）：
+                // 非账号级 403（地区/端点/HTML/WAF 临时限流）跳过不锁号；结构化验证挑战 10 分钟冷却；其余封禁/冻结。
+                // 冻结范围保持 mapped_model，与探活恢复时的解冻范围一致。
                 if status_code == 403 {
-                    let error_lower = error_text.to_lowercase();
-                    let is_non_account_403 =
-                        crate::models::account::is_non_account_403_error(&error_text);
-                    let is_waf_rate_limit = error_text.contains("Cloud Armor")
-                        || error_text.contains("Resource has been exhausted")
-                        || error_lower.contains("rate limit")
-                        || error_text.contains("RESOURCE_EXHAUSTED");
+                    let resolved_account_id = if !account_id.is_empty() {
+                        account_id.clone()
+                    } else {
+                        crate::modules::account::find_account_id_by_email(&req.email)
+                            .unwrap_or_default()
+                    };
 
-                    if !is_non_account_403 && !is_waf_rate_limit {
-                        let resolved_account_id = if !account_id.is_empty() {
-                            account_id.clone()
-                        } else {
-                            crate::modules::account::find_account_id_by_email(&req.email)
-                                .unwrap_or_default()
-                        };
-
-                        if !resolved_account_id.is_empty() {
-                            let is_validation =
-                                crate::models::AccountBanInfo::classify_upstream(403, &error_text)
-                                    .is_none()
-                                    && (error_lower.contains("validation_required")
-                                        || error_lower.contains("verify your account")
-                                        || error_lower.contains("validation_url"));
-                            if is_validation {
-                                warn!(
-                                    "[Warmup-API] 403 validation challenge detected for {}, applying temporary 10m validation cooldown",
-                                    req.email
-                                );
-                                let _ = state
-                                    .token_manager
-                                    .set_validation_block_public(
-                                        &resolved_account_id,
-                                        chrono::Utc::now().timestamp() + 600,
-                                        &error_text,
-                                    )
-                                    .await;
-                            } else {
-                                warn!(
-                                    "[Warmup-API] 403 Forbidden detected for {}, marking forbidden status",
-                                    req.email
-                                );
-                                // Keep mapped_model scope aligned with unfreeze logic on probe recovery
-                                let _ = crate::modules::account::mark_account_forbidden_with_model(
-                                    &resolved_account_id,
-                                    &error_text,
-                                    Some(&mapped_model),
-                                );
-                            }
-                        } else {
-                            warn!(
-                                "[Warmup-API] 403 Forbidden detected for {} but could not resolve account_id, skipping mark",
-                                req.email
-                            );
-                        }
+                    if !resolved_account_id.is_empty() {
+                        crate::proxy::pipeline::policy::apply_upstream_403(
+                            &state.token_manager,
+                            "Warmup",
+                            &resolved_account_id,
+                            &req.email,
+                            status_code,
+                            &error_text,
+                            Some(mapped_model.as_str()),
+                            None,
+                        )
+                        .await;
                     } else {
                         warn!(
-                            "[Warmup-API] 403 Forbidden detected for {} but identified as location or WAF burst rate-limit, skipping mark_account_forbidden",
+                            "[Warmup-API] 403 Forbidden detected for {} but could not resolve account_id, skipping mark",
                             req.email
                         );
                     }

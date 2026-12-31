@@ -9523,6 +9523,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_warmup_403_policy_convergence_keeps_waf_and_blocks_validation() {
+        let sandbox = crate::modules::config::TestDataDirGuard::new("warmup_403_policy");
+        let accounts = sandbox.dir.join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let path = accounts.join("warmup-policy-test.json");
+        let token = crate::models::TokenData::new(
+            "fixture-access".into(),
+            "fixture-refresh".into(),
+            3600,
+            Some("warmup-policy@example.invalid".into()),
+            None,
+            None,
+            true,
+            None,
+        );
+        let account = crate::models::Account::new(
+            "warmup-policy-test".into(),
+            "warmup-policy@example.invalid".into(),
+            token,
+        );
+        let original = serde_json::to_vec(&account).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let probe_model = "gemini-3.8-flash-high";
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let manager = TokenManager::new(sandbox.dir.clone());
+            manager.load_accounts().await.unwrap();
+            assert!(manager.tokens.contains_key("warmup-policy-test"));
+
+            let waf_action = crate::proxy::pipeline::policy::apply_upstream_403(
+                &manager,
+                "Warmup",
+                "warmup-policy-test",
+                "warmup-policy@example.invalid",
+                403,
+                r#"{"error":{"code":403,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#,
+                Some(probe_model),
+                None,
+            )
+            .await;
+            let waf_preserved_pool = manager.tokens.contains_key("warmup-policy-test");
+            let waf_preserved_file = std::fs::read(&path).unwrap() == original;
+
+            let validation_action = crate::proxy::pipeline::policy::apply_upstream_403(
+                &manager,
+                "Warmup",
+                "warmup-policy-test",
+                "warmup-policy@example.invalid",
+                403,
+                r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED: please verify your account"}}"#,
+                Some(probe_model),
+                None,
+            )
+            .await;
+            let persisted: crate::models::Account =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            (
+                waf_action,
+                waf_preserved_pool,
+                waf_preserved_file,
+                validation_action,
+                persisted.validation_blocked,
+                persisted.proxy_disabled_reason,
+                manager.tokens.contains_key("warmup-policy-test"),
+            )
+        })
+        .await;
+
+        let (
+            waf_action,
+            waf_preserved_pool,
+            waf_preserved_file,
+            validation_action,
+            validation_blocked,
+            proxy_disabled_reason,
+            in_pool_after_validation,
+        ) = result.expect("warmup 403 policy handling must not deadlock");
+        assert_eq!(
+            waf_action,
+            crate::proxy::pipeline::policy::Upstream403Action::IgnoreNonAccount
+        );
+        assert!(
+            waf_preserved_pool && waf_preserved_file,
+            "WAF/RESOURCE_EXHAUSTED 403 must not lock the account or rewrite its file"
+        );
+        assert_eq!(
+            validation_action,
+            crate::proxy::pipeline::policy::Upstream403Action::Forbidden
+        );
+        assert!(
+            validation_blocked
+                && proxy_disabled_reason.as_deref() == Some("validation_required")
+                && !in_pool_after_validation,
+            "non-structured validation wording must keep entering the 10m validation lock"
+        );
+    }
+
+    #[tokio::test]
     async fn test_set_forbidden_location_unsupported_does_not_poison_memory_or_sticky_session() {
         let tmp_root = std::env::temp_dir().join(format!(
             "antigravity-token-manager-test-location-403-{}",

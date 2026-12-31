@@ -362,7 +362,7 @@ impl UpstreamClassification {
 }
 
 /// 403 上游响应的账号级副作用分类（协议无关，四条协议适配器统一复用）：
-/// - `IgnoreNonAccount`：地区不支持 / 端点级 / HTML 网关页等非账号错误，严禁标记账号或冻结模型；
+/// - `IgnoreNonAccount`：地区不支持 / 端点级 / HTML 网关页 / WAF 临时限流等非账号错误，严禁标记账号或冻结模型；
 /// - `ValidationChallenge`：符合 Google 结构化 `ErrorInfo(reason=VALIDATION_REQUIRED)` 的验证挑战，触发临时验证锁（10 分钟）；
 /// - `Forbidden`：账号/模型权限被拒，持久化 `is_forbidden`（同时传入请求模型与映射模型以消除改写盲区）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,7 +401,7 @@ pub async fn apply_upstream_403(
         Upstream403Action::IgnoreNonAccount => {
             if status_code == 403 {
                 tracing::warn!(
-                    "[{}] 403 detected on account {} but identified as non-account error (location/endpoint), skipping forbidden mark",
+                    "[{}] 403 detected on account {} but identified as non-account error (location/endpoint/waf-rate-limit), skipping forbidden mark",
                     protocol, email
                 );
             }
@@ -796,6 +796,22 @@ mod tests {
         let html_gateway = "<html><title>403 Forbidden</title><body>Access denied</body></html>";
         assert_eq!(
             classify_upstream_403(403, html_gateway),
+            Upstream403Action::IgnoreNonAccount
+        );
+
+        // WAF/网关临时限流 403（#3555，Cloud Armor 突发拦截 / RESOURCE_EXHAUSTED 伪 403）同样严禁锁号
+        assert_eq!(
+            classify_upstream_403(
+                403,
+                "403 Forbidden: Access denied by Cloud Armor security policy"
+            ),
+            Upstream403Action::IgnoreNonAccount
+        );
+        assert_eq!(
+            classify_upstream_403(
+                403,
+                r#"{"error":{"code":403,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#
+            ),
             Upstream403Action::IgnoreNonAccount
         );
 
