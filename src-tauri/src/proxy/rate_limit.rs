@@ -270,11 +270,13 @@ impl RateLimitTracker {
             return true;
         }
 
-        // 2. 检查直接 key 是否处于 QuotaExhausted 锁定中
+        // 2. 检查账号级与直接 key 是否处于 QuotaExhausted 锁定中
         let direct_key = self.get_limit_key(account_id, model);
-        if let Some(info) = self.limits.get(&direct_key) {
-            if info.reset_time > now && info.reason == RateLimitReason::QuotaExhausted {
-                return true;
+        for key in [account_id, direct_key.as_str()] {
+            if let Some(info) = self.limits.get(key) {
+                if info.reset_time > now && info.reason == RateLimitReason::QuotaExhausted {
+                    return true;
+                }
             }
         }
 
@@ -282,6 +284,9 @@ impl RateLimitTracker {
         if let Some(m) = model {
             if let Some(std_id) = crate::proxy::common::model_mapping::normalize_to_standard_id(m) {
                 if std_id != m {
+                    if self.get_quota_wait(account_id, Some(&std_id), true) > 0 {
+                        return true;
+                    }
                     let std_key = self.get_limit_key(account_id, Some(&std_id));
                     if let Some(info) = self.limits.get(&std_key) {
                         if info.reset_time > now && info.reason == RateLimitReason::QuotaExhausted {
@@ -482,8 +487,22 @@ impl RateLimitTracker {
         // 尝试解析 ISO 8601 格式
         match chrono::DateTime::parse_from_rfc3339(reset_time_str) {
             Ok(dt) => {
-                let reset_time =
-                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(dt.timestamp() as u64);
+                let Some(secs) = u64::try_from(dt.timestamp()).ok().filter(|&s| s > 0) else {
+                    tracing::warn!(
+                        "Reset timestamp '{}' is at or before Unix epoch, falling back to default backoff",
+                        reset_time_str
+                    );
+                    return false;
+                };
+                let Some(reset_time) =
+                    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
+                else {
+                    tracing::warn!(
+                        "Reset timestamp '{}' overflows SystemTime, falling back to default backoff",
+                        reset_time_str
+                    );
+                    return false;
+                };
                 self.set_lockout_until_with_cap(account_id, reset_time, reason, model, cap_to_max);
                 true
             }
@@ -1851,6 +1870,70 @@ mod tests {
         assert_eq!(
             info.retry_after_sec, 3600,
             "Baseline mode must prioritize max(8s, 3600s) = 3600s"
+        );
+    }
+
+    #[test]
+    fn test_set_lockout_until_iso_rejects_pre_epoch_and_zero_timestamps() {
+        let tracker = RateLimitTracker::new();
+        for ts in [
+            "0001-01-01T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "1970-01-01T00:00:00Z",
+        ] {
+            assert!(
+                !tracker.set_lockout_until_iso_with_cap(
+                    "acc-pre-epoch",
+                    ts,
+                    RateLimitReason::QuotaExhausted,
+                    None,
+                    true,
+                ),
+                "timestamp {} should be rejected without panicking",
+                ts
+            );
+        }
+        assert_eq!(tracker.get_remaining_wait("acc-pre-epoch", None), 0);
+    }
+
+    #[test]
+    fn test_is_quota_exhausted_enforces_account_level_and_std_id_weekly_quota() {
+        let tracker = RateLimitTracker::new();
+        let future = SystemTime::now() + Duration::from_secs(600);
+
+        // 1. Account-level QuotaExhausted lock must still block model-specific queries
+        tracker.set_lockout_until_with_cap(
+            "acc-acct-lock",
+            future,
+            RateLimitReason::QuotaExhausted,
+            None,
+            false,
+        );
+        assert!(
+            tracker.is_quota_exhausted_or_explicit_limited(
+                "acc-acct-lock",
+                Some("gemini-4-hydrogen-high"),
+            ),
+            "account-level QuotaExhausted lock must apply when model is Some(...)"
+        );
+
+        // 2. Weekly quota synced on normalized standard ID must apply to variant queries
+        let variant = "gemini-4-hydrogen-high";
+        let std_id = crate::proxy::common::model_mapping::normalize_to_standard_id(variant)
+            .expect("variant should normalize to standard id");
+        assert_ne!(std_id, variant);
+
+        tracker.sync_quota_bucket(
+            "acc-weekly-std",
+            &std_id,
+            "weekly-pool",
+            100,
+            Some(future),
+            true,
+        );
+        assert!(
+            tracker.is_quota_exhausted_or_explicit_limited("acc-weekly-std", Some(variant)),
+            "weekly quota lock on standard ID must apply to variant queries"
         );
     }
 }
