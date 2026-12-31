@@ -180,7 +180,7 @@ jobs:
         timeout-minutes: 5
         run: |
           cd src-tauri
-          "$LIB_TEST_BIN" --test-threads=1 proxy::server::admin_parity_tests
+          "$LIB_TEST_BIN" --test-threads=1 proxy::server::admin_parity_tests commands::proxy::tests::proxy_start_retries_after_initial_bind_failure
 
       - name: Real-device verification advisory for OS-coupled or repeated-fix PRs
         if: github.event_name == 'pull_request' && startsWith(matrix.platform, 'ubuntu')
