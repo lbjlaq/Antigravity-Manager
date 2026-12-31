@@ -297,13 +297,12 @@ fn trust_forwarded_headers_env() -> bool {
         .unwrap_or(false)
 }
 
-/// 从请求中提取客户端 IP（仅在来自本机回环或显式配置信任反代时采信转发头，并自动规范化 IPv4/IPv6）
-pub fn extract_client_ip(request: &Request) -> Option<String> {
-    let peer_ip = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| info.0.ip());
-
+/// HTTP 中间件与 WebSocket 握手共用的客户端 IP 解析核心（两处必须保持同一信任口径，
+/// 否则 WS 长连接会绕过 HTTP 侧“直连 LAN/公网禁止凭转发头伪造源 IP”的约束）
+pub fn resolve_client_ip(
+    peer_ip: Option<std::net::IpAddr>,
+    headers: &axum::http::HeaderMap,
+) -> Option<String> {
     // 只有经由本机反代/隧道 (127.0.0.1 / ::1) 转发，或显式开启 ABV_TRUST_FORWARDED_HEADERS，
     // 才采信 X-Forwarded-For / X-Real-IP；直连 LAN/公网请求严禁凭转发头伪造源 IP。
     // 单元测试中若未挂载 ConnectInfo，保留既有行为以兼容无 Socket 的 Router::oneshot 测试；
@@ -312,14 +311,12 @@ pub fn extract_client_ip(request: &Request) -> Option<String> {
         peer_ip.map(ip_is_loopback).unwrap_or(cfg!(test)) || trust_forwarded_headers_env();
 
     if trust_forwarded {
-        let raw = request
-            .headers()
+        let raw = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.split(',').next().unwrap_or(s).trim())
             .or_else(|| {
-                request
-                    .headers()
+                headers
                     .get("x-real-ip")
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.trim())
@@ -337,6 +334,15 @@ pub fn extract_client_ip(request: &Request) -> Option<String> {
 
     // 回退使用真实 TCP 连接对端 IP
     peer_ip.map(normalize_ip_addr)
+}
+
+/// 从请求中提取客户端 IP（仅在来自本机回环或显式配置信任反代时采信转发头，并自动规范化 IPv4/IPv6）
+pub fn extract_client_ip(request: &Request) -> Option<String> {
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    resolve_client_ip(peer_ip, request.headers())
 }
 
 /// 创建被封禁的响应
@@ -419,6 +425,43 @@ mod tests {
 
         let malformed = request_from(loopback, Some("not-an-ip"));
         assert_eq!(extract_client_ip(&malformed).as_deref(), Some("127.0.0.1"));
+    }
+
+    #[test]
+    fn ws_handshake_reuses_http_client_ip_trust_policy() {
+        let lan_peer: std::net::IpAddr = "192.168.1.50".parse().unwrap();
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+        let mut spoofed = axum::http::HeaderMap::new();
+        spoofed.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.7, 10.0.0.1"),
+        );
+        spoofed.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("203.0.113.8"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some(lan_peer), &spoofed).as_deref(),
+            Some("192.168.1.50"),
+            "direct LAN websocket peers must not spoof client IP via forwarded headers"
+        );
+        assert_eq!(
+            resolve_client_ip(Some(loopback), &spoofed).as_deref(),
+            Some("203.0.113.7"),
+            "loopback reverse proxy websocket handshakes keep forwarded client IP"
+        );
+
+        let mut mapped = axum::http::HeaderMap::new();
+        mapped.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("::ffff:198.51.100.20, 127.0.0.1"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some(loopback), &mapped).as_deref(),
+            Some("198.51.100.20"),
+            "websocket path normalizes IPv4-mapped IPv6 like HTTP middleware"
+        );
     }
 
     #[tokio::test]

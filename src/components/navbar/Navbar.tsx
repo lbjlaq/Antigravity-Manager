@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Announcements } from './Announcements';
 import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -90,34 +89,37 @@ function Navbar() {
             style={{ position: 'sticky', top: 0, zIndex: 50 }}
             className="pt-9 transition-all duration-200 bg-[#FAFBFC] dark:bg-base-300"
         >
-            {/* 窗口拖拽区域 - 置于 header 内 36px 顶栏留白带，位于 header 背景之上、弹窗之下 */}
+            {/* 窗口拖拽区域 - 覆盖 header 全区（含顶部 36px Overlay 标题栏与导航栏背景）
+                Invariant: 留在 <header> (z-50) 内部以确保始终位于弹窗/Toast (z-100+) 之下，
+                并仅通过 Tauri 原生 data-tauri-drag-region 触发（左键拖拽 + 双击最大化），避免重复调用 startDragging()。 */}
             {isTauri() && (
                 <div
-                    className="absolute top-0 left-0 right-0 h-9"
+                    className="absolute inset-0"
                     style={{
-                        zIndex: 10,
+                        zIndex: 5,
                         backgroundColor: 'rgba(0,0,0,0.001)',
                         cursor: 'default',
                         userSelect: 'none',
                         WebkitUserSelect: 'none'
                     }}
                     data-tauri-drag-region
-                    onMouseDown={() => {
-                        getCurrentWindow().startDragging().catch(() => {});
-                    }}
                 />
             )}
 
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 relative" style={{ zIndex: 10 }}>
+            <div
+                className="max-w-7xl mx-auto px-4 sm:px-6 relative"
+                style={{ zIndex: 10 }}
+                data-tauri-drag-region
+            >
                 {/* Flexbox 布局 - 子组件自己处理响应式 */}
-                <div className="flex items-center h-16 gap-2">
+                <div className="flex items-center h-16 gap-2" data-tauri-drag-region>
                     {/* Logo - 使用父容器宽度做响应式 */}
                     <div className="@container/logo basis-[184px] shrink min-w-8 overflow-hidden">
                         <NavLogo />
                     </div>
 
                     {/* 导航菜单 - 自己处理响应式 */}
-                    <div className="flex-1 min-w-0 flex justify-center">
+                    <div className="flex-1 min-w-0 flex justify-center" data-tauri-drag-region>
                         <NavMenu navItems={navItems} />
                     </div>
 

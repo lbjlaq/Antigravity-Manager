@@ -8326,6 +8326,36 @@ impl TokenManager {
             let guardian = self.qos_guardian.clone();
             if let Some(token) = self.tokens.get(&account_id).map(|r| r.value().clone()) {
                 tokio::spawn(async move {
+                    struct ProbeCompletionGuard {
+                        guardian: Arc<crate::proxy::qos_guardian::QoSGuardian>,
+                        account_id: String,
+                        level: usize,
+                        completed: bool,
+                    }
+                    impl Drop for ProbeCompletionGuard {
+                        fn drop(&mut self) {
+                            if !self.completed
+                                && self
+                                    .guardian
+                                    .finish_probe_failed(&self.account_id, self.level)
+                                    .is_some()
+                            {
+                                tracing::warn!(
+                                    "⚠️ [QoS Probe] Probe task for account {} (Level {}) aborted unexpectedly; escalating back to jail to prevent Probing blackhole.",
+                                    self.account_id,
+                                    self.level
+                                );
+                            }
+                        }
+                    }
+
+                    let mut completion_guard = ProbeCompletionGuard {
+                        guardian: guardian.clone(),
+                        account_id: account_id.clone(),
+                        level,
+                        completed: false,
+                    };
+
                     tracing::info!(
                         "🔍 [QoS Probe] Sending synthetic 'Hello' probe to account {} (Level {})...",
                         account_id,
@@ -8334,12 +8364,14 @@ impl TokenManager {
                     let probe_res = Self::send_pure_hello_probe_internal(&token).await;
                     match probe_res {
                         Ok(ttft_ms) if ttft_ms < 8000.0 => {
-                            tracing::info!(
-                                "🎉 [QoS Probe] Account {} PASSED probe ({:.2}s < 8s)! Moving to Half-Open probation.",
-                                account_id,
-                                ttft_ms / 1000.0
-                            );
-                            guardian.mark_probe_passed(&account_id, level);
+                            if guardian.finish_probe_passed(&account_id, level) {
+                                tracing::info!(
+                                    "🎉 [QoS Probe] Account {} PASSED probe ({:.2}s < 8s)! Moving to Half-Open probation.",
+                                    account_id,
+                                    ttft_ms / 1000.0
+                                );
+                            }
+                            completion_guard.completed = true;
                         }
                         Ok(ttft_ms) => {
                             tracing::warn!(
@@ -8347,13 +8379,16 @@ impl TokenManager {
                                 account_id,
                                 ttft_ms / 1000.0
                             );
-                            let (next_lv, wait) = guardian.mark_probe_failed(&account_id, level);
-                            tracing::warn!(
-                                "Account {} escalated to Level {} (wait {:?})",
-                                account_id,
-                                next_lv,
-                                wait
-                            );
+                            let escalated = guardian.finish_probe_failed(&account_id, level);
+                            completion_guard.completed = true;
+                            if let Some((next_lv, wait)) = escalated {
+                                tracing::warn!(
+                                    "Account {} escalated to Level {} (wait {:?})",
+                                    account_id,
+                                    next_lv,
+                                    wait
+                                );
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -8361,16 +8396,26 @@ impl TokenManager {
                                 account_id,
                                 err
                             );
-                            let (next_lv, wait) = guardian.mark_probe_failed(&account_id, level);
-                            tracing::warn!(
-                                "Account {} escalated to Level {} (wait {:?})",
-                                account_id,
-                                next_lv,
-                                wait
-                            );
+                            let escalated = guardian.finish_probe_failed(&account_id, level);
+                            completion_guard.completed = true;
+                            if let Some((next_lv, wait)) = escalated {
+                                tracing::warn!(
+                                    "Account {} escalated to Level {} (wait {:?})",
+                                    account_id,
+                                    next_lv,
+                                    wait
+                                );
+                            }
                         }
                     }
                 });
+            } else {
+                // 账号在探针派发瞬间已被卸载/重载：立即释放 Probing 状态，杜绝永久黑洞
+                tracing::debug!(
+                    "🧹 [QoS Probe] Account {} not found in active token pool; releasing orphaned Probing state.",
+                    account_id
+                );
+                guardian.release_probing_if_unloaded(&account_id);
             }
         }
     }
@@ -9474,6 +9519,104 @@ mod tests {
         assert!(
             json_blocked && !json_in_pool,
             "a real validation response must still block the account"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_warmup_403_policy_convergence_keeps_waf_and_blocks_validation() {
+        let sandbox = crate::modules::config::TestDataDirGuard::new("warmup_403_policy");
+        let accounts = sandbox.dir.join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let path = accounts.join("warmup-policy-test.json");
+        let token = crate::models::TokenData::new(
+            "fixture-access".into(),
+            "fixture-refresh".into(),
+            3600,
+            Some("warmup-policy@example.invalid".into()),
+            None,
+            None,
+            true,
+            None,
+        );
+        let account = crate::models::Account::new(
+            "warmup-policy-test".into(),
+            "warmup-policy@example.invalid".into(),
+            token,
+        );
+        let original = serde_json::to_vec(&account).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let probe_model = "gemini-3.8-flash-high";
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let manager = TokenManager::new(sandbox.dir.clone());
+            manager.load_accounts().await.unwrap();
+            assert!(manager.tokens.contains_key("warmup-policy-test"));
+
+            let waf_action = crate::proxy::pipeline::policy::apply_upstream_403(
+                &manager,
+                "Warmup",
+                "warmup-policy-test",
+                "warmup-policy@example.invalid",
+                403,
+                r#"{"error":{"code":403,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#,
+                Some(probe_model),
+                None,
+            )
+            .await;
+            let waf_preserved_pool = manager.tokens.contains_key("warmup-policy-test");
+            let waf_preserved_file = std::fs::read(&path).unwrap() == original;
+
+            let validation_action = crate::proxy::pipeline::policy::apply_upstream_403(
+                &manager,
+                "Warmup",
+                "warmup-policy-test",
+                "warmup-policy@example.invalid",
+                403,
+                r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED: please verify your account"}}"#,
+                Some(probe_model),
+                None,
+            )
+            .await;
+            let persisted: crate::models::Account =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            (
+                waf_action,
+                waf_preserved_pool,
+                waf_preserved_file,
+                validation_action,
+                persisted.validation_blocked,
+                persisted.proxy_disabled_reason,
+                manager.tokens.contains_key("warmup-policy-test"),
+            )
+        })
+        .await;
+
+        let (
+            waf_action,
+            waf_preserved_pool,
+            waf_preserved_file,
+            validation_action,
+            validation_blocked,
+            proxy_disabled_reason,
+            in_pool_after_validation,
+        ) = result.expect("warmup 403 policy handling must not deadlock");
+        assert_eq!(
+            waf_action,
+            crate::proxy::pipeline::policy::Upstream403Action::IgnoreNonAccount
+        );
+        assert!(
+            waf_preserved_pool && waf_preserved_file,
+            "WAF/RESOURCE_EXHAUSTED 403 must not lock the account or rewrite its file"
+        );
+        assert_eq!(
+            validation_action,
+            crate::proxy::pipeline::policy::Upstream403Action::Forbidden
+        );
+        assert!(
+            validation_blocked
+                && proxy_disabled_reason.as_deref() == Some("validation_required")
+                && !in_pool_after_validation,
+            "non-structured validation wording must keep entering the 10m validation lock"
         );
     }
 

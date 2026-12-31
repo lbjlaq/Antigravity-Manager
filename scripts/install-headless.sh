@@ -101,6 +101,11 @@ detect_platform() {
 
 is_valid_version() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; }
 
+parse_release_version() {
+  # A successful HTTP response may have no tag; leave the result empty so the fallback can run.
+  sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v?([^"]+)".*/\1/p' | sed -n '1p'
+}
+
 get_version() {
   if [[ -n "${VERSION:-}" ]]; then
     RELEASE_VERSION="${VERSION#[vV]}"
@@ -111,7 +116,7 @@ get_version() {
   info "正在获取最新版本..."
   local response final_url
   if response=$(curl -fsSL --max-time 15 -H "User-Agent: Antigravity-Headless-Installer" "${GITHUB_API}/latest" 2>/dev/null); then
-    RELEASE_VERSION=$(printf '%s' "$response" | grep '"tag_name"' | head -n1 | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v?([^"]+)".*/\1/' | tr -d '[:space:]\r\n')
+    RELEASE_VERSION=$(printf '%s\n' "$response" | parse_release_version)
     if is_valid_version "${RELEASE_VERSION:-}"; then
       info "最新版本: v$RELEASE_VERSION"
       return
@@ -125,7 +130,7 @@ get_version() {
       local mirror_api="${GITHUB_MIRROR%/}/${GITHUB_API}/latest"
       info "尝试通过镜像获取版本: $mirror_api"
       if response=$(curl -fsSL --max-time 15 -H "User-Agent: Antigravity-Headless-Installer" "$mirror_api" 2>/dev/null); then
-        RELEASE_VERSION=$(printf '%s' "$response" | grep '"tag_name"' | head -n1 | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v?([^"]+)".*/\1/' | tr -d '[:space:]\r\n')
+        RELEASE_VERSION=$(printf '%s\n' "$response" | parse_release_version)
         if is_valid_version "${RELEASE_VERSION:-}"; then
           info "最新版本（镜像 API）: v$RELEASE_VERSION"
           return

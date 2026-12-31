@@ -77,6 +77,14 @@ Antigravity Tools 是一款桌面应用，用于管理 Antigravity 账号；它�
 | :---: | :---: | :---: |
 | ![Alipay](./docs/images/donate_alipay.png) | ![WeChat](./docs/images/donate_wechat.png) | ![Coffee](./docs/images/donate_coffee.png) |
 
+#### 支持 Daniel 的维护工作
+
+如果你想单独感谢 [Daniel (@cubelikeplayDaniel)](https://github.com/cubelikeplayDaniel) 的维护工作，可以自愿扫码打赏。
+
+| 支付宝 | 微信支付 |
+| :---: | :---: |
+| <img src="./docs/images/daniel-support-alipay.png" width="152" alt="Daniel · Alipay" /> | <img src="./docs/images/daniel-support-wechat.png" width="152" alt="Daniel · WeChat Pay" /> |
+
 ## 🚀 推荐项目 (Recommended Projects)
 
 如果您喜欢本项目，可能也会对以下项目感兴趣：
@@ -690,7 +698,7 @@ response = client.chat.completions.create(
 </details>
 
 *   **版权许可**: 基于 **CC BY-NC-SA 4.0** 许可，**严禁任何形式的商业行为**。
-*   **安全声明**: 本应用所有账号数据加密存储于本地 SQLite 数据库，除非开启同步功能，否则数据绝不离开您的设备。
+*   **安全声明**: 账号元数据与 OAuth 令牌以明文 JSON 文件形式保存在本地应用数据目录中，运行数据保存在本地 SQLite 数据库中；令牌当前未在落盘时加密。除非开启同步功能，否则数据不会离开您的设备。
 
 ---
 

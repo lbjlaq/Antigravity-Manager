@@ -605,12 +605,23 @@ pub fn is_non_account_endpoint_forbidden(error_text: &str) -> bool {
             || (lower.contains("403") && lower.contains("sandbox")))
 }
 
-/// 聚合守卫：判定 403 是否属于非账号级错误（出口地区限制 或 端点级/内部网关型 403）。
+/// 判定 403 是否属于网关/WAF 级临时限流（如 Cloud Armor 突发拦截、被反代包装成 403 的 RESOURCE_EXHAUSTED）。
+/// 这是瞬时限流信号而非账号或模型权限问题（Fixes #3555），严禁据此封禁账号或冻结模型。
+pub fn is_waf_rate_limit_forbidden(error_text: &str) -> bool {
+    let lower = error_text.to_lowercase();
+    lower.contains("cloud armor")
+        || lower.contains("resource has been exhausted")
+        || lower.contains("rate limit")
+        || lower.contains("resource_exhausted")
+}
+
+/// 聚合守卫：判定 403 是否属于非账号级错误（出口地区限制、端点级/内部网关型 403 或 WAF 临时限流）。
 /// 命中时不得污染账号状态、不得写入 `forbidden_models`、不得禁用账号。
 pub fn is_non_account_403_error(error_text: &str) -> bool {
     is_html_error_page(error_text)
         || is_location_unsupported_error(error_text)
         || is_non_account_endpoint_forbidden(error_text)
+        || is_waf_rate_limit_forbidden(error_text)
 }
 
 pub const MODEL_FAMILIES: [&str; 7] = ["claude", "gpt", "gemini", "o1", "o3", "o4", "imagen"];
@@ -2191,6 +2202,37 @@ mod tests {
             r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED: please verify your account"}}"#
         ));
         assert!(!is_non_account_403_error(
+            "Forbidden (403): Access denied to models/gemini-3-pro"
+        ));
+    }
+
+    #[test]
+    fn waf_rate_limit_403_is_treated_as_non_account_error() {
+        // 网关/WAF 临时限流（#3555）：Cloud Armor 突发拦截与 RESOURCE_EXHAUSTED 伪 403 不得锁号
+        assert!(is_waf_rate_limit_forbidden(
+            "403 Forbidden: Access denied by Cloud Armor security policy"
+        ));
+        assert!(is_waf_rate_limit_forbidden(
+            r#"{"error":{"code":403,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#
+        ));
+        assert!(is_waf_rate_limit_forbidden(
+            "403 Forbidden: RATE LIMIT exceeded, retry later"
+        ));
+        assert!(is_non_account_403_error(
+            "403 Forbidden: blocked by Cloud Armor security policy (rate limit)"
+        ));
+        assert!(is_non_account_403_error(
+            r#"{"error":{"code":403,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}"#
+        ));
+
+        // 真实账号/模型级 403 不得被 WAF 守卫误放行
+        assert!(!is_waf_rate_limit_forbidden(
+            r#"{"error":{"code":403,"message":"Account suspended due to TOS_VIOLATION","status":"PERMISSION_DENIED"}}"#
+        ));
+        assert!(!is_waf_rate_limit_forbidden(
+            r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED: please verify your account"}}"#
+        ));
+        assert!(!is_waf_rate_limit_forbidden(
             "Forbidden (403): Access denied to models/gemini-3-pro"
         ));
     }

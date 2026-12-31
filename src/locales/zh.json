@@ -252,7 +252,11 @@
         "go_switch_account": "前往切换账号",
         "switch_best_to_target": "一键切换最佳账号到 {{target}}",
         "switch_this_to_target": "一键将此账号切换到 {{target}}",
-        "account_pool": "账号池"
+        "account_pool": "账号池",
+        "empty_pool_desc": "添加账号后即可在此查看配额水位、健康状态与客户端最佳切换推荐。",
+        "load_accounts_failed": "账号列表加载失败",
+        "no_recommended_accounts": "暂无可推荐账号",
+        "no_recommended_accounts_desc": "当前目标客户端外暂无剩余配额可用的候选账号"
     },
     "accounts": {
         "unreadable_check_failed": "无法检查不可读取的账号，请查看日志并重试。",
@@ -1007,7 +1011,8 @@
             "http_api_port_invalid": "端口号无效（范围：1024-65535）",
             "http_api_settings_saved": "HTTP API 设置已保存，重启应用后生效",
             "http_api_restart_required": "⚠️ 需要重启应用后生效",
-            "cli_path_required_hint": "需先在上方设置或探测路径"
+            "cli_path_required_hint": "需先在上方设置或探测路径",
+            "antigravity_cli_path_desktop_only": "此项仅在桌面端应用内支持探测 Antigravity CLI 路径"
         },
         "debug": {
             "title": "调试控制台",

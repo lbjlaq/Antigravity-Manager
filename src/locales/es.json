@@ -240,7 +240,11 @@
         "account_pool": "Grupo de cuentas",
         "view_mode_title_5h": "Vista de ventana móvil de 5 horas",
         "view_mode_title_weekly": "Vista de cuota semanal de 7 días",
-        "view_mode_title_weighted": "Vista ponderada integral"
+        "view_mode_title_weighted": "Vista ponderada integral",
+        "empty_pool_desc": "Add an account to view quota availability, health status, and best-account switch recommendations here.",
+        "load_accounts_failed": "Failed to load accounts",
+        "no_recommended_accounts": "No recommended accounts",
+        "no_recommended_accounts_desc": "No other candidate accounts with remaining quota for this target client."
     },
     "accounts": {
         "unreadable_check_failed": "No se pudieron comprobar las cuentas ilegibles. Revisa los registros e inténtalo de nuevo.",
@@ -857,7 +861,8 @@
             "debug_max_storage_mb": "Almacenamiento máximo (MB)",
             "debug_max_storage_mb_hint": "Elimina automáticamente los archivos más antiguos al superar este límite (0 = sin límite).",
             "debug_retention_days": "Retención (días)",
-            "debug_retention_days_hint": "Elimina automáticamente los archivos de depuración más antiguos que estos días (0 = sin límite)."
+            "debug_retention_days_hint": "Elimina automáticamente los archivos de depuración más antiguos que estos días (0 = sin límite).",
+            "antigravity_cli_path_desktop_only": "CLI path detection is only available in the desktop app"
         },
         "debug": {
             "title": "Consola de depuración",

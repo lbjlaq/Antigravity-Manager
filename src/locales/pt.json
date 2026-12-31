@@ -240,7 +240,11 @@
         "account_pool": "Pool de contas",
         "view_mode_title_5h": "Visualização de janela rolante de 5 horas",
         "view_mode_title_weekly": "Visualização de cota semanal de 7 dias",
-        "view_mode_title_weighted": "Visualização ponderada abrangente"
+        "view_mode_title_weighted": "Visualização ponderada abrangente",
+        "empty_pool_desc": "Add an account to view quota availability, health status, and best-account switch recommendations here.",
+        "load_accounts_failed": "Failed to load accounts",
+        "no_recommended_accounts": "No recommended accounts",
+        "no_recommended_accounts_desc": "No other candidate accounts with remaining quota for this target client."
     },
     "accounts": {
         "unreadable_check_failed": "Não foi possível verificar as contas ilegíveis. Verifique os logs e tente novamente.",
@@ -869,7 +873,8 @@
             "debug_max_storage_mb": "Armazenamento máximo (MB)",
             "debug_max_storage_mb_hint": "Remove automaticamente os arquivos mais antigos ao exceder este limite (0 = ilimitado).",
             "debug_retention_days": "Retenção (dias)",
-            "debug_retention_days_hint": "Remove automaticamente arquivos de depuração mais antigos que este número de dias (0 = ilimitado)."
+            "debug_retention_days_hint": "Remove automaticamente arquivos de depuração mais antigos que este número de dias (0 = ilimitado).",
+            "antigravity_cli_path_desktop_only": "CLI path detection is only available in the desktop app"
         },
         "debug": {
             "title": "Depuração e Logs do Sistema",

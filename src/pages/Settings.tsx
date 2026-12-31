@@ -4,6 +4,7 @@ import { request as invoke } from '../utils/request';
 import { formatBytes } from '../utils/format';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useConfigStore } from '../stores/useConfigStore';
+import { useShallow } from 'zustand/react/shallow';
 import { AppConfig, HubFingerprint } from '../types/config';
 import ModalDialog from '../components/common/ModalDialog';
 import HelpTooltip from '../components/common/HelpTooltip';
@@ -168,15 +169,27 @@ function DebugUsageRow({ directoryChanged, targetDir }: { directoryChanged: bool
     );
 }
 
+const DEFAULT_APP_VERSION =
+    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '5.0.9-beta.3';
+
 function Settings() {
     const { t } = useTranslation();
-    const { config, loadConfig, saveConfig, updateLanguage, updateTheme, mutateConfig } = useConfigStore();
+    const { config, loadConfig, saveConfig, updateLanguage, updateTheme, mutateConfig } = useConfigStore(
+        useShallow((state) => ({
+            config: state.config,
+            loadConfig: state.loadConfig,
+            saveConfig: state.saveConfig,
+            updateLanguage: state.updateLanguage,
+            updateTheme: state.updateTheme,
+            mutateConfig: state.mutateConfig,
+        }))
+    );
     const { enable, disable, isEnabled } = useDebugConsole();
     const [activeTab, setActiveTab] = useState<'general' | 'account' | 'proxy' | 'advanced' | 'debug' | 'about'>('general');
-    const [appVersion, setAppVersion] = useState<string>('5.0.9-beta.2');
-    const appVersionRef = useRef<string>('5.0.9-beta.1');
+    const [appVersion, setAppVersion] = useState<string>(DEFAULT_APP_VERSION);
+    const appVersionRef = useRef<string>(DEFAULT_APP_VERSION);
     const [updateSettings, setUpdateSettings] = useState<UpdateSettingsState>(() =>
-        resolveInitialUpdateSettings({}, '5.0.9-beta.1')
+        resolveInitialUpdateSettings({}, DEFAULT_APP_VERSION)
     );
     const [updateIntervalDraft, setUpdateIntervalDraft] = useState<string>('24');
     const [autoLaunchEnabled, setAutoLaunchEnabled] = useState<boolean>(false);
@@ -662,6 +675,13 @@ function Settings() {
     };
 
     const handleDetectAntigravityCliPath = async () => {
+        if (!isTauri()) {
+            showToast(
+                t('settings.advanced.antigravity_cli_path_desktop_only', 'CLI path auto-detection is only available in the desktop app'),
+                'warning'
+            );
+            return;
+        }
         try {
             const path = await invoke<string>('get_antigravity_cli_path', { bypassConfig: true });
             setFormData({ ...formData, antigravity_cli_executable: path });

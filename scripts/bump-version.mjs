@@ -300,8 +300,8 @@ const TARGET_FILES = [
         name: 'src/pages/Settings.tsx',
         relPath: 'src/pages/Settings.tsx',
         replace: (content) => content.replace(
-            `useState<string>('${currentVersion}');`,
-            `useState<string>('${newVersion}');`
+            `typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '${currentVersion}'`,
+            `typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '${newVersion}'`
         ),
     },
     {

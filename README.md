@@ -77,6 +77,14 @@ If you find this project helpful, feel free to support ongoing development via [
 | :---: | :---: | :---: |
 | ![Alipay](./docs/images/donate_alipay.png) | ![WeChat](./docs/images/donate_wechat.png) | ![Coffee](./docs/images/donate_coffee.png) |
 
+#### Support Daniel’s maintenance work
+
+These are optional personal tips for [Daniel (@cubelikeplayDaniel)](https://github.com/cubelikeplayDaniel).
+
+| Alipay | WeChat Pay |
+| :---: | :---: |
+| <img src="./docs/images/daniel-support-alipay.png" width="152" alt="Daniel · Alipay" /> | <img src="./docs/images/daniel-support-wechat.png" width="152" alt="Daniel · WeChat Pay" /> |
+
 ## 🚀 Recommended Projects
 
 If you like this project, you might also be interested in:
@@ -690,7 +698,7 @@ This project has referenced or learned from the ideas or code of the following e
 </details>
 
 *   **License**: **CC BY-NC-SA 4.0**. Strictly for non-commercial use.
-*   **Security**: All account data is encrypted and stored locally in a SQLite database. Data never leaves your device unless sync is enabled.
+*   **Security**: Account metadata and OAuth tokens are stored as plaintext JSON files in the local app data directory, and operational data is stored in local SQLite databases. Tokens are not encrypted at rest. Data never leaves your device unless sync is enabled.
 
 ---
 

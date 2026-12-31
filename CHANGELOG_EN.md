@@ -3,6 +3,16 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.9-beta.3 (2026-12-30)**:
+        -   **[macOS] Sharpen the menu bar icon (Ref #433; PR #4448, Thanks to @cubelikeplayDaniel)**:
+            -   Redraw the icon at its native Retina menu bar size for a more balanced outline and a clearer notch.
+        -   **[Statistics & Monitoring] Simplify read-only queries and Linux memory collection (PR #4437, #4444, #4455, Thanks to @cubelikeplayDaniel)**:
+            -   Share token usage trend and raw hourly, daily, and weekly aggregation logic, and consolidate Linux memory field parsing while preserving calculations and responses.
+        -   **[Regression Coverage] Extend critical-path CI tests (PR #4450, #4458, #4460, #4462, #4464, Thanks to @cubelikeplayDaniel)**:
+            -   Check Gemini request fields, OpenAI stream collection, account index recovery, quota reset and recovery, and OAuth callback handling.
+        -   **[Build] Restore Rust formatting checks for account switching integration (Ref #4431, #4435; PR #4438, Thanks to @cubelikeplayDaniel)**:
+            -   Formatting only; account switching behavior is unchanged.
+
     *   **v5.0.9-beta.2 (2026-12-27)**:
         -   **[Dual-Slot Switching & Credential Isolation] Align Cross-Platform `slottedTokenStorage` Contract and Fix Windows Switch Race & Keyring Residue (Ref #4431, #4435; PR #4432)**:
             -   **Unified Contract & Default Channel**: Centralized `slottedTokenStorage` contract and `select_unified_channel` helper; dual-channel accounts default to the `884` Unified channel (Slot 1) unless an older legacy host is explicitly detected, while `107`-only accounts remain compatible with Slot 0.

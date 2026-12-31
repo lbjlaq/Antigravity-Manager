@@ -240,7 +240,11 @@
         "account_pool": "アカウントプール",
         "view_mode_title_5h": "5時間ローリングウィンドウビュー",
         "view_mode_title_weekly": "7日間週間クォータビュー",
-        "view_mode_title_weighted": "総合加重ビュー"
+        "view_mode_title_weighted": "総合加重ビュー",
+        "empty_pool_desc": "Add an account to view quota availability, health status, and best-account switch recommendations here.",
+        "load_accounts_failed": "Failed to load accounts",
+        "no_recommended_accounts": "No recommended accounts",
+        "no_recommended_accounts_desc": "No other candidate accounts with remaining quota for this target client."
     },
     "accounts": {
         "unreadable_check_failed": "読み取れないアカウントを確認できませんでした。ログを確認して再試行してください。",
@@ -857,7 +861,8 @@
             "debug_max_storage_mb": "最大保存容量 (MB)",
             "debug_max_storage_mb_hint": "合計サイズが上限を超えると古いファイルから自動削除します（0 で無制限）。",
             "debug_retention_days": "保持日数",
-            "debug_retention_days_hint": "この日数を超えたデバッグファイルを自動削除します（0 で無制限）。"
+            "debug_retention_days_hint": "この日数を超えたデバッグファイルを自動削除します（0 で無制限）。",
+            "antigravity_cli_path_desktop_only": "CLI path detection is only available in the desktop app"
         },
         "debug": {
             "title": "デバッグコンソール",
