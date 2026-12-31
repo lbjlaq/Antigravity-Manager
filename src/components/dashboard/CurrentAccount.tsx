@@ -236,8 +236,8 @@ function CurrentAccount({
                                 );
                             } else if (tier === 'enterprise') {
                                 return (
-                                    <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-gradient-to-r from-emerald-600 to-teal-600 text-white text-[10px] font-bold shadow-sm shrink-0">
-                                        <Diamond className="w-2.5 h-2.5 fill-current" />
+                                    <span className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 border border-emerald-200/70 dark:border-emerald-500/30 text-[11px] font-bold shrink-0">
+                                        <Diamond className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
                                         {workspaceLabel(displayedAccount.quota) ?? 'ENTERPRISE'}
                                     </span>
                                 );
