@@ -175,10 +175,7 @@ fn find_trailing_fence_start(text: &str) -> Option<usize> {
     if !trimmed.ends_with('`') {
         return None;
     }
-    let backticks_start = trimmed
-        .rfind(|c: char| c != '`')
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
+    let backticks_start = trimmed.trim_end_matches('`').len();
     let backticks_count = trimmed.len() - backticks_start;
     if backticks_count == 0 {
         return None;
@@ -3918,5 +3915,99 @@ mod tests {
         assert_eq!(reg_done["item"]["type"], "function_call");
         assert_eq!(reg_done["item"]["name"], "exec");
         assert_eq!(reg_done["item"]["arguments"], "{\"input\":\"ls -la\"}");
+    }
+
+    #[test]
+    fn test_find_trailing_fence_start_handles_multibyte_utf8_before_backticks() {
+        let cases = [
+            "{\"msg\":\"你好```",
+            "{\"msg\":\"🚀`",
+            "{\"msg\":\"Привет```  \n",
+            "```",
+        ];
+
+        for sample in cases {
+            let pos = find_trailing_fence_start(sample)
+                .expect("sample ending in backticks should return a fence start");
+            assert!(
+                sample.is_char_boundary(pos),
+                "pos {} must be a valid UTF-8 char boundary in {:?}",
+                pos,
+                sample
+            );
+            let before = &sample[..pos];
+            assert!(sample[pos..].trim_end().ends_with('`'));
+            if sample != "```" {
+                assert!(!before.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_structured_output_stream_strips_fence_after_multibyte_utf8() {
+        let chunk1_json = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "text": "```json\n{\"reply\":\"你好`" }]
+                }
+            }]
+        });
+        let chunk2_json = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "text": "\",\"emoji\":\"🚀\"}\n```" }]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+
+        let items: Vec<Result<Bytes, String>> = vec![
+            Ok(Bytes::from(format!("data: {}\n\n", chunk1_json))),
+            Ok(Bytes::from(format!("data: {}\n\n", chunk2_json))),
+        ];
+        let gemini_stream = Box::pin(stream::iter(items));
+
+        let mut openai_stream = create_openai_sse_stream_with_anchor(
+            gemini_stream,
+            "gemini-3.8-flash-tiered".to_string(),
+            "session-json-utf8-fence".to_string(),
+            0,
+            None,
+            false,
+            None,
+            true,
+        );
+
+        let mut accumulated_content = String::new();
+        while let Some(result) = openai_stream.next().await {
+            if let Ok(bytes) = result {
+                let s = String::from_utf8_lossy(&bytes);
+                for line in s.lines() {
+                    if let Some(json_str) = line.strip_prefix("data: ") {
+                        if json_str.trim() == "[DONE]" {
+                            continue;
+                        }
+                        if let Ok(json) = serde_json::from_str::<Value>(json_str) {
+                            if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
+                                for choice in choices {
+                                    if let Some(delta_content) = choice
+                                        .get("delta")
+                                        .and_then(|d| d.get("content"))
+                                        .and_then(|c| c.as_str())
+                                    {
+                                        accumulated_content.push_str(delta_content);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let parsed: Value = serde_json::from_str(&accumulated_content)
+            .expect("streamed structured output should parse as valid JSON without fences");
+        assert_eq!(parsed["reply"], "你好`");
+        assert_eq!(parsed["emoji"], "🚀");
     }
 }
