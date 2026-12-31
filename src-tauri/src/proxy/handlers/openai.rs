@@ -7951,37 +7951,6 @@ impl WebsocketSessionState {
     }
 }
 
-fn extract_ws_client_ip(peer_ip: Option<std::net::IpAddr>, headers: &HeaderMap) -> String {
-    let trusted_proxy = peer_ip.is_some_and(|ip| match ip {
-        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
-        }
-    });
-    if trusted_proxy {
-        if let Some(ip) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| raw.split(',').next())
-            .map(str::trim)
-            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
-        {
-            return ip.to_string();
-        }
-        if let Some(ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
-        {
-            return ip.to_string();
-        }
-    }
-    peer_ip
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
-}
-
 pub async fn handle_responses_websocket(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -7992,7 +7961,8 @@ pub async fn handle_responses_websocket(
     >,
 ) -> Response {
     let peer_ip = connect_info.map(|ci| ci.0.ip());
-    let client_ip = extract_ws_client_ip(peer_ip, &headers);
+    let client_ip = crate::proxy::middleware::ip_filter::resolve_client_ip(peer_ip, &headers)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     ws.on_upgrade(move |socket| {
         handle_websocket_session(socket, headers, state, user_identity, client_ip)
     })
