@@ -23,6 +23,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Test headless installer version fallback
+        run: |
+          bash -n scripts/install-headless.sh
+          python3 scripts/test-install-headless-fallback.py
+
       - name: Node.js setup
         uses: actions/setup-node@v4
         with:
