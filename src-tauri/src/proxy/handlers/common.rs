@@ -7,6 +7,38 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+/// 为 `axum::http::response::Builder` 提供不 panic 的动态 Header 写入与收尾扩展：
+/// 避免上游 `modelVersion`、自定义模型映射名或账号邮箱中的非法字符导致 `.header(...).body(...).unwrap()` panic。
+pub trait SafeResponseBuilderExt {
+    fn safe_header(self, name: &str, value: &str) -> Self;
+    fn safe_body(self, body: axum::body::Body) -> Response;
+}
+
+impl SafeResponseBuilderExt for axum::http::response::Builder {
+    fn safe_header(self, name: &str, value: &str) -> Self {
+        if let (Ok(hdr_name), Ok(hdr_val)) = (
+            axum::http::header::HeaderName::from_bytes(name.as_bytes()),
+            axum::http::header::HeaderValue::from_str(value),
+        ) {
+            self.header(hdr_name, hdr_val)
+        } else {
+            tracing::debug!(header = %name, "Skipping invalid dynamic response header");
+            self
+        }
+    }
+
+    fn safe_body(self, body: axum::body::Body) -> Response {
+        self.body(body).unwrap_or_else(|e| {
+            tracing::error!("Failed to build HTTP response: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to build response",
+            )
+                .into_response()
+        })
+    }
+}
+
 // ===== 重试 / 退避 / 轮换策略已下沉到 Pipeline（协议无关）=====
 //
 // 这里仅保留兼容导出，避免四个适配器与既有测试一次性大改；
@@ -1975,5 +2007,24 @@ mod retry_after_tests {
             est_res["error"]["message"],
             "prompt is too long: 1060200 tokens > 1048576 maximum"
         );
+    }
+
+    #[test]
+    fn safe_response_builder_skips_invalid_dynamic_headers_without_panicking() {
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .safe_header("X-Valid-Header", "ok-value")
+            .safe_header("X-Invalid-Newline", "bad\r\nheader")
+            .safe_header("X-Invalid-Utf8", "模型名-非ASCII")
+            .safe_body(axum::body::Body::from("hello"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("X-Valid-Header")
+                .and_then(|v| v.to_str().ok()),
+            Some("ok-value")
+        );
+        assert!(resp.headers().get("X-Invalid-Newline").is_none());
+        assert!(resp.headers().get("X-Invalid-Utf8").is_none());
     }
 }

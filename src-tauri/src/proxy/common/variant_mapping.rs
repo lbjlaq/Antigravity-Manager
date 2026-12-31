@@ -173,10 +173,10 @@ pub fn tier_from_effort(effort: Option<&str>) -> Option<VariantTier> {
 fn resolve_from_static_families(canonical: &str, tier: VariantTier) -> Option<RealModelSpec> {
     // Normalize: lowercase, trim a trailing variant-like suffix the client may have appended.
     let key = canonical.to_lowercase();
-    // 强制防御：凡是以 -high / -medium / -low 结尾的模型名，档位具有绝对优先级，绝不接受任何降级
-    let forced_tier = if key.ends_with("-high") {
+    // 强制防御：凡是以 -xhigh / -high / -tiered / -medium / -low 结尾的模型名，档位具有绝对优先级，绝不接受任何降级
+    let forced_tier = if key.ends_with("-xhigh") || key.ends_with("-high") {
         Some(VariantTier::High)
-    } else if key.ends_with("-medium") {
+    } else if key.ends_with("-medium") || key.ends_with("-tiered") {
         Some(VariantTier::Medium)
     } else if key.ends_with("-low") || key.ends_with("-extra-low") {
         Some(VariantTier::Low)
@@ -277,9 +277,9 @@ pub fn resolve_with_tier(
     }
 
     let lower = canonical.to_lowercase();
-    let name_tier = if lower.ends_with("-high") {
+    let name_tier = if lower.ends_with("-xhigh") || lower.ends_with("-high") {
         Some(VariantTier::High)
-    } else if lower.ends_with("-medium") {
+    } else if lower.ends_with("-medium") || lower.ends_with("-tiered") {
         Some(VariantTier::Medium)
     } else if lower.ends_with("-low") || lower.ends_with("-extra-low") {
         Some(VariantTier::Low)
@@ -488,7 +488,9 @@ pub fn resolve(canonical: &str, budget_tokens: Option<u32>) -> Option<RealModelS
 /// 请求路由不能再把它映回客户端公开名，否则上游会收到无法生成的别名。
 pub fn is_physical_upstream_id(model: &str) -> bool {
     let key = model.trim();
-    if key.ends_with("-high")
+    if key.ends_with("-xhigh")
+        || key.ends_with("-high")
+        || key.ends_with("-tiered")
         || key.ends_with("-medium")
         || key.ends_with("-low")
         || key.ends_with("-sonar")
@@ -1480,5 +1482,14 @@ mod tests {
             0,
             65536,
         );
+    }
+
+    #[test]
+    fn xhigh_and_tiered_are_recognized_as_physical_upstream_ids() {
+        assert!(is_physical_upstream_id("gemini-4-hydrogen-xhigh"));
+        assert!(is_physical_upstream_id("gemini-3.5-flash-tiered"));
+        let resolved = resolve_with_tier("gemini-4-pro-xhigh", Some(VariantTier::Low), None)
+            .expect("resolve dynamic v4 -xhigh");
+        assert_eq!(resolved.id, "gemini-4-pro-xhigh");
     }
 }

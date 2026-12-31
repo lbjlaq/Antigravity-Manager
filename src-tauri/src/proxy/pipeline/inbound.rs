@@ -2507,114 +2507,15 @@ impl InboundThinkingPipeline {
     /// 返回值：
     /// - `true`: 成功执行降级操作（可以在当前账号原地重试以保留 Prefix Cache）；
     /// - `false`: 请求本身无需降级或已处于低档位/无思考，无需原地重试。
+    ///
+    /// [Unified Pipeline] 直接复用 `try_degrade_thinking_step(body, false)`，
+    /// 确保不会为不存在 `-medium` 档位的官方模型（如 `gemini-3.1-pro-high`）凭空拼出 404 模型名，
+    /// 并在合法改写模型名后同步更新同层级 `labels.model_enum`。
     pub fn try_degrade_thinking_budget(body: &mut Value) -> bool {
-        let mut degraded = false;
-
-        let degrade_tc = |tc: &mut Value| -> bool {
-            let mut changed = false;
-            if let Some(obj) = tc.as_object_mut() {
-                // 1. thinkingBudget 降级：-1 (无上限自适应) 或 > 4000 降级为稳妥的 4000
-                if let Some(budget_val) = obj.get("thinkingBudget") {
-                    if let Some(budget) = budget_val.as_i64() {
-                        if budget == -1 || budget > 4000 {
-                            obj.insert("thinkingBudget".to_string(), json!(4000));
-                            changed = true;
-                        }
-                    }
-                } else if obj.get("thinkingLevel").is_none()
-                    && obj.get("includeThoughts").and_then(|v| v.as_bool()) == Some(true)
-                {
-                    // 仅有 includeThoughts: true，无具体预算约束：注入 4000 避免无上限超载
-                    obj.insert("thinkingBudget".to_string(), json!(4000));
-                    changed = true;
-                }
-
-                // 2. thinkingLevel 降级：数字扩展档（如 100）或 XHIGH 降级为 HIGH；HIGH 降级为 MEDIUM
-                if let Some(level_val) = obj.get("thinkingLevel") {
-                    if level_val.as_i64().is_some_and(|n| n > 3)
-                        || level_val
-                            .as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("XHIGH"))
-                    {
-                        obj.insert("thinkingLevel".to_string(), json!("HIGH"));
-                        changed = true;
-                    } else if level_val
-                        .as_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("HIGH"))
-                    {
-                        obj.insert("thinkingLevel".to_string(), json!("MEDIUM"));
-                        changed = true;
-                    }
-                }
-            }
-            changed
-        };
-
-        let check_gc = |gc: &mut Value| -> bool {
-            let mut gc_degraded = false;
-            if let Some(tc) = gc.get_mut("thinkingConfig") {
-                if degrade_tc(tc) {
-                    gc_degraded = true;
-                }
-            }
-            if let Some(tc) = gc.get_mut("thinking_config") {
-                if degrade_tc(tc) {
-                    gc_degraded = true;
-                }
-            }
-            gc_degraded
-        };
-
-        if let Some(gc) = body.get_mut("generationConfig") {
-            if check_gc(gc) {
-                degraded = true;
-            }
-        }
-        if let Some(gc) = body.get_mut("generation_config") {
-            if check_gc(gc) {
-                degraded = true;
-            }
-        }
-
-        if let Some(req) = body.get_mut("request") {
-            if let Some(gc) = req.get_mut("generationConfig") {
-                if check_gc(gc) {
-                    degraded = true;
-                }
-            }
-            if let Some(gc) = req.get_mut("generation_config") {
-                if check_gc(gc) {
-                    degraded = true;
-                }
-            }
-        }
-
-        // 检查模型名是否带 -xhigh / -high 后缀，按档位降一级（-xhigh -> -high, -high -> -medium）
-        let mut degrade_model_str = |m_val: &mut Value| {
-            if let Some(m_str) = m_val.as_str() {
-                if let Some(prefix) = m_str.strip_suffix("-xhigh") {
-                    *m_val = json!(format!("{}-high", prefix));
-                    degraded = true;
-                } else if m_str.ends_with("-high") || m_str.contains("-high") {
-                    *m_val = json!(m_str.replace("-high", "-medium"));
-                    degraded = true;
-                }
-            }
-        };
-
-        if let Some(m) = body.get_mut("model") {
-            degrade_model_str(m);
-        }
-        if let Some(req) = body.get_mut("request") {
-            if let Some(m) = req.get_mut("model") {
-                degrade_model_str(m);
-            }
-        }
-
-        degraded
+        Self::try_degrade_thinking_step(body, false)
     }
 
-    /// [FIX #4055] 渐进式思考降级 + `labels.model_enum` 同步（供早退空流 / signature-only EOF 自愈调用）：
+    /// [FIX #4055] 渐进式思考降级 + `labels.model_enum` 同步（供 503/529 过载与早退空流 / signature-only EOF 自愈调用）：
     ///
     /// - 当 `allow_low == false` 时，与 `try_degrade_thinking_budget` 对齐（`100/XHIGH -> HIGH -> MEDIUM`，`budget > 4000 -> 4000`）；
     /// - 当 `allow_low == true` 时，支持继续从 `MEDIUM -> LOW`、`budget > 1024 -> 1024`，并按 `-xhigh -> -high -> -medium -> -low` 步进模型后缀；
@@ -2626,6 +2527,26 @@ impl InboundThinkingPipeline {
         let degrade_tc = |tc: &mut Value| -> bool {
             let mut changed = false;
             if let Some(obj) = tc.as_object_mut() {
+                let has_level = obj.contains_key("thinkingLevel");
+                let has_budget = obj.contains_key("thinkingBudget");
+
+                if let Some(budget_val) = obj.get("thinkingBudget") {
+                    if let Some(budget) = budget_val.as_i64() {
+                        if budget == -1 || budget > 4000 {
+                            obj.insert("thinkingBudget".to_string(), json!(4000));
+                            changed = true;
+                        } else if allow_low && budget > 1024 {
+                            obj.insert("thinkingBudget".to_string(), json!(1024));
+                            changed = true;
+                        }
+                    }
+                } else if !has_level
+                    && obj.get("includeThoughts").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    obj.insert("thinkingBudget".to_string(), json!(4000));
+                    changed = true;
+                }
+
                 if let Some(level_val) = obj.get("thinkingLevel") {
                     if level_val.as_i64().is_some_and(|n| n > 3)
                         || level_val.as_str().is_some_and(|s| {
@@ -2650,17 +2571,10 @@ impl InboundThinkingPipeline {
                         obj.insert("thinkingLevel".to_string(), json!("LOW"));
                         changed = true;
                     }
-                } else if let Some(budget_val) = obj.get("thinkingBudget") {
-                    if let Some(budget) = budget_val.as_i64() {
-                        if budget == -1 || budget > 4000 {
-                            obj.insert("thinkingBudget".to_string(), json!(4000));
-                            changed = true;
-                        } else if allow_low && budget > 1024 {
-                            obj.insert("thinkingBudget".to_string(), json!(1024));
-                            changed = true;
-                        }
-                    }
-                } else if obj.get("includeThoughts").and_then(|v| v.as_bool()) == Some(true) {
+                } else if !has_budget
+                    && !changed
+                    && obj.get("includeThoughts").and_then(|v| v.as_bool()) == Some(true)
+                {
                     obj.insert("thinkingBudget".to_string(), json!(4000));
                     changed = true;
                 }
@@ -8584,5 +8498,35 @@ mod tests {
         assert_eq!(tc["includeThoughts"], true);
         assert!(tc.get("thinking_level").is_none());
         assert!(tc.get("include_thoughts").is_none());
+    }
+
+    #[test]
+    fn try_degrade_thinking_budget_does_not_fabricate_nonexistent_medium_model() {
+        // gemini-3.1-pro-high 在官方目录中没有 -medium 档位，不得凭空改写成 404 模型名
+        let mut body = json!({
+            "model": "gemini-3.1-pro-high",
+            "request": {
+                "generationConfig": {
+                    "thinkingConfig": {
+                        "thinkingLevel": "HIGH",
+                        "includeThoughts": true
+                    }
+                }
+            }
+        });
+        let degraded = InboundThinkingPipeline::try_degrade_thinking_budget(&mut body);
+        assert!(
+            degraded,
+            "thinkingLevel HIGH -> MEDIUM should still degrade"
+        );
+        assert_eq!(
+            body["model"].as_str(),
+            Some("gemini-3.1-pro-high"),
+            "must not rewrite gemini-3.1-pro-high to nonexistent gemini-3.1-pro-medium"
+        );
+        assert_eq!(
+            body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"].as_str(),
+            Some("MEDIUM")
+        );
     }
 }
