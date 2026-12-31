@@ -3,6 +3,30 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.9-beta.4 (2026-12-31)**:
+        -   **[网关管线、鉴权与 WebSocket/QoS 加固] 统一四协议错误/自愈策略，修复 400 签名重试死循环并加固内部与管理端鉴权 (PR #4441, Thanks to @Vucius)**:
+            -   **鉴权边界收紧**: `/internal/*` 校验每进程内部令牌并拒绝携带浏览器 `Origin` / `Sec-Fetch-*` 头的请求；管理端鉴权禁用 URL `?key=` 与 `x-goog-api-key`，仅接受 `Authorization` / `x-api-key` 头；WebSocket 握手复用 HTTP 客户端 IP 信任策略（`ip_filter::resolve_client_ip`）。
+            -   **管线统一与重试治理**: 修复 OpenAI Completions / Responses 结构化输出中 400 `ThoughtSignatureError` 的无限重试循环；统一四协议 `try_auto_heal` 顺序与重试凭据固定；抽取 `pipeline::policy::{classify_upstream_403, apply_upstream_403}` 统一 403 判定与处理，并将预热 403 收敛至同一策略（Fixes #3555）；长延迟（>30 分钟）`ExplicitDelay` 429 优先快速轮换。
+            -   **模型映射与 WebSocket/QoS**: 自定义通配模型路由改为确定性排序，新增 `-xhigh` / `-tiered` 识别与版本无关的 Claude 快照后缀剥离；WebSocket `/v1/responses` 每轮实时复核 UserToken 与模型权限并记录失败轮次/上游模型；QoS Probing 增加租约、原子 CAS 完成态、容量上限、60 秒超时回收与账号卸载清理。
+            -   **回归防护**: 关键路径 CI 纳入 `qos_guardian`、`rotation`、统一 403 策略与预热策略收敛测试。
+        -   **[稳定性修复] 消除 Claude MCP XML、OpenAI 流式围栏与限流时间戳的 panic，并补齐账号/标准 ID 配额锁检查 (PR #4472, #4473, #4474, Thanks to @UnnamedPeople-Chin)**:
+            -   **Claude MCP XML 解析 (PR #4473)**: 闭合标签仅在后开标签之后搜索，消除倒置切片 panic；流式响应在工具调用前输出 `prefix_text` 以保持内容块索引递增；结束时刷新未闭合的 `<mcp__` 缓冲区，避免文本丢失。
+            -   **OpenAI 流式代码围栏 (PR #4472, Fixes #4035)**: 使用 UTF-8 字符边界安全计算尾部反引号起点，修复中文/Emoji/西里尔字符后的结构化输出流式 panic。
+            -   **限流与配额锁 (PR #4474)**: 对零值/1970 年前 reset 时间戳使用受检时间运算与回退，消除溢出 panic；`is_quota_exhausted_or_explicit_limited` 在关闭自适应熔断时仍检查账号级 `QuotaExhausted` 锁与标准化 `std_id` 周配额，避免请求路由到已锁账号。
+        -   **[安全数据库] 参数化 IP 访问日志查询并修复空表统计 (PR #4471, Thanks to @UnnamedPeople-Chin)**:
+            -   将 IP 日志搜索与计数改为绑定参数并对 `LIKE` 通配符转义，消除 SQL 注入风险且支持含引号搜索；`get_ip_stats` 聚合使用 `COALESCE(..., 0)`，空表或清空日志后不再因 `NULL` 失败。
+        -   **[代理池设置] 修复批量导入后健康检查回调清空代理列表与间隔输入校验 (PR #4476, Thanks to @UnnamedPeople-Chin)**:
+            -   `ProxyPoolSettings` 在批量导入时同步更新 `configRef`，`handleTestAll` / 轮询合并健康状态时基于最新引用，并防重复测试与卸载后更新；间隔输入改为受控输入并通过 `normalizeHealthCheckInterval` 规范为正整数（拒绝负数），抽取 `proxyPoolHealthMerge.ts` 并补充离线测试。
+        -   **[桌面端 UI 与 Dashboard] 加固前端构建/配置一致性，补齐企业等级徽章并修复窗口拖拽 (PR #4443, #4449, #4451, Thanks to @Vucius, @bobsongplus, @seaperson999)**:
+            -   **构建与配置 (PR #4443)**: Vite 自 `package.json` 注入 `__APP_VERSION__` 并同步 bump 脚本，避免设置页版本回退值漂移；Web / Headless 下用 `isTauri()` 守卫 CLI 路径探测，补齐 `TextSchedulerConfig` 类型；ApiProxy 采用冲突安全的配置合并与轮询浅比较并中止卸载后的在途测试；Dashboard 改用浅选择器、单实例受控添加账号弹窗、骨架屏/错误重试/空池状态，并补齐 12 个语言文件（含后续 5 个语言的 `common.retry`）。
+            -   **企业等级徽章 (PR #4451, Ref #4440)**: Dashboard 当前账号与 MiniView 切换列表/当前卡片展示 ENTERPRISE 徽章，优先使用 `workspaceLabel(quota)` 否则回退 `ENTERPRISE`，并与软色徽章风格统一。
+            -   **窗口拖拽 (PR #4449, Ref #4389, #4390, #4187)**: 导航栏空白区支持原生拖拽，移除 Navbar / MiniView 重复的 `startDragging()` 调用，修复 MiniView 拖拽区高度塌陷及轻量模式开关与拖拽冲突。
+        -   **[Linux Headless 安装] Release 元数据缺少 `tag_name` 时回退到公开重定向 (PR #4445, Thanks to @cubelikeplayDaniel)**:
+            -   修复 `install-headless.sh` 在 HTTP 200 但 JSON 无 `tag_name` 时因 `set -euo pipefail` 静默退出的问题，改为继续尝试公开 release 重定向（Ref #600）；补充离线 mock 回归脚本并接入 Frontend CI（`bash -n` + Python 测试）。
+        -   **[回归防护与文档] 扩充关键路径测试覆盖并更正账号存储安全说明 (PR #4454, #4457, #4463, #4467, #4469, Thanks to @cubelikeplayDaniel, @XIOQIGE)**:
+            -   **CI 覆盖**: 关键路径纳入完整 `proxy::pipeline::official_alignment_tests`（#4463, Ref #4130）、OpenAI 流式映射测试（#4472）、`proxy::rate_limit::tests`（#4474）、`qos_guardian` / `rotation` / 统一 403 与 429 策略测试（#4441, #4469）以及账号瞬态冷却选择测试（#4467）。
+            -   **文档**: 更正 README 中账号「加密 SQLite 存储」的不实表述为本地明文 JSON 存储（仅 ProxyAuth 密码使用 AES-256-GCM；#4457, Ref #4456），并补充维护者支持选项（#4454）。
+
     *   **v5.0.9-beta.3 (2026-12-30)**:
         -   **[macOS] 提高菜单栏图标的辨识度 (Ref #433; PR #4448, Thanks to @cubelikeplayDaniel)**:
             -   按 Retina 菜单栏实际尺寸重绘图标，轮廓更对称，底部缺口更清楚。
