@@ -4,7 +4,7 @@ import { Account, ActiveClientsStatus, getAccountTier } from '../../types/accoun
 import { isAccountAbnormal } from '../../utils/accountStatus';
 import { extractGroupQuotaPercentage, findQuotaModel } from '../../config/modelConfig';
 import { useTranslation } from 'react-i18next';
-import { ClientTarget } from '../../utils/dashboardGreeting';
+import { ClientTarget, getClientAccountId as resolveClientAccountId } from '../../utils/dashboardGreeting';
 import { parseTags } from '../../utils/tagUtils';
 
 interface BestAccountsProps {
@@ -79,25 +79,29 @@ function BestAccounts({
             key: 'classic' as TargetIdeType,
             label: t('accounts.client_classic', '经典款'),
             icon: Laptop,
-            activeBg: 'bg-blue-600 text-white shadow-xs',
+            tooltip: t('accounts.client_classic_tooltip', '当前 Antigravity 经典款客户端登录账号'),
+            iconActive: 'text-blue-600 dark:text-blue-400',
         },
         {
             key: 'ide' as TargetIdeType,
             label: t('accounts.client_ide', 'IDE'),
             icon: Code2,
-            activeBg: 'bg-sky-600 text-white shadow-xs',
+            tooltip: t('accounts.client_ide_tooltip', '当前 Antigravity IDE 客户端登录账号'),
+            iconActive: 'text-sky-600 dark:text-sky-400',
         },
         {
             key: 'agy' as TargetIdeType,
             label: t('accounts.client_cli', 'CLI'),
             icon: Terminal,
-            activeBg: 'bg-emerald-600 text-white shadow-xs',
+            tooltip: t('accounts.client_cli_tooltip', '当前 Antigravity CLI (agy) 登录账号'),
+            iconActive: 'text-emerald-600 dark:text-emerald-400',
         },
         {
             key: 'acp' as TargetIdeType,
             label: t('accounts.client_acp', 'Plugin'),
             icon: Blocks,
-            activeBg: 'bg-violet-600 text-white shadow-xs',
+            tooltip: t('accounts.client_acp_tooltip', 'Active account in Antigravity IDE Plugin (ACP)'),
+            iconActive: 'text-violet-600 dark:text-violet-400',
         },
     ];
 
@@ -222,59 +226,76 @@ function BestAccounts({
     };
 
     return (
-        <div className="bg-white dark:bg-[#15161b] rounded-2xl p-5 shadow-sm dark:shadow-xl dark:shadow-black/40 border border-gray-100 dark:border-white/[0.10] h-full flex flex-col hover:shadow-md transition-shadow">
+        <div className="bg-white dark:bg-[#15161b] rounded-2xl p-5 shadow-sm dark:shadow-xl dark:shadow-black/30 border border-gray-100 dark:border-white/[0.10] h-full flex flex-col">
             {/* 标题栏与目标应用选择器 */}
-            <div className="flex items-center justify-between mb-3 gap-2 flex-wrap">
+            <div className="flex items-center justify-between mb-4 gap-2 flex-wrap">
                 <h2 className="text-base font-semibold text-gray-900 dark:text-base-content flex items-center gap-2">
-                    <TrendingUp className="w-4 h-4 text-blue-500 dark:text-blue-400" />
-                    {t('dashboard.best_accounts', '最佳账号推荐')}
+                    <TrendingUp className="w-4 h-4 text-blue-500 dark:text-blue-400 shrink-0" aria-hidden="true" />
+                    <span>{t('dashboard.best_accounts', '最佳账号推荐')}</span>
                 </h2>
 
-                {/* 目标客户端药丸选择器 */}
-                <div className="flex items-center bg-gray-100 dark:bg-base-200/90 p-1 rounded-xl border border-gray-200/70 dark:border-white/10 gap-1">
+                {/* 目标客户端药丸选择器（与当前账号卡片保持完全一致的排版与语义） */}
+                <div
+                    role="group"
+                    aria-label={t('dashboard.best_accounts', '最佳账号推荐')}
+                    className="flex items-center bg-gray-100/90 dark:bg-white/[0.04] p-1 rounded-xl border border-gray-200/70 dark:border-white/[0.08] gap-0.5"
+                >
                     {clientTargets.map(target => {
                         const Icon = target.icon;
                         const isSelected = targetIde === target.key;
+                        const hasAccount = !!resolveClientAccountId(target.key, activeClients);
                         return (
                             <button
                                 key={target.key}
                                 type="button"
                                 aria-pressed={isSelected}
                                 onClick={() => handleSelectTarget(target.key)}
-                                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                                title={target.tooltip}
+                                className={`h-7 flex items-center gap-1.5 px-2.5 rounded-lg text-xs transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                                     isSelected
-                                        ? target.activeBg
-                                        : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-200/60 dark:hover:bg-white/5'
+                                        ? 'bg-white dark:bg-zinc-800 text-gray-900 dark:text-zinc-100 shadow-sm font-semibold ring-1 ring-black/[0.04] dark:ring-white/[0.10]'
+                                        : 'font-medium text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-200'
                                 }`}
                             >
-                                <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+                                <Icon
+                                    className={`w-3.5 h-3.5 shrink-0 ${isSelected ? target.iconActive : 'text-gray-400 dark:text-zinc-500'}`}
+                                    aria-hidden="true"
+                                />
                                 <span>{target.label}</span>
+                                {hasAccount && (
+                                    <span
+                                        className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"
+                                        aria-hidden="true"
+                                    />
+                                )}
                             </button>
                         );
                     })}
                 </div>
             </div>
 
-            <div className="space-y-2 flex-1">
+            <div className="space-y-2.5 flex-1 flex flex-col">
                 {/* Gemini 最佳 */}
                 {bestGeminiRender && (
-                    <div className="flex items-center justify-between p-2.5 bg-green-50 dark:bg-emerald-500/[0.08] rounded-xl border border-green-100 dark:border-emerald-500/30">
+                    <div className="flex items-center justify-between p-3 bg-emerald-50/70 dark:bg-emerald-500/[0.08] rounded-xl border border-emerald-200/70 dark:border-emerald-500/25">
                         <div className="flex-1 min-w-0">
-                            <div className="text-[11px] text-emerald-800 dark:text-emerald-300 font-semibold mb-0.5">{t('dashboard.for_gemini')}</div>
-                            <div className="font-medium text-sm text-gray-900 dark:text-zinc-100 truncate" title={bestGeminiRender.email}>
+                            <div className="text-[11px] text-emerald-800 dark:text-emerald-300 font-semibold mb-0.5">
+                                {t('dashboard.for_gemini')}
+                            </div>
+                            <div className="font-semibold text-sm text-gray-900 dark:text-zinc-100 truncate" title={bestGeminiRender.email}>
                                 {bestGeminiRender.email}
                             </div>
                             {renderAccountTags(bestGeminiRender.custom_label)}
                         </div>
-                        <div className="ml-2 flex items-center gap-2">
-                            <div className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/40 text-xs font-bold font-mono tabular-nums rounded-full shadow-xs">
+                        <div className="ml-3 flex items-center gap-2 shrink-0">
+                            <div className="px-2.5 py-0.5 bg-emerald-100/90 text-emerald-800 border border-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-200 dark:border-emerald-500/35 text-xs font-bold font-mono tabular-nums rounded-full">
                                 {bestGeminiRender.geminiQuota}%
                             </div>
                             {onSwitch && (
                                 <button
                                     type="button"
                                     onClick={() => onSwitch(bestGeminiRender.id, targetIde)}
-                                    className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/80 dark:hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                    className="p-2 rounded-lg text-emerald-800/80 dark:text-emerald-300/90 hover:text-emerald-950 dark:hover:text-emerald-100 hover:bg-emerald-200/60 dark:hover:bg-emerald-500/20 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
                                     aria-label={t('dashboard.switch_this_to_target', { target: currentTargetName })}
                                     title={t('dashboard.switch_this_to_target', { target: currentTargetName })}
                                 >
@@ -287,23 +308,25 @@ function BestAccounts({
 
                 {/* Claude 最佳 */}
                 {bestClaudeRender && (
-                    <div className="flex items-center justify-between p-2.5 bg-cyan-50 dark:bg-cyan-500/[0.08] rounded-xl border border-cyan-100 dark:border-cyan-500/30">
+                    <div className="flex items-center justify-between p-3 bg-cyan-50/70 dark:bg-cyan-500/[0.08] rounded-xl border border-cyan-200/70 dark:border-cyan-500/25">
                         <div className="flex-1 min-w-0">
-                            <div className="text-[11px] text-cyan-800 dark:text-cyan-300 font-semibold mb-0.5">{t('dashboard.for_claude')}</div>
-                            <div className="font-medium text-sm text-gray-900 dark:text-zinc-100 truncate" title={bestClaudeRender.email}>
+                            <div className="text-[11px] text-cyan-800 dark:text-cyan-300 font-semibold mb-0.5">
+                                {t('dashboard.for_claude')}
+                            </div>
+                            <div className="font-semibold text-sm text-gray-900 dark:text-zinc-100 truncate" title={bestClaudeRender.email}>
                                 {bestClaudeRender.email}
                             </div>
                             {renderAccountTags(bestClaudeRender.custom_label)}
                         </div>
-                        <div className="ml-2 flex items-center gap-2">
-                            <div className="px-2.5 py-0.5 bg-cyan-100 text-cyan-800 border border-cyan-200 dark:bg-cyan-500/20 dark:text-cyan-300 dark:border-cyan-500/40 text-xs font-bold font-mono tabular-nums rounded-full shadow-xs">
+                        <div className="ml-3 flex items-center gap-2 shrink-0">
+                            <div className="px-2.5 py-0.5 bg-cyan-100/90 text-cyan-800 border border-cyan-200 dark:bg-cyan-500/20 dark:text-cyan-200 dark:border-cyan-500/35 text-xs font-bold font-mono tabular-nums rounded-full">
                                 {bestClaudeRender.claudeQuota}%
                             </div>
                             {onSwitch && (
                                 <button
                                     type="button"
                                     onClick={() => onSwitch(bestClaudeRender.id, targetIde)}
-                                    className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/80 dark:hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                    className="p-2 rounded-lg text-cyan-800/80 dark:text-cyan-300/90 hover:text-cyan-950 dark:hover:text-cyan-100 hover:bg-cyan-200/60 dark:hover:bg-cyan-500/20 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
                                     aria-label={t('dashboard.switch_this_to_target', { target: currentTargetName })}
                                     title={t('dashboard.switch_this_to_target', { target: currentTargetName })}
                                 >
@@ -315,8 +338,16 @@ function BestAccounts({
                 )}
 
                 {(!bestGeminiRender && !bestClaudeRender) && (
-                    <div className="text-center py-4 text-gray-400 text-sm">
-                        {t('accounts.no_data')}
+                    <div className="flex-1 flex flex-col items-center justify-center py-6 text-center">
+                        <div className="w-11 h-11 rounded-2xl bg-gray-100 dark:bg-white/[0.06] border border-gray-200/60 dark:border-white/[0.08] flex items-center justify-center text-gray-400 dark:text-zinc-500 mb-3">
+                            <TrendingUp className="w-5 h-5" aria-hidden="true" />
+                        </div>
+                        <div className="text-sm font-semibold text-gray-800 dark:text-zinc-200">
+                            {t('dashboard.no_recommended_accounts', '暂无可推荐账号')}
+                        </div>
+                        <div className="text-xs text-gray-500 dark:text-zinc-400 mt-1 max-w-[260px]">
+                            {t('dashboard.no_recommended_accounts_desc', '当前目标客户端外暂无剩余配额可用的候选账号')}
+                        </div>
                     </div>
                 )}
             </div>
@@ -325,7 +356,7 @@ function BestAccounts({
                 <div className="mt-auto pt-3">
                     <button
                         type="button"
-                        className="w-full px-3 py-2 bg-blue-600 hover:bg-blue-500 active:scale-[0.98] text-white text-xs font-semibold rounded-xl transition-all cursor-pointer shadow-md shadow-blue-900/30 dark:shadow-blue-950/50 flex items-center justify-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
+                        className="w-full h-9 px-3 bg-blue-600 hover:bg-blue-700 active:scale-[0.99] text-white text-xs font-semibold rounded-xl transition-all cursor-pointer shadow-sm flex items-center justify-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#15161b]"
                         onClick={() => {
                             let targetId: string | undefined;
                             if (!bestGeminiRender) {
@@ -356,7 +387,7 @@ function BestAccounts({
                             }
                         }}
                     >
-                        <Zap className="w-3.5 h-3.5" />
+                        <Zap className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                         <span>{t('dashboard.switch_best_to_target', { target: currentTargetName })}</span>
                     </button>
                 </div>

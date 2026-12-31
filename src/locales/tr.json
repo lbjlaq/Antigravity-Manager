@@ -239,7 +239,11 @@
         "account_pool": "Hesap Havuzu",
         "view_mode_title_5h": "5 Saatlik Kayan Pencere Görünümü",
         "view_mode_title_weekly": "7 Günlük Haftalık Kota Görünümü",
-        "view_mode_title_weighted": "Kapsamlı Ağırlıklı Görünüm"
+        "view_mode_title_weighted": "Kapsamlı Ağırlıklı Görünüm",
+        "empty_pool_desc": "Add an account to view quota availability, health status, and best-account switch recommendations here.",
+        "load_accounts_failed": "Failed to load accounts",
+        "no_recommended_accounts": "No recommended accounts",
+        "no_recommended_accounts_desc": "No other candidate accounts with remaining quota for this target client."
     },
     "accounts": {
         "unreadable_check_failed": "Okunamayan hesaplar kontrol edilemedi. Günlükleri inceleyip tekrar deneyin.",
@@ -841,7 +845,8 @@
             "debug_max_storage_mb": "Maks. Depolama (MB)",
             "debug_max_storage_mb_hint": "Toplam boyut bu sınırı aştığında en eski dosyaları otomatik siler (0 = sınırsız).",
             "debug_retention_days": "Saklama Süresi (Gün)",
-            "debug_retention_days_hint": "Bu günden eski hata ayıklama dosyalarını otomatik siler (0 = sınırsız)."
+            "debug_retention_days_hint": "Bu günden eski hata ayıklama dosyalarını otomatik siler (0 = sınırsız).",
+            "antigravity_cli_path_desktop_only": "CLI path detection is only available in the desktop app"
         },
         "menu": {
             "title": "Menü Görünüm Ayarları",

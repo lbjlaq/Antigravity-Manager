@@ -239,7 +239,11 @@
         "account_pool": "帳號池",
         "view_mode_title_5h": "5小時滾動視窗檢視",
         "view_mode_title_weekly": "7天週配額檢視",
-        "view_mode_title_weighted": "綜合加權檢視"
+        "view_mode_title_weighted": "綜合加權檢視",
+        "empty_pool_desc": "新增帳號後即可在此查看配額水位、健康狀態與用戶端最佳切換推薦。",
+        "load_accounts_failed": "帳號清單載入失敗",
+        "no_recommended_accounts": "暫無可推薦帳號",
+        "no_recommended_accounts_desc": "目前目標用戶端外暫無剩餘配額可用的候選帳號"
     },
     "accounts": {
         "unreadable_check_failed": "無法檢查無法讀取的帳號，請查看日誌並重試。",
@@ -859,7 +863,8 @@
             "debug_max_storage_mb": "最大儲存空間 (MB)",
             "debug_max_storage_mb_hint": "總佔用超過此上限時自動淘汰最舊檔案（0 表示不限制）。",
             "debug_retention_days": "保留天數",
-            "debug_retention_days_hint": "超過此天數的除錯檔案將自動清理（0 表示不限制）。"
+            "debug_retention_days_hint": "超過此天數的除錯檔案將自動清理（0 表示不限制）。",
+            "antigravity_cli_path_desktop_only": "此項僅在桌面端應用內支援偵測 Antigravity CLI 路徑"
         },
         "about": {
             "title": "關於",

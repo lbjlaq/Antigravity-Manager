@@ -239,7 +239,11 @@
         "account_pool": "Nhóm tài khoản",
         "view_mode_title_5h": "Chế độ xem cửa sổ trượt 5 giờ",
         "view_mode_title_weekly": "Chế độ xem hạn mức tuần 7 ngày",
-        "view_mode_title_weighted": "Chế độ xem trọng số toàn diện"
+        "view_mode_title_weighted": "Chế độ xem trọng số toàn diện",
+        "empty_pool_desc": "Add an account to view quota availability, health status, and best-account switch recommendations here.",
+        "load_accounts_failed": "Failed to load accounts",
+        "no_recommended_accounts": "No recommended accounts",
+        "no_recommended_accounts_desc": "No other candidate accounts with remaining quota for this target client."
     },
     "accounts": {
         "unreadable_check_failed": "Không thể kiểm tra các tài khoản không đọc được. Vui lòng xem nhật ký và thử lại.",
@@ -857,7 +861,8 @@
             "debug_max_storage_mb": "Dung lượng tối đa (MB)",
             "debug_max_storage_mb_hint": "Tự động xóa các tệp cũ nhất khi tổng dung lượng vượt giới hạn này (0 = không giới hạn).",
             "debug_retention_days": "Thời gian lưu giữ (Ngày)",
-            "debug_retention_days_hint": "Tự động xóa các tệp gỡ lỗi cũ hơn số ngày này (0 = không giới hạn)."
+            "debug_retention_days_hint": "Tự động xóa các tệp gỡ lỗi cũ hơn số ngày này (0 = không giới hạn).",
+            "antigravity_cli_path_desktop_only": "CLI path detection is only available in the desktop app"
         },
         "menu": {
             "title": "Cài đặt hiển thị menu",

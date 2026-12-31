@@ -17,6 +17,10 @@ import type { ProxyEntry, ProxyPoolConfig } from '../../types/config';
 interface AddAccountDialogProps {
     onAdd: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<void>;
     showText?: boolean;
+    triggerClassName?: string;
+    labelClassName?: string;
+    open?: boolean;
+    onOpenChange?: (open: boolean) => void;
 }
 
 type Status = 'idle' | 'loading' | 'success' | 'error';
@@ -43,10 +47,17 @@ function isTrustedOAuthMessageOrigin(origin: string, currentLocation: Location):
     }
 }
 
-function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
+function AddAccountDialog({ onAdd, showText = true, triggerClassName, labelClassName, open: controlledOpen, onOpenChange }: AddAccountDialogProps) {
     const { t } = useTranslation();
     const fetchAccounts = useAccountStore(state => state.fetchAccounts);
-    const [isOpen, setIsOpen] = useState(false);
+    const [internalOpen, setInternalOpen] = useState(false);
+    const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
+    const setIsOpen = (next: boolean) => {
+        if (controlledOpen === undefined) {
+            setInternalOpen(next);
+        }
+        onOpenChange?.(next);
+    };
     const [activeTab, setActiveTab] = useState<'oauth' | 'token' | 'import'>(isTauri() ? 'oauth' : 'token');
     const [accountType, setAccountType] = useState<'personal' | 'unified' | 'enterprise'>('unified');
     const clientKey = { personal: 'antigravity_enterprise', unified: 'antigravity_unified', enterprise: 'antigravity_gcp' }[accountType];
@@ -102,6 +113,13 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
             webOAuthCleanupRef.current = null;
         };
     }, [isOpen]);
+
+    // Reset channel to default when opened via controlled open prop (matching internal trigger button)
+    useEffect(() => {
+        if (isOpen && controlledOpen !== undefined) {
+            selectChannel('unified');
+        }
+    }, [isOpen, controlledOpen]);
 
     // Reset state when dialog opens or tab changes
     useEffect(() => {
@@ -703,15 +721,17 @@ function AddAccountDialog({ onAdd, showText = true }: AddAccountDialogProps) {
     return (
         <>
             <button
-                className="px-2.5 lg:px-4 py-2 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-300 text-sm font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-2 shadow-sm border border-gray-200/50 dark:border-base-300"
+                type="button"
+                className={triggerClassName ?? "px-2.5 lg:px-4 py-2 bg-white dark:bg-base-100 text-gray-700 dark:text-gray-300 text-sm font-medium rounded-lg hover:bg-gray-50 dark:hover:bg-base-200 transition-colors flex items-center gap-2 shadow-sm border border-gray-200/50 dark:border-base-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"}
                 onClick={() => {
                     selectChannel('unified');
                     setIsOpen(true);
                 }}
-                title={!showText ? t('accounts.add_account') : undefined}
+                aria-label={t('accounts.add_account')}
+                title={t('accounts.add_account')}
             >
-                <Plus className="w-4 h-4" />
-                {showText && <span className="hidden lg:inline">{t('accounts.add_account')}</span>}
+                <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                {showText && <span className={labelClassName ?? "hidden lg:inline"}>{t('accounts.add_account')}</span>}
             </button>
 
             {isOpen && createPortal(

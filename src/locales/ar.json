@@ -238,7 +238,11 @@
         "account_pool": "مجمع الحسابات",
         "view_mode_title_5h": "عرض النافذة المتداولة لمدة 5 ساعات",
         "view_mode_title_weekly": "عرض الحصة الأسبوعية لمدة 7 أيام",
-        "view_mode_title_weighted": "عرض مرجح شامل"
+        "view_mode_title_weighted": "عرض مرجح شامل",
+        "empty_pool_desc": "Add an account to view quota availability, health status, and best-account switch recommendations here.",
+        "load_accounts_failed": "Failed to load accounts",
+        "no_recommended_accounts": "No recommended accounts",
+        "no_recommended_accounts_desc": "No other candidate accounts with remaining quota for this target client."
     },
     "accounts": {
         "unreadable_check_failed": "تعذر التحقق من الحسابات غير القابلة للقراءة. يرجى مراجعة السجلات والمحاولة مرة أخرى.",
@@ -855,7 +859,8 @@
             "debug_max_storage_mb": "الحد الأقصى للتخزين (MB)",
             "debug_max_storage_mb_hint": "حذف أقدم الملفات تلقائياً عند تجاوز الحجم الإجمالي لهذا الحد (0 = غير محدود).",
             "debug_retention_days": "مدة الاحتفاظ (أيام)",
-            "debug_retention_days_hint": "حذف ملفات التصحيح الأقدم من هذا العدد من الأيام تلقائياً (0 = غير محدود)."
+            "debug_retention_days_hint": "حذف ملفات التصحيح الأقدم من هذا العدد من الأيام تلقائياً (0 = غير محدود).",
+            "antigravity_cli_path_desktop_only": "CLI path detection is only available in the desktop app"
         },
         "menu": {
             "title": "إعدادات عرض القائمة",

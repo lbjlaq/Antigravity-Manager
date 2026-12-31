@@ -52,7 +52,15 @@ export interface ProxyConfig {
     multimodal?: MultimodalConfig;
     stream_timeouts?: StreamTimeoutConfig;
     upload_timeouts?: UploadTimeoutConfig;
+    text_scheduler?: TextSchedulerConfig;
     qos_auto_jail?: boolean; // [NEW] 遇到限流账号自动进小黑屋 (QoS 降速熔断)
+}
+
+export interface TextSchedulerConfig {
+    per_account_concurrency?: number;
+    per_account_rpm?: number;
+    per_account_model_rpm?: number;
+    saturation_wait_seconds?: number;
 }
 
 export interface UploadTimeoutConfig {

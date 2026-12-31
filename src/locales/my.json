@@ -238,7 +238,11 @@
         "account_pool": "Kumpulan akaun",
         "view_mode_title_5h": "Pandangan tetingkap bergolek 5 jam",
         "view_mode_title_weekly": "Pandangan kuota mingguan 7 hari",
-        "view_mode_title_weighted": "Pandangan wajaran komprehensif"
+        "view_mode_title_weighted": "Pandangan wajaran komprehensif",
+        "empty_pool_desc": "Add an account to view quota availability, health status, and best-account switch recommendations here.",
+        "load_accounts_failed": "Failed to load accounts",
+        "no_recommended_accounts": "No recommended accounts",
+        "no_recommended_accounts_desc": "No other candidate accounts with remaining quota for this target client."
     },
     "accounts": {
         "unreadable_check_failed": "Tidak dapat menyemak akaun yang tidak boleh dibaca. Sila semak log dan cuba lagi.",
@@ -855,7 +859,8 @@
             "debug_max_storage_mb": "အများဆုံး သိုလှောင်မှု (MB)",
             "debug_max_storage_mb_hint": "စုစုပေါင်းအရွယ်အစား ဤကန့်သတ်ချက်ထက် ကျော်လွန်ပါက အဟောင်းဆုံးဖိုင်များကို အလိုအလျောက်ဖျက်မည် (0 = ကန့်သတ်ချက်မရှိ)။",
             "debug_retention_days": "သိမ်းဆည်းရက် (ရက်)",
-            "debug_retention_days_hint": "ဤရက်အရေအတွက်ထက် ပိုဟောင်းသော Debug ဖိုင်များကို အလိုအလျောက်ဖျက်မည် (0 = ကန့်သတ်ချက်မရှိ)။"
+            "debug_retention_days_hint": "ဤရက်အရေအတွက်ထက် ပိုဟောင်းသော Debug ဖိုင်များကို အလိုအလျောက်ဖျက်မည် (0 = ကန့်သတ်ချက်မရှိ)။",
+            "antigravity_cli_path_desktop_only": "CLI path detection is only available in the desktop app"
         },
         "menu": {
             "title": "Tetapan Paparan Menu",
