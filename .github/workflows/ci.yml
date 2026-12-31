@@ -162,6 +162,18 @@ jobs:
             modules::quota::tests::test_quota_refresh_does_not_publish_full_quota_when_summary_is_denied \
             modules::quota::tests::test_model_quota_percentage_
 
+      - name: Run OpenCode provider and mixed-tool regressions
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 \
+            proxy::opencode_sync::tests::test_sync_creates_antigravity_provider \
+            proxy::mappers::claude::request::tests::test_mixed_tools_injection_for_gemini_2_0 \
+            proxy::mappers::claude::request::tests::test_no_mixed_tools_for_older_gemini \
+            proxy::mappers::gemini::wrapper::tests::test_mixed_tools_injection_gemini_native \
+            proxy::mappers::openai::request::tests::test_mixed_tools_injection_openai
+
       - name: Run ThinkingStore regressions
         shell: bash
         timeout-minutes: 5
