@@ -386,7 +386,9 @@ impl NonStreamingProcessor {
                 let tool_name = &current_text[start_idx + 1..actual_tag_end];
                 let end_tag = format!("</{}>", tool_name);
 
-                if let Some(close_idx) = current_text.find(&end_tag) {
+                let body_start = actual_tag_end + 1;
+                if let Some(rel_close) = current_text[body_start..].find(&end_tag) {
+                    let close_idx = body_start + rel_close;
                     // 1. 处理标签前的文本
                     if start_idx > 0 {
                         self.content_blocks.push(ContentBlock::Text {
@@ -395,7 +397,7 @@ impl NonStreamingProcessor {
                     }
 
                     // 2. 解析 XML 内容并转换为 ToolUse
-                    let input_str = &current_text[actual_tag_end + 1..close_idx];
+                    let input_str = &current_text[body_start..close_idx];
                     let input_json: serde_json::Value = serde_json::from_str(input_str.trim())
                         .unwrap_or_else(|_| serde_json::json!({ "input": input_str.trim() }));
 
@@ -653,6 +655,65 @@ mod tests {
                 assert_eq!(text, "The answer is 42");
             }
             _ => panic!("Expected Text block"),
+        }
+    }
+
+    #[test]
+    fn test_non_streaming_mcp_xml_reversed_closing_tag_no_panic() {
+        let gemini_resp = GeminiResponse {
+            candidates: Some(vec![Candidate {
+                content: Some(GeminiContent {
+                    role: "model".to_string(),
+                    parts: vec![GeminiPart {
+                        text: Some(
+                            "</mcp__demo> before <mcp__demo>{\"k\":1}</mcp__demo> after"
+                                .to_string(),
+                        ),
+                        thought: None,
+                        thought_signature: None,
+                        function_call: None,
+                        function_response: None,
+                        inline_data: None,
+                    }],
+                }),
+                finish_reason: Some("STOP".to_string()),
+                finish_message: None,
+                safety_ratings: None,
+                index: Some(0),
+                grounding_metadata: None,
+            }]),
+            prompt_feedback: None,
+            usage_metadata: None,
+            model_version: Some("gemini-2.5-flash".to_string()),
+            response_id: Some("resp_mcp_rev".to_string()),
+        };
+
+        let claude_resp = transform_response(
+            &gemini_resp,
+            false,
+            1_000_000,
+            None,
+            "gemini-2.5-flash".to_string(),
+            1,
+            vec![],
+        )
+        .expect("reversed closing MCP tag must not fail or panic");
+
+        assert_eq!(claude_resp.content.len(), 3);
+        match &claude_resp.content[0] {
+            ContentBlock::Text { text } => assert_eq!(text, "</mcp__demo> before "),
+            other => panic!("Expected prefix Text block, got {:?}", other),
+        }
+        match &claude_resp.content[1] {
+            ContentBlock::ToolUse { name, input, .. } => {
+                assert_eq!(name, "mcp__demo");
+                assert_eq!(input, &serde_json::json!({ "k": 1 }));
+            }
+            other => panic!("Expected ToolUse block, got {:?}", other),
+        }
+        match &claude_resp.content[2] {
+            ContentBlock::Text { text } => assert_eq!(text, " after"),
+            other => panic!("Expected suffix Text block, got {:?}", other),
         }
     }
 }

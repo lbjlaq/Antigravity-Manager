@@ -328,6 +328,17 @@ impl StreamingState {
     ) -> Vec<Bytes> {
         let mut chunks = Vec::new();
 
+        if !self.mcp_xml_buffer.is_empty() {
+            let leftover = std::mem::take(&mut self.mcp_xml_buffer);
+            self.in_mcp_xml = false;
+            if self.block_type != BlockType::Text {
+                chunks.extend(
+                    self.start_block(BlockType::Text, json!({ "type": "text", "text": "" })),
+                );
+            }
+            chunks.push(self.emit_delta("text_delta", json!({ "text": leftover })));
+        }
+
         // 关闭最后一个块
         chunks.extend(self.end_block());
 
@@ -820,29 +831,21 @@ impl<'a> PartProcessor<'a> {
                         let tool_name = &buffer[start_idx + 1..actual_tag_end];
                         let end_tag = format!("</{}>", tool_name);
 
-                        if let Some(close_idx) = buffer.find(&end_tag) {
-                            let input_str = &buffer[actual_tag_end + 1..close_idx];
+                        let body_start = actual_tag_end + 1;
+                        if let Some(rel_close) = buffer[body_start..].find(&end_tag) {
+                            let close_idx = body_start + rel_close;
+                            let input_str = &buffer[body_start..close_idx];
                             let input_json: serde_json::Value =
                                 serde_json::from_str(input_str.trim())
                                     .unwrap_or_else(|_| json!({ "input": input_str.trim() }));
 
-                            // 构造并发送 tool_use
-                            let fc = FunctionCall {
-                                name: tool_name.to_string(),
-                                args: Some(input_json),
-                                id: Some(format!("{}-xml", tool_name)),
-                            };
-
-                            let tool_chunks = self.process_function_call(&fc, None);
-
-                            // 清理缓冲区并重置状态
+                            // Clear buffer and state before emitting blocks/recursing
                             self.state.mcp_xml_buffer.clear();
                             self.state.in_mcp_xml = false;
 
-                            // 处理标签之前可能存在的非 XML 文本
+                            // Emit any text preceding the XML tag first so block indices stay monotonic
                             if start_idx > 0 {
                                 let prefix_text = &buffer[..start_idx];
-                                // 这里不能递归。直接 emit 之前的 text 块。
                                 if self.state.current_block_type() != BlockType::Text {
                                     chunks.extend(self.state.start_block(
                                         BlockType::Text,
@@ -855,12 +858,17 @@ impl<'a> PartProcessor<'a> {
                                 );
                             }
 
-                            chunks.extend(tool_chunks);
+                            // Build and emit tool_use (automatically closes any active Text block first)
+                            let fc = FunctionCall {
+                                name: tool_name.to_string(),
+                                args: Some(input_json),
+                                id: Some(format!("{}-xml", tool_name)),
+                            };
+                            chunks.extend(self.process_function_call(&fc, None));
 
-                            // 处理标签之后可能存在的非 XML 文本
+                            // Process any remaining suffix text after the closing tag
                             let suffix = &buffer[close_idx + end_tag.len()..];
                             if !suffix.is_empty() {
-                                // 递归处理后缀内容
                                 chunks.extend(self.process_text(suffix, None));
                             }
 
@@ -1630,5 +1638,114 @@ mod tests {
         // 2. Next text block must have index 1, NOT duplicate index 0
         assert!(output.contains(r#""type":"content_block_start","index":1"#));
         assert!(output.contains("Next turn text"));
+    }
+
+    fn extract_sse_events(chunks: &[Bytes]) -> Vec<serde_json::Value> {
+        chunks_to_string(chunks)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+            .collect()
+    }
+
+    #[test]
+    fn test_mcp_xml_reversed_closing_tag_no_panic() {
+        let mut state = StreamingState::new();
+        let mut chunks = {
+            let mut processor = PartProcessor::new(&mut state);
+            processor.process(&GeminiPart {
+                text: Some("</mcp__demo> before <mcp__demo>{\"k\":1}</mcp__demo>".to_string()),
+                function_call: None,
+                inline_data: None,
+                thought: None,
+                thought_signature: None,
+                function_response: None,
+            })
+        };
+        chunks.extend(state.emit_finish(Some("STOP"), None));
+
+        let events = extract_sse_events(&chunks);
+        let starts: Vec<(u64, &str)> = events
+            .iter()
+            .filter(|e| e["type"] == "content_block_start")
+            .map(|e| {
+                (
+                    e["index"].as_u64().unwrap(),
+                    e["content_block"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(starts, vec![(0, "text"), (1, "tool_use")]);
+        assert!(chunks_to_string(&chunks).contains("</mcp__demo> before "));
+    }
+
+    #[test]
+    fn test_mcp_xml_prefix_tool_suffix_monotonic_block_indices() {
+        let mut state = StreamingState::new();
+        let mut chunks = {
+            let mut processor = PartProcessor::new(&mut state);
+            processor.process(&GeminiPart {
+                text: Some("prefix <mcp__demo>{\"k\":1}</mcp__demo> suffix".to_string()),
+                function_call: None,
+                inline_data: None,
+                thought: None,
+                thought_signature: None,
+                function_response: None,
+            })
+        };
+        chunks.extend(state.emit_finish(Some("STOP"), None));
+
+        let events = extract_sse_events(&chunks);
+        let lifecycle: Vec<(&str, u64, Option<&str>)> = events
+            .iter()
+            .filter(|e| e["type"] == "content_block_start" || e["type"] == "content_block_stop")
+            .map(|e| {
+                (
+                    e["type"].as_str().unwrap(),
+                    e["index"].as_u64().unwrap(),
+                    e.get("content_block")
+                        .and_then(|cb| cb.get("type"))
+                        .and_then(|t| t.as_str()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            lifecycle,
+            vec![
+                ("content_block_start", 0, Some("text")),
+                ("content_block_stop", 0, None),
+                ("content_block_start", 1, Some("tool_use")),
+                ("content_block_stop", 1, None),
+                ("content_block_start", 2, Some("text")),
+                ("content_block_stop", 2, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_mcp_xml_unclosed_tag_flushed_on_finish() {
+        let mut state = StreamingState::new();
+        let mut chunks = {
+            let mut processor = PartProcessor::new(&mut state);
+            processor.process(&GeminiPart {
+                text: Some("example <mcp__demo> unclosed prose".to_string()),
+                function_call: None,
+                inline_data: None,
+                thought: None,
+                thought_signature: None,
+                function_response: None,
+            })
+        };
+        assert!(chunks.is_empty());
+
+        chunks.extend(state.emit_finish(Some("STOP"), None));
+        let output = chunks_to_string(&chunks);
+        assert!(
+            output.contains("example <mcp__demo> unclosed prose"),
+            "emit_finish must flush unclosed mcp_xml_buffer instead of dropping it: {}",
+            output
+        );
+        assert!(output.contains(r#""type":"content_block_stop","index":0"#));
     }
 }
