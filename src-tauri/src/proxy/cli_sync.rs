@@ -2310,41 +2310,46 @@ fn sync_dsh_credentials_content(content: &str, api_key: &str) -> String {
     )
 }
 
-fn build_dsh_models_yaml(selected_model: &str) -> String {
+fn build_dsh_models_yaml_with_indent(selected_model: &str, item_indent: usize) -> String {
     let core_models = get_core_gateway_models();
     let mut out = String::new();
+    let pad = " ".repeat(item_indent);
 
     if !core_models.iter().any(|m| m.id == selected_model) {
         out.push_str(&format!(
-            "          - id: {}\n            name: {}\n            contextWindow: 1048576\n            input:\n              - text\n              - image\n            maxTokens: 128000\n",
-            selected_model, selected_model
+            "{pad}- id: {selected_model}\n{pad}  name: {selected_model}\n{pad}  contextWindow: 1048576\n{pad}  input:\n{pad}    - text\n{pad}    - image\n{pad}  maxTokens: 128000\n"
         ));
     }
 
     for m in core_models {
         out.push_str(&format!(
-            "          - id: {}\n            name: {}\n            contextWindow: {}\n            input:\n              - text\n              - image\n            maxTokens: 128000\n",
-            m.id, m.id, m.context_window
+            "{pad}- id: {id}\n{pad}  name: {id}\n{pad}  contextWindow: {cw}\n{pad}  input:\n{pad}    - text\n{pad}    - image\n{pad}  maxTokens: 128000\n",
+            id = m.id,
+            cw = m.context_window
         ));
         // [2026-10-29] 思考强度完全由官方模型目录提供：只写真实存在的档位后缀，
         // 并提供 default（不指定 effort，由网关默认路由决定档位）。
         let efforts = crate::proxy::model_specs::available_efforts_for(m.id);
         if !efforts.is_empty() {
-            out.push_str("            reasoningEfforts:\n              off: null\n");
+            out.push_str(&format!("{pad}  reasoningEfforts:\n{pad}    off: null\n"));
             for effort in &efforts {
-                out.push_str(&format!("              {}: {}\n", effort, effort));
+                out.push_str(&format!("{pad}    {effort}: {effort}\n"));
             }
-            out.push_str("              default: null\n");
+            out.push_str(&format!("{pad}    default: null\n"));
         }
     }
     out
 }
 
-fn build_dsh_provider_block(proxy_url: &str, selected_model: &str) -> String {
-    let models_yaml = build_dsh_models_yaml(selected_model);
+fn build_dsh_provider_block_with_indent(
+    proxy_url: &str,
+    selected_model: &str,
+    provider_indent: usize,
+) -> String {
+    let pad = " ".repeat(provider_indent);
+    let models_yaml = build_dsh_models_yaml_with_indent(selected_model, provider_indent + 4);
     format!(
-        "      antigravity:\n        displayName: antigravity\n        apiKeyEnv: ANTIGRAVITY_API_KEY\n        api: openai-completions\n        baseURL: {}\n        models:\n{}",
-        proxy_url, models_yaml
+        "{pad}antigravity:\n{pad}  displayName: antigravity\n{pad}  apiKeyEnv: ANTIGRAVITY_API_KEY\n{pad}  api: openai-completions\n{pad}  baseURL: {proxy_url}\n{pad}  models:\n{models_yaml}"
     )
 }
 
@@ -2353,7 +2358,22 @@ struct DshPatchEntry {
     lines: Vec<String>,
 }
 
-fn parse_dsh_patch_entries(content: &str) -> (Vec<String>, Vec<DshPatchEntry>) {
+fn detect_dsh_root_indent(content: &str) -> usize {
+    content
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("- ") || trimmed == "-" {
+                Some(line.len() - trimmed.len())
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+}
+
+fn parse_dsh_patch_entries(content: &str) -> (Vec<String>, Vec<DshPatchEntry>, usize) {
+    let root_indent = detect_dsh_root_indent(content);
     let mut header = Vec::new();
     let mut entries = Vec::new();
     let mut current_id: Option<String> = None;
@@ -2361,7 +2381,9 @@ fn parse_dsh_patch_entries(content: &str) -> (Vec<String>, Vec<DshPatchEntry>) {
     let mut in_header = true;
 
     for line in content.lines() {
-        if line.starts_with("- id:") {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if indent == root_indent && trimmed.starts_with("- id:") {
             in_header = false;
             if let Some(id) = current_id.take() {
                 entries.push(DshPatchEntry {
@@ -2370,7 +2392,7 @@ fn parse_dsh_patch_entries(content: &str) -> (Vec<String>, Vec<DshPatchEntry>) {
                 });
                 current_lines.clear();
             }
-            let id_val = line["- id:".len()..]
+            let id_val = trimmed["- id:".len()..]
                 .trim()
                 .trim_matches(|c| c == '\'' || c == '"');
             current_id = Some(id_val.to_string());
@@ -2390,27 +2412,31 @@ fn parse_dsh_patch_entries(content: &str) -> (Vec<String>, Vec<DshPatchEntry>) {
         });
     }
 
-    (header, entries)
+    (header, entries, root_indent)
 }
 
 /// 同步 DeepSeek Harness 的 cordis.patch.yml 配置（同时适用于 Desktop/CLI 与 Web GUI Profile）
 fn sync_dsh_cordis_patch_content(content: &str, proxy_url: &str, selected_model: &str) -> String {
-    let default_model_block = format!(
-        "- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config:\n    provider: antigravity\n    model: {}\n",
-        selected_model
-    );
-    let provider_block = build_dsh_provider_block(proxy_url, selected_model);
-
     let trimmed = content.trim();
     if trimmed.is_empty() || trimmed == "[]" || !trimmed.contains("- id:") {
         let comment = "# Your patch layer for this dsh profile, applied after every bundle layer:\n# a top-level YAML array of loader patch entries (id-targeted config\n# overrides, disables, and insert lists; `!!js` expressions allowed).\n";
+        let default_model_block = format!(
+            "- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n  config:\n    provider: antigravity\n    model: {}\n",
+            selected_model
+        );
+        let provider_block = build_dsh_provider_block_with_indent(proxy_url, selected_model, 6);
         return format!(
             "{}{}- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n{}\n",
             comment, default_model_block, provider_block
         );
     }
 
-    let (header, mut entries) = parse_dsh_patch_entries(content);
+    let (header, mut entries, root_indent) = parse_dsh_patch_entries(content);
+    let root_pad = " ".repeat(root_indent);
+    let default_model_block = format!(
+        "{root_pad}- id: agent-default-model\n{root_pad}  name: \"@deepseek-ai/dsh-agent-default-model\"\n{root_pad}  config:\n{root_pad}    provider: antigravity\n{root_pad}    model: {}\n",
+        selected_model
+    );
 
     // 1. 更新或插入 agent-default-model
     if let Some(entry) = entries.iter_mut().find(|e| e.id == "agent-default-model") {
@@ -2418,15 +2444,18 @@ fn sync_dsh_cordis_patch_content(content: &str, proxy_url: &str, selected_model:
         let mut has_config = false;
         let mut has_provider = false;
         let mut has_model = false;
+        let mut config_indent = root_indent + 2;
 
         for line in &entry.lines {
-            let t = line.trim();
+            let trimmed_start = line.trim_start();
+            let indent = line.len() - trimmed_start.len();
+            let t = trimmed_start.trim_end();
             if t.starts_with("config:") {
                 has_config = true;
+                config_indent = indent;
                 new_lines.push(line.clone());
             } else if t.starts_with("provider:") {
                 has_provider = true;
-                let indent = line.len() - line.trim_start().len();
                 new_lines.push(format!(
                     "{:indent$}provider: antigravity",
                     "",
@@ -2434,7 +2463,6 @@ fn sync_dsh_cordis_patch_content(content: &str, proxy_url: &str, selected_model:
                 ));
             } else if t.starts_with("model:") {
                 has_model = true;
-                let indent = line.len() - line.trim_start().len();
                 new_lines.push(format!(
                     "{:indent$}model: {}",
                     "",
@@ -2447,13 +2475,23 @@ fn sync_dsh_cordis_patch_content(content: &str, proxy_url: &str, selected_model:
         }
 
         if !has_config {
-            new_lines.push("  config:".to_string());
+            new_lines.push(format!("{:indent$}config:", "", indent = config_indent));
         }
+        let field_indent = config_indent + 2;
         if !has_provider {
-            new_lines.push("    provider: antigravity".to_string());
+            new_lines.push(format!(
+                "{:indent$}provider: antigravity",
+                "",
+                indent = field_indent
+            ));
         }
         if !has_model {
-            new_lines.push(format!("    model: {}", selected_model));
+            new_lines.push(format!(
+                "{:indent$}model: {}",
+                "",
+                selected_model,
+                indent = field_indent
+            ));
         }
 
         entry.lines = new_lines;
@@ -2474,36 +2512,52 @@ fn sync_dsh_cordis_patch_content(content: &str, proxy_url: &str, selected_model:
         let mut in_antigravity = false;
         let mut provider_replaced = false;
         let mut has_providers_header = false;
-
-        let provider_block_lines: Vec<String> =
-            provider_block.lines().map(|s| s.to_string()).collect();
+        let mut providers_indent = root_indent + 4;
+        let mut child_indent: Option<usize> = None;
 
         for line in &entry.lines {
-            let trimmed = line.trim_start();
-            let indent = line.len() - trimmed.len();
+            let trimmed_start = line.trim_start();
+            let trimmed_line = trimmed_start.trim_end();
+            let indent = line.len() - trimmed_start.len();
 
-            if trimmed.starts_with("providers:") {
+            if trimmed_line.starts_with("providers:") {
                 in_providers = true;
                 has_providers_header = true;
-                new_lines.push(line.clone());
+                providers_indent = indent;
+                child_indent = None;
+                if trimmed_line == "providers: {}" || trimmed_line == "providers: []" {
+                    new_lines.push(format!("{:indent$}providers:", "", indent = indent));
+                } else {
+                    new_lines.push(line.clone());
+                }
                 continue;
             }
 
             if in_providers {
-                if indent == 6 && trimmed.ends_with(':') {
-                    if trimmed.starts_with("antigravity:") {
-                        in_antigravity = true;
-                        if !provider_replaced {
-                            new_lines.extend(provider_block_lines.clone());
-                            provider_replaced = true;
-                        }
-                        continue;
-                    } else {
-                        in_antigravity = false;
-                    }
-                } else if indent < 6 && !trimmed.is_empty() {
+                if !trimmed_line.is_empty() && indent <= providers_indent {
                     in_providers = false;
                     in_antigravity = false;
+                } else if !trimmed_line.is_empty() {
+                    if child_indent.is_none() && trimmed_line.ends_with(':') {
+                        child_indent = Some(indent);
+                    }
+                    if Some(indent) == child_indent && trimmed_line.ends_with(':') {
+                        if trimmed_line.starts_with("antigravity:") {
+                            in_antigravity = true;
+                            if !provider_replaced {
+                                let block = build_dsh_provider_block_with_indent(
+                                    proxy_url,
+                                    selected_model,
+                                    indent,
+                                );
+                                new_lines.extend(block.lines().map(|s| s.to_string()));
+                                provider_replaced = true;
+                            }
+                            continue;
+                        } else {
+                            in_antigravity = false;
+                        }
+                    }
                 }
 
                 if in_antigravity {
@@ -2515,18 +2569,39 @@ fn sync_dsh_cordis_patch_content(content: &str, proxy_url: &str, selected_model:
         }
 
         if !has_providers_header {
-            if !new_lines.iter().any(|l| l.trim().starts_with("config:")) {
-                new_lines.push("  config:".to_string());
-            }
-            new_lines.push("    providers:".to_string());
-            new_lines.extend(provider_block_lines);
+            let config_indent = new_lines
+                .iter()
+                .find_map(|l| {
+                    let ts = l.trim_start();
+                    if ts.starts_with("config:") {
+                        Some(l.len() - ts.len())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let fallback = root_indent + 2;
+                    new_lines.push(format!("{:indent$}config:", "", indent = fallback));
+                    fallback
+                });
+            let prov_indent = config_indent + 2;
+            new_lines.push(format!("{:indent$}providers:", "", indent = prov_indent));
+            let block =
+                build_dsh_provider_block_with_indent(proxy_url, selected_model, prov_indent + 2);
+            new_lines.extend(block.lines().map(|s| s.to_string()));
         } else if !provider_replaced {
+            let insert_indent = child_indent.unwrap_or(providers_indent + 2);
+            let block_lines: Vec<String> =
+                build_dsh_provider_block_with_indent(proxy_url, selected_model, insert_indent)
+                    .lines()
+                    .map(|s| s.to_string())
+                    .collect();
             let mut final_lines = Vec::new();
             for l in new_lines {
                 let is_prov = l.trim().starts_with("providers:");
                 final_lines.push(l);
                 if is_prov {
-                    final_lines.extend(provider_block_lines.clone());
+                    final_lines.extend(block_lines.clone());
                 }
             }
             new_lines = final_lines;
@@ -2534,8 +2609,10 @@ fn sync_dsh_cordis_patch_content(content: &str, proxy_url: &str, selected_model:
 
         entry.lines = new_lines;
     } else {
+        let provider_block =
+            build_dsh_provider_block_with_indent(proxy_url, selected_model, root_indent + 6);
         let new_llm_block = format!(
-            "- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n{}\n",
+            "{root_pad}- id: llm-pi-ai\n{root_pad}  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n{root_pad}  config:\n{root_pad}    providers:\n{}\n",
             provider_block
         );
         entries.push(DshPatchEntry {
@@ -2808,6 +2885,15 @@ refs:
         assert!(res2.contains("kimi-k3:"));
         assert!(res2.contains("ui-settings"));
 
+        assert_eq!(
+            dsh_yaml_root_ids(&res1),
+            vec!["agent-default-model", "llm-pi-ai"]
+        );
+        assert_eq!(
+            dsh_yaml_root_ids(&res2),
+            vec!["ui-settings", "agent-default-model", "llm-pi-ai"]
+        );
+
         // 二次同步覆盖（更新模型与代理端口）
         let res3 =
             sync_dsh_cordis_patch_content(&res2, "http://127.0.0.1:9000/v1", "gpt-oss-120b-medium");
@@ -2815,6 +2901,11 @@ refs:
         assert!(res3.contains("baseURL: http://127.0.0.1:9000/v1"));
         assert!(!res3.contains("baseURL: http://127.0.0.1:8045/v1"));
         assert!(res3.contains("kimi-k3:"));
+
+        assert_eq!(
+            dsh_yaml_root_ids(&res3),
+            vec!["ui-settings", "agent-default-model", "llm-pi-ai"]
+        );
 
         for m in get_core_gateway_models() {
             let needle = format!("          - id: {}\n", m.id);
@@ -2834,6 +2925,96 @@ refs:
             res4, res3,
             "re-sync with identical settings must be idempotent"
         );
+    }
+
+    fn dsh_yaml_root_ids(source: &str) -> Vec<String> {
+        let doc = yaml_rt::YamlDoc::parse(source).expect("cordis.patch.yml must be valid YAML");
+        let root_ptr = yaml_rt::JsonPointer::parse("").unwrap();
+        let root_node = doc.resolve_pointer(0, &root_ptr).unwrap();
+        let count = doc.sequence_items(root_node).count();
+        (0..count)
+            .map(|i| {
+                let ptr = yaml_rt::JsonPointer::parse(&format!("/{i}/id")).unwrap();
+                let node = doc.resolve_pointer(0, &ptr).unwrap();
+                doc.scalar_value(node).unwrap().into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_sync_dsh_cordis_patch_preserves_indented_root_list_and_valid_yaml() {
+        let indented_existing = r#"# indented root patch list
+  - id: custom-extension
+    config:
+      enabled: true
+      items:
+        - id: nested-item
+"#;
+
+        let sync1 = sync_dsh_cordis_patch_content(
+            indented_existing,
+            "http://127.0.0.1:8045/v1",
+            "claude-sonnet-4-6",
+        );
+        assert_eq!(
+            dsh_yaml_root_ids(&sync1),
+            vec!["agent-default-model", "custom-extension", "llm-pi-ai"]
+        );
+
+        let doc1 = yaml_rt::YamlDoc::parse(&sync1).unwrap();
+        let nested_ptr = yaml_rt::JsonPointer::parse("/1/config/items/0/id").unwrap();
+        let nested_node = doc1.resolve_pointer(0, &nested_ptr).unwrap();
+        assert_eq!(doc1.scalar_value(nested_node).unwrap(), "nested-item");
+
+        // Second sync on the indented file updates URL/model without duplicating root or nested items
+        let sync2 = sync_dsh_cordis_patch_content(
+            &sync1,
+            "http://127.0.0.1:9000/v1",
+            "gpt-oss-120b-medium",
+        );
+        assert_eq!(
+            dsh_yaml_root_ids(&sync2),
+            vec!["agent-default-model", "custom-extension", "llm-pi-ai"]
+        );
+
+        let doc2 = yaml_rt::YamlDoc::parse(&sync2)
+            .expect("indented root YAML list must remain valid after second sync");
+
+        let model_ptr = yaml_rt::JsonPointer::parse("/0/config/model").unwrap();
+        let model_node = doc2.resolve_pointer(0, &model_ptr).unwrap();
+        assert_eq!(
+            doc2.scalar_value(model_node).unwrap(),
+            "gpt-oss-120b-medium"
+        );
+
+        let url_ptr =
+            yaml_rt::JsonPointer::parse("/2/config/providers/antigravity/baseURL").unwrap();
+        let url_node = doc2.resolve_pointer(0, &url_ptr).unwrap();
+        assert_eq!(
+            doc2.scalar_value(url_node).unwrap(),
+            "http://127.0.0.1:9000/v1"
+        );
+
+        let nested_node2 = doc2.resolve_pointer(0, &nested_ptr).unwrap();
+        assert_eq!(doc2.scalar_value(nested_node2).unwrap(), "nested-item");
+
+        let models_ptr =
+            yaml_rt::JsonPointer::parse("/2/config/providers/antigravity/models").unwrap();
+        let models_node = doc2.resolve_pointer(0, &models_ptr).unwrap();
+        let core_models = get_core_gateway_models();
+        let expected_models_count = core_models.len()
+            + usize::from(!core_models.iter().any(|m| m.id == "gpt-oss-120b-medium"));
+        assert_eq!(
+            doc2.sequence_items(models_node).count(),
+            expected_models_count
+        );
+
+        let sync3 = sync_dsh_cordis_patch_content(
+            &sync2,
+            "http://127.0.0.1:9000/v1",
+            "gpt-oss-120b-medium",
+        );
+        assert_eq!(sync3, sync2);
     }
 
     #[test]
