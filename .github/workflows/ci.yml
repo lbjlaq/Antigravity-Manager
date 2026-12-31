@@ -153,6 +153,16 @@ jobs:
           cd src-tauri
           "$LIB_TEST_BIN" --test-threads=1 models::official_model::tests models::account::tests modules::account::tests::test_load_account_index_with_ modules::config::tests modules::integration::tests modules::oauth_server::tests::serve_oauth_callback_listener_ proxy::config::tests proxy::middleware::auth::tests proxy::common::model_mapping::tests proxy::common::model_gate::tests proxy::mappers::common_utils::tests proxy::mappers::prompt_sanitizer::tests proxy::mappers::openai::collector::tests proxy::mappers::openai::streaming::tests proxy::mappers::claude::request::tests::test_mid_conversation_system_output_config_effort_overrides_top_level_low proxy::upstream::client::prompt_rewrite_tests proxy::pipeline::policy::tests::test_validation_challenge_requires_structured_403_reason proxy::pipeline::policy::tests::test_classify_upstream_403_unified_policy proxy::pipeline::policy::tests::test_request_level_429_first_attempt_does_not_lock_account proxy::pipeline::policy::tests::test_structured_429_details_take_priority_over_message_keywords proxy::pipeline::official_alignment_tests proxy::pipeline::rotation::tests proxy::qos_guardian::tests proxy::rate_limit::tests proxy::token_manager::tests::test_gateway_validation_block_keeps_account_when_error_is_html proxy::token_manager::tests::test_warmup_403_policy_convergence_keeps_waf_and_blocks_validation proxy::token_manager::tests::test_quota_weight_recovery_after_reset_and_snapshot_sync proxy::token_manager::tests::test_get_token_waits_for_transient_cooldown proxy::token_manager::tests::test_weekly_hard_quota_depleted_blocks_self_healing_until_weekly_reset proxy::tests::quota_protection proxy::tests::ultra_priority_tests utils::fs::tests utils::crypto::tests
 
+      - name: Run tool signature replay regressions
+        shell: bash
+        timeout-minutes: 3
+        working-directory: src-tauri
+        run: |
+          "$LIB_TEST_BIN" --test-threads=1 \
+            proxy::mappers::claude::request::tests::test_tool_call_inherits_real_signature_without_sentinel \
+            proxy::mappers::openai::request::tests::test_openai_tool_call_retrieves_signature_from_signature_cache \
+            proxy::signature_cache::tests::test_batch_recall_is_session_scoped
+
       - name: Run ThinkingStore regressions
         shell: bash
         timeout-minutes: 5
