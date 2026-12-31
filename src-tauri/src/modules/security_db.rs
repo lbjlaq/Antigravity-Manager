@@ -92,7 +92,10 @@ fn connect_db() -> Result<Connection, String> {
 /// 初始化安全数据库
 pub fn init_db() -> Result<(), String> {
     let conn = connect_db()?;
+    init_db_with_conn(&conn)
+}
 
+fn init_db_with_conn(conn: &Connection) -> Result<(), String> {
     // IP 访问日志表
     conn.execute(
         "CREATE TABLE IF NOT EXISTS ip_access_logs (
@@ -201,6 +204,39 @@ pub fn save_ip_access_log(log: &IpAccessLog) -> Result<(), String> {
     Ok(())
 }
 
+fn escape_like_pattern(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len() + 2);
+    escaped.push('%');
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
+fn map_ip_access_log_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IpAccessLog> {
+    Ok(IpAccessLog {
+        id: row.get(0)?,
+        client_ip: row.get(1)?,
+        timestamp: row.get(2)?,
+        method: row.get(3)?,
+        path: row.get(4)?,
+        user_agent: row.get(5)?,
+        status: row.get(6)?,
+        duration: row.get(7)?,
+        api_key_hash: row.get(8)?,
+        blocked: row.get::<_, i32>(9)? != 0,
+        block_reason: row.get(10)?,
+        username: row.get(11).unwrap_or(None),
+    })
+}
+
 /// 获取 IP 访问日志 (分页)
 pub fn get_ip_access_logs(
     limit: usize,
@@ -209,70 +245,96 @@ pub fn get_ip_access_logs(
     blocked_only: bool,
 ) -> Result<Vec<IpAccessLog>, String> {
     let conn = connect_db()?;
+    get_ip_access_logs_with_conn(&conn, limit, offset, ip_filter, blocked_only)
+}
 
-    let sql = if blocked_only {
-        if let Some(ip) = ip_filter {
-            format!(
-                "SELECT id, client_ip, timestamp, method, path, user_agent, status, duration, api_key_hash, blocked, block_reason, username
-                 FROM ip_access_logs
-                 WHERE blocked = 1 AND client_ip LIKE '%{}%'
-                 ORDER BY timestamp DESC
-                 LIMIT {} OFFSET {}",
-                ip, limit, offset
-            )
-        } else {
-            format!(
-                "SELECT id, client_ip, timestamp, method, path, user_agent, status, duration, api_key_hash, blocked, block_reason, username
-                 FROM ip_access_logs
-                 WHERE blocked = 1
-                 ORDER BY timestamp DESC
-                 LIMIT {} OFFSET {}",
-                limit, offset
-            )
-        }
-    } else if let Some(ip) = ip_filter {
-        format!(
-            "SELECT id, client_ip, timestamp, method, path, user_agent, status, duration, api_key_hash, blocked, block_reason, username
-             FROM ip_access_logs
-             WHERE client_ip LIKE '%{}%'
-             ORDER BY timestamp DESC
-             LIMIT {} OFFSET {}",
-            ip, limit, offset
-        )
-    } else {
-        format!(
-            "SELECT id, client_ip, timestamp, method, path, user_agent, status, duration, api_key_hash, blocked, block_reason, username
-             FROM ip_access_logs
-             ORDER BY timestamp DESC
-             LIMIT {} OFFSET {}",
-            limit, offset
-        )
-    };
-
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-
-    let logs_iter = stmt
-        .query_map([], |row| {
-            Ok(IpAccessLog {
-                id: row.get(0)?,
-                client_ip: row.get(1)?,
-                timestamp: row.get(2)?,
-                method: row.get(3)?,
-                path: row.get(4)?,
-                user_agent: row.get(5)?,
-                status: row.get(6)?,
-                duration: row.get(7)?,
-                api_key_hash: row.get(8)?,
-                blocked: row.get::<_, i32>(9)? != 0,
-                block_reason: row.get(10)?,
-                username: row.get(11).unwrap_or(None),
-            })
-        })
-        .map_err(|e| e.to_string())?;
+fn get_ip_access_logs_with_conn(
+    conn: &Connection,
+    limit: usize,
+    offset: usize,
+    ip_filter: Option<&str>,
+    blocked_only: bool,
+) -> Result<Vec<IpAccessLog>, String> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
 
     let mut logs = Vec::new();
-    for log in logs_iter {
-        logs.push(log.map_err(|e| e.to_string())?);
+    match (blocked_only, ip_filter) {
+        (true, Some(ip)) => {
+            let pattern = escape_like_pattern(ip);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, client_ip, timestamp, method, path, user_agent, status, duration, api_key_hash, blocked, block_reason, username
+                     FROM ip_access_logs
+                     WHERE blocked = 1 AND client_ip LIKE ?1 ESCAPE '\\'
+                     ORDER BY timestamp DESC
+                     LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    params![pattern, limit_i64, offset_i64],
+                    map_ip_access_log_row,
+                )
+                .map_err(|e| e.to_string())?;
+            for log in rows {
+                logs.push(log.map_err(|e| e.to_string())?);
+            }
+        }
+        (true, None) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, client_ip, timestamp, method, path, user_agent, status, duration, api_key_hash, blocked, block_reason, username
+                     FROM ip_access_logs
+                     WHERE blocked = 1
+                     ORDER BY timestamp DESC
+                     LIMIT ?1 OFFSET ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![limit_i64, offset_i64], map_ip_access_log_row)
+                .map_err(|e| e.to_string())?;
+            for log in rows {
+                logs.push(log.map_err(|e| e.to_string())?);
+            }
+        }
+        (false, Some(ip)) => {
+            let pattern = escape_like_pattern(ip);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, client_ip, timestamp, method, path, user_agent, status, duration, api_key_hash, blocked, block_reason, username
+                     FROM ip_access_logs
+                     WHERE client_ip LIKE ?1 ESCAPE '\\'
+                     ORDER BY timestamp DESC
+                     LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    params![pattern, limit_i64, offset_i64],
+                    map_ip_access_log_row,
+                )
+                .map_err(|e| e.to_string())?;
+            for log in rows {
+                logs.push(log.map_err(|e| e.to_string())?);
+            }
+        }
+        (false, None) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, client_ip, timestamp, method, path, user_agent, status, duration, api_key_hash, blocked, block_reason, username
+                     FROM ip_access_logs
+                     ORDER BY timestamp DESC
+                     LIMIT ?1 OFFSET ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![limit_i64, offset_i64], map_ip_access_log_row)
+                .map_err(|e| e.to_string())?;
+            for log in rows {
+                logs.push(log.map_err(|e| e.to_string())?);
+            }
+        }
     }
     Ok(logs)
 }
@@ -280,7 +342,10 @@ pub fn get_ip_access_logs(
 /// 获取 IP 统计概览
 pub fn get_ip_stats() -> Result<IpStats, String> {
     let conn = connect_db()?;
+    get_ip_stats_with_conn(&conn)
+}
 
+fn get_ip_stats_with_conn(conn: &Connection) -> Result<IpStats, String> {
     let today_start = chrono::Utc::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
@@ -293,8 +358,8 @@ pub fn get_ip_stats() -> Result<IpStats, String> {
             "SELECT
                 COUNT(*) as total,
                 COUNT(DISTINCT client_ip) as unique_ips,
-                SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END) as blocked,
-                SUM(CASE WHEN timestamp >= ?1 THEN 1 ELSE 0 END) as today
+                COALESCE(SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END), 0) as blocked,
+                COALESCE(SUM(CASE WHEN timestamp >= ?1 THEN 1 ELSE 0 END), 0) as today
              FROM ip_access_logs",
             [today_start],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -740,28 +805,111 @@ pub fn get_ip_access_logs_count(
     blocked_only: bool,
 ) -> Result<u64, String> {
     let conn = connect_db()?;
+    get_ip_access_logs_count_with_conn(&conn, ip_filter, blocked_only)
+}
 
-    let sql = if blocked_only {
-        if let Some(ip) = ip_filter {
-            format!(
-                "SELECT COUNT(*) FROM ip_access_logs WHERE blocked = 1 AND client_ip LIKE '%{}%'",
-                ip
+fn get_ip_access_logs_count_with_conn(
+    conn: &Connection,
+    ip_filter: Option<&str>,
+    blocked_only: bool,
+) -> Result<u64, String> {
+    let count: u64 = match (blocked_only, ip_filter) {
+        (true, Some(ip)) => {
+            let pattern = escape_like_pattern(ip);
+            conn.query_row(
+                "SELECT COUNT(*) FROM ip_access_logs WHERE blocked = 1 AND client_ip LIKE ?1 ESCAPE '\\'",
+                params![pattern],
+                |row| row.get(0),
             )
-        } else {
-            "SELECT COUNT(*) FROM ip_access_logs WHERE blocked = 1".to_string()
+            .map_err(|e| e.to_string())?
         }
-    } else if let Some(ip) = ip_filter {
-        format!(
-            "SELECT COUNT(*) FROM ip_access_logs WHERE client_ip LIKE '%{}%'",
-            ip
-        )
-    } else {
-        "SELECT COUNT(*) FROM ip_access_logs".to_string()
+        (true, None) => conn
+            .query_row(
+                "SELECT COUNT(*) FROM ip_access_logs WHERE blocked = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?,
+        (false, Some(ip)) => {
+            let pattern = escape_like_pattern(ip);
+            conn.query_row(
+                "SELECT COUNT(*) FROM ip_access_logs WHERE client_ip LIKE ?1 ESCAPE '\\'",
+                params![pattern],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?
+        }
+        (false, None) => conn
+            .query_row("SELECT COUNT(*) FROM ip_access_logs", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?,
     };
 
-    let count: u64 = conn
-        .query_row(&sql, [], |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_ip_stats_on_empty_table_returns_zeroes() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_conn(&conn).unwrap();
+
+        let stats = get_ip_stats_with_conn(&conn).unwrap();
+        assert_eq!(stats.total_requests, 0);
+        assert_eq!(stats.unique_ips, 0);
+        assert_eq!(stats.blocked_count, 0);
+        assert_eq!(stats.today_requests, 0);
+        assert_eq!(stats.blacklist_count, 0);
+        assert_eq!(stats.whitelist_count, 0);
+    }
+
+    #[test]
+    fn test_ip_access_log_search_parameterized_blocks_sqli_and_escapes_wildcards() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_conn(&conn).unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO ip_access_logs (id, client_ip, timestamp, method, path, status, duration, blocked, block_reason)
+             VALUES (?1, ?2, ?3, 'GET', '/v1/models', 200, 12, 0, NULL)",
+            params!["log-1", "10.0.0.1", now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ip_access_logs (id, client_ip, timestamp, method, path, status, duration, blocked, block_reason)
+             VALUES (?1, ?2, ?3, 'POST', '/v1/chat/completions', 403, 5, 1, 'blacklisted')",
+            params!["log-2", "192.168.1.5", now],
+        )
+        .unwrap();
+
+        // SQL injection payload must be treated as a literal filter string, not executed
+        let sqli_logs =
+            get_ip_access_logs_with_conn(&conn, 10, 0, Some("' OR '1'='1"), true).unwrap();
+        assert!(sqli_logs.is_empty());
+        assert_eq!(
+            get_ip_access_logs_count_with_conn(&conn, Some("' OR '1'='1"), true).unwrap(),
+            0
+        );
+
+        // LIKE wildcards must be escaped and match only literal characters
+        assert_eq!(
+            get_ip_access_logs_count_with_conn(&conn, Some("%"), false).unwrap(),
+            0
+        );
+        assert_eq!(
+            get_ip_access_logs_count_with_conn(&conn, Some("_"), false).unwrap(),
+            0
+        );
+
+        // Normal substring search still matches expected blocked record
+        let matched = get_ip_access_logs_with_conn(&conn, 10, 0, Some("192.168"), true).unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].client_ip, "192.168.1.5");
+        assert_eq!(
+            get_ip_access_logs_count_with_conn(&conn, Some("192.168"), true).unwrap(),
+            1
+        );
+    }
 }
