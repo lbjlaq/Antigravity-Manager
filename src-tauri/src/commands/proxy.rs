@@ -1617,6 +1617,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    #[test]
+    fn proxy_start_retries_after_initial_bind_failure() {
+        const ISOLATED_DIR: &str = "AM_TEST_PROXY_START_RETRY_DIR";
+        let Some(data_dir) = std::env::var_os(ISOLATED_DIR) else {
+            let temp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::proxy::tests::proxy_start_retries_after_initial_bind_failure",
+                ])
+                .env(ISOLATED_DIR, temp.path())
+                .env("ABV_DATA_DIR", temp.path())
+                .output()
+                .expect("run isolated proxy startup test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        assert_eq!(std::env::var_os("ABV_DATA_DIR"), Some(data_dir));
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let port = occupied.local_addr().unwrap().port();
+                    let cfg = ProxyConfig {
+                        port,
+                        allow_lan_access: false,
+                        ..ProxyConfig::default()
+                    };
+                    let state = ProxyServiceState::new();
+                    let system = crate::modules::integration::SystemManager::Headless;
+                    let cf = Arc::new(crate::commands::cloudflared::CloudflaredState::new());
+
+                    let result = internal_start_proxy_service(
+                        cfg.clone(),
+                        &state,
+                        system.clone(),
+                        cf.clone(),
+                    )
+                    .await;
+                    assert!(result.is_err(), "occupied port must reject startup");
+                    assert!(!snapshot_proxy_status(&state).running);
+                    assert!(state.admin_server.read().await.is_none());
+
+                    drop(occupied);
+                    let started = internal_start_proxy_service(cfg, &state, system, cf)
+                        .await
+                        .expect("retry after releasing the port must start the proxy");
+                    assert!(started.running);
+                    assert_eq!(started.port, port);
+                    let response = reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap()
+                        .get(format!("http://127.0.0.1:{port}/health"))
+                        .send()
+                        .await
+                        .expect("running proxy must answer HTTP");
+                    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+                    shutdown_headless_service(&state).await;
+                    assert!(!snapshot_proxy_status(&state).running);
+                })
+                .await
+                .expect("proxy startup, retry, and shutdown must finish");
+            });
+    }
+
     #[tokio::test]
     async fn test_shutdown_headless_service_does_not_mutate_auto_start() {
         let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
