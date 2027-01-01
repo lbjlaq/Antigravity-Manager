@@ -3412,6 +3412,17 @@ impl InboundThinkingPipeline {
                         if let Some(decls) = decls_opt {
                             for decl in decls {
                                 if let Some(mut decl_obj) = decl.as_object().cloned() {
+                                    // 将 proto snake_case 字段名规范化为 Gemini JSON 字段名，
+                                    // 两种写法同时存在时保留规范字段。
+                                    for (alias, canonical) in [
+                                        ("parameters_json_schema", "parametersJsonSchema"),
+                                        ("response_json_schema", "responseJsonSchema"),
+                                    ] {
+                                        if let Some(value) = decl_obj.remove(alias) {
+                                            decl_obj.entry(canonical.to_string()).or_insert(value);
+                                        }
+                                    }
+
                                     if let Some(params_json_schema) =
                                         decl_obj.remove("parametersJsonSchema")
                                     {
