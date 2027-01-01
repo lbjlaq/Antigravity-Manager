@@ -3413,12 +3413,19 @@ impl InboundThinkingPipeline {
                             for decl in decls {
                                 if let Some(mut decl_obj) = decl.as_object().cloned() {
                                     // 将 proto snake_case 字段名规范化为 Gemini JSON 字段名，
-                                    // 两种写法同时存在时保留规范字段。
+                                    // 两种写法同时存在时保留规范字段。Gemini 适配器已在进入管线
+                                    // 前把 parametersJsonSchema 转成 parameters，此时别名不得再
+                                    // 覆盖这份已转换的规范参数。
                                     for (alias, canonical) in [
                                         ("parameters_json_schema", "parametersJsonSchema"),
                                         ("response_json_schema", "responseJsonSchema"),
                                     ] {
                                         if let Some(value) = decl_obj.remove(alias) {
+                                            if alias == "parameters_json_schema"
+                                                && decl_obj.contains_key("parameters")
+                                            {
+                                                continue;
+                                            }
                                             decl_obj.entry(canonical.to_string()).or_insert(value);
                                         }
                                     }
@@ -6789,6 +6796,50 @@ mod tests {
             "unknown root field 'tools' must be stripped from snake_case declarations"
         );
         assert!(!snake_decl.contains_key("strict"));
+    }
+
+    #[test]
+    fn test_align_google_request_prefix_topology_keeps_parameters_over_schema_alias() {
+        let mut request = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": "hello"}]
+                }
+            ],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "canonical_wins",
+                            "description": "already converted by adapter",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": { "canonical": { "type": "STRING" } }
+                            },
+                            "parameters_json_schema": {
+                                "type": "object",
+                                "properties": { "alias": { "type": "string" } }
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut request,
+            "gemini-3.8-flash-high",
+            None,
+        );
+
+        let decl = request["tools"][0]["functionDeclarations"][0]
+            .as_object()
+            .expect("declaration object");
+        assert!(decl["parameters"]["properties"].get("canonical").is_some());
+        assert!(decl["parameters"]["properties"].get("alias").is_none());
+        assert!(!decl.contains_key("parameters_json_schema"));
+        assert!(!decl.contains_key("parametersJsonSchema"));
     }
 
     #[test]
