@@ -12,6 +12,30 @@ pub const MAX_DESCRIPTION_LENGTH: usize = 8192;
 /// 正常工具 schema 的展开规模（通常几百到几千节点），只会截断病态输入。
 pub const MAX_REF_EXPANSION_NODES: usize = 10_000;
 
+/// Gemini `FunctionDeclaration` 根层允许出现的字段。
+/// v1internal / Business AI Code 端点都按 protobuf 严格校验，未知字段会直接返回
+/// `Invalid JSON payload received. Unknown name "<field>" at 'request.tools[0].function_declarations[N]'`。
+/// 客户端工具包装（如 MCP / namespace 工具对象携带的 `tools`）必须在这层之前被剥离。
+pub(crate) const FUNCTION_DECLARATION_FIELDS: [&str; 6] = [
+    "name",
+    "description",
+    "parameters",
+    "parametersJsonSchema",
+    "response",
+    "responseJsonSchema",
+];
+
+/// 过滤 `FunctionDeclaration` 根层的未知字段，只保留 Gemini 协议允许的键。
+/// 只处理根层键名，不触碰 `parameters` 内部的 JSON Schema。返回是否发生了裁剪。
+pub fn sanitize_function_declaration_root(value: &mut Value) -> bool {
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    let before = obj.len();
+    obj.retain(|key, _| FUNCTION_DECLARATION_FIELDS.contains(&key.as_str()));
+    obj.len() != before
+}
+
 /// 规范化工具或参数的描述文本：
 /// 1. 保持客户端原始换行与排版格式不变，避免折叠导致指令可读性下降；
 /// 2. 仅对超过安全预算（8192 字符）的极端超长描述进行截断，防止上游解析溢出或拒收。
@@ -2689,5 +2713,45 @@ mod tests {
             items_node["items"]["type"], "string",
             "Inner items type should be preserved"
         );
+    }
+
+    #[test]
+    fn test_sanitize_function_declaration_root_drops_unknown_fields() {
+        let mut decl = json!({
+            "name": "view_file",
+            "description": "Read a file",
+            "parameters": { "type": "object", "properties": { "tools": { "type": "string" } } },
+            "response": { "type": "object" },
+            "tools": [{ "name": "nested" }],
+            "strict": true,
+            "type": "function"
+        });
+
+        assert!(sanitize_function_declaration_root(&mut decl));
+
+        let obj = decl.as_object().expect("declaration stays an object");
+        assert!(obj.contains_key("name"));
+        assert!(obj.contains_key("description"));
+        assert!(obj.contains_key("parameters"));
+        assert!(obj.contains_key("response"));
+        assert!(
+            !obj.contains_key("tools"),
+            "unknown root field must be dropped"
+        );
+        assert!(!obj.contains_key("strict"));
+        assert!(!obj.contains_key("type"));
+        // Nested schema properties are untouched (only the root key is filtered).
+        assert_eq!(
+            decl["parameters"]["properties"]["tools"]["type"], "string",
+            "property named tools inside parameters must stay intact"
+        );
+
+        // No-op on already-clean objects and non-object values.
+        let mut clean = json!({ "name": "f", "description": "d" });
+        assert!(!sanitize_function_declaration_root(&mut clean));
+        assert!(!clean.get("name").is_none());
+        let mut scalar = json!("not-an-object");
+        assert!(!sanitize_function_declaration_root(&mut scalar));
+        assert_eq!(scalar, json!("not-an-object"));
     }
 }

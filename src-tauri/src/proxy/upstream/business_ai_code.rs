@@ -8,6 +8,7 @@
 //! 响应是不带 `response` 外层的标准 Gemini 格式，下游解析器均已兼容。
 
 use crate::models::quota::ModelQuota;
+use crate::proxy::common::json_schema::FUNCTION_DECLARATION_FIELDS;
 use crate::proxy::common::model_mapping::is_model_compliant_with_baseline;
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
@@ -26,14 +27,6 @@ const NO_LICENSE_TTL: Duration = Duration::from_secs(600);
 const LICENSE_FAILURE_TTL: Duration = Duration::from_secs(60);
 
 const CONTENT_FIELDS: [&str; 4] = ["contents", "systemInstruction", "labels", "safetySettings"];
-const FUNCTION_DECLARATION_FIELDS: [&str; 6] = [
-    "name",
-    "description",
-    "parameters",
-    "parametersJsonSchema",
-    "response",
-    "responseJsonSchema",
-];
 const GENERATION_CONFIG_FIELDS: [&str; 18] = [
     "candidateCount",
     "stopSequences",
