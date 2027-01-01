@@ -2461,21 +2461,28 @@ fn insert_log(
     Ok(())
 }
 
-/// Get logs summary (without large request_body and response_body fields) with pagination
-pub fn get_logs_summary(limit: usize, offset: usize) -> Result<Vec<ProxyRequestLog>, String> {
-    let conn = connect_db()?;
-
-    let mut stmt = conn
-        .prepare(
+// Keep the summary and filtered projections in the same order as map_request_log_row.
+macro_rules! request_log_summary_sql {
+    ($predicate:literal) => {
+        concat!(
             "SELECT id, timestamp, method, url, status, duration, model, substr(error, 1, 1024),
                 NULL as request_body, NULL as upstream_request_body, NULL as response_body,
                 input_tokens, output_tokens, cached_tokens, reasoning_tokens, account_email, mapped_model, protocol, client_ip, username,
                 NULL as request_headers, NULL as upstream_request_headers, response_headers,
                 session_id, upstream_model
-         FROM request_logs 
-         ORDER BY timestamp DESC 
-         LIMIT ?1 OFFSET ?2",
+         FROM request_logs ",
+            $predicate,
+            " ORDER BY timestamp DESC LIMIT ?1 OFFSET ?2",
         )
+    };
+}
+
+/// Get logs summary (without large request_body and response_body fields) with pagination
+pub fn get_logs_summary(limit: usize, offset: usize) -> Result<Vec<ProxyRequestLog>, String> {
+    let conn = connect_db()?;
+
+    let mut stmt = conn
+        .prepare(request_log_summary_sql!(""))
         .map_err(|e| e.to_string())?;
 
     let logs_iter = stmt
@@ -3678,63 +3685,29 @@ pub fn get_logs_filtered(
 ) -> Result<Vec<ProxyRequestLog>, String> {
     let conn = connect_db()?;
 
-    let filter_pattern = format!("%{}%", filter);
-
+    let search = !errors_only && !filter.is_empty();
     let sql = if errors_only {
-        "SELECT id, timestamp, method, url, status, duration, model, substr(error, 1, 1024),
-                NULL as request_body, NULL as upstream_request_body, NULL as response_body,
-                input_tokens, output_tokens, cached_tokens, reasoning_tokens, account_email, mapped_model, protocol, client_ip, username,
-                NULL as request_headers, NULL as upstream_request_headers, response_headers,
-                session_id, upstream_model
-         FROM request_logs
-         WHERE status != 101 AND (status < 200 OR status >= 400)
-         ORDER BY timestamp DESC
-         LIMIT ?1 OFFSET ?2"
-    } else if filter.is_empty() {
-        "SELECT id, timestamp, method, url, status, duration, model, substr(error, 1, 1024),
-                NULL as request_body, NULL as upstream_request_body, NULL as response_body,
-                input_tokens, output_tokens, cached_tokens, reasoning_tokens, account_email, mapped_model, protocol, client_ip, username,
-                NULL as request_headers, NULL as upstream_request_headers, response_headers,
-                session_id, upstream_model
-         FROM request_logs
-         ORDER BY timestamp DESC
-         LIMIT ?1 OFFSET ?2"
+        request_log_summary_sql!("WHERE status != 101 AND (status < 200 OR status >= 400)")
+    } else if search {
+        request_log_summary_sql!(
+            "WHERE (url LIKE ?3 OR method LIKE ?3 OR model LIKE ?3 OR CAST(status AS TEXT) LIKE ?3 OR account_email LIKE ?3 OR client_ip LIKE ?3 OR session_id LIKE ?3)"
+        )
     } else {
-        "SELECT id, timestamp, method, url, status, duration, model, substr(error, 1, 1024),
-                NULL as request_body, NULL as upstream_request_body, NULL as response_body,
-                input_tokens, output_tokens, cached_tokens, reasoning_tokens, account_email, mapped_model, protocol, client_ip, username,
-                NULL as request_headers, NULL as upstream_request_headers, response_headers,
-                session_id, upstream_model
-         FROM request_logs
-         WHERE (url LIKE ?3 OR method LIKE ?3 OR model LIKE ?3 OR CAST(status AS TEXT) LIKE ?3 OR account_email LIKE ?3 OR client_ip LIKE ?3 OR session_id LIKE ?3)
-         ORDER BY timestamp DESC
-         LIMIT ?1 OFFSET ?2"
+        request_log_summary_sql!("")
     };
-
-    let logs: Vec<ProxyRequestLog> = if filter.is_empty() && !errors_only {
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-        let logs_iter = stmt
-            .query_map([limit, offset], map_request_log_row)
-            .map_err(|e| e.to_string())?;
-        logs_iter.filter_map(|r| r.ok()).collect()
-    } else if errors_only {
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-        let logs_iter = stmt
-            .query_map([limit, offset], map_request_log_row)
-            .map_err(|e| e.to_string())?;
-        logs_iter.filter_map(|r| r.ok()).collect()
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let logs_iter = if search {
+        let filter_pattern = format!("%{}%", filter);
+        stmt.query_map(
+            rusqlite::params![limit, offset, filter_pattern],
+            map_request_log_row,
+        )
     } else {
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-        let logs_iter = stmt
-            .query_map(
-                rusqlite::params![limit, offset, filter_pattern],
-                map_request_log_row,
-            )
-            .map_err(|e| e.to_string())?;
-        logs_iter.filter_map(|r| r.ok()).collect()
-    };
+        stmt.query_map([limit, offset], map_request_log_row)
+    }
+    .map_err(|e| e.to_string())?;
 
-    Ok(logs)
+    Ok(logs_iter.filter_map(Result::ok).collect())
 }
 
 /// Get all logs with full details for export
