@@ -2534,6 +2534,12 @@ fn sync_dsh_cordis_patch_content(content: &str, proxy_url: &str, selected_model:
             }
 
             if in_providers {
+                if trimmed_line.starts_with('#') {
+                    if !in_antigravity {
+                        new_lines.push(line.clone());
+                    }
+                    continue;
+                }
                 if !trimmed_line.is_empty() && indent <= providers_indent {
                     in_providers = false;
                     in_antigravity = false;
@@ -3115,87 +3121,150 @@ refs:
                 .unwrap(),
             "http://127.0.0.1:8045/v1"
         );
+
+        // Sibling-level comment inside antigravity must not clear in_antigravity.
+        let commented_antigravity = "\
+- id: llm-pi-ai
+  name: \"@deepseek-ai/dsh-llm-pi-ai\"
+  config:
+    providers:
+      # leading provider comment
+      antigravity:
+      # comment at provider key indent
+        baseURL: 'http://old.test/v1'
+      custom: {baseURL: 'https://custom.test/v1'}
+";
+        let sync_comment = sync_dsh_cordis_patch_content(
+            commented_antigravity,
+            "http://127.0.0.1:8045/v1",
+            "gemini-3.8-flash-high",
+        );
+        assert!(!sync_comment.contains("http://old.test/v1"));
+        assert!(sync_comment.contains("# leading provider comment"));
+        assert_eq!(sync_comment.matches("baseURL:").count(), 2);
+        let doc_comment =
+            yaml_rt::YamlDoc::parse(&sync_comment).expect("commented YAML should be valid");
+        assert_eq!(
+            doc_comment
+                .scalar_value(doc_comment.resolve_pointer(0, &custom_ptr).unwrap())
+                .unwrap(),
+            "https://custom.test/v1"
+        );
+        assert_eq!(
+            doc_comment
+                .scalar_value(doc_comment.resolve_pointer(0, &ag_ptr).unwrap())
+                .unwrap(),
+            "http://127.0.0.1:8045/v1"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn test_sync_config_dsh_preserves_inline_sibling_providers_on_disk() {
-        use std::sync::Mutex;
-
-        static HOME_TEST_LOCK: Mutex<()> = Mutex::new(());
-        struct HomeEnvGuard(Option<std::ffi::OsString>);
-        impl Drop for HomeEnvGuard {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(prev) => std::env::set_var("HOME", prev),
-                    None => std::env::remove_var("HOME"),
-                }
-            }
-        }
-
-        let _lock = HOME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let temp_home = tempfile::tempdir().unwrap();
-        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
-        std::env::set_var("HOME", temp_home.path());
-
-        let initial_patch = "\
+        const CHILD: &str = "AM_TEST_DSH_SYNC_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let temp_home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let initial_patch = "\
 - id: llm-pi-ai
   name: \"@deepseek-ai/dsh-llm-pi-ai\"
   config:
     providers:
+      # preserved leading comment
       antigravity:
-        baseURL: \"http://127.0.0.1:8045/v1\"
+      # comment at provider key indent
+        baseURL: 'http://old.test/v1'
       custom: {baseURL: 'https://custom.test/v1'}
 ";
-        let dsh_dir = temp_home.path().join(".dsh");
-        for profile in ["desktop", "web"] {
-            let patch_path = dsh_dir
-                .join("profiles")
-                .join(profile)
-                .join("cordis.patch.yml");
-            fs::create_dir_all(patch_path.parent().unwrap()).unwrap();
-            fs::write(&patch_path, initial_patch).unwrap();
+            let dsh_dir = temp_home.join(".dsh");
+            for profile in ["desktop", "web"] {
+                let patch_path = dsh_dir
+                    .join("profiles")
+                    .join(profile)
+                    .join("cordis.patch.yml");
+                fs::create_dir_all(patch_path.parent().unwrap()).unwrap();
+                fs::write(&patch_path, initial_patch).unwrap();
+            }
+
+            sync_config(
+                &CliApp::DeepSeekHarness,
+                "http://127.0.0.1:8045",
+                "sk-dsh-1",
+                Some("gemini-3.8-flash-high"),
+            )
+            .unwrap();
+
+            let custom_ptr =
+                yaml_rt::JsonPointer::parse("/1/config/providers/custom/baseURL").unwrap();
+            let ag_ptr =
+                yaml_rt::JsonPointer::parse("/1/config/providers/antigravity/baseURL").unwrap();
+            for profile in ["desktop", "web"] {
+                let patch_path = dsh_dir
+                    .join("profiles")
+                    .join(profile)
+                    .join("cordis.patch.yml");
+                let disk_content = fs::read_to_string(&patch_path).unwrap();
+                assert!(!disk_content.contains("http://old.test/v1"));
+                assert!(disk_content.contains("# preserved leading comment"));
+                assert_eq!(disk_content.matches("baseURL:").count(), 2);
+                let doc =
+                    yaml_rt::YamlDoc::parse(&disk_content).expect("first sync YAML should parse");
+                assert_eq!(
+                    doc.scalar_value(doc.resolve_pointer(0, &custom_ptr).unwrap())
+                        .unwrap(),
+                    "https://custom.test/v1"
+                );
+                assert_eq!(
+                    doc.scalar_value(doc.resolve_pointer(0, &ag_ptr).unwrap())
+                        .unwrap(),
+                    "http://127.0.0.1:8045/v1"
+                );
+            }
+
+            sync_config(
+                &CliApp::DeepSeekHarness,
+                "http://127.0.0.1:9000/v1",
+                "sk-dsh-2",
+                Some("gpt-oss-120b-medium"),
+            )
+            .unwrap();
+
+            for profile in ["desktop", "web"] {
+                let patch_path = dsh_dir
+                    .join("profiles")
+                    .join(profile)
+                    .join("cordis.patch.yml");
+                let disk_content = fs::read_to_string(&patch_path).unwrap();
+                assert!(!disk_content.contains("http://old.test/v1"));
+                assert!(!disk_content.contains("http://127.0.0.1:8045/v1"));
+                assert!(disk_content.contains("# preserved leading comment"));
+                assert_eq!(disk_content.matches("baseURL:").count(), 2);
+                let doc =
+                    yaml_rt::YamlDoc::parse(&disk_content).expect("second sync YAML should parse");
+                assert_eq!(
+                    doc.scalar_value(doc.resolve_pointer(0, &custom_ptr).unwrap())
+                        .unwrap(),
+                    "https://custom.test/v1"
+                );
+                assert_eq!(
+                    doc.scalar_value(doc.resolve_pointer(0, &ag_ptr).unwrap())
+                        .unwrap(),
+                    "http://127.0.0.1:9000/v1"
+                );
+            }
+
+            let creds = fs::read_to_string(dsh_dir.join(".credentials.yaml")).unwrap();
+            assert!(creds.contains("sk-dsh-2"));
+            return;
         }
 
-        sync_config(
-            &CliApp::DeepSeekHarness,
-            "http://127.0.0.1:8045",
-            "sk-dsh-1",
-            Some("gemini-3.8-flash-high"),
-        )
-        .unwrap();
-        sync_config(
-            &CliApp::DeepSeekHarness,
-            "http://127.0.0.1:9000/v1",
-            "sk-dsh-2",
-            Some("gpt-oss-120b-medium"),
-        )
-        .unwrap();
-
-        let custom_ptr = yaml_rt::JsonPointer::parse("/1/config/providers/custom/baseURL").unwrap();
-        let ag_ptr =
-            yaml_rt::JsonPointer::parse("/1/config/providers/antigravity/baseURL").unwrap();
-        for profile in ["desktop", "web"] {
-            let patch_path = dsh_dir
-                .join("profiles")
-                .join(profile)
-                .join("cordis.patch.yml");
-            let disk_content = fs::read_to_string(&patch_path).unwrap();
-            let doc = yaml_rt::YamlDoc::parse(&disk_content).expect("disk YAML should be valid");
-            assert_eq!(
-                doc.scalar_value(doc.resolve_pointer(0, &custom_ptr).unwrap())
-                    .unwrap(),
-                "https://custom.test/v1"
-            );
-            assert_eq!(
-                doc.scalar_value(doc.resolve_pointer(0, &ag_ptr).unwrap())
-                    .unwrap(),
-                "http://127.0.0.1:9000/v1"
-            );
-        }
-
-        let creds = fs::read_to_string(dsh_dir.join(".credentials.yaml")).unwrap();
-        assert!(creds.contains("sk-dsh-2"));
+        let temp_home = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("test_sync_config_dsh_preserves_inline_sibling_providers_on_disk")
+            .env(CHILD, "1")
+            .env("HOME", temp_home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]
