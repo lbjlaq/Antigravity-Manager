@@ -196,6 +196,16 @@ jobs:
         working-directory: src-tauri
         run: '"$LIB_TEST_BIN" --test-threads=1 proxy::cli_sync::tests::detects_codex_in_npm_prefix_outside_path'
 
+      - name: Run gateway error status regressions
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 \
+            proxy::handlers::common::retry_after_tests::test_determine_retry_strategy_adaptive_google_multi_day_quota_exhaustion \
+            proxy::handlers::common::retry_after_tests::test_failure_status_tracker_prevents_429_leak_on_timeout \
+            proxy::handlers::common::tests::task_short_429_preserves_rotation_budget_and_structured_status
+
       - name: Run proxy TLS regressions
         shell: bash
         timeout-minutes: 15
