@@ -22,6 +22,7 @@ case "$*" in
   *api.invalid*)
     case "$MOCK_CASE" in
       mirror) printf 'api-fail\n' >> "$MOCK_LOG"; exit 22 ;;
+      malformed) printf 'api-malformed\n' >> "$MOCK_LOG"; printf '%s\n' '{"tag_name": "v5.0.7 invalid"}' ;;
       valid) printf 'api-tag\n' >> "$MOCK_LOG"; printf '%s\n' '{"tag_name": "v5.0.7"}' ;;
       *) printf 'api-no-tag\n' >> "$MOCK_LOG"; printf '%s\n' '{"message": "no tag metadata"}' ;;
     esac ;;
@@ -38,6 +39,7 @@ esac
         for case, expected, calls, warn in (
             ("direct", "5.0.8", ["api-no-tag", "redirect"], "API 返回版本格式异常"),
             ("mirror", "5.0.8", ["api-fail", "mirror-no-tag", "redirect"], "镜像 API 未返回有效版本"),
+            ("malformed", "5.0.8", ["api-malformed", "redirect"], "API 返回版本格式异常"),
             ("valid", "5.0.7", ["api-tag"], ""),
         ):
             log.write_text("")
@@ -66,6 +68,20 @@ esac
                 assert warn in result.stderr, (case, result.stderr)
             assert not target.exists(), "dry run must not install files"
             print(f"{case}: selected v{expected}; dry run left installation untouched")
+
+        for version, valid in (("v5.0.9-beta.4", True), ("5.0.9/unexpected", False)):
+            log.write_text("")
+            result = subprocess.run(
+                ["bash", str(INSTALLER)], env=dict(env, VERSION=version),
+                text=True, capture_output=True, timeout=10,
+            )
+            assert (result.returncode == 0) == valid, (version, result.stdout, result.stderr)
+            if valid:
+                assert f"v{version.lstrip('v')}/antigravity-server-linux-aarch64.tar.gz" in result.stdout
+            else:
+                assert "VERSION 格式错误" in result.stderr
+            assert not log.read_text(), "explicit version must not perform metadata discovery"
+            assert not target.exists(), "dry run must not install files"
 
 
 if __name__ == "__main__":
