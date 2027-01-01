@@ -891,7 +891,7 @@ impl Default for ExperimentalConfig {
     fn default() -> Self {
         Self {
             enable_signature_cache: true,
-            enable_tool_loop_recovery: false,
+            enable_tool_loop_recovery: true,
             enable_cross_model_checks: true,
             enable_usage_scaling: false,
             payload_storage_mode: default_payload_storage_mode(),
