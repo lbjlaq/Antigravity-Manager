@@ -3866,17 +3866,12 @@ async fn admin_get_token_stats_account_trend_daily(
 }
 
 async fn admin_clear_token_stats() -> impl IntoResponse {
-    let res = tokio::task::spawn_blocking(|| {
-        // Clear databases (brute force)
-        if let Ok(path) = token_stats::get_db_path() {
-            let _ = std::fs::remove_file(path);
-        }
-        let _ = token_stats::init_db();
-    })
-    .await;
-
-    match res {
-        Ok(_) => {
+    let result = tokio::task::spawn_blocking(token_stats::clear_db)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|result| result);
+    match result {
+        Ok(()) => {
             logger::log_info("[API] 已清除所有 Token 统计数据");
             StatusCode::OK
         }
@@ -6949,6 +6944,118 @@ pub(crate) mod admin_parity_tests {
             assert_eq!(source["status"], status);
             assert_eq!(source["summary"]["recorded_turns"], 0);
         }
+    }
+
+    #[tokio::test]
+    async fn token_stats_clear_http_is_atomic() {
+        const TEST: &str = "token_stats_clear_http_is_atomic";
+        if std::env::var_os("ABV_LOCAL_STATS_FIXTURE_CHILD").is_none() {
+            local_stats_fixture_subprocess(TEST, "configured").await;
+            return;
+        }
+
+        use crate::modules::token_stats;
+        use axum::http::StatusCode;
+        use rusqlite::Connection;
+        use std::time::Duration;
+
+        token_stats::init_db().unwrap();
+        let db_path = token_stats::get_db_path().unwrap();
+        let mut observer = Connection::open(&db_path).unwrap();
+        let record = || {
+            token_stats::record_usage(
+                "test@example.invalid",
+                "test-model",
+                None,
+                17,
+                3,
+                2,
+                0,
+                None,
+            )
+            .unwrap();
+        };
+        let totals = |conn: &Connection| -> (i64, i64) {
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM token_usage),
+                        (SELECT COALESCE(SUM(request_count), 0) FROM token_stats_hourly)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/stats/token/clear",
+            listener.local_addr().unwrap()
+        );
+        let app = local_stats_test_app();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let clear = || async {
+            client
+                .post(&url)
+                .bearer_auth("fixture-admin-key")
+                .send()
+                .await
+                .unwrap()
+                .status()
+        };
+
+        record();
+        assert_eq!(totals(&observer), (1, 1));
+
+        // The second DELETE fails after the first one has run. Neither table may change.
+        observer
+            .execute_batch(
+                "CREATE TRIGGER refuse_hourly_delete BEFORE DELETE ON token_stats_hourly
+                 BEGIN SELECT RAISE(ABORT, 'fixture refuses hourly deletion'); END;",
+            )
+            .unwrap();
+        assert_eq!(clear().await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(totals(&observer), (1, 1));
+        observer
+            .execute_batch("DROP TRIGGER refuse_hourly_delete")
+            .unwrap();
+
+        // Hold the SQLite writer slot throughout the HTTP request. It must fail
+        // with a bounded wait without replacing a database this connection is using.
+        let writer = observer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        writer
+            .execute("UPDATE token_usage SET ttft_ms = 42", [])
+            .unwrap();
+        assert_eq!(clear().await, StatusCode::INTERNAL_SERVER_ERROR);
+        writer.commit().unwrap();
+        assert_eq!(totals(&observer), (1, 1));
+        assert_eq!(
+            observer
+                .query_row("SELECT ttft_ms FROM token_usage", [], |row| row
+                    .get::<_, f64>(0))
+                .unwrap(),
+            42.0
+        );
+
+        // An active WAL reader keeps its snapshot, then sees the new state on
+        // the same connection. Writes after clear still reach both tables.
+        let snapshot = observer.transaction().unwrap();
+        assert_eq!(totals(&snapshot), (1, 1));
+        assert_eq!(clear().await, StatusCode::OK);
+        assert_eq!(totals(&snapshot), (1, 1));
+        snapshot.commit().unwrap();
+        assert_eq!(totals(&observer), (0, 0));
+        assert_eq!(clear().await, StatusCode::OK);
+        record();
+        assert_eq!(totals(&observer), (1, 1));
+        drop(observer);
+        assert_eq!(totals(&Connection::open(db_path).unwrap()), (1, 1));
+        server.abort();
     }
 
     #[tokio::test]

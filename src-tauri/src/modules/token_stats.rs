@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -237,6 +237,21 @@ fn migrate_legacy_unmapped_models(conn: &Connection) {
             params![routed_model, original_model],
         );
     }
+}
+
+/// Clear both sources of token statistics without replacing the live WAL database.
+pub(crate) fn clear_db() -> Result<(), String> {
+    let mut conn = connect_db()?;
+    // Serialize with record_usage: a request is recorded completely before or
+    // after this clear, and readers can continue using their existing snapshots.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM token_usage", [])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM token_stats_hourly", [])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Record token usage from a request
