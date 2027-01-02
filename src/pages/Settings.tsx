@@ -170,7 +170,7 @@ function DebugUsageRow({ directoryChanged, targetDir }: { directoryChanged: bool
 }
 
 const DEFAULT_APP_VERSION =
-    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '5.0.9-beta.4';
+    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '5.0.9-beta.5';
 
 function Settings() {
     const { t } = useTranslation();

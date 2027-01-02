@@ -3,6 +3,11 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.9-beta.5 (2027-01-02)**:
+        -   **DeepSeek Harness 同步**：重复同步时保留已有的 Harness 配置，避免覆盖用户配置（PR #4475, Thanks to @UnnamedPeople-Chin）。
+        -   **请求日志**：统一列表和筛选查询使用的摘要字段，保持日志内容和返回格式不变（PR #4488, Thanks to @cubelikeplayDaniel）。
+        -   **回归测试**：关键路径 CI 验证端口占用解除后的启动重试（PR #4478，关联 #3105）、额度刷新失败时的回退（PR #4480，关联 #684）、OpenCode 配置和混用工具的请求转换（PR #4482，关联 #2389），以及 Claude 历史消息排序和流式响应收尾（PR #4484、#4490，关联 #690、#634）。Thanks to @cubelikeplayDaniel。
+
     *   **v5.0.9-beta.4 (2026-12-31)**:
         -   **[网关管线、鉴权与 WebSocket/QoS 加固] 统一四协议错误/自愈策略，修复 400 签名重试死循环并加固内部与管理端鉴权 (PR #4441, Thanks to @Vucius)**:
             -   **鉴权边界收紧**: `/internal/*` 校验每进程内部令牌并拒绝携带浏览器 `Origin` / `Sec-Fetch-*` 头的请求；管理端鉴权禁用 URL `?key=` 与 `x-goog-api-key`，仅接受 `Authorization` / `x-api-key` 头；WebSocket 握手复用 HTTP 客户端 IP 信任策略（`ip_filter::resolve_client_ip`）。

@@ -3,6 +3,11 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.9-beta.5 (2027-01-02)**:
+        -   **DeepSeek Harness sync**: Preserve existing Harness settings when syncing again (PR #4475, Thanks to @UnnamedPeople-Chin).
+        -   **Request logs**: Share the summary fields used by list and filtered queries while preserving log contents and response formats (PR #4488, Thanks to @cubelikeplayDaniel).
+        -   **Regression coverage**: Critical-path CI now checks startup retry after a port becomes available (PR #4478, Ref #3105), quota refresh fallback (PR #4480, Ref #684), OpenCode configuration and mixed-tool conversion (PR #4482, Ref #2389), and Claude history ordering and stream termination (PR #4484, #4490, Ref #690, #634). Thanks to @cubelikeplayDaniel.
+
     *   **v5.0.9-beta.4 (2026-12-31)**:
         -   **[Gateway Pipeline, Auth & WebSocket/QoS Hardening] Unify Four-Protocol Error/Recovery Policies, Fix the 400 Signature Retry Loop, and Tighten Internal/Admin Auth (PR #4441, Thanks to @Vucius)**:
             -   **Auth Boundaries**: `/internal/*` now requires the per-process internal token and rejects requests carrying browser `Origin` / `Sec-Fetch-*` headers; admin auth disables URL `?key=` and `x-goog-api-key` and accepts only `Authorization` / `x-api-key` headers; WebSocket handshakes reuse the HTTP client IP trust policy (`ip_filter::resolve_client_ip`).
