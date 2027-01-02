@@ -6994,17 +6994,20 @@ pub(crate) mod admin_parity_tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(10))
+            // Give SQLite's lock wait and the runner scheduler time to return a
+            // server response; the client must not time out in place of the server.
+            .timeout(Duration::from_secs(20))
             .build()
             .unwrap();
-        let clear = || async {
-            client
-                .post(&url)
-                .bearer_auth("fixture-admin-key")
-                .send()
-                .await
-                .unwrap()
-                .status()
+        let clear = |phase: &'static str| {
+            let request = client.post(&url).bearer_auth("fixture-admin-key");
+            async move {
+                request
+                    .send()
+                    .await
+                    .unwrap_or_else(|e| panic!("token stats clear ({phase}): {e:?}"))
+                    .status()
+            }
         };
 
         record();
@@ -7017,7 +7020,10 @@ pub(crate) mod admin_parity_tests {
                  BEGIN SELECT RAISE(ABORT, 'fixture refuses hourly deletion'); END;",
             )
             .unwrap();
-        assert_eq!(clear().await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            clear("injected deletion failure").await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
         assert_eq!(totals(&observer), (1, 1));
         observer
             .execute_batch("DROP TRIGGER refuse_hourly_delete")
@@ -7031,7 +7037,10 @@ pub(crate) mod admin_parity_tests {
         writer
             .execute("UPDATE token_usage SET ttft_ms = 42", [])
             .unwrap();
-        assert_eq!(clear().await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            clear("writer contention").await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
         writer.commit().unwrap();
         assert_eq!(totals(&observer), (1, 1));
         assert_eq!(
@@ -7046,11 +7055,11 @@ pub(crate) mod admin_parity_tests {
         // the same connection. Writes after clear still reach both tables.
         let snapshot = observer.transaction().unwrap();
         assert_eq!(totals(&snapshot), (1, 1));
-        assert_eq!(clear().await, StatusCode::OK);
+        assert_eq!(clear("active reader").await, StatusCode::OK);
         assert_eq!(totals(&snapshot), (1, 1));
         snapshot.commit().unwrap();
         assert_eq!(totals(&observer), (0, 0));
-        assert_eq!(clear().await, StatusCode::OK);
+        assert_eq!(clear("already empty").await, StatusCode::OK);
         record();
         assert_eq!(totals(&observer), (1, 1));
         drop(observer);
