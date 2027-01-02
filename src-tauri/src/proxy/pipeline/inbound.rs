@@ -3412,6 +3412,24 @@ impl InboundThinkingPipeline {
                         if let Some(decls) = decls_opt {
                             for decl in decls {
                                 if let Some(mut decl_obj) = decl.as_object().cloned() {
+                                    // 将 proto snake_case 字段名规范化为 Gemini JSON 字段名，
+                                    // 两种写法同时存在时保留规范字段。Gemini 适配器已在进入管线
+                                    // 前把 parametersJsonSchema 转成 parameters，此时别名不得再
+                                    // 覆盖这份已转换的规范参数。
+                                    for (alias, canonical) in [
+                                        ("parameters_json_schema", "parametersJsonSchema"),
+                                        ("response_json_schema", "responseJsonSchema"),
+                                    ] {
+                                        if let Some(value) = decl_obj.remove(alias) {
+                                            if alias == "parameters_json_schema"
+                                                && decl_obj.contains_key("parameters")
+                                            {
+                                                continue;
+                                            }
+                                            decl_obj.entry(canonical.to_string()).or_insert(value);
+                                        }
+                                    }
+
                                     if let Some(params_json_schema) =
                                         decl_obj.remove("parametersJsonSchema")
                                     {
@@ -3445,8 +3463,15 @@ impl InboundThinkingPipeline {
                                         }
                                     }
 
+                                    // [FIX #3167] 剥离 FunctionDeclaration 根层未知字段
+                                    // （如工具包装带入的 `tools`/`strict`/`type`），否则上游
+                                    // protobuf JSON 解析会返回 Unknown name ... 400。
+                                    let mut decl_value = Value::Object(decl_obj);
+                                    crate::proxy::common::json_schema::sanitize_function_declaration_root(
+                                        &mut decl_value,
+                                    );
                                     expanded_tools.push(json!({
-                                        "functionDeclarations": [Value::Object(decl_obj)]
+                                        "functionDeclarations": [decl_value]
                                     }));
                                 }
                             }
@@ -6651,6 +6676,170 @@ mod tests {
             "末位必须为 func_b"
         );
         assert_eq!(tools[2]["functionDeclarations"][0]["name"], "func_b");
+    }
+
+    #[test]
+    fn test_align_google_request_prefix_topology_strips_unknown_function_declaration_fields() {
+        let mut request = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": "hello"}]
+                }
+            ],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "view_file",
+                            "description": "Read a file",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": { "tools": { "type": "STRING" } }
+                            },
+                            "tools": [{ "name": "nested" }],
+                            "strict": true,
+                            "type": "function"
+                        },
+                        {
+                            "name": "search",
+                            "description": "search tool",
+                            "parametersJsonSchema": {
+                                "type": "object",
+                                "properties": { "query": { "type": "string" } }
+                            },
+                            "extra_root": "drop-me"
+                        }
+                    ]
+                },
+                { "googleSearch": {} }
+            ]
+        });
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut request,
+            "gemini-3.8-flash-high",
+            None,
+        );
+
+        let tools = request["tools"].as_array().expect("tools must be array");
+        assert_eq!(
+            tools.len(),
+            3,
+            "two declarations split into single-function objects plus googleSearch"
+        );
+
+        let first = tools[0]["functionDeclarations"][0]
+            .as_object()
+            .expect("first declaration object");
+        assert_eq!(
+            first.get("name").and_then(|v| v.as_str()),
+            Some("view_file")
+        );
+        assert!(first.contains_key("description"));
+        assert!(first.contains_key("parameters"));
+        assert!(
+            !first.contains_key("tools"),
+            "unknown root field 'tools' must be stripped from functionDeclarations"
+        );
+        assert!(!first.contains_key("strict"));
+        assert!(!first.contains_key("type"));
+        assert_eq!(
+            first["parameters"]["properties"]["tools"]["type"], "STRING",
+            "property named tools inside parameters must stay intact"
+        );
+
+        let second = tools[1]["functionDeclarations"][0]
+            .as_object()
+            .expect("second declaration object");
+        assert_eq!(second.get("name").and_then(|v| v.as_str()), Some("search"));
+        assert!(
+            second.contains_key("parameters"),
+            "parametersJsonSchema must be normalized to parameters"
+        );
+        assert!(!second.contains_key("parametersJsonSchema"));
+        assert!(!second.contains_key("extra_root"));
+
+        assert!(tools[2].get("googleSearch").is_some());
+
+        // Snake_case `function_declarations` follows the same sanitization path.
+        let mut snake_case = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": "hello snake"}]
+                }
+            ],
+            "tools": [{
+                "function_declarations": [{
+                    "name": "snake_tool",
+                    "description": "snake case declaration",
+                    "tools": [{ "name": "nested" }],
+                    "strict": true
+                }]
+            }]
+        });
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut snake_case,
+            "gemini-3.8-flash-high",
+            None,
+        );
+        let snake_decl = snake_case["tools"][0]["functionDeclarations"][0]
+            .as_object()
+            .expect("snake_case declaration object");
+        assert_eq!(
+            snake_decl.get("name").and_then(|v| v.as_str()),
+            Some("snake_tool")
+        );
+        assert!(
+            !snake_decl.contains_key("tools"),
+            "unknown root field 'tools' must be stripped from snake_case declarations"
+        );
+        assert!(!snake_decl.contains_key("strict"));
+    }
+
+    #[test]
+    fn test_align_google_request_prefix_topology_keeps_parameters_over_schema_alias() {
+        let mut request = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": "hello"}]
+                }
+            ],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "canonical_wins",
+                            "description": "already converted by adapter",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": { "canonical": { "type": "STRING" } }
+                            },
+                            "parameters_json_schema": {
+                                "type": "object",
+                                "properties": { "alias": { "type": "string" } }
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        InboundThinkingPipeline::align_google_request_prefix_topology_with_model(
+            &mut request,
+            "gemini-3.8-flash-high",
+            None,
+        );
+
+        let decl = request["tools"][0]["functionDeclarations"][0]
+            .as_object()
+            .expect("declaration object");
+        assert!(decl["parameters"]["properties"].get("canonical").is_some());
+        assert!(decl["parameters"]["properties"].get("alias").is_none());
+        assert!(!decl.contains_key("parameters_json_schema"));
+        assert!(!decl.contains_key("parametersJsonSchema"));
     }
 
     #[test]

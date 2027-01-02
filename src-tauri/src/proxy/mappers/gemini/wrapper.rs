@@ -971,6 +971,83 @@ mod tests {
     }
 
     #[test]
+    fn test_wrap_request_normalizes_function_declaration_aliases() {
+        let body = json!({
+            "model": "gemini-2.5-flash",
+            "contents": [{"role": "user", "parts": [{"text": "Hi"}]}],
+            "tools": [{
+                "functionDeclarations": [{
+                    "name": "lookup",
+                    "description": "Look up a value",
+                    "parameters_json_schema": {
+                        "type": "object",
+                        "properties": { "q": { "type": "string" } },
+                        "required": ["q"]
+                    },
+                    "response_json_schema": {
+                        "type": "object",
+                        "properties": { "answer": { "type": "string" } }
+                    },
+                    "unexpected_root": true
+                }, {
+                    "name": "canonical_wins",
+                    "parametersJsonSchema": {
+                        "type": "object",
+                        "properties": { "canonical": { "type": "string" } }
+                    },
+                    "parameters_json_schema": {
+                        "type": "object",
+                        "properties": { "alias": { "type": "string" } }
+                    },
+                    "responseJsonSchema": {
+                        "type": "object",
+                        "properties": { "canonicalResponse": { "type": "string" } }
+                    },
+                    "response_json_schema": {
+                        "type": "object",
+                        "properties": { "aliasResponse": { "type": "string" } }
+                    }
+                }]
+            }]
+        });
+
+        let result = wrap_request(&body, "test-project", "gemini-2.5-flash", None, None, None);
+        let tools = result["request"]["tools"]
+            .as_array()
+            .expect("tools must be an array");
+        let first = tools[0]["functionDeclarations"][0]
+            .as_object()
+            .expect("first declaration object");
+        assert_eq!(first["name"], "lookup");
+        assert_eq!(first["parameters"]["required"][0], "q");
+        assert_eq!(first["parameters"]["properties"]["q"]["type"], "STRING");
+        assert!(first.get("parameters_json_schema").is_none());
+        assert!(first.get("parametersJsonSchema").is_none());
+        assert!(first.get("response_json_schema").is_none());
+        assert_eq!(
+            first["responseJsonSchema"]["properties"]["answer"]["type"],
+            "string"
+        );
+        assert!(first.get("unexpected_root").is_none());
+
+        let second = tools[1]["functionDeclarations"][0]
+            .as_object()
+            .expect("second declaration object");
+        assert!(second["parameters"]["properties"]
+            .get("canonical")
+            .is_some());
+        assert!(second["parameters"]["properties"].get("alias").is_none());
+        assert!(second["responseJsonSchema"]["properties"]
+            .get("canonicalResponse")
+            .is_some());
+        assert!(second["responseJsonSchema"]["properties"]
+            .get("aliasResponse")
+            .is_none());
+        assert!(second.get("parameters_json_schema").is_none());
+        assert!(second.get("response_json_schema").is_none());
+    }
+
+    #[test]
     fn test_unwrap_response() {
         let wrapped = json!({
             "response": {
