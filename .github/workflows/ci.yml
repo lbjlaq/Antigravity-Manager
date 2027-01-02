@@ -40,6 +40,11 @@ jobs:
       - name: TypeScript check
         run: npx tsc --noEmit
 
+      - name: Run theme preference regressions
+        run: |
+          ./node_modules/.bin/esbuild src/utils/__tests__/theme.test.ts --bundle --platform=node --format=esm --target=node20 --outfile="$RUNNER_TEMP/theme-regressions.mjs"
+          node "$RUNNER_TEMP/theme-regressions.mjs"
+
       - name: Build frontend
         run: npm run build
 
