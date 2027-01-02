@@ -201,11 +201,11 @@ jobs:
           cd src-tauri
           "$LIB_TEST_BIN" --test-threads=1 proxy::thinking_store::
 
-      - name: Check CLI discovery outside PATH (issue 3159)
+      - name: Run CLI discovery and sync regressions
         shell: bash
         timeout-minutes: 3
         working-directory: src-tauri
-        run: '"$LIB_TEST_BIN" --test-threads=1 proxy::cli_sync::tests::detects_codex_in_npm_prefix_outside_path'
+        run: '"$LIB_TEST_BIN" --test-threads=1 proxy::cli_sync::tests::'
 
       - name: Run proxy TLS regressions
         shell: bash
