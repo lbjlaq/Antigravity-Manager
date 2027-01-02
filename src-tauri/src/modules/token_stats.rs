@@ -863,6 +863,20 @@ fn query_aggregated_raw(
     collect_rows(rows)
 }
 
+fn query_aggregated_period(
+    conn: &Connection,
+    cutoff: i64,
+    raw_period_expr: &str,
+    hourly_period_expr: &str,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    if can_use_hourly_table(conn) {
+        if let Some(split) = split_hourly_window(cutoff) {
+            return query_aggregated_hybrid(conn, &split, raw_period_expr, hourly_period_expr);
+        }
+    }
+    query_aggregated_raw(conn, cutoff, raw_period_expr)
+}
+
 /// Get hourly aggregated stats for a time range
 pub fn get_hourly_stats(
     hours: i64,
@@ -879,21 +893,11 @@ pub(crate) fn get_hourly_stats_with_conn(
     now_ts: i64,
 ) -> Result<Vec<TokenStatsAggregated>, String> {
     let cutoff = resolve_cutoff_from_hours(hours, start_ts, now_ts);
-    if can_use_hourly_table(conn) {
-        if let Some(split) = split_hourly_window(cutoff) {
-            return query_aggregated_hybrid(
-                conn,
-                &split,
-                "strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime'))",
-                "hour_bucket",
-            );
-        }
-    }
-
-    query_aggregated_raw(
+    query_aggregated_period(
         conn,
         cutoff,
         "strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime'))",
+        "hour_bucket",
     )
 }
 
@@ -913,21 +917,11 @@ pub(crate) fn get_daily_stats_with_conn(
     now_local: chrono::DateTime<chrono::Local>,
 ) -> Result<Vec<TokenStatsAggregated>, String> {
     let cutoff = resolve_cutoff_from_days(days, start_ts, now_local);
-    if can_use_hourly_table(conn) {
-        if let Some(split) = split_hourly_window(cutoff) {
-            return query_aggregated_hybrid(
-                conn,
-                &split,
-                "strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime'))",
-                "SUBSTR(hour_bucket, 1, 10)",
-            );
-        }
-    }
-
-    query_aggregated_raw(
+    query_aggregated_period(
         conn,
         cutoff,
         "strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime'))",
+        "SUBSTR(hour_bucket, 1, 10)",
     )
 }
 
@@ -947,21 +941,11 @@ pub(crate) fn get_weekly_stats_with_conn(
     now_ts: i64,
 ) -> Result<Vec<TokenStatsAggregated>, String> {
     let cutoff_timestamp = resolve_cutoff_from_weeks(weeks, start_ts, now_ts);
-    if can_use_hourly_table(conn) {
-        if let Some(split) = split_hourly_window(cutoff_timestamp) {
-            return query_aggregated_hybrid(
-                conn,
-                &split,
-                "strftime('%Y-W%W', datetime(timestamp, 'unixepoch', 'localtime'))",
-                "strftime('%Y-W%W', hour_bucket)",
-            );
-        }
-    }
-
-    query_aggregated_raw(
+    query_aggregated_period(
         conn,
         cutoff_timestamp,
         "strftime('%Y-W%W', datetime(timestamp, 'unixepoch', 'localtime'))",
+        "strftime('%Y-W%W', hour_bucket)",
     )
 }
 
