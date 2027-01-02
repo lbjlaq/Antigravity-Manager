@@ -808,12 +808,29 @@ pub fn record_token_usage_and_ip(
     Ok(())
 }
 
-/// 检查 Token 是否有效 (包含过期时间检查和 IP 限制检查)
+/// 检查 Token 是否有效 (包含启用状态、过期时间、IP 限制和宵禁检查)
 /// 返回: (是否有效, 拒绝原因)
 pub fn validate_token(token_str: &str, ip: &str) -> Result<(bool, Option<String>), String> {
-    let token_opt = get_token_by_value(token_str)?;
+    let conn = connect_db()?;
+    validate_token_with_conn(&conn, token_str, ip)
+}
+
+fn validate_token_with_conn(
+    conn: &Connection,
+    token_str: &str,
+    ip: &str,
+) -> Result<(bool, Option<String>), String> {
+    let token_opt = get_token_by_value_with_conn(conn, token_str)?;
 
     if let Some(token) = token_opt {
+        // 0. Check enabled state before any other checks
+        if !token.enabled {
+            return Ok((
+                false,
+                Some("Your token has been disabled. Please contact the administrator.".to_string()),
+            ));
+        }
+
         // 1. 检查过期时间
         if token.expires_type != "never" {
             if let Some(expires_at) = token.expires_at {
@@ -831,8 +848,6 @@ pub fn validate_token(token_str: &str, ip: &str) -> Result<(bool, Option<String>
 
         // 2. 检查 IP 限制
         if token.max_ips > 0 {
-            let conn = connect_db()?;
-
             // 检查当前 IP 是否已绑定
             let is_bound: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM token_ip_bindings WHERE token_id = ?1 AND ip_address = ?2)",
@@ -1858,5 +1873,57 @@ mod tests {
 
         let all = get_user_tokens_ranking_with_conn(&conn, "all", None, now_local).unwrap();
         assert_eq!(all[0].total_tokens, 1350);
+    }
+
+    #[test]
+    fn test_validate_token_with_conn_rejects_disabled_and_allows_reenabled() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db_with_conn(&conn).unwrap();
+
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO user_tokens (
+                id, token, username, description, enabled, expires_type, expires_at,
+                max_ips, created_at, updated_at, total_requests, total_tokens_used
+            ) VALUES (?1, ?2, ?3, NULL, 1, 'never', NULL, 0, ?4, ?4, 0, 0)",
+            params!["tok-1", "sk-test-disabled", "alice", now],
+        )
+        .unwrap();
+
+        assert_eq!(
+            validate_token_with_conn(&conn, "sk-test-disabled", "127.0.0.1").unwrap(),
+            (true, None)
+        );
+
+        conn.execute(
+            "UPDATE user_tokens SET enabled = 0 WHERE id = ?1",
+            params!["tok-1"],
+        )
+        .unwrap();
+        let (valid, reason) =
+            validate_token_with_conn(&conn, "sk-test-disabled", "127.0.0.1").unwrap();
+        assert!(!valid);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|msg| msg.contains("disabled")),
+            "expected disabled rejection reason, got: {:?}",
+            reason
+        );
+
+        conn.execute(
+            "UPDATE user_tokens SET enabled = 1 WHERE id = ?1",
+            params!["tok-1"],
+        )
+        .unwrap();
+        assert_eq!(
+            validate_token_with_conn(&conn, "sk-test-disabled", "127.0.0.1").unwrap(),
+            (true, None)
+        );
+
+        let (unknown_valid, unknown_reason) =
+            validate_token_with_conn(&conn, "sk-missing", "127.0.0.1").unwrap();
+        assert!(!unknown_valid);
+        assert!(unknown_reason.is_some());
     }
 }
