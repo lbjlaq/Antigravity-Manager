@@ -183,6 +183,17 @@ jobs:
             proxy::mappers::claude::request::tests::test_thinking_blocks_ \
             proxy::mappers::claude::request::tests::test_redacted_thinking_degradation
 
+      - name: Run Claude stream termination regressions
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 \
+            proxy::mappers::claude::tests::test_create_claude_sse_stream_initial_error_emits_standard_api_error_without_trailing_events \
+            proxy::mappers::claude::tests::test_create_claude_sse_stream_terminates_immediately_on_finish_reason_without_waiting_for_upstream_eof \
+            proxy::mappers::claude::tests::test_create_claude_sse_stream_tool_call_interruption_preserves_tool_use_stop_reason \
+            proxy::mappers::claude::tests::test_empty_stream_before_content_propagates_error_without_fake_completion
+
       - name: Run ThinkingStore regressions
         shell: bash
         timeout-minutes: 5
