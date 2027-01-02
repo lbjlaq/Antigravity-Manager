@@ -37,19 +37,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--port" | "-p" => {
-                if let Some(val) = iter.next() {
-                    if let Ok(p) = val.parse::<u16>() {
-                        port_override = Some(p);
-                    } else {
-                        eprintln!("Invalid port number: {}", val);
-                        std::process::exit(1);
-                    }
-                }
-            }
-            "--host" | "-h" => {
-                if let Some(val) = iter.next() {
-                    host_override = Some(val);
+            "--port" | "-p" | "--host" | "-h" => {
+                let Some(value) = iter
+                    .next()
+                    .filter(|value| !value.trim().is_empty() && !value.starts_with('-'))
+                else {
+                    eprintln!("Missing value for {}", arg);
+                    std::process::exit(1);
+                };
+                if matches!(arg.as_str(), "--host" | "-h") {
+                    host_override = Some(value);
+                } else if let Ok(port) = value.parse::<u16>() {
+                    port_override = Some(port);
+                } else {
+                    eprintln!("Invalid port number: {}", value);
+                    std::process::exit(1);
                 }
             }
             "--no-web" | "--pure-proxy" => {
