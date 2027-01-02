@@ -99,7 +99,11 @@ detect_platform() {
   info "检测到平台: Linux ($ARCH_TAG)"
 }
 
-is_valid_version() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; }
+is_valid_version() {
+  # A version becomes part of the asset URL: reject junk after the version number.
+  local version_pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+  [[ "$1" =~ $version_pattern ]]
+}
 
 parse_release_version() {
   # A successful HTTP response may have no tag; leave the result empty so the fallback can run.
@@ -109,7 +113,7 @@ parse_release_version() {
 get_version() {
   if [[ -n "${VERSION:-}" ]]; then
     RELEASE_VERSION="${VERSION#[vV]}"
-    is_valid_version "$RELEASE_VERSION" || die "VERSION 格式错误: $VERSION（应为 x.y.z，如 5.0.4）"
+    is_valid_version "$RELEASE_VERSION" || die "VERSION 格式错误：应为 x.y.z 或预发布版本，如 5.0.9-beta.4"
     info "使用指定版本: v$RELEASE_VERSION"
     return
   fi
